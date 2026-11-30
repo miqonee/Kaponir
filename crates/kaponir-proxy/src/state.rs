@@ -455,6 +455,20 @@ impl State {
         .await
     }
 
+    pub(crate) async fn set_public_packs(
+        &self,
+        scope: Scope,
+        packs: &[kaponir_core::rules::PublicPack],
+        revision: &str,
+    ) -> Result<(), RuleEditError> {
+        self.edit_rules(|ctl| {
+            check_rule_revision(ctl, scope, Some(revision))?;
+            ctl.set_public_packs(scope, packs)
+                .map_err(RuleEditError::Edit)
+        })
+        .await
+    }
+
     pub(crate) async fn set_rules_disabled(
         &self,
         scope: Scope,

@@ -199,7 +199,25 @@ pub fn analyze_with_options(engine: &Engine, documents: &[Document], options: &O
             if !hint.valid_for(&doc.text) || weak_business_value(&hint.kind, &hint.value) {
                 continue;
             }
-            for (start, value) in doc.text.match_indices(&hint.value) {
+            // A model quote identifies the context that supported its verdict.
+            // Secrets still need protection wherever the actual secret occurs.
+            let anchor = if hint.kind == "SECRET" {
+                &hint.value
+            } else {
+                &hint.quote
+            };
+            if hint.kind != "SECRET"
+                && ((anchor == &hint.value && doc.text.match_indices(anchor).nth(1).is_some())
+                    || anchor.match_indices(&hint.value).nth(1).is_some())
+            {
+                continue;
+            }
+            let occurrences = doc.text.match_indices(anchor).flat_map(|(base, quote)| {
+                quote
+                    .match_indices(&hint.value)
+                    .map(move |(offset, value)| (base + offset, value))
+            });
+            for (start, value) in occurrences {
                 if model_occurrences >= 4096 {
                     report.truncated = true;
                     break 'model;

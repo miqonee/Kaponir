@@ -459,7 +459,7 @@ pub fn add_corp_domains(existing: &str, domains: &[String]) -> Result<String> {
     set_corp_domains(existing, &all)
 }
 
-/// Заменяет список корпоративных доменов в `[corp]`. Если секции нет — дописывает её в начало;
+/// Заменяет список корпоративных доменов в `[corp]`. Если секции нет — дописывает её в конец;
 /// если есть — заменяет однострочный массив `domains`, остальное не трогает.
 pub fn set_corp_domains(existing: &str, domains: &[String]) -> Result<String> {
     RuleFile::parse(existing).map_err(|e| anyhow!("{e}"))?;
@@ -486,7 +486,7 @@ pub fn set_corp_domains(existing: &str, domains: &[String]) -> Result<String> {
     );
     let lines: Vec<&str> = existing.lines().collect();
     let out = match lines.iter().position(|l| l.trim() == "[corp]") {
-        None => format!("[corp]\n{line}\n\n{existing}"),
+        None => format!("{existing}\n[corp]\n{line}\n"),
         Some(at) => {
             let section_end = lines[at + 1..]
                 .iter()
@@ -821,6 +821,59 @@ impl kaponir_proxy::Control for HomeControl {
         Ok(())
     }
 
+    fn set_public_packs(
+        &self,
+        scope: Scope,
+        packs: &[kaponir_core::rules::PublicPack],
+    ) -> Result<()> {
+        let path = self.home.rules_path(scope);
+        let original = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let mut doc = original.parse::<toml_edit::DocumentMut>()?;
+        let mut names = toml_edit::Array::new();
+        for pack in kaponir_core::rules::PublicPack::ALL {
+            if packs.contains(&pack) {
+                names.push(
+                    serde_json::to_value(pack)?
+                        .as_str()
+                        .expect("enum serializes to a string"),
+                );
+            }
+        }
+        doc["public_packs"] = toml_edit::value(names);
+        let updated = doc.to_string();
+        RuleFile::parse(&updated).map_err(|e| anyhow!("{e}"))?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension(format!("public-packs.{}.tmp", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        let result = (|| -> Result<()> {
+            if let Ok(meta) = path.metadata() {
+                f.set_permissions(meta.permissions())?;
+            }
+            f.write_all(updated.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(tmp);
+        }
+        result
+    }
+
     fn set_corp_domains(&self, scope: Scope, domains: &[String]) -> Result<()> {
         self.home.set_corp_domains(scope, domains).map(|_| ())
     }
@@ -918,6 +971,21 @@ mod tests {
     use super::*;
 
     const FILE: &str = "# head\n[corp]\ndomains = [\"a.ru\"]\n\n[[rule]]\nkind = \"A\"\nvalue = \"one\"\n\n# about two\n[[rule]]\nkind = \"B\"\nvalue = \"two\"\n# tail\n";
+
+    #[test]
+    fn first_domain_keeps_root_pack_selection() {
+        let text = set_corp_domains(
+            "public_packs = [\"developer-docs-v1\"]\n",
+            &["team.example".into()],
+        )
+        .unwrap();
+        let file = RuleFile::parse(&text).unwrap();
+        assert_eq!(
+            file.public_packs,
+            [kaponir_core::rules::PublicPack::DeveloperDocsV1]
+        );
+        assert_eq!(file.corp.domains, ["team.example"]);
+    }
 
     #[test]
     fn removes_rule_blocks_keeping_comments() {

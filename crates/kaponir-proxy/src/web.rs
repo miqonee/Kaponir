@@ -219,6 +219,7 @@ pub(crate) fn routes() -> Router<Shared> {
             "/api/v1/rules/{scope}/{index}",
             delete(remove_rule).patch(update_rule_pattern),
         )
+        .route("/api/v1/rules/{scope}/public-packs", put(set_public_packs))
         .route("/api/v1/rules/{scope}/domains", put(set_domains))
 }
 
@@ -862,6 +863,10 @@ async fn apply_discover(
                 let report = fresh.as_ref().cloned().unwrap_or_else(|| profile.report());
                 let rules = kaponir_core::discover::selected_rules(&report, &req.ids)
                     .map_err(anyhow::Error::msg)?;
+                anyhow::ensure!(
+                    req.action != DiscoverAction::Mask || !rules.iter().any(|r| r.kind == "DOM"),
+                    "use_domain_rules"
+                );
                 profile
                     .decide(&report, &req.ids, req.action == DiscoverAction::Mask)
                     .map_err(anyhow::Error::msg)?;
@@ -1649,6 +1654,7 @@ async fn rules(State(st): State<Shared>, headers: HeaderMap) -> ApiResult {
     for set in sets {
         result.push(
             json!({"scope":set.scope,"location":set.location,"file":set.file,
+            "public_pack_catalog":kaponir_core::rules::PublicPack::ALL.map(|id| json!({"id":id,"entries":id.entries()})),
             "revision":set.revision().map_err(internal)?}),
         );
     }
@@ -1748,6 +1754,24 @@ async fn update_rule_pattern(
         .await
         .map_err(rule_edit_error)?;
     Ok(Json(json!({"ok": true})).into_response())
+}
+
+#[derive(Deserialize)]
+struct PublicPacksReq {
+    packs: Vec<kaponir_core::rules::PublicPack>,
+    revision: String,
+}
+async fn set_public_packs(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Path(scope): Path<Scope>,
+    Json(req): Json<PublicPacksReq>,
+) -> ApiResult {
+    authorized(&st, &headers, true)?;
+    st.set_public_packs(scope, &req.packs, &req.revision)
+        .await
+        .map_err(rule_edit_error)?;
+    Ok(Json(json!({"ok":true})).into_response())
 }
 
 #[derive(Deserialize)]

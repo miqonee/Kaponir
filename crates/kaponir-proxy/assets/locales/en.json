@@ -1,4 +1,11 @@
 {
+  "Учтено пакетом Effect": "Covered by the Effect pack",
+  "Применить остальные · {{0}}": "Apply remaining · {{0}}",
+  "Пакеты исключений": "Exception packs",
+  "Публичные значения в выбранной области": "Public values in this scope",
+  "Файлы типов Effect": "Effect type declarations",
+  "Домены документации разработчика": "Developer documentation domains",
+  "Что останется открытым": "Preview public entries",
   "Финансовые данные": "Financial data",
   "Тема интерфейса": "Interface theme",
   "Автоматическая тема": "Automatic theme",

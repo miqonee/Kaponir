@@ -66,11 +66,40 @@ fn segments(
         recognizer: ID,
     };
     let path = &text[start..end];
+    // Only omit slots within a listed file's package suffix. Keep inspecting
+    // its parent directories and every other occurrence in the document.
+    let published_from = if lex.public_package_files.is_empty() {
+        None
+    } else {
+        let marker = "node_modules";
+        path.rmatch_indices(marker).find_map(|(at, _)| {
+            let prefix = &path[..at];
+            let suffix = path[at + marker.len()..].strip_prefix(sep)?;
+            if (!prefix.is_empty() && !prefix.ends_with(sep)) || suffix.is_empty() {
+                return None;
+            }
+            let known = if sep == '/' {
+                lex.public_package_files.contains(suffix)
+            } else {
+                lex.public_package_files.contains(&suffix.replace(sep, "/"))
+            };
+            known.then_some(start + at + marker.len() + 1)
+        })
+    };
+    let private_root = path
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("/srv/") || s.eq_ignore_ascii_case("/opt/"))
+        || path.get(..6).is_some_and(|s| {
+            s.eq_ignore_ascii_case("/home/") || sep == '\\' && s.eq_ignore_ascii_case("users\\")
+        });
     let mut pos = start;
     let mut prev: Option<String> = None;
     for (idx, seg) in path.split(sep).enumerate() {
         let (a, b) = (pos, pos + seg.len());
         pos = b + sep.len_utf8();
+        if published_from.is_some_and(|from| a >= from) {
+            break;
+        }
         if seg.is_empty() || seg == "~" || seg == "." || seg == ".." {
             continue;
         }
@@ -88,12 +117,7 @@ fn segments(
             let mut candidate = Candidate::new(s, e, proj.kind, proj.category, ID, proj.prior)
                 .with_evidence("unknown-part", 0.0);
             // A server/home directory provides evidence beyond an unknown word.
-            let lower = path.to_ascii_lowercase();
-            if ["/srv/", "/home/", "/opt/"]
-                .iter()
-                .any(|root| lower.starts_with(root))
-                || (sep == '\\' && lower.starts_with(r"users\"))
-            {
+            if private_root {
                 candidate = candidate.with_evidence("private-path-root", 0.2);
             }
             out.push(candidate);
@@ -422,6 +446,31 @@ mod tests {
             recognizer.analyze(&Input::text(path), &AnalyzeCtx::new(&lexicon), &mut found);
             assert_eq!(found.is_empty(), ordinary, "{path}");
         }
+    }
+
+    #[test]
+    fn published_file_exception_is_per_occurrence() {
+        let mut lex = lex();
+        lex.public_package_files
+            .insert("effect/dist/Deferred.d.ts".into());
+        let text = "/home/velvetkite/node_modules/effect/dist/Deferred.d.ts /srv/tenant/Deferred.d.ts /srv/tenant/notnode_modules/effect/dist/Deferred.d.ts";
+        let mut out = Vec::new();
+        Paths::new().analyze(
+            &Input {
+                text,
+                format: kaponir_core::Format::Text,
+            },
+            &AnalyzeCtx::new(&lex),
+            &mut out,
+        );
+        let starts: Vec<_> = text.match_indices("Deferred").map(|(i, _)| i).collect();
+        for (i, start) in starts.into_iter().enumerate() {
+            assert_eq!(out.iter().any(|c| c.start == start), i > 0);
+        }
+        assert!(
+            out.iter()
+                .any(|c| c.kind == "USER" && &text[c.start..c.end] == "velvetkite")
+        );
     }
 
     #[test]

@@ -148,6 +148,13 @@ pub trait Control: Send + Sync {
     }
     /// Заменяет список корпоративных доменов контура.
     fn set_corp_domains(&self, scope: Scope, domains: &[String]) -> anyhow::Result<()>;
+    fn set_public_packs(
+        &self,
+        _scope: Scope,
+        _packs: &[kaponir_core::rules::PublicPack],
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("public packs unavailable")
+    }
     fn build_engine(&self) -> anyhow::Result<Engine>;
     /// Автоматическое переобучение локальной модели S1 (ngram) при появлении новых меток.
     fn auto_train_s1(&self) -> anyhow::Result<bool> {

@@ -1106,22 +1106,22 @@ $('#d-all').addEventListener('click', () => {
   renderDiscover();
 });
 $('#d-none').addEventListener('click', () => { D.selected.clear(); renderDiscover(); });
-async function decideDiscover(action) {
-  if (!D.report || !D.selected.size || D.busy) return;
+async function decideDiscover(action, ids = new Set(D.selected)) {
+  if (!D.report || !ids.size || D.busy) return;
   D.busy = true; renderDiscover();
   try {
     const result = await api('/api/v1/ui/discover/apply', { method:'POST', body:{
-      documents:D.saved ? [] : D.documents, ids:[...D.selected], scope:$('#d-scope').value, saved:D.saved, action,
+      documents:D.saved ? [] : D.documents, ids:[...ids], scope:$('#d-scope').value, saved:D.saved, action,
     }});
     if (D.view === "saved") D.report = result.report;
     else {
-      D.report.suggestions = D.report.suggestions.filter(s => !D.selected.has(s.id));
+      D.report.suggestions = D.report.suggestions.filter(s => !ids.has(s.id));
       if (D.report.finding_keys?.length) {
         const remaining = new Set(result.report.finding_keys);
         D.report.finding_keys = D.report.finding_keys.filter(key => remaining.has(key));
       }
     }
-    D.selected.clear();
+    for (const id of ids) D.selected.delete(id);
     toast(tr(action === 'mask' ? 'Сохранено MASK-правил: {{0}}' : 'Сохранено отрицательных меток: {{0}}', [result.applied]));
     if (action === 'mask') await afterRulesChanged();
   } catch(e) { fail(e); }
@@ -1130,10 +1130,16 @@ async function decideDiscover(action) {
 $('#d-apply').addEventListener('click', () => {
   const dialog=h('dialog',{class:'review-confirm'});
   const selected=D.report.suggestions.filter(s=>D.selected.has(s.id));
+  const ordinary = new Set(selected.filter(s => s.kind !== 'DOM').map(s => s.id));
   dialog.append(h('div',{class:'review-confirm-body'},h('h2',{},tr('Проверить изменения')),
-    h('p',{},tr('Будут созданы правила маскирования · {{0}}',[selected.length]),' · ',scopeLabel($('#d-scope').value)),
-    h('ul',{class:'review-confirm-list'},selected.map(s=>h('li',{},s.value,' · ',kindLabel(s.kind)))),
-    workButton('Применить изменения',()=>{dialog.close();return decideDiscover('mask');},'primary'),
+    h('p',{},tr('Будут созданы правила маскирования · {{0}}',[ordinary.size]),' · ',scopeLabel($('#d-scope').value)),
+    h('ul',{class:'review-confirm-list'},selected.map(s=>h('li',{},s.value,' · ',kindLabel(s.kind),
+      s.kind === 'DOM' ? workButton('Добавить домен', () => {
+        dialog.close();
+        const example = s.examples?.length === 1 ? s.examples[0] : {};
+        return openDomainFinding(domainForFinding({...example, value:s.value}), $('#d-scope').value);
+      }) : null))),
+    workButton('Применить изменения',()=>{dialog.close();return decideDiscover('mask', ordinary);},'primary',!ordinary.size),
     workButton('Отмена',()=>dialog.close())));
   dialog.onclose=()=>dialog.remove();document.body.append(dialog);dialog.showModal();
 });
@@ -1334,7 +1340,9 @@ function chooseRuleScope(scope, remember = true) {
   if (remember) sessionStorage.setItem('kaponir-rules-scope', ruleScope);
   $('#rule-scope-title').textContent = SCOPE_TITLES[ruleScope];
   $('#rule-scope-title').title = input.parentElement.title;
-  for (const group of $('#rules-domains').children) group.hidden = group.dataset.scope !== ruleScope;
+  for (const panel of [$('#rules-domains'), $('#scope-public-packs')]) {
+    for (const group of panel.children) group.hidden = group.dataset.scope !== ruleScope;
+  }
   filterRules();
 }
 $('#rules-scope').addEventListener('change', event => chooseRuleScope(event.target.value));
@@ -1362,13 +1370,15 @@ for (const tab of sectionTabs) {
 }
 if (!nativeFocusGroup) $('#rule-sections').addEventListener('keydown', event => {
   const index = sectionTabs.indexOf(event.target);
-  const next = {ArrowLeft:1-index, ArrowRight:1-index, Home:0, End:1}[event.key];
+  const n = sectionTabs.length;
+  const next = {ArrowLeft:(index+n-1)%n, ArrowRight:(index+1)%n, Home:0, End:n-1}[event.key];
   if (index < 0 || next === undefined) return;
   event.preventDefault();
   sectionTabs[next].focus();
 });
 if (nativeFocusGroup) for (const tab of sectionTabs) tab.removeAttribute('tabindex');
-if (sessionStorage.getItem('kaponir-rules-section') === 'domains') showRuleSection('domains');
+const savedSection = sessionStorage.getItem('kaponir-rules-section');
+if (sectionTabs.some(tab => tab.dataset.section === savedSection)) showRuleSection(savedSection);
 
 function selectRuleState(value) {
   $('#rules-state input[value="' + value + '"]').checked = true;
@@ -1387,8 +1397,9 @@ function filterRules() {
     group.hidden = scope !== ruleScope;
     let matches = 0;
     for (const row of group.rows) {
-      row.hidden = (state !== 'all' && state !== row.dataset.state) || !row.dataset.ruleSearch.includes(query);
-      if (!row.hidden) matches++;
+      const hidden = (state !== 'all' && state !== row.dataset.state) || !row.dataset.ruleSearch.includes(query);
+      if (row.hidden !== hidden) row.hidden = hidden;
+      if (!hidden) matches++;
     }
     const stats = $('#rules-scope input[value="' + scope + '"]').parentElement.querySelector('small');
     stats.textContent = query && ruleSection === 'rules'
@@ -1427,7 +1438,11 @@ function resetRuleFilters() {
   $('#rules-query').focus();
 }
 $('#rules-clear').onclick = resetRuleFilters;
-$('#rules-query').addEventListener('input', filterRules);
+let ruleFilterFrame = 0;
+$('#rules-query').addEventListener('input', () => {
+  cancelAnimationFrame(ruleFilterFrame);
+  ruleFilterFrame = requestAnimationFrame(filterRules);
+});
 $('#rules-state').addEventListener('change', filterRules);
 
 let ruleSortAscending = true;
@@ -1576,6 +1591,10 @@ async function loadRules() {
     const panel = $(`[data-scope="${scope}"]`, domainForms);
     const body = Array.from(table.tBodies).find(group => group.dataset.scope === scope);
     if (!current(panel, set)) {
+      const packs = $('#scope-public-packs');
+      const previous = packs.querySelector('[data-scope="' + scope + '"]');
+      const selector = publicPackPanel(set);
+      if (previous) previous.replaceWith(selector); else packs.append(selector);
       const next = domainPanel(set, panel?.querySelector('input').value);
       Object.assign(next.dataset, {revision:set.revision || '', language});
       if (panel) panel.replaceWith(next); else domainForms.append(next);
@@ -1594,6 +1613,38 @@ async function loadRules() {
   chooseRuleScope(ruleScope, false);
   notice.hidden = true;
   $('#rules-workspace').hidden = false;
+}
+
+function publicPackPanel(set) {
+  const selected = new Set(set.file.public_packs || []);
+  const panel = h('fieldset', {class:'field', dataset:{scope:set.scope}},
+    h('legend', {}, tr("Публичные значения в выбранной области")));
+  for (const pack of set.public_pack_catalog || []) {
+    const paths = pack.id === 'effect-types-v1';
+    const title = tr(paths ? "Файлы типов Effect" : "Домены документации разработчика");
+    const checkbox = h('input', {type:'checkbox', checked:selected.has(pack.id)});
+    const details = h('details', {}, h('summary', {}, tr("Что останется открытым")));
+    details.addEventListener('toggle', () => {
+      if (details.open && !details.querySelector('ul')) {
+        details.append(h('ul', {}, pack.entries.map(entry => h('li', {}, h('code', {}, paths ? 'node_modules/' + entry : entry)))));
+      }
+    });
+    panel.append(h('label', {}, checkbox, ' ', title, ' · v1'), details);
+    checkbox.addEventListener('change', async () => {
+      const next = new Set(selected);
+      if (checkbox.checked) next.add(pack.id); else next.delete(pack.id);
+      panel.disabled = true;
+      try {
+        await api('/api/v1/rules/' + set.scope + '/public-packs', {method:'PUT', body:{revision:set.revision,packs:[...next]}});
+        await afterRulesChanged();
+      } catch (err) {
+        checkbox.checked = selected.has(pack.id);
+        await loadRules().catch(fail);
+        fail(err);
+      } finally { panel.disabled = false; }
+    });
+  }
+  return panel;
 }
 
 function domainPanel(set, draft = '') {

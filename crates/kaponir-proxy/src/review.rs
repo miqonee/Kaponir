@@ -163,6 +163,13 @@ pub(crate) fn pending_count(st: &Shared, rules: &ActiveRules) -> anyhow::Result<
                     &row.kind,
                 )
                 .is_none()
+                && !rules.published_detector_type(
+                    &row.kind,
+                    &row.value,
+                    &row.context,
+                    row.context_span,
+                    row.category == "credential",
+                )
             {
                 values.insert(paths::pending_id(
                     &row.kind,
@@ -2414,6 +2421,9 @@ async fn apply(
         kind = rec["kind"].as_str().unwrap().into();
         scope = serde_json::from_value(rec["scope"].clone()).map_err(|_| bad("invalid_scope"))?;
         action = rec["action"].as_str().unwrap().into();
+    }
+    if action == "mask" && kind.eq_ignore_ascii_case("DOM") {
+        return Err(bad("use_domain_rules"));
     }
     if matches!(action.as_str(), "mask" | "keep") && !item["unmatched_rule"].is_null() {
         return Err(unmatched_rule_error(&item));

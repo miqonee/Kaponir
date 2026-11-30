@@ -7,6 +7,8 @@ use crate::pack::Gender;
 
 #[derive(Clone, Debug, Default)]
 pub struct Lexicon {
+    /// Exact published file paths relative to node_modules.
+    pub public_package_files: HashSet<String>,
     /// Directories whose ordinary filename components have been reviewed as a group.
     pub reviewed_directories: HashSet<String>,
     /// Безопасные слова в нижнем регистре (allowlist для структурных слотов).
@@ -134,6 +136,8 @@ impl Lexicon {
     pub fn merge(&mut self, o: &Lexicon) {
         self.reviewed_directories
             .extend(o.reviewed_directories.iter().cloned());
+        self.public_package_files
+            .extend(o.public_package_files.iter().cloned());
         self.words.extend(o.words.iter().cloned());
         for inf in &o.inflections {
             if !self.inflections.contains(inf) {

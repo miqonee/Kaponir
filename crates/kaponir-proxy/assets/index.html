@@ -395,7 +395,9 @@
       <div class="scope-tabs" id="rule-sections" role="tablist" focusgroup="tablist nomemory" aria-labelledby="rule-scope-title">
         <button type="button" id="scope-rules-tab" role="tab" aria-selected="true" focusgroupstart data-section="rules" data-i18n="Правила">Правила</button>
         <button type="button" id="scope-domains-tab" role="tab" aria-selected="false" tabindex="-1" data-section="domains" data-i18n="Правила доменов">Правила доменов</button>
+        <button type="button" id="scope-public-packs-tab" role="tab" aria-selected="false" tabindex="-1" data-section="public-packs" data-i18n="Пакеты исключений">Пакеты исключений</button>
       </div>
+      <section id="scope-public-packs" role="tabpanel" aria-labelledby="scope-public-packs-tab" hidden></section>
       <section id="scope-rules" role="tabpanel" aria-labelledby="scope-rules-tab">
         <search class="rules-controls" id="rule-filters" aria-label="Поиск правил" data-i18n-aria-label="Поиск правил">
           <label class="field" for="rules-query"><span data-i18n="Поиск по всем группам">Поиск по всем группам</span><input type="search" id="rules-query" name="query" placeholder="Значение, тип или заметка" data-i18n-placeholder="Значение, тип или заметка" spellcheck="false"></label>

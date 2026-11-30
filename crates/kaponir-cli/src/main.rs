@@ -651,6 +651,9 @@ fn discover(home: &Home, args: &DiscoverArgs) -> Result<ExitCode> {
         bail!("same id cannot be selected and rejected");
     }
     let rules = discover::selected_rules(&report, &args.select).map_err(anyhow::Error::msg)?;
+    if rules.iter().any(|r| r.kind == "DOM") {
+        bail!("Добавьте полный домен в список корпоративных доменов.");
+    }
     profile
         .decide(&report, &args.select, true)
         .map_err(anyhow::Error::msg)?;

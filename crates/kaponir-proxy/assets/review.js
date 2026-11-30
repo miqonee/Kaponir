@@ -14,6 +14,7 @@ const reviewReasons = {
   type_format_conflict: "Предложенный тип противоречит формату значения. Автоматическое применение запрещено.",
   type_rechecked: "Исходный тип противоречил формату значения и был перепроверен категоризатором.",
   protected_credential: "Защищённые учётные данные не передаются модели для пересмотра.",
+  use_domain_rules: "Домен добавляется в «Правила доменов», отдельно от обычных правил.",
   review_inconclusive: "Модели недостаточно данных. Выберите решение вручную или повторите пересмотр.",
   review_partial_failure: "Часть ответов модели некорректна. Остальные рекомендации сохранены; записи с ошибками можно пересмотреть отдельно.",
   review_stale: "Рекомендация устарела. Пересмотрите запись заново.",
@@ -39,6 +40,7 @@ function reviewError(code) { return tr(reviewReasons[code] || learningErrors[cod
 function reviewState(item) {
   if (item.document_rule?.path_prefix && item.value.startsWith(item.document_rule.path_prefix)) return tr("Скрывается начало пути");
   if (item.state === "rejected" && item.reason === "human_keep") return tr("Оставлено открытым");
+  if (item.public_pack === "effect-types-v1") return tr("Учтено пакетом Effect");
   if (item.state === "covered") return tr(item.document_rule?.action === "keep" ? "Оставляется по правилу" : "Скрывается по правилу");
   return tr(({ open: "На проверку", pending: "На проверку", masked: "Создано правило маскирования", kept: "Создано исключение",
     dismissed: "Закрыто без правила", rejected: "Находка отклонена", rolled_back: "Правило отменено", active: "Правило действует", covered: "Правило действует" })[item.state] || learningStates[item.state] || item.state);
@@ -169,6 +171,18 @@ function bareReviewDomain(value) {
   return host;
 }
 
+function domainForFinding(item) {
+  const full = bareReviewDomain(item.value);
+  if (full || item.occurrence_keys?.length > 1 || !item.context || !/^[a-z0-9-]+$/i.test(item.value)) return full;
+  const span = item.context_span;
+  if (!Array.isArray(span) || span.length !== 2 || !span.every(Number.isSafeInteger)) return null;
+  const index = byteMap(item.context), start = index(span[0]), end = index(span[1]);
+  if (item.context.slice(start,end).toLowerCase() !== item.value.toLowerCase()) return null;
+  // A stored excerpt may end halfway through the host. Require a visible delimiter.
+  const suffix = item.context.slice(end).match(/^(?:\.[a-z0-9-]+)+(?=\.?(?:[\s/:?#,;)"'<>]|\]))/i);
+  return suffix ? bareReviewDomain(item.value + suffix[0]) : null;
+}
+
 async function openDomainFinding(domain, scope) {
   showRuleSection("domains");
   chooseRuleScope(scope);
@@ -256,7 +270,7 @@ function reviewCard(item, selectedPane) {
     if (why && why !== "configured_categorizer") verdict.append(h("p", {class:"decision-reason"}, learningError(why)));
     verdict.append(h("p", {class:"hint"}, [modelName(proposal.model), kindLabel(proposal.kind), scopeLabel(proposal.scope)].filter(Boolean).join(" · ")));
     if (domain) {
-      primary.append(workButton("Добавить домен", () => openDomainFinding(bareReviewDomain(item.value), proposal.scope), "primary", ro));
+      primary.append(workButton("Добавить домен", () => openDomainFinding(domainForFinding(item), proposal.scope), "primary", ro));
     } else {
       const accept = workButton(effectLabel(item, proposal.action, proposal.scope, target), () => decideProposal(item, true), "primary", ro);
       accept.dataset.acceptProposal = "";
@@ -283,7 +297,7 @@ function reviewCard(item, selectedPane) {
     } else if (!item.proposal_conflict && reviewIssue(item) !== "type_format_conflict") {
       const draft = reviewDraft(item);
       primary.prepend(usesDomainRules("mask", draft.kind)
-        ? workButton("Добавить домен", () => openDomainFinding(bareReviewDomain(item.value), draft.scope), "primary", ro)
+        ? workButton("Добавить домен", () => openDomainFinding(domainForFinding(item), draft.scope), "primary", ro)
         : workButton(effectLabel(item, "mask", draft.scope, target), () =>
           item.validation_reason ? confirmReview([item], "mask", true) : applyReview([{item, action:"mask", kind:draft.kind, scope:draft.scope}], true), "primary", ro));
     }
@@ -427,7 +441,7 @@ function manualDecision(item) {
   if (!item.proposal?.declined && item.proposal?.action === "keep") action.value = "keep";
   const submit = h("button", {id:"review-confirm-apply",class:"primary",type:"button",onclick:()=>{
     dialog.close();
-    if (usesDomainRules(action.value, kind.value)) return openDomainFinding(bareReviewDomain(item.value), scope.value).catch(fail);
+    if (usesDomainRules(action.value, kind.value)) return openDomainFinding(domainForFinding(item), scope.value).catch(fail);
     applyReview([{item, action:action.value, kind:kind.value, scope:scope.value, whole_path:!targetField.hidden && target.value === "whole"}], true, seen);
   }});
   target.onchange = action.onchange = update; update();
@@ -696,7 +710,12 @@ function renderReview() {
           workButton("Найти значения в документе",()=>{showTab("discover");showDiscoverView("input");})));
   }
   else if(ReviewUI.groups) {
-    for(const kind of new Set(data.items.map(i=>i.kind)))nodes.push(h("details",{open:true,class:"review-group"},h("summary",{},kindLabel(kind)),table(data.items.filter(i=>i.kind===kind),kindLabel(kind))));
+    const groups = new Map();
+    for (const item of data.items) {
+      if (!groups.has(item.kind)) groups.set(item.kind, []);
+      groups.get(item.kind).push(item);
+    }
+    for (const [kind, items] of groups) nodes.push(h("details",{open:true,class:"review-group"},h("summary",{},kindLabel(kind)),table(items,kindLabel(kind))));
   } else nodes.push(table(data.items,tr("Находки")));
   $("#review-list").replaceChildren(...nodes);
   $("#review-pagination").replaceChildren(workButton("Назад",()=>{ReviewUI.offset-=data.limit;loadReview(true);},"secondary",!ReviewUI.offset),
@@ -918,13 +937,19 @@ function confirmReview(items, operation, fromCard = false) {
     return {item, action:operation, kind:draft.kind, scope:draft.scope, effect:operation};
   });
   if (!entries.length) return;
+  const domainEntry = entry => entry.action !== "decline-proposal" && usesDomainRules(entry.effect, entry.kind);
+  const ordinary = entries.filter(entry => !domainEntry(entry));
   const origin = document.activeElement;
   dialog.replaceChildren(h("div", { class: "review-confirm-body" }, h("h2", { id: "review-confirm-title" }, tr("Проверить изменения")),
     h("p", { class: "hint" }, tr("Записей: {{0}}", [entries.length])),
     operation === "mask" ? h("p", {}, tr("Выбранные значения будут скрываться в будущих запросах.")) : null,
     h("div", { class: "review-confirm-list" }, ...entries.map((entry) => h("div", {}, h("code", {}, operation !== "decline-proposal" && directoryTarget(entry.item, entry.effect, entry.kind) || entry.item.value),
-      h("p", {}, `${kindLabel(entry.kind)} · ${scopeLabel(entry.scope)}`), operation === "mask" ? null : h("p", { class: "hint" }, operation === "decline-proposal" ? tr("Находка останется на ручной проверке.") : decisionEffect(entry.item,entry.effect,directoryTarget(entry.item,entry.effect,entry.kind))), entry.item.validation_reason ? h("p",{class:"hint"},reviewError(entry.item.validation_reason)) : null))),
-    h("div", { class: "form-actions" }, h("button", { class: "primary", id: "review-confirm-apply", onclick: () => { dialog.close(); origin?.focus(); applyReview(entries, fromCard, seen); } }, tr("Применить изменения")),
+      h("p", {}, `${kindLabel(entry.kind)} · ${scopeLabel(entry.scope)}`),
+      domainEntry(entry) ? workButton("Добавить домен", () => {
+        dialog.close();
+        openDomainFinding(domainForFinding(entry.item), entry.scope).catch(fail);
+      }) : null, operation === "mask" ? null : h("p", { class: "hint" }, operation === "decline-proposal" ? tr("Находка останется на ручной проверке.") : decisionEffect(entry.item,entry.effect,directoryTarget(entry.item,entry.effect,entry.kind))), entry.item.validation_reason ? h("p",{class:"hint"},reviewError(entry.item.validation_reason)) : null))),
+    h("div", { class: "form-actions" }, h("button", { class: "primary", id: "review-confirm-apply", disabled: !ordinary.length, onclick: () => { dialog.close(); origin?.focus(); applyReview(ordinary, fromCard, seen); } }, ordinary.length === entries.length ? tr("Применить изменения") : tr("Применить остальные · {{0}}", [number(ordinary.length)])),
       h("button", { class: "secondary", autofocus:true, onclick: () => { dialog.close(); origin?.focus(); } }, tr("Отмена")))));
   dialog.showModal();
 }

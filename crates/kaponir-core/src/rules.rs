@@ -117,8 +117,42 @@ pub struct CorpSection {
     pub domains: Vec<String>,
 }
 
+/// Versioned, context-limited public entries. These never create a KEEP candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PublicPack {
+    EffectTypesV1,
+    DeveloperDocsV1,
+}
+
+impl PublicPack {
+    pub const ALL: [Self; 2] = [Self::EffectTypesV1, Self::DeveloperDocsV1];
+    pub fn entries(self) -> &'static [&'static str] {
+        match self {
+            Self::EffectTypesV1 => {
+                static FILES: std::sync::LazyLock<Vec<&str>> = std::sync::LazyLock::new(|| {
+                    include_str!("../../../packs/public-effect-v1/files.txt")
+                        .lines()
+                        .collect()
+                });
+                &FILES
+            }
+            Self::DeveloperDocsV1 => &[
+                "zod.dev",
+                "vite.dev",
+                "vitest.dev",
+                "eslint.org",
+                "prettier.io",
+                "playwright.dev",
+            ],
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RuleFile {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_packs: Vec<PublicPack>,
     #[serde(default)]
     pub corp: CorpSection,
     #[serde(default, rename = "rule")]
@@ -133,6 +167,13 @@ impl RuleFile {
     /// Вклад файла в общий словарь: однословные «никогда не маскировать» и корпоративные домены.
     pub fn lexicon(&self) -> Lexicon {
         let mut lex = Lexicon::default();
+        for pack in &self.public_packs {
+            let target = match pack {
+                PublicPack::EffectTypesV1 => &mut lex.public_package_files,
+                PublicPack::DeveloperDocsV1 => &mut lex.public_domains,
+            };
+            target.extend(pack.entries().iter().map(|s| (*s).to_owned()));
+        }
         for d in &self.corp.domains {
             lex.corp_domains
                 .insert(d.trim().trim_start_matches('.').to_lowercase());
