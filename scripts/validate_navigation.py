@@ -32,7 +32,6 @@ def use_sample_traffic(page):
         data['traffic'].update(active=[], events=rows)
         route.fulfill(response=response, json=data)
     page.route('**/api/v1/metrics', serve)
-    return serve
 
 
 def check_navigation(page, output):
@@ -125,7 +124,7 @@ def check_navigation(page, output):
     expect(query).to_have_value('')
     expect(page.locator('#rules-scope input[value=personal]')).to_be_checked()
 
-    serve = use_sample_traffic(page)
+    use_sample_traffic(page)
     try:
         sidebar.locator('[data-tab=events]').click()
         root = page.locator('#events-table')
@@ -158,7 +157,7 @@ def check_navigation(page, output):
         page.locator('#events-filter [data-filter=all]').click()
         page.locator('#events-view [data-view=sessions]').click()
     finally:
-        page.unroute('**/api/v1/metrics', serve)
+        page.unroute_all(behavior='wait')
 
     routes = ['overview','mask','restore','events','review','discover','dataset','rules','setup',
               'jobs','settings','analysis','categorization','worker','connect','proxy','metrics']

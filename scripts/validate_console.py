@@ -55,6 +55,87 @@ def choose_preference(page, preference, value):
         menu.click()
 
 
+def check_dashboard_filters(browser, base, traffic):
+    from playwright.sync_api import expect
+
+    hour_ms = 3_600_000
+    latest, older = traffic['events']
+    hour = latest['time_ms'] // hour_ms
+    current = {**latest, 'time_ms': hour * hour_ms + 2_000}
+    error = {**older, 'time_ms': hour * hour_ms, 'outcome': 'error', 'status': 502}
+    previous = {**older, 'id': latest['id'] + 1, 'time_ms': hour * hour_ms - 1, 'outcome': 'cancelled'}
+    usage = traffic['hours'][-1]['usage']
+    buckets = [
+        {'hour': hour, 'requests': 2, 'errors': 1, 'usage': usage},
+        {'hour': hour - 1, 'requests': 4, 'errors': 0, 'usage': usage},
+        {'hour': hour - 48, 'requests': 14, 'errors': 1, 'usage': usage},
+    ]
+
+    page = browser.new_page(viewport={'width': 390, 'height': 900}, locale='ru-RU',
+                            timezone_id='Asia/Krasnoyarsk', has_touch=True, is_mobile=True)
+    page.clock.set_fixed_time(hour * 3600 + 60)
+
+    def metrics_with_history(route):
+        response = route.fetch()
+        metrics = response.json()
+        metrics['traffic'].update(hours=buckets, events=[current, error, previous], active=[])
+        route.fulfill(response=response, json=metrics)
+
+    try:
+        page.route('**/api/v1/metrics', metrics_with_history)
+        page.goto(base + '/ui/#overview')
+        current_bar = page.locator(f'#traffic-bar-hour-{hour}')
+        previous_bar = page.locator(f'#traffic-bar-hour-{hour - 1}')
+        errors = page.locator('#overview-error-filter')
+        reset = page.locator('#overview-filter-reset')
+        summary = page.locator('#overview-filter-summary')
+        results = page.locator('#recent-events')
+
+        current_bar.press('Enter')
+        expect(current_bar).to_have_attribute('aria-pressed', 'true')
+        assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
+        expect(page.locator('#recent-events-title')).to_be_focused()
+        expect(results.locator('[data-request-detail]')).to_have_count(2)
+        expect(results.locator(f'[data-request-detail="{previous["id"]}"]')).to_have_count(0)
+        results.locator(f'[data-request-detail="{current["id"]}"]').click()
+        expect(page.locator('#inspector-dialog')).to_be_visible()
+        page.keyboard.press('Escape')
+        expect(page.locator('#inspector-dialog')).not_to_be_visible()
+
+        errors.click()
+        expect(summary).to_contain_text('Только ошибки')
+        expect(results.locator('[data-request-detail]')).to_have_count(1)
+        expect(results.locator('.session-children')).to_contain_text('HTTP 502')
+        with page.expect_response('**/api/v1/metrics'):
+            current_bar.focus()
+        expect(current_bar).to_be_focused()
+        expect(current_bar).to_have_attribute('aria-pressed', 'true')
+        expect(errors).to_have_attribute('aria-pressed', 'true')
+        previous_bar.click()
+        expect(results).to_contain_text('Ошибок за этот интервал нет')
+        errors.click()
+        expect(summary).to_contain_text('Детали доступны для 1 из 4')
+        expect(results.locator('[data-request-detail]')).to_have_count(1)
+
+        page.locator('.chart-data summary').click()
+        page.locator(f'#traffic-table #traffic-table-hour-{hour}').click()
+        expect(current_bar).to_have_attribute('aria-pressed', 'true')
+        expect(results.locator('[data-request-detail]')).to_have_count(2)
+        page.locator('#period').select_option('168')
+        expect(reset).not_to_be_visible()
+        page.locator('#traffic-chart').get_by_role('button', name=re.compile('Запросов: 14$')).click()
+        expect(summary).to_contain_text('Детали доступны для 0 из 14')
+        expect(results).to_contain_text('Детали за этот интервал недоступны')
+        choose_preference(page, 'language', 'en')
+        expect(summary).to_contain_text('Details are available for 0 of 14')
+        reset.click()
+        expect(reset).not_to_be_visible()
+        expect(results.locator('.session-row')).to_have_count(1)
+    finally:
+        page.unroute_all(behavior='wait')
+        page.close()
+
+
 def check_session_conversation(page, api, session_id, output):
     from playwright.sync_api import expect
     page.set_viewport_size({'width': 1440, 'height': 960})
@@ -534,6 +615,7 @@ def main():
                 page.keyboard.press('Escape')
                 assert not page.locator('#inspector-dialog').is_visible()
                 assert page.evaluate('Boolean(document.activeElement.dataset.requestId)')
+                check_dashboard_filters(browser, base, traffic)
 
                 api('/api/v1/rules', {'scope': 'personal', 'rule': {'kind': 'PROJ', 'value': 'questions', 'note': 'kaponir discover'}})
                 original = api('/api/v1/anonymize', {'text': 'questions', 'session': 'audit-chat'})
