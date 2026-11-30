@@ -32,7 +32,6 @@ def use_sample_traffic(page):
         data['traffic'].update(active=[], events=rows)
         route.fulfill(response=response, json=data)
     page.route('**/api/v1/metrics', serve)
-    return serve
 
 
 def check_navigation(page, output):
@@ -125,15 +124,18 @@ def check_navigation(page, output):
     expect(query).to_have_value('')
     expect(page.locator('#rules-scope input[value=personal]')).to_be_checked()
 
-    serve = use_sample_traffic(page)
+    use_sample_traffic(page)
     try:
         sidebar.locator('[data-tab=events]').click()
         root = page.locator('#events-table')
         issue = root.locator('[data-session-issues="8b31a6f0902c"]')
         expect(issue).to_have_text('Требуют внимания · 6 из 22')
         expect(root.locator('.session-row')).to_have_count(2)
-        by_session = root.locator('.session-row').first
-        assert by_session.locator('.session-open').bounding_box()['y'] < by_session.bounding_box()['y'] + 18
+        page.wait_for_function('''() => {
+            const open = document.querySelector('#events-table [data-session-open="8b31a6f0902c"]');
+            return open?.getClientRects().length &&
+                open.getBoundingClientRect().top < open.closest('tr').getBoundingClientRect().top + 18;
+        }''')
         page.screenshot(path=str(output / 'sessions-summary.png'))
         issue.click()
         expect(root.locator('.session-children')).to_have_count(6)
@@ -158,7 +160,7 @@ def check_navigation(page, output):
         page.locator('#events-filter [data-filter=all]').click()
         page.locator('#events-view [data-view=sessions]').click()
     finally:
-        page.unroute('**/api/v1/metrics', serve)
+        page.unroute_all(behavior='wait')
 
     routes = ['overview','mask','restore','events','review','discover','dataset','rules','setup',
               'jobs','settings','analysis','categorization','worker','connect','proxy','metrics']

@@ -1,13 +1,17 @@
 //! Translate UTF-8 ranges into the oriented raster. Field assignments additionally use
 //! the visible row and column boundaries, including glyphs omitted by OCR.
 use super::ocr::{Reading, Word};
-use super::{Area, Code, Failure, Reason, Rect};
-use image::RgbImage;
-use kaponir_core::{Engine, Format, Input, MaskOptions, MemoryVault, Scope, Verdict};
+use super::pdf::PageText;
+use super::{Area, Code, Failure, Reason, Rect, UrlMask, raster};
+use image::{Rgb, RgbImage};
+use kaponir_core::{
+    Category, Engine, Format, Input, Known, MaskOptions, MemoryVault, Replacement, Scope, Strategy,
+    TokenForm, Verdict,
+};
 use kaponir_recognizers::kv::{
     FieldAssignment, KeyValue, credential_reference, yaml_block_indicator,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::sync::{
     OnceLock,
@@ -91,6 +95,7 @@ fn runs(values: impl IntoIterator<Item = bool>, merge_gap: u32) -> Vec<Range<u32
     out
 }
 
+#[derive(Clone)]
 struct Row {
     rect: Rect,
     words: Vec<Word>,
@@ -202,7 +207,7 @@ struct Document {
 }
 impl Document {
     fn build(rows: &[Row], column: Extent, glyph: u32, ink: &Ink) -> Option<Self> {
-        let mut rows: Vec<_> = rows
+        let rows: Vec<_> = rows
             .iter()
             .filter_map(|row| {
                 let words: Vec<_> = row
@@ -217,36 +222,68 @@ impl Document {
                 (!words.is_empty()).then(|| Row::new(words))
             })
             .collect();
-        let left = rows.iter().map(|row| row.rect.x0).min()?;
-        let mut text = String::new();
-        let unit = (glyph * 3 / 5).max(3);
-        for row in &mut rows {
-            if !text.is_empty() {
-                text.push('\n');
+        let mut doc = Self {
+            text: String::new(),
+            rows,
+            column,
+            glyph,
+            bands: runs(ink.vertical(column), (glyph / 5).clamp(3, 9)),
+        };
+        doc.assemble_text()?;
+        Some(doc)
+    }
+
+    fn assemble_text(&mut self) -> Option<()> {
+        let left = self.rows.iter().map(|row| row.rect.x0).min()?;
+        self.text.clear();
+        let unit = (self.glyph * 3 / 5).max(3);
+        for row in &mut self.rows {
+            row.letters.clear();
+            if !self.text.is_empty() {
+                self.text.push('\n');
             }
-            let start = text.len();
-            text.extend(std::iter::repeat_n(
+            let start = self.text.len();
+            self.text.extend(std::iter::repeat_n(
                 ' ',
                 (row.rect.x0.saturating_sub(left) / unit).min(120) as usize,
             ));
             for (i, word) in row.words.iter().enumerate() {
                 if i > 0 {
-                    text.push(' ');
+                    self.text.push(' ');
                 }
-                let at = text.len();
-                text.push_str(&word.text);
-                row.letters.push(at..text.len());
+                let at = self.text.len();
+                self.text.push_str(&word.text);
+                row.letters.push(at..self.text.len());
             }
-            row.text = start..text.len();
+            row.text = start..self.text.len();
         }
-        let bands = runs(ink.vertical(column), (glyph / 5).clamp(3, 9));
-        Some(Self {
-            text,
-            rows,
-            column,
-            glyph,
-            bands,
-        })
+        Some(())
+    }
+
+    fn alternate(&self) -> Option<Self> {
+        if !self
+            .rows
+            .iter()
+            .flat_map(|row| &row.words)
+            .any(|word| word.alternate.is_some())
+        {
+            return None;
+        }
+        let mut doc = Self {
+            text: String::new(),
+            rows: self.rows.clone(),
+            column: self.column,
+            glyph: self.glyph,
+            bands: self.bands.clone(),
+        };
+        for word in doc.rows.iter_mut().flat_map(|row| &mut row.words) {
+            if let Some(text) = word.alternate.take() {
+                word.text = text;
+                word.character_centers.clear();
+            }
+        }
+        doc.assemble_text()?;
+        Some(doc)
     }
 
     fn pad(&self) -> u32 {
@@ -273,7 +310,13 @@ impl Document {
         Some(top.saturating_sub(pad).max(previous)..(bottom + pad).min(next))
     }
 
-    fn span_rectangles(&self, start: usize, end: usize, width: u32, height: u32) -> Vec<Rect> {
+    fn span_rectangles(
+        &self,
+        start: usize,
+        end: usize,
+        image: &RgbImage,
+        url_mask: UrlMask,
+    ) -> Vec<Rect> {
         self.rows
             .iter()
             .filter_map(|row| {
@@ -281,12 +324,231 @@ impl Document {
                     .iter()
                     .zip(&row.letters)
                     .filter(|(_, range)| range.start < end && start < range.end)
-                    .map(|(w, _)| w.rect)
+                    .map(|(word, range)| {
+                        let full = word.rect.pad(self.pad(), image.width(), image.height());
+                        if url_mask == UrlMask::Partial {
+                            let within =
+                                start.saturating_sub(range.start)..end.min(range.end) - range.start;
+                            partial_url_rect(image, word, within, full).unwrap_or(full)
+                        } else {
+                            full
+                        }
+                    })
                     .reduce(Rect::union)
-                    .map(|rect| rect.pad(self.pad(), width, height))
             })
             .collect()
     }
+}
+
+fn inline_url(text: &str) -> bool {
+    let text = text.trim_matches(['\'', '"', '(', ')', '<', '>', '`']);
+    if text.contains("://") {
+        return reqwest::Url::parse(text).is_ok_and(|url| url.has_host());
+    }
+    let bare = text.to_ascii_lowercase();
+    (bare.starts_with("www.") || (bare.contains('.') && bare.contains('/')))
+        && reqwest::Url::parse(&format!("https://{bare}"))
+            .is_ok_and(|url| url.domain().is_some_and(|host| host.contains('.')))
+}
+
+fn pdf_rectangles(
+    page: &PageText,
+    mut start: usize,
+    mut end: usize,
+    url_mask: UrlMask,
+    (width, height): (u32, u32),
+) -> Vec<Rect> {
+    if url_mask == UrlMask::Full {
+        let left = page.text[..start]
+            .rmatch_indices(char::is_whitespace)
+            .next()
+            .map_or(0, |(at, space)| at + space.len());
+        let right = page.text[end..]
+            .find(char::is_whitespace)
+            .map_or(page.text.len(), |at| end + at);
+        if inline_url(&page.text[left..right]) {
+            (start, end) = (left, right);
+        }
+    }
+    let first = page.glyphs.partition_point(|&(offset, _)| offset < start);
+    let last = page.glyphs.partition_point(|&(offset, _)| offset < end);
+    let mut rectangles: Vec<Rect> = Vec::new();
+    let mut previous = start;
+    for &(offset, rect) in &page.glyphs[first..last] {
+        if !page.text[previous..offset].contains(['\r', '\n'])
+            && let Some(last) = rectangles.last_mut()
+        {
+            *last = last.union(rect);
+        } else {
+            rectangles.push(rect);
+        }
+        previous = offset;
+    }
+    rectangles
+        .into_iter()
+        .map(|rect| rect.pad(2, width, height))
+        .collect()
+}
+
+fn same_region(a: Rect, b: Rect) -> bool {
+    let width = a.x1.min(b.x1).saturating_sub(a.x0.max(b.x0));
+    let height = a.y1.min(b.y1).saturating_sub(a.y0.max(b.y0));
+    width * 5 >= a.width().min(b.width()) * 4 && height * 4 >= a.height().min(b.height()) * 3
+}
+
+fn add_detector_area(
+    areas: &mut Vec<Area>,
+    rectangles: Vec<Rect>,
+    replacement: &Replacement,
+    merge: bool,
+) -> Result<usize, Failure> {
+    // A second transcription can supply the rest of a partly read phrase.
+    if merge
+        && let [rect] = rectangles.as_slice()
+        && let Some(area) = areas.iter_mut().find(|area| {
+            area.rectangles.len() == 1
+                && area.category == replacement.category
+                && area.kind == replacement.kind
+                && area.scope == replacement.scope
+                && same_region(area.rectangles[0], *rect)
+        })
+    {
+        area.rectangles[0] = area.rectangles[0].union(*rect);
+        return Ok(area.id);
+    }
+    let id = areas.len();
+    if id == MAX_AREAS {
+        return Err(Failure::new(Code::Limits));
+    }
+    areas.push(Area {
+        id,
+        rectangles,
+        category: replacement.category,
+        kind: replacement.kind.clone(),
+        scope: replacement.scope,
+        reason: Reason::Detector,
+        field: None,
+        review_id: None,
+    });
+    Ok(id)
+}
+
+// CTC positions can drift into the next glyph in proportional text. A stable
+// advance across the word keeps the two raster separators tied to its text.
+fn regular_character_spacing(centers: &[Option<u32>]) -> bool {
+    let trusted = || {
+        centers
+            .iter()
+            .enumerate()
+            .filter_map(|(index, value)| value.map(|x| (index as f64, f64::from(x))))
+    };
+    let (count, sum_i, sum_x, sum_ii, sum_ix) = trusted().fold(
+        (0u32, 0.0, 0.0, 0.0, 0.0),
+        |(count, sum_i, sum_x, sum_ii, sum_ix), (i, x)| {
+            (
+                count + 1,
+                sum_i + i,
+                sum_x + x,
+                sum_ii + i * i,
+                sum_ix + i * x,
+            )
+        },
+    );
+    if count < 4 || (count as usize) * 4 < centers.len() * 3 {
+        return false;
+    }
+    let count = f64::from(count);
+    let advance = (count * sum_ix - sum_i * sum_x) / (count * sum_ii - sum_i * sum_i);
+    let origin = (sum_x - advance * sum_i) / count;
+    advance >= 4.0 && trusted().all(|(i, x)| (x - (origin + i * advance)).abs() <= advance / 3.0)
+}
+
+// CTC centers indicate which glyphs meet at the cut. Look for low ink at
+// that boundary in the source raster. If the neighboring strokes cannot be
+// separated reliably, the caller covers the entire OCR word.
+fn url_cut(
+    image: &RgbImage,
+    rect: Rect,
+    background: Rgb<u8>,
+    previous: u32,
+    next: u32,
+    start: bool,
+) -> Option<u32> {
+    let gap = next.checked_sub(previous)?;
+    if !(4..=rect.height().max(4)).contains(&gap) {
+        return None;
+    }
+    let radius = (gap / 6).max(1);
+    let ink: Vec<_> = (previous..=next)
+        .map(|x| {
+            (rect.y0..rect.y1)
+                .filter(|&y| {
+                    image
+                        .get_pixel(x, y)
+                        .0
+                        .into_iter()
+                        .zip(background.0)
+                        .any(|(observed, base)| observed.abs_diff(base) > 16)
+                })
+                .count() as u32
+        })
+        .collect();
+    let quiet = rect.height() / 12;
+    let mut candidates = (radius..=gap - radius).filter(|&index| {
+        ink[index as usize] <= quiet
+            && ink[..index as usize].iter().any(|&count| count > quiet)
+            && ink[index as usize + 1..].iter().any(|&count| count > quiet)
+    });
+    let cut = if start {
+        candidates.next()?
+    } else {
+        candidates.next_back()?
+    };
+    Some(if start {
+        previous + cut - 1
+    } else {
+        previous + cut + 1
+    })
+}
+
+fn partial_url_rect(
+    image: &RgbImage,
+    word: &Word,
+    range: Range<usize>,
+    mut full: Rect,
+) -> Option<Rect> {
+    let centers = &word.character_centers;
+    if centers.len() != word.text.len()
+        || range.is_empty()
+        || range.end > centers.len()
+        || (range.start == 0 && range.end == centers.len())
+        || !inline_url(&word.text)
+        || !regular_character_spacing(centers)
+    {
+        return None;
+    }
+    let background = raster::background(image, word.rect)?;
+    if range.start > 0 {
+        full.x0 = url_cut(
+            image,
+            word.rect,
+            background,
+            centers[range.start - 1]?,
+            centers[range.start]?,
+            true,
+        )?;
+    }
+    if range.end < centers.len() {
+        full.x1 = url_cut(
+            image,
+            word.rect,
+            background,
+            centers[range.end - 1]?,
+            centers[range.end]?,
+            false,
+        )?;
+    }
+    (full.x0 < full.x1).then_some(full)
 }
 
 fn scalar_reference(value: &str) -> bool {
@@ -517,6 +779,7 @@ pub(super) fn mask(
     scope: Scope,
     cancelled: &AtomicBool,
     link_reviews: bool,
+    url_mask: UrlMask,
 ) -> Result<Masks, Failure> {
     if reading.words.is_empty() {
         return Err(Failure::new(Code::Empty));
@@ -537,10 +800,30 @@ pub(super) fn mask(
     let ink = Ink::read(image, cancelled)?;
     let rows = physical_rows(reading.words);
     let columns = columns(&rows, &ink, width, height, glyph);
-    let mut areas: Vec<Area> = Vec::new();
-    let mut review_values = BTreeMap::new();
-    static KEY_VALUE: OnceLock<KeyValue> = OnceLock::new();
-    let key_value = KEY_VALUE.get_or_init(KeyValue::new);
+    let options = MaskOptions {
+        scope,
+        irreversible: true,
+        journal: false,
+        explain: true,
+        ..MaskOptions::default()
+    };
+    let detect = |text: &str, options: &MaskOptions| {
+        if cancelled.load(Relaxed) {
+            return Err(Failure::new(Code::Cancelled));
+        }
+        engine
+            .mask_without_s1(
+                &Input {
+                    text,
+                    format: Format::Auto,
+                },
+                options,
+                &mut MemoryVault::new(),
+            )
+            .map_err(|_| Failure::new(Code::Rules))
+    };
+
+    let mut documents = Vec::new();
     for column in columns {
         if cancelled.load(Relaxed) {
             return Err(Failure::new(Code::Cancelled));
@@ -548,22 +831,45 @@ pub(super) fn mask(
         let Some(doc) = Document::build(&rows, column, glyph, &ink) else {
             continue;
         };
-        let masked = engine
-            .mask_without_s1(
-                &Input {
-                    text: &doc.text,
-                    format: Format::Auto,
-                },
-                &MaskOptions {
-                    scope,
-                    irreversible: true,
-                    journal: false,
-                    explain: true,
-                    ..MaskOptions::default()
-                },
-                &mut MemoryVault::new(),
-            )
-            .map_err(|_| Failure::new(Code::Rules))?;
+        // Evaluate both transcriptions against local rules on the same layout.
+        // An alternate can add coverage without taking away a primary match.
+        let alternate = doc.alternate();
+        let masked = detect(&doc.text, &options)?;
+        documents.push((doc, masked, false));
+        if let Some(doc) = alternate {
+            let masked = detect(&doc.text, &options)?;
+            documents.push((doc, masked, true));
+        }
+    }
+    // OCR can read a repeated value while dropping the separator that identified it
+    // as a credential. Remember confirmed values for this image, including other columns.
+    let mut seen = HashSet::new();
+    let known = documents
+        .iter()
+        .flat_map(|(_, masked, _)| &masked.replacements)
+        .filter(|r| {
+            r.protected && r.category == Category::Credential && seen.insert(r.original.as_str())
+        })
+        .map(|r| Known {
+            text: r.original.clone(),
+            canonical: r.original.clone(),
+            kind: r.kind.clone(),
+            scope: r.scope,
+            strategy: Strategy::Hmac,
+            form: TokenForm::Snake,
+        })
+        .collect();
+    let repeat_options = MaskOptions {
+        known,
+        explain: false,
+        ..options.clone()
+    };
+    let mut areas: Vec<Area> = Vec::new();
+    let mut review_values = BTreeMap::new();
+    static KEY_VALUE: OnceLock<KeyValue> = OnceLock::new();
+    let key_value = KEY_VALUE.get_or_init(KeyValue::new);
+    for (doc, masked, alternate) in documents {
+        let column = doc.column;
         for field in key_value.field_assignments(engine.lexicon(), &doc.text) {
             let matches = |start: usize, end: usize, key: &str| {
                 key.strip_prefix("key:").is_some_and(|key| key == field.key)
@@ -587,7 +893,15 @@ pub(super) fn mask(
                 continue;
             }
             let (rectangles, whole) = complete_field(&doc, &ink, height, &field)?;
-            if rectangles.is_empty() {
+            if rectangles.is_empty()
+                || (alternate
+                    && rectangles.iter().all(|rect| {
+                        areas
+                            .iter()
+                            .flat_map(|area| &area.rectangles)
+                            .any(|known| known.contains(*rect))
+                    }))
+            {
                 continue;
             }
             if areas.len() == MAX_AREAS {
@@ -611,29 +925,47 @@ pub(super) fn mask(
                 review_id: None,
             });
         }
-        for replacement in masked.replacements {
-            let rectangles = doc.span_rectangles(replacement.start, replacement.end, width, height);
+        let mut replacements = masked.replacements;
+        if !repeat_options.known.is_empty() {
+            replacements.extend(
+                detect(&doc.text, &repeat_options)?
+                    .replacements
+                    .into_iter()
+                    .filter(|r| r.recognizer == "session")
+                    .map(|mut r| {
+                        r.category = Category::Credential;
+                        r
+                    }),
+            );
+        }
+        for replacement in replacements {
+            let rectangles =
+                doc.span_rectangles(replacement.start, replacement.end, image, url_mask);
             if rectangles.is_empty() {
                 return Err(Failure::new(Code::Boundaries));
             }
             let rectangles: Vec<_> = rectangles
                 .into_iter()
                 .filter(|rect| {
-                    !areas.iter().flat_map(|a| &a.rectangles).any(|known| {
-                        known.x0 <= rect.x0 + doc.pad()
-                            && known.x1 + doc.pad() >= rect.x1
-                            && known.y0 <= rect.y0 + doc.pad()
-                            && known.y1 + doc.pad() >= rect.y1
+                    !areas.iter().any(|area| {
+                        area.rectangles.iter().any(|known| {
+                            known.contains(*rect)
+                                || (matches!(area.reason, Reason::FieldValue | Reason::FieldRow)
+                                    && known.x0 <= rect.x0 + doc.pad()
+                                    && known.x1 + doc.pad() >= rect.x1
+                                    && known.y0 <= rect.y0 + doc.pad()
+                                    && known.y1 + doc.pad() >= rect.y1)
+                        })
                     })
                 })
                 .collect();
             if rectangles.is_empty() {
                 continue;
             }
-            if areas.len() == MAX_AREAS {
-                return Err(Failure::new(Code::Limits));
-            }
             if replacement.recognizer == "config-keys" && replacement.protected {
+                if areas.len() == MAX_AREAS {
+                    return Err(Failure::new(Code::Limits));
+                }
                 // Structured formats such as env name/value pairs may not be a
                 // simple assignment on the same line. Cover the full visible row.
                 let mut full = Vec::new();
@@ -667,19 +999,10 @@ pub(super) fn mask(
                     review_id: None,
                 });
             } else {
+                let id = add_detector_area(&mut areas, rectangles, &replacement, alternate)?;
                 if link_reviews && !replacement.protected {
-                    review_values.insert(areas.len(), replacement.original.clone());
+                    review_values.insert(id, replacement.original);
                 }
-                areas.push(Area {
-                    id: areas.len(),
-                    rectangles,
-                    category: replacement.category,
-                    kind: replacement.kind,
-                    scope: replacement.scope,
-                    reason: Reason::Detector,
-                    field: None,
-                    review_id: None,
-                });
             }
         }
         // Suggestions are optional, and follow the same category decision
@@ -715,6 +1038,32 @@ pub(super) fn mask(
         }
         if areas.len() > MAX_AREAS {
             return Err(Failure::new(Code::Limits));
+        }
+    }
+    if let Some(page) = reading.native_text {
+        for replacement in detect(&page.text, &options)?.replacements {
+            if cancelled.load(Relaxed) {
+                return Err(Failure::new(Code::Cancelled));
+            }
+            let rectangles = pdf_rectangles(
+                &page,
+                replacement.start,
+                replacement.end,
+                url_mask,
+                (width, height),
+            );
+            if rectangles.iter().all(|rect| {
+                areas
+                    .iter()
+                    .flat_map(|a| &a.rectangles)
+                    .any(|known| known.contains(*rect))
+            }) {
+                continue;
+            }
+            let id = add_detector_area(&mut areas, rectangles, &replacement, true)?;
+            if link_reviews && !replacement.protected {
+                review_values.insert(id, replacement.original);
+            }
         }
     }
     areas.sort_by_key(|a| (a.rectangles[0].y0, a.rectangles[0].x0));

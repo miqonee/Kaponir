@@ -52,6 +52,12 @@ CREATE TABLE IF NOT EXISTS sessions (
     nonce BLOB NOT NULL,
     ct BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS chat_commands (
+    blind BLOB PRIMARY KEY,
+    updated INTEGER NOT NULL,
+    nonce BLOB NOT NULL,
+    ct BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS traffic_events (
     id INTEGER PRIMARY KEY,
     created INTEGER NOT NULL,
@@ -94,12 +100,16 @@ CREATE TABLE IF NOT EXISTS learning_question_deadlines (
 );
 CREATE INDEX IF NOT EXISTS learning_questions_due ON learning_question_deadlines(deadline);
 CREATE TABLE IF NOT EXISTS finding_review_queue (finding_key TEXT PRIMARY KEY NOT NULL);
-CREATE TRIGGER IF NOT EXISTS queue_new_journal_finding AFTER INSERT ON journal
+BEGIN IMMEDIATE;
+DROP TRIGGER IF EXISTS queue_new_journal_finding;
+CREATE TRIGGER IF NOT EXISTS queue_new_journal_finding_v2 AFTER INSERT ON journal
 WHEN NEW.category != 'credential'
     AND EXISTS (SELECT 1 FROM meta WHERE key = 'private:review:automatic')
+    AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'private:review:detector-deferred')
 BEGIN
     INSERT OR IGNORE INTO finding_review_queue (finding_key) VALUES ('detector:' || NEW.id);
 END;
+COMMIT;
 "#;
 
 fn now() -> i64 {
@@ -560,6 +570,14 @@ impl SqliteVault {
         Ok(())
     }
 
+    pub fn set_queue_detector_findings(&self, enabled: bool) -> Result<(), VaultError> {
+        if enabled {
+            self.delete_private_setting("review:detector-deferred")
+        } else {
+            self.set_private_setting("review:detector-deferred", b"1")
+        }
+    }
+
     pub fn queue_finding_review(&self, key: &str) -> Result<(), VaultError> {
         self.conn
             .execute(
@@ -770,9 +788,47 @@ impl SqliteVault {
         Ok(())
     }
 
+    /// Command receipts use a different encryption context from ordinary session memory.
+    pub fn chat_commands(&self, id: &str) -> Result<Option<Vec<u8>>, VaultError> {
+        let blind = self.blind(&["chat-commands", id]);
+        let row = self
+            .conn
+            .query_row(
+                "SELECT nonce, ct FROM chat_commands WHERE blind = ?1",
+                [&blind],
+                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()
+            .map_err(db)?;
+        let Some((nonce, ct)) = row else {
+            return Ok(None);
+        };
+        self.conn
+            .execute(
+                "UPDATE chat_commands SET updated = ?2 WHERE blind = ?1 AND updated < ?2 - 60",
+                params![blind, now()],
+            )
+            .map_err(db)?;
+        Ok(Some(self.unseal(&nonce, &ct, &blind)?))
+    }
+
+    pub fn save_chat_commands(&self, id: &str, data: &[u8]) -> Result<(), VaultError> {
+        let blind = self.blind(&["chat-commands", id]);
+        let (nonce, ct) = self.seal(data, &blind)?;
+        self.conn.execute(
+            "INSERT INTO chat_commands (blind, updated, nonce, ct) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(blind) DO UPDATE SET updated = excluded.updated, nonce = excluded.nonce, ct = excluded.ct",
+            params![blind, now(), nonce, ct],
+        ).map_err(db)?;
+        Ok(())
+    }
+
     /// Удаляет память сессий, не обновлявшихся `max_age_secs`.
     pub fn purge_sessions(&self, max_age_secs: i64) -> Result<usize, VaultError> {
         let cutoff = now() - max_age_secs;
+        self.conn
+            .execute("DELETE FROM chat_commands WHERE updated < ?1", [cutoff])
+            .map_err(db)?;
         self.conn
             .execute(
                 "DELETE FROM session_titles WHERE started_ms < ?1",
@@ -1187,7 +1243,7 @@ pub fn key_to_hex(k: &[u8; 32]) -> String {
 
 pub fn key_from_hex(s: &str) -> Result<[u8; 32], VaultError> {
     let s = s.trim();
-    if s.len() != 64 || !s.is_ascii() {
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(VaultError::Crypto("key must be 64 hex chars".into()));
     }
     let mut k = [0u8; 32];
@@ -1380,6 +1436,39 @@ mod tests {
         assert_eq!(rows[0].context_span, Some([5, 9]));
         assert!(v.set_journal_status(rows[0].id, "resolved").unwrap());
         assert!(v.journal(Some("open"), 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn deferring_detector_review_keeps_journal_and_document_queue() {
+        let mut v = SqliteVault::open_in_memory(&[3; 32]).unwrap();
+        v.set_automatic_finding_review(true).unwrap();
+        v.set_queue_detector_findings(false).unwrap();
+        let mut entry = JournalEntry {
+            kind: "PROJ".into(),
+            category: kaponir_core::Category::Infra,
+            recognizer: "paths".into(),
+            value: "deferred".into(),
+            shape: "x".into(),
+            context: "deferred".into(),
+            context_span: Some([0, 8]),
+            probability: 0.6,
+            applied: kaponir_core::Verdict::Mask,
+            evidence: vec![],
+        };
+        v.record(&entry).unwrap();
+        assert!(v.journal_id(&entry.kind, &entry.value).unwrap().is_some());
+        assert!(v.pending_finding_reviews(10).unwrap().is_empty());
+        v.queue_finding_review("learning:document").unwrap();
+        v.set_queue_detector_findings(true).unwrap();
+        entry.value = "immediate".into();
+        entry.context = entry.value.clone();
+        entry.context_span = Some([0, entry.value.len()]);
+        v.record(&entry).unwrap();
+        let id = v.journal_id(&entry.kind, &entry.value).unwrap().unwrap();
+        assert_eq!(
+            v.pending_finding_reviews(10).unwrap(),
+            ["learning:document".to_owned(), format!("detector:{id}")]
+        );
     }
 
     #[test]

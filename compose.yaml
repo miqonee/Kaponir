@@ -1,3 +1,5 @@
+x-internal-no-proxy: &internal-no-proxy "localhost,127.0.0.1,::1,kaponir,worker${NO_PROXY:+,${NO_PROXY}}${no_proxy:+,${no_proxy}}"
+
 services:
   kaponir:
     build:
@@ -9,8 +11,13 @@ services:
       - "127.0.0.1:${KAPONIR_PORT:-8787}:8787"
     environment:
       KAPONIR_API_TOKEN: ${KAPONIR_API_TOKEN:?Set KAPONIR_API_TOKEN}
+      KAPONIR_VAULT_KEY:
+      KAPONIR_VAULT_KEY_FILE:
       KAPONIR_WORKER_URL: http://worker:8788
+      KAPONIR_DATASET_ENABLED: ${KAPONIR_DATASET_ENABLED:-}
       KAPONIR_WORKER_TOKEN: ${KAPONIR_WORKER_TOKEN:-${KAPONIR_API_TOKEN}}
+      NO_PROXY: *internal-no-proxy
+      no_proxy: *internal-no-proxy
     volumes:
       - kaponir-data:/data
     restart: unless-stopped
@@ -26,6 +33,9 @@ services:
       KAPONIR_WORKER_TOKEN: ${KAPONIR_WORKER_TOKEN:-${KAPONIR_API_TOKEN}}
       KAPONIR_API_TOKEN: ${KAPONIR_API_TOKEN:?Set KAPONIR_API_TOKEN}
       KAPONIR_WORKER_API_URL: http://kaponir:8787
+      KAPONIR_DATASET_ENABLED: ${KAPONIR_DATASET_ENABLED:-}
+      NO_PROXY: *internal-no-proxy
+      no_proxy: *internal-no-proxy
     volumes:
       - kaponir-data:/data
       - kaponir-models:/models

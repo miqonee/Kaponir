@@ -16,11 +16,12 @@ const browser = await chromium.launch({
   headless: true,
 });
 const context = await browser.newContext({viewport:{width:1366,height:768},locale:"ru-RU"});
-const errors = [], originalReads = [];
+const errors = [], originalReads = [], areaReads = [];
 const page = await context.newPage();
 page.on("pageerror", error=>errors.push(error.message));
 page.on("request", request=>{
   if (request.url().includes("/ocr/images/") && request.url().endsWith("/original")) originalReads.push(request.url());
+  if (request.url().includes("/ocr/images/") && /\/area-\d+$/.test(request.url())) areaReads.push(request.url());
 });
 await page.addInitScript(({token})=>{
   if (!localStorage.getItem("kaponir-language")) localStorage.setItem("kaponir-language","ru");
@@ -39,18 +40,69 @@ async function hit(path, payload, session) {
 }
 const model = "fixture-chat";
 const fixture = await readFile(new URL("../crates/kaponir-proxy/assets/ocr-example.png",import.meta.url));
+const sizeLabel = "Размер у прокси · " + [16,20]
+  .map(offset=>fixture.readUInt32BE(offset).toLocaleString("ru")).join("×") + " px";
 const photo = {type:"image_url",image_url:{url:"data:image/png;base64," + fixture.toString("base64")}};
 const user = {role:"user",content:[{type:"text",text:"Проверь конфигурацию"},photo]};
 
 try {
   await page.goto(config.url + "/ui/#ocr");
-  await page.getByRole("checkbox",{name:"Защищать изображения перед отправкой"}).waitFor();
-  await page.getByText("Защита выключена. Поставщик может получить исходную картинку.").waitFor();
-  await page.getByRole("checkbox",{name:"Защищать изображения перед отправкой"}).check();
-  await page.getByRole("button",{name:"Сохранить изменения"}).click();
+  await page.getByRole("checkbox",{name:"Защищать изображения и PDF перед отправкой"}).waitFor();
+  await page.getByText("Защита выключена. Поставщик может получить исходное вложение.").waitFor();
+  const profile = page.getByLabel("Профиль распознавания");
+  const save = page.getByRole("button",{name:"Сохранить изменения"});
+  assert.equal(await profile.inputValue(),"standard");
+  if (config.install_ocr) {
+    const options = page.locator("#ocr-options > summary");
+    await options.click();
+    const limit = page.locator("#ocr-settings input[name=max_mib]");
+    const originalLimit = await limit.inputValue();
+    await limit.fill("17");
+    await page.getByRole("button",{name:"Установить RapidOCR",exact:true}).click();
+    await page.getByText("Скачиваем и проверяем RapidOCR…",{exact:true}).waitFor();
+    await page.getByText("RapidOCR установлен.",{exact:true}).waitFor({timeout:120000});
+    await page.locator("#ocr-engine[data-state=ready]").waitFor();
+    assert.equal(await limit.inputValue(),"17");
+    await limit.fill(originalLimit);
+    await options.click();
+  }
+  await profile.selectOption("ru_en");
+  await page.locator("#ocr-engine[data-state=pending]").waitFor();
+  await save.click();
+  await page.getByText("Настройки сохранены",{exact:true}).waitFor();
+  if (config.install_ocr) {
+    await page.locator("#ocr-engine[data-state=needs_setup]").waitFor();
+    await page.getByRole("button",{name:"Установить кириллическую модель",exact:true}).click();
+    await page.getByText("Скачиваем и проверяем кириллическую модель…",{exact:true}).waitFor();
+    await page.locator("#ocr-engine[data-state=ready]").waitFor({timeout:120000});
+  }
+  const setup = page.getByText("Как установить RapidOCR",{exact:true});
+  await setup.click();
+  await page.getByText("docker compose up -d --build",{exact:true}).waitFor();
+  await page.getByText("kaponir ocr setup",{exact:true}).waitFor();
+  await setup.click();
+  const extra = page.locator("#ocr-options > summary");
+  await extra.click();
+  const urlMask = page.getByLabel("Маска для URL");
+  assert.equal(await urlMask.inputValue(),"full");
+  await urlMask.selectOption("partial");
+  await extra.click();
+  const node = page.getByLabel("Узел обработки");
+  await node.selectOption("worker");
+  await page.getByText(/Подтвердите адрес получателя и нажмите/).waitFor();
+  await page.getByRole("checkbox",{name:"Защищать изображения и PDF перед отправкой"}).check();
+  assert(await save.isDisabled());
+  await page.getByRole("checkbox",{name:/Разрешить передачу исходных пикселей/}).check();
+  await save.click();
+  await page.locator("#ocr-engine[data-state=ready]").waitFor();
+  assert.match(await page.locator("#ocr-engine").textContent(),/RapidOCR/);
+  await node.selectOption("proxy");
+  await save.click();
   await page.getByText("Настройки сохранены",{exact:true}).waitFor();
   await page.reload();
   await page.waitForFunction(()=>document.querySelector("#ocr-enabled").checked);
+  await page.waitForFunction(()=>document.querySelector("#ocr-profile").value==="ru_en");
+  await page.waitForFunction(()=>document.querySelector("#ocr-url-mask").value==="partial");
   assert.equal(new URL(page.url()).hash,"#ocr");
   await capture("01-nastroyki.png");
   await page.getByRole("link",{name:"Проверить изображение"}).press("Enter");
@@ -58,12 +110,18 @@ try {
   await page.goBack();
   await page.getByRole("heading",{name:"Защита изображений"}).waitFor();
   await page.getByRole("link",{name:"Проверить изображение"}).click();
+  const openCode = page.getByText("Сравнение с OpenCode",{exact:true});
+  await openCode.click();
+  await page.getByText("В контрольном тесте OpenCode уменьшил PNG с 5000×1320 до 1250×330. RapidOCR полностью закрыл 13 из 13 размеченных значений.",{exact:true}).waitFor();
+  await openCode.click();
   const callsBeforeLab = (await upstream()).calls;
   await page.getByRole("button",{name:"Пример с двумя ключами"}).click();
   await page.waitForFunction(()=>document.querySelector("#ocr-file").files[0]?.name==="values.yaml.png");
   const run = page.getByRole("button",{name:"Запустить проверку"});
   await run.press("Enter");
   await page.getByRole("heading",{name:"Закрыто 2 области"}).waitFor();
+  await page.getByText(/Распознавание · .* мс/).waitFor();
+  await page.getByText(sizeLabel,{exact:true}).waitFor();
   assert.equal((await upstream()).calls,callsBeforeLab);
   const area = page.locator(".ocr-region").first();
   await area.press("Enter");
@@ -106,12 +164,16 @@ try {
   await card.press("Enter");
   const inspector = page.locator("#ocr-image-dialog");
   await inspector.getByRole("heading",{name:"Отправлено поставщику"}).waitFor();
+  await inspector.getByText(sizeLabel,{exact:true}).waitFor();
   const previewURL = (await inspectorResponse).url();
   await page.waitForFunction(()=>document.querySelector("#ocr-image-dialog img")?.naturalWidth > 0);
   const previewBytes = await context.request.get(previewURL,{headers:{Authorization:"Bearer " + config.token}});
   assert.equal(sha(await previewBytes.body()),wire.images[0]);
   assert.equal(await inspector.getByRole("button",{name:"Показать оригинал"}).isDisabled(),true);
   assert.equal(originalReads.length,0);
+  await inspector.locator(".ocr-marker").first().click();
+  await page.waitForFunction(()=>document.querySelector("#ocr-image-dialog .form-status")?.textContent === "Оригинал не сохранялся");
+  assert.equal(areaReads.length,0);
   await inspector.getByRole("button",{name:"Закрыть"}).click();
   assert.equal(await card.evaluate(node=>node===document.activeElement),true);
   await dialogue.getByText("Результат инструмента",{exact:true}).first().click();
@@ -156,11 +218,12 @@ try {
   await page.getByRole("radio",{name:"English"}).check({force:true});
   await page.getByRole("radio",{name:"Dark theme"}).check({force:true});
   await page.goto(config.url + "/ui/#ocr");
-  await page.getByRole("heading",{name:"Image protection"}).waitFor();
-  await page.getByText(/Ready · Tesseract/).waitFor();
+  await page.getByRole("heading",{name:"Image and PDF protection"}).waitFor();
+  await page.getByText(/Ready · RapidOCR · Russian \+ English/).waitFor();
   assert.equal(await page.locator("html").getAttribute("data-theme"),"dark");
   await capture("05-settings-dark-en.png");
   await page.getByRole("link",{name:"Test an image"}).click();
+  await page.getByText("Compare with OpenCode",{exact:true}).waitFor();
   await page.getByRole("button",{name:"Example with two keys"}).click();
   await page.getByRole("button",{name:"Run check"}).click();
   await page.getByRole("heading",{name:"2 regions covered"}).waitFor();
@@ -175,16 +238,62 @@ try {
   await page.getByRole("link",{name:"Sessions",exact:true}).click();
   await page.locator("#tab-events").getByRole("button",{name:"Open conversation"}).first().click();
   await card.waitFor();
-  await card.press("Enter");
+  await dialogue.getByText("Request log",{exact:false}).first().click();
+  await dialogue.getByRole("button",{name:"Images",exact:true}).last().click();
+  await page.locator("#inspector-dialog .ocr-attachment").first().click();
   await inspector.getByRole("heading",{name:"Sent to provider"}).waitFor();
+  assert.equal(originalReads.length,0);
+  assert.equal(areaReads.length,0);
+  const firstMark = inspector.locator(".ocr-marker").first();
+  await firstMark.click();
+  await inspector.getByText("Selected region revealed",{exact:true}).waitFor();
+  await page.waitForFunction(()=>document.querySelector("#ocr-image-dialog .ocr-revealed")?.naturalWidth > 0);
+  assert.equal(areaReads.length,1);
+  assert.equal(originalReads.length,0);
+  await firstMark.click();
+  await inspector.locator(".ocr-revealed").waitFor({state:"detached"});
+  const nextRegion = inspector.locator(".ocr-region").nth(1);
+  await nextRegion.press("Enter");
+  await inspector.getByText("Selected region revealed",{exact:true}).waitFor();
+  assert.equal(areaReads.length,2);
+  assert.notEqual(areaReads[0],areaReads[1]);
   assert.equal(originalReads.length,0);
   await inspector.getByRole("button",{name:"Show original"}).click();
   await inspector.getByRole("heading",{name:"Original",exact:true}).waitFor();
   assert.equal(originalReads.length,1);
   const original = await context.request.get(originalReads[0],{headers:auth});
   assert.equal(sha(await original.body()),sha(fixture));
+
+  await page.goto(config.url + "/ui/#image-lab");
+  await page.locator("#ocr-file").setInputFiles({name:"fixture.pdf",mimeType:"application/pdf",buffer:Buffer.from(config.pdf,"base64")});
+  await page.getByRole("button",{name:"Run check"}).click();
+  const pagePicker = page.getByRole("combobox",{name:"PDF page"});
+  await pagePicker.waitFor();
+  assert.equal(await pagePicker.locator("option").count(),3);
+  await pagePicker.selectOption("1");
+  await page.getByRole("heading",{name:"2 regions covered"}).waitFor();
+  await pagePicker.selectOption("2");
+  await page.getByRole("heading",{name:"No matches"}).waitFor();
+  const pdfDownload = page.waitForEvent("download");
+  await page.getByRole("link",{name:"Download protected PDF"}).click();
+  const savedPdf = await readFile(await (await pdfDownload).path());
+  assert.equal(savedPdf.subarray(0,5).toString(),"%PDF-");
+
+  const pdfUser = {role:"user",content:[{type:"text",text:"Review the PDF fixture"},
+    {type:"file",file:{filename:"fixture.pdf",file_data:"data:application/pdf;base64," + config.pdf}}]};
+  assert.equal((await hit("/v1/chat/completions",{model,messages:[pdfUser]},"ocr-pdf-browser")).status(),200);
+  await page.getByRole("link",{name:"Sessions",exact:true}).click();
+  await page.locator("#tab-events").getByRole("button",{name:"Open conversation"}).first().click();
+  await dialogue.getByText("Request log",{exact:false}).first().click();
+  await dialogue.getByRole("button",{name:"Images",exact:true}).last().click();
+  await page.locator("#inspector-dialog .ocr-attachment").filter({hasText:"PDF · page 2 of 3"}).click();
+  await inspector.getByRole("heading",{name:/PDF · page 2 of 3/}).waitFor();
+  await inspector.locator(".ocr-marker").first().click();
+  await inspector.getByText("Selected region revealed",{exact:true}).waitFor();
+  assert.equal(areaReads.length,3);
+  assert.equal(originalReads.length,1);
   assert.deepEqual(errors,[]);
-  console.log("1366×768 · Russian/light and English/dark · no browser exceptions · upstream and inspector PNG hashes match");
+  console.log("1366×768 · Russian/light and English/dark · image parity, PDF pages, download and region reveal verified");
 } finally {
   await browser.close();
 }

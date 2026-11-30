@@ -257,6 +257,11 @@ fn model_candidates_are_grounded_merged_and_scored_without_labels() {
             quote: "Наш движок называется Лунная Слива.".into(),
         },
         ModelCandidate {
+            value: "Лунная Слива".into(),
+            kind: "PROJ".into(),
+            quote: "Лунная Слива закрыта.".into(),
+        },
+        ModelCandidate {
             value: "туман-482-ирис".into(),
             kind: "SECRET".into(),
             quote: "Фраза доступа: туман-482-ирис.".into(),
@@ -293,6 +298,9 @@ fn model_candidates_are_grounded_merged_and_scored_without_labels() {
     profile.merge(&report).unwrap();
     assert_eq!(profile.report().suggestions, report.suggestions);
     assert!(profile.feedback.is_empty());
+    document
+        .model_candidates
+        .retain(|hint| hint.quote != "Лунная Слива закрыта.");
     document.model_candidates[0].quote = "выдуманная цитата".into();
     assert!(discover::validate_documents(&[document.clone()]).is_err());
     let report = discover::analyze(&engine, &[document]);
@@ -330,5 +338,27 @@ fn model_and_local_duplicate_share_occurrences_and_provenance() {
             .unwrap()
             .reason
             .contains("модел")
+    );
+}
+
+#[test]
+fn quoted_model_hint_does_not_promote_an_unrelated_copy() {
+    let (engine, _) = engine(Disclosure::L0, false);
+    let mut document = doc("copies", "Example: velvetkite. Tenant: velvetkite.");
+    document.model_candidates.push(discover::ModelCandidate {
+        value: "velvetkite".into(),
+        kind: "CUSTOM".into(),
+        quote: "Tenant: velvetkite.".into(),
+    });
+    let report = discover::analyze(&engine, &[document]);
+    let target = report
+        .suggestions
+        .iter()
+        .find(|s| s.value == "velvetkite")
+        .unwrap();
+    assert_eq!(target.count, 1);
+    assert_eq!(
+        target.examples[0].start,
+        "Example: velvetkite. Tenant: ".len()
     );
 }

@@ -1,6 +1,6 @@
 use super::{
-    Attachment, Code, Failure, InputImage, Mode, Node, SETTINGS, Settings, elapsed, now_ms, ocr,
-    process,
+    Attachment, Code, Failure, InputImage, InstallState, Mode, Node, SETTINGS, Settings, elapsed,
+    now_ms, ocr, pdf, process, wire,
 };
 use crate::{
     Shared, providers,
@@ -25,6 +25,7 @@ pub(crate) fn routes() -> Router<Shared> {
     Router::new()
         .route("/ui/ocr-example.png", get(example))
         .route("/api/v1/ui/ocr/settings", get(settings).put(save))
+        .route("/api/v1/ui/ocr/install", get(installation).post(install))
         .route("/api/v1/ui/ocr/check", post(check))
         .route("/api/v1/ui/ocr/models", post(models))
         .route("/api/v1/ui/ocr/preview", post(preview))
@@ -58,44 +59,125 @@ async fn example() -> Response {
         .into_response()
 }
 
+fn can_install(st: &Shared, settings: &Settings, worker_managed: bool) -> bool {
+    st.images.local.runtime.is_some()
+        && settings.mode == Mode::Local
+        && match settings.node {
+            Node::Proxy => std::env::var_os("KAPONIR_OCR_PYTHON").is_none(),
+            Node::Worker => worker_managed && std::env::var_os("KAPONIR_WORKER_PYTHON").is_none(),
+        }
+}
+
+async fn installation(State(st): State<Shared>, headers: HeaderMap) -> ResultResponse {
+    authorized(&st, &headers, true)?;
+    let install = *st.images.install_state();
+    Ok(private(
+        Json(json!({"state": install.name(), "failure": install.failure()})).into_response(),
+    ))
+}
+
+// Requiring a JSON object also excludes a cross-origin HTML form submission.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallRequest {}
+
+async fn install(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Json(_): Json<InstallRequest>,
+) -> ResultResponse {
+    authorized(&st, &headers, true)?;
+    let worker_managed = ocr::worker_recipient(&st)
+        .is_some_and(|recipient| ocr::managed_worker(&st, &recipient).is_some());
+    let settings = st.images.settings();
+    if !can_install(&st, &settings, worker_managed) {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "local_ocr_install_unavailable",
+        ));
+    }
+
+    let mut install = st.images.install_state();
+    if *install != InstallState::Installing {
+        *install = InstallState::Installing;
+        let st = st.clone();
+        let profile = settings.profile;
+        tokio::spawn(async move {
+            let worker = st.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                worker
+                    .images
+                    .local
+                    .runtime
+                    .as_ref()
+                    .expect("checked OCR runtime")
+                    .install_profile(profile)
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result);
+            *st.images.install_state() = match result {
+                Ok(()) => InstallState::Ready,
+                Err(error) => {
+                    eprintln!("kaponir: RapidOCR setup: {error:#}");
+                    InstallState::Failed(error.downcast_ref::<crate::OcrInstallFailure>().copied())
+                }
+            };
+        });
+    }
+    Ok(private(
+        (StatusCode::ACCEPTED, Json(json!({"state": install.name()}))).into_response(),
+    ))
+}
+
 async fn status(st: &Shared, settings: &Settings) -> Result<Value, ApiError> {
     let registry = providers::registry(st)?;
     let connections: Vec<_> = registry.connections.into_iter().filter(|p| p.enabled)
         .map(|p| json!({"id":p.id, "name":p.name, "kind":p.kind, "recipient":ocr::endpoint(&p), "models":p.models}))
         .collect();
+    let worker = ocr::worker_recipient(st);
+    let worker_managed = worker
+        .as_deref()
+        .is_some_and(|url| ocr::managed_worker(st, url).is_some());
     let recipient = match (settings.mode, settings.node) {
         (Mode::Local, Node::Proxy) => None,
-        (Mode::Local, Node::Worker) => ocr::worker_recipient(st),
+        (Mode::Local, Node::Worker) => worker.clone(),
         (Mode::Vision, _) => connections
             .iter()
             .find(|p| p["id"] == settings.connection_id)
             .and_then(|p| p["recipient"].as_str())
             .map(str::to_owned),
     };
+    let mut engine = ocr::Backend::engine(settings);
     let (languages, failure) = match ocr::Backend::resolve(st, settings) {
-        Ok(backend) => match backend.languages(st).await {
-            Ok(languages) => {
-                let missing = settings.mode == Mode::Local
-                    && settings
-                        .languages
-                        .split('+')
-                        .any(|wanted| !languages.iter().any(|found| found == wanted));
-                (languages, missing.then_some(Code::Languages))
+        Ok(backend) => match backend
+            .capabilities(st, settings.enabled, settings.profile)
+            .await
+        {
+            Ok(capabilities) => {
+                engine = capabilities.engine;
+                let missing = capabilities.missing_languages(settings);
+                (capabilities.languages, missing.then_some(Code::Languages))
             }
             Err(failure) => (Vec::new(), Some(failure.code)),
         },
         Err(failure) => (Vec::new(), Some(failure.code)),
     };
+    let install = *st.images.install_state();
     Ok(json!({
         "settings":settings, "recipient":recipient, "connections":connections,
-        "worker":ocr::worker_recipient(st), "installed_languages":languages,
+        "worker":worker, "worker_managed":worker_managed, "installed_languages":languages, "engine":engine,
+        "can_install":can_install(st, settings, worker_managed),
+        "install_state":install.name(), "install_failure":install.failure(),
         "engine_state": match failure {
             None => "ready",
-            Some(Code::Consent | Code::Languages) => "needs_setup",
+            Some(Code::Consent | Code::Languages | Code::ProfileUnavailable) => "needs_setup",
             Some(_) => "unavailable",
         },
         "failure": failure,
         "max_images":super::MAX_IMAGES,
+        "max_pdf_pages":super::MAX_PDF_PAGES,
+        "max_pdf_megapixels":settings.max_pdf_pixels() / 1_000_000,
         "max_edge":super::raster::MAX_EDGE,
     }))
 }
@@ -211,11 +293,17 @@ async fn preview(State(st): State<Shared>, headers: HeaderMap, bytes: Bytes) -> 
     {
         return Err(Failure::new(Code::Consent).api());
     }
-    settings.save_originals = false;
+    let is_pdf = pdf::signature(&bytes)
+        || headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(wire::pdf_mime);
+    // PDF originals here are rendered page previews returned only to the Lab caller.
+    settings.save_originals = is_pdf;
     if bytes.len() > settings.max_bytes() {
         return Err(Failure::new(Code::Limits).api());
     }
-    let timeout = settings.timeout();
+    let timeout = settings.request_timeout(is_pdf);
     let started = Instant::now();
     let (mut output, timings) = tokio::time::timeout(
         timeout,
@@ -224,18 +312,35 @@ async fn preview(State(st): State<Shared>, headers: HeaderMap, bytes: Bytes) -> 
             settings,
             None,
             vec![InputImage::Bytes(bytes.to_vec())],
-            vec![Attachment::default()],
+            vec![Attachment {
+                pdf: is_pdf.then(super::PdfPage::default),
+                ..Default::default()
+            }],
             started,
         ),
     )
     .await
     .unwrap_or_else(|_| Err(Failure::new(Code::Timeout)))
     .map_err(|e| e.api())?;
-    let item = output.pop().expect("one preview attachment");
-    Ok(private(Json(json!({
-        "image":item.attachment, "data":format!("data:image/png;base64,{}", STANDARD.encode(item.png)),
-        "elapsed_ms":elapsed(started), "timings":timings,
-    })).into_response()))
+    let mut item = output.pop().expect("one preview attachment");
+    let mut reply = json!({"elapsed_ms":elapsed(started), "timings":timings});
+    let png_url = |png: Vec<u8>| format!("data:image/png;base64,{}", STANDARD.encode(png));
+    if let Some(pdf) = item.pdf {
+        let pages: Vec<_> = item.pages.into_iter().map(|page| {
+            let (original, _) = page.original.expect("Lab PDF raster original");
+            json!({"image":page.attachment,"data":png_url(page.png),"original":png_url(original)})
+        }).collect();
+        reply["data"] = json!(format!(
+            "data:application/pdf;base64,{}",
+            STANDARD.encode(pdf)
+        ));
+        reply["pages"] = json!(pages);
+    } else {
+        let page = item.pages.pop().expect("one preview raster");
+        reply["data"] = json!(png_url(page.png));
+        reply["image"] = json!(page.attachment);
+    }
+    Ok(private(Json(reply).into_response()))
 }
 
 async fn review_links(
@@ -288,10 +393,14 @@ async fn image(
     let result: ResultResponse = async {
         authorized(&st, &headers, true)?;
         let missing = || error(StatusCode::NOT_FOUND, "attachment_not_found");
-        let original = match variant.as_str() {
-            "original" => true,
-            "sent" => false,
-            _ => return Err(missing()),
+        let (original, area_id) = match variant.as_str() {
+            "original" => (true, None),
+            "sent" => (false, None),
+            _ => {
+                let area_id = variant.strip_prefix("area-")
+                    .and_then(|id| id.parse::<usize>().ok()).ok_or_else(missing)?;
+                (true, Some(area_id))
+            }
         };
         let entry = st.traffic.event_by_id(event).ok_or_else(missing)?;
         let tag = entry
@@ -309,6 +418,10 @@ async fn image(
             .iter()
             .find(|a| a.id == attachment)
             .ok_or_else(missing)?;
+        let excerpt = area_id.map(|id| {
+            let selected = data.areas.iter().find(|area| area.id == id).ok_or_else(missing)?;
+            Ok::<_, ApiError>((data.width, data.height, selected.rectangles.clone()))
+        }).transpose()?;
         let expires = if original {
             data.original_until_ms
         } else {
@@ -328,8 +441,8 @@ async fn image(
         if expires <= time {
             return Err(error(StatusCode::GONE, "attachment_expired"));
         }
-        let contents = tokio::task::spawn_blocking(move || {
-            st.with_vault(|_, v| {
+        tokio::task::spawn_blocking(move || {
+            let contents = st.with_vault(|_, v| {
                 Ok(v.traffic_image(
                     kaponir_vault::TrafficImage {
                         event,
@@ -339,13 +452,34 @@ async fn image(
                     },
                     time,
                 )?)
-            })
+            }).map_err(|_| Failure::new(Code::Storage).api())?
+              .ok_or_else(|| error(StatusCode::GONE, "attachment_removed"))?;
+            if let Some((width, height, rectangles)) = excerpt {
+                let mut remaining_pixels = u64::from(width) * u64::from(height);
+                let image = super::raster::open(&contents.1, &mut remaining_pixels)
+                    .and_then(super::raster::Source::decode).map_err(|e| e.api())?;
+                if image.dimensions() != (width, height) {
+                    return Err(Failure::new(Code::Boundaries).api());
+                }
+                let mut fragments = Vec::with_capacity(rectangles.len());
+                let mut remaining_bytes = super::raster::MAX_PNG_BYTES;
+                for rect in rectangles {
+                    if !rect.valid(width, height) {
+                        return Err(Failure::new(Code::Boundaries).api());
+                    }
+                    let crop = image::imageops::crop_imm(&image, rect.x0, rect.y0, rect.width(), rect.height()).to_image();
+                    let png = super::raster::png(&crop).map_err(|e| e.api())?;
+                    remaining_bytes = remaining_bytes.checked_sub(png.len())
+                        .ok_or_else(|| Failure::new(Code::Limits).api())?;
+                    fragments.push(json!({"rect":rect, "data":format!("data:image/png;base64,{}", STANDARD.encode(png))}));
+                }
+                Ok(Json(json!({"fragments":fragments})).into_response())
+            } else {
+                Ok(([(header::CONTENT_TYPE, contents.0)], contents.1).into_response())
+            }
         })
         .await
         .map_err(|_| Failure::new(Code::Storage).api())?
-        .map_err(|_| Failure::new(Code::Storage).api())?
-        .ok_or_else(|| error(StatusCode::GONE, "attachment_removed"))?;
-        Ok(([(header::CONTENT_TYPE, contents.0)], contents.1).into_response())
     }
     .await;
     private(result.unwrap_or_else(IntoResponse::into_response))

@@ -19,6 +19,7 @@ pub const DEFAULT_PACKS: &[&str] = &[
     "region-ru",
 ];
 
+pub mod ocr;
 pub mod s1;
 pub mod settings;
 pub mod worker;
@@ -112,6 +113,30 @@ pub struct Home {
     pub dir: PathBuf,
 }
 
+/// Читает один явно настроенный источник. Ошибка внешнего секрета должна остановить запуск.
+pub fn external_vault_key() -> Result<Option<[u8; 32]>> {
+    match (
+        std::env::var_os("KAPONIR_VAULT_KEY"),
+        std::env::var_os("KAPONIR_VAULT_KEY_FILE"),
+    ) {
+        (Some(_), Some(_)) => bail!("set only one of KAPONIR_VAULT_KEY and KAPONIR_VAULT_KEY_FILE"),
+        (Some(value), None) => {
+            let hex = value.to_str().context("KAPONIR_VAULT_KEY must be hex")?;
+            Ok(Some(
+                kaponir_vault::key_from_hex(hex).context("KAPONIR_VAULT_KEY")?,
+            ))
+        }
+        (None, Some(path)) => {
+            let hex =
+                std::fs::read_to_string(path).context("cannot read KAPONIR_VAULT_KEY_FILE")?;
+            Ok(Some(
+                kaponir_vault::key_from_hex(&hex).context("KAPONIR_VAULT_KEY_FILE")?,
+            ))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
 impl Home {
     pub fn new(dir: PathBuf) -> Self {
         Self { dir }
@@ -119,6 +144,33 @@ impl Home {
 
     pub fn config_path(&self) -> PathBuf {
         self.dir.join("config.toml")
+    }
+
+    pub fn set_dataset_enabled(&self, enabled: bool) -> Result<()> {
+        let path = self.config_path();
+        let original = std::fs::read_to_string(&path)?;
+        let config: Config = toml::from_str(&original)?;
+        if config.serve.dataset_enabled == enabled {
+            return Ok(());
+        }
+        let mut doc = original.parse::<toml_edit::DocumentMut>()?;
+        doc["serve"]["dataset_enabled"] = toml_edit::value(enabled);
+        let permissions = std::fs::metadata(&path)?.permissions();
+        let tmp = path.with_extension(format!("dataset.{}.tmp", std::process::id()));
+        write_secret(&tmp, &doc.to_string())?;
+        let result = (|| -> Result<()> {
+            anyhow::ensure!(
+                std::fs::read_to_string(&path)? == original,
+                "config.toml changed during setup"
+            );
+            std::fs::set_permissions(&tmp, permissions)?;
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(tmp);
+        }
+        result
     }
 
     pub fn key_path(&self) -> PathBuf {
@@ -172,17 +224,14 @@ impl Home {
         }
     }
 
-    /// Мастер-ключ vault: `KAPONIR_VAULT_KEY` (hex) или файл `vault.key`.
+    /// Внешний ключ или локальный ключ, созданный при инициализации.
     pub fn master_key(&self) -> Result<[u8; 32]> {
-        if let Ok(k) = std::env::var("KAPONIR_VAULT_KEY") {
-            return kaponir_vault::key_from_hex(&k).context("KAPONIR_VAULT_KEY");
+        if let Some(key) = external_vault_key()? {
+            return Ok(key);
         }
         let p = self.key_path();
         let s = std::fs::read_to_string(&p).with_context(|| {
-            format!(
-                "vault key not found at {} — run `kaponir init`",
-                p.display()
-            )
+            format!("cannot read {} — supply the original vault key for an existing vault, or run `kaponir init` for a new one", p.display())
         })?;
         kaponir_vault::key_from_hex(&s).with_context(|| format!("{}", p.display()))
     }
@@ -352,6 +401,8 @@ disclosure = "l0"
 # `kaponir serve`: прокси для агентов и sidecar REST.
 [serve]
 listen = "127.0.0.1:8787"
+# Модуль обучающих примеров. KAPONIR_DATASET_ENABLED задаёт значение при развёртывании.
+dataset_enabled = true
 # Провайдер или следующий прокси в цепочке (например, 9router).
 anthropic_upstream = "https://api.anthropic.com"
 openai_upstream = "https://api.openai.com"
@@ -408,7 +459,7 @@ pub fn add_corp_domains(existing: &str, domains: &[String]) -> Result<String> {
     set_corp_domains(existing, &all)
 }
 
-/// Заменяет список корпоративных доменов в `[corp]`. Если секции нет — дописывает её в начало;
+/// Заменяет список корпоративных доменов в `[corp]`. Если секции нет — дописывает её в конец;
 /// если есть — заменяет однострочный массив `domains`, остальное не трогает.
 pub fn set_corp_domains(existing: &str, domains: &[String]) -> Result<String> {
     RuleFile::parse(existing).map_err(|e| anyhow!("{e}"))?;
@@ -435,7 +486,7 @@ pub fn set_corp_domains(existing: &str, domains: &[String]) -> Result<String> {
     );
     let lines: Vec<&str> = existing.lines().collect();
     let out = match lines.iter().position(|l| l.trim() == "[corp]") {
-        None => format!("[corp]\n{line}\n\n{existing}"),
+        None => format!("{existing}\n[corp]\n{line}\n"),
         Some(at) => {
             let section_end = lines[at + 1..]
                 .iter()
@@ -727,6 +778,7 @@ impl kaponir_proxy::Control for HomeControl {
         index: usize,
         revision: &str,
         pattern: kaponir_proxy::RulePattern,
+        fields: Option<kaponir_proxy::RuleEditFields>,
     ) -> Result<Engine> {
         use kaponir_proxy::RulePattern;
         use toml_edit::{Item, TableLike, Value};
@@ -756,6 +808,24 @@ impl kaponir_proxy::Control for HomeControl {
             }
         }
         table.insert(field, toml_edit::value(text));
+        if let Some(fields) = fields {
+            let action = match fields.action {
+                kaponir_core::rules::RuleAction::Mask => "mask",
+                kaponir_core::rules::RuleAction::Keep => "keep",
+            };
+            table.insert("action", toml_edit::value(action));
+            table.insert("kind", toml_edit::value(fields.kind));
+            table.insert("case_sensitive", toml_edit::value(fields.case_sensitive));
+            table.insert("enforced", toml_edit::value(fields.enforced));
+            table.insert("note", toml_edit::value(fields.note));
+            if let Some(strategy) = fields.strategy {
+                let name = serde_json::to_value(strategy)?;
+                let name = name.as_str().ok_or_else(|| anyhow!("invalid strategy"))?;
+                table.insert("strategy", toml_edit::value(name));
+            } else {
+                table.remove("strategy");
+            }
+        }
         let updated = doc.to_string();
         let engine = self.engine_for_rule_edit(scope, &updated)?;
         replace_rule_file(&path, &original, &updated)?;
@@ -803,6 +873,59 @@ impl kaponir_proxy::Control for HomeControl {
         std::fs::write(&tmp, updated)?;
         std::fs::rename(tmp, path)?;
         Ok(())
+    }
+
+    fn set_public_packs(
+        &self,
+        scope: Scope,
+        packs: &[kaponir_core::rules::PublicPack],
+    ) -> Result<()> {
+        let path = self.home.rules_path(scope);
+        let original = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let mut doc = original.parse::<toml_edit::DocumentMut>()?;
+        let mut names = toml_edit::Array::new();
+        for pack in kaponir_core::rules::PublicPack::ALL {
+            if packs.contains(&pack) {
+                names.push(
+                    serde_json::to_value(pack)?
+                        .as_str()
+                        .expect("enum serializes to a string"),
+                );
+            }
+        }
+        doc["public_packs"] = toml_edit::value(names);
+        let updated = doc.to_string();
+        RuleFile::parse(&updated).map_err(|e| anyhow!("{e}"))?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension(format!("public-packs.{}.tmp", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        let result = (|| -> Result<()> {
+            if let Ok(meta) = path.metadata() {
+                f.set_permissions(meta.permissions())?;
+            }
+            f.write_all(updated.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(tmp);
+        }
+        result
     }
 
     fn set_corp_domains(&self, scope: Scope, domains: &[String]) -> Result<()> {
@@ -902,6 +1025,21 @@ mod tests {
     use super::*;
 
     const FILE: &str = "# head\n[corp]\ndomains = [\"a.ru\"]\n\n[[rule]]\nkind = \"A\"\nvalue = \"one\"\n\n# about two\n[[rule]]\nkind = \"B\"\nvalue = \"two\"\n# tail\n";
+
+    #[test]
+    fn first_domain_keeps_root_pack_selection() {
+        let text = set_corp_domains(
+            "public_packs = [\"developer-docs-v1\"]\n",
+            &["team.example".into()],
+        )
+        .unwrap();
+        let file = RuleFile::parse(&text).unwrap();
+        assert_eq!(
+            file.public_packs,
+            [kaponir_core::rules::PublicPack::DeveloperDocsV1]
+        );
+        assert_eq!(file.corp.domains, ["team.example"]);
+    }
 
     #[test]
     fn removes_rule_blocks_keeping_comments() {

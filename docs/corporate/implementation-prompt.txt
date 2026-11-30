@@ -1,0 +1,4 @@
+Задание на реализацию для Kaponir Enterprise
+
+Полный текст перенесён в docs/enterprise/implementation-prompt.txt.
+https://github.com/miqonee/Kaponir/blob/main/docs/enterprise/implementation-prompt.txt

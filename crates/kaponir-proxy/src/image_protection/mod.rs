@@ -1,6 +1,8 @@
-//! Image protection in the request path. OCR data never enters the text vault or S1.
+//! Image and PDF protection in the request path. OCR data never enters the text vault or S1.
 mod layout;
 mod ocr;
+mod pdf;
+mod rapidocr;
 mod raster;
 mod web;
 pub(crate) mod wire;
@@ -11,6 +13,7 @@ use image::RgbImage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    ops::Range,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -27,6 +30,7 @@ pub(crate) use web::routes;
 
 const SETTINGS: &str = "image-protection:v1";
 const MAX_IMAGES: usize = 8;
+const MAX_PDF_PAGES: usize = 15;
 const PREVIEW_HOURS: u64 = 7 * 24;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -45,12 +49,30 @@ pub enum Node {
     Worker,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Profile {
+    #[default]
+    Standard,
+    #[serde(rename = "ru_en")]
+    RussianEnglish,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UrlMask {
+    #[default]
+    Full,
+    Partial,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default)]
 pub struct Settings {
     pub enabled: bool,
     pub mode: Mode,
     pub node: Node,
+    pub profile: Profile,
     pub languages: String,
     pub connection_id: String,
     pub model: String,
@@ -60,6 +82,7 @@ pub struct Settings {
     pub timeout_ms: u64,
     pub parallelism: usize,
     pub queue_limit: usize,
+    pub url_mask: UrlMask,
     pub save_originals: bool,
     pub original_hours: u64,
 }
@@ -69,6 +92,7 @@ impl Default for Settings {
             enabled: false,
             mode: Mode::Local,
             node: Node::Proxy,
+            profile: Profile::Standard,
             languages: "rus+eng".into(),
             connection_id: String::new(),
             model: String::new(),
@@ -78,6 +102,7 @@ impl Default for Settings {
             timeout_ms: 20_000,
             parallelism: 2,
             queue_limit: 8,
+            url_mask: UrlMask::Full,
             save_originals: false,
             original_hours: 24,
         }
@@ -107,8 +132,18 @@ impl Settings {
     fn max_pixels(&self) -> u64 {
         u64::from(self.max_megapixels) * 1_000_000
     }
+    fn max_pdf_pixels(&self) -> u64 {
+        self.max_pixels() * 2
+    }
     fn timeout(&self) -> Duration {
         Duration::from_millis(self.timeout_ms)
+    }
+    fn request_timeout(&self, has_pdf: bool) -> Duration {
+        if has_pdf {
+            (self.timeout() * 2).min(Duration::from_secs(60))
+        } else {
+            self.timeout()
+        }
     }
 }
 
@@ -118,9 +153,12 @@ pub(crate) enum Code {
     InlineRequired,
     Format,
     InvalidImage,
+    InvalidPdf,
+    PdfUnavailable,
     Animated,
     Limits,
     Unavailable,
+    ProfileUnavailable,
     Languages,
     Empty,
     Unreadable,
@@ -139,20 +177,27 @@ pub(crate) enum Code {
 impl Code {
     fn message(self) -> &'static str {
         match self {
-            Self::InlineRequired => "Attach a static PNG, JPEG or WebP as inline base64.",
-            Self::Format => "Use a static PNG, JPEG or WebP.",
+            Self::InlineRequired => "Attach a static PNG, JPEG, WebP or PDF as inline base64.",
+            Self::Format => "Use a static PNG, JPEG, WebP or PDF.",
             Self::InvalidImage => "The image is damaged. Export it again and retry.",
+            Self::InvalidPdf => "The PDF cannot be rendered. Send a valid PDF without a password.",
+            Self::PdfUnavailable => {
+                "PDF rendering is unavailable. Install the managed OCR runtime or add pypdfium2 and Pillow to the proxy's OCR Python."
+            }
             Self::Animated => "Export one frame as a static PNG, JPEG or WebP.",
-            Self::Limits => "Reduce the image size or attach fewer images.",
-            Self::Unavailable => "Tesseract or the configured OCR worker is unavailable.",
-            Self::Languages => "Install the selected Tesseract language data.",
+            Self::Limits => "Reduce the attachment size or send fewer images and PDF pages.",
+            Self::Unavailable => "RapidOCR or the configured OCR worker is unavailable.",
+            Self::ProfileUnavailable => {
+                "The Russian + English OCR profile is unavailable. Install the updated RapidOCR runtime on the selected node."
+            }
+            Self::Languages => "Install the selected OCR languages on the worker.",
             Self::Empty | Self::Unreadable => {
                 "Text could not be read confidently. Try a larger or sharper image."
             }
             Self::Boundaries => {
                 "The full boundaries of the sensitive field could not be determined."
             }
-            Self::Timeout => "Image protection timed out. Try fewer or smaller images.",
+            Self::Timeout => "Attachment protection timed out. Try fewer images or PDF pages.",
             Self::QueueFull => {
                 "The image protection queue is full. Retry when a slot becomes available."
             }
@@ -176,6 +221,8 @@ impl Code {
             Self::Timeout => StatusCode::GATEWAY_TIMEOUT,
             Self::QueueFull => StatusCode::TOO_MANY_REQUESTS,
             Self::Unavailable
+            | Self::ProfileUnavailable
+            | Self::PdfUnavailable
             | Self::Languages
             | Self::Consent
             | Self::VisionAddress
@@ -279,6 +326,12 @@ pub(crate) struct Area {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct PdfPage {
+    pub number: usize,
+    pub total: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Attachment {
     pub id: String,
     pub message_id: String,
@@ -286,6 +339,8 @@ pub(crate) struct Attachment {
     pub latest: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf: Option<PdfPage>,
     pub width: u32,
     pub height: u32,
     pub areas: Vec<Area>,
@@ -405,6 +460,22 @@ impl Ticket {
             notified.await;
         }
     }
+
+    fn try_borrow(&self, parallelism: usize) -> Option<Self> {
+        let mut counts = self
+            .queue
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if counts.waiting != 0 || counts.active >= parallelism {
+            return None;
+        }
+        counts.active += 1;
+        Some(Self {
+            queue: self.queue.clone(),
+            active: true,
+        })
+    }
 }
 impl Drop for Ticket {
     fn drop(&mut self) {
@@ -422,10 +493,61 @@ impl Drop for Ticket {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallFailure {
+    PythonEnvironment,
+    Dependencies,
+    RuntimeCheck,
+    CyrillicModel,
+}
+
+impl std::fmt::Display for InstallFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::PythonEnvironment => "Could not create the OCR environment. Install Python with venv support or pass --python",
+            Self::Dependencies => "Could not install OCR dependencies. Check PyPI access and try Python 3.12 or 3.13 with --python",
+            Self::RuntimeCheck => "could not verify the OCR runtime",
+            Self::CyrillicModel => "Could not install the Cyrillic RapidOCR model. Check access to ModelScope",
+        })
+    }
+}
+
+impl std::error::Error for InstallFailure {}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum InstallState {
+    #[default]
+    Idle,
+    Installing,
+    Ready,
+    Failed(Option<InstallFailure>),
+}
+
+impl InstallState {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Installing => "installing",
+            Self::Ready => "ready",
+            Self::Failed(_) => "failed",
+        }
+    }
+
+    fn failure(self) -> Option<InstallFailure> {
+        match self {
+            Self::Failed(failure) => failure,
+            _ => None,
+        }
+    }
+}
+
 pub(crate) struct Service {
     settings: RwLock<Settings>,
     queue: Arc<Queue>,
+    pub(crate) local: rapidocr::LocalOcr,
     settings_changes: tokio::sync::Mutex<()>,
+    install: Mutex<InstallState>,
 }
 impl Service {
     pub fn load(vault: &kaponir_vault::SqliteVault, config: &Settings) -> anyhow::Result<Self> {
@@ -439,7 +561,9 @@ impl Service {
         Ok(Self {
             settings: RwLock::new(settings),
             queue: Arc::new(Queue::default()),
+            local: Default::default(),
             settings_changes: Default::default(),
+            install: Default::default(),
         })
     }
     fn settings(&self) -> Settings {
@@ -447,6 +571,12 @@ impl Service {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    fn install_state(&self) -> std::sync::MutexGuard<'_, InstallState> {
+        self.install
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 fn elapsed(start: Instant) -> u64 {
@@ -502,7 +632,7 @@ impl Drop for CancelOnDrop {
 }
 struct Work {
     ticket: Arc<Ticket>,
-    cancelled: CancelOnDrop,
+    cancelled: Arc<AtomicBool>,
 }
 impl Work {
     async fn cpu<T: Send + 'static>(
@@ -510,7 +640,7 @@ impl Work {
         f: impl FnOnce(&AtomicBool) -> Result<T, Failure> + Send + 'static,
     ) -> Result<T, Failure> {
         let ticket = self.ticket.clone();
-        let cancelled = self.cancelled.0.clone();
+        let cancelled = self.cancelled.clone();
         tokio::task::spawn_blocking(move || {
             let _ticket = ticket;
             if cancelled.load(Relaxed) {
@@ -528,7 +658,7 @@ enum InputImage {
     Base64 { data: String, offset: usize },
 }
 impl InputImage {
-    fn decode(self, remaining: &mut usize) -> Result<Vec<u8>, Failure> {
+    fn decode(self, remaining: &mut usize, invalid: Code) -> Result<Vec<u8>, Failure> {
         let bytes = match self {
             Self::Bytes(bytes) => bytes,
             Self::Base64 { data, offset } => {
@@ -536,9 +666,7 @@ impl InputImage {
                 if value.len() > remaining.div_ceil(3) * 4 {
                     return Err(Failure::new(Code::Limits));
                 }
-                STANDARD
-                    .decode(value)
-                    .map_err(|_| Failure::new(Code::InvalidImage))?
+                STANDARD.decode(value).map_err(|_| Failure::new(invalid))?
             }
         };
         *remaining = remaining
@@ -547,59 +675,237 @@ impl InputImage {
         Ok(bytes)
     }
 }
-struct Normalized {
+struct Raster {
     pixels: RgbImage,
     original: Option<(Vec<u8>, &'static str)>,
 }
-struct Processed {
+enum Decoded {
+    Image(Raster),
+    Pdf(Vec<u8>),
+}
+struct ProcessedPage {
     attachment: Attachment,
     review_values: Vec<(usize, String)>,
     png: Vec<u8>,
     original: Option<(Vec<u8>, &'static str)>,
 }
 
-fn normalize(
+#[derive(Default)]
+struct PageTimings {
+    ocr: Option<Range<Instant>>,
+    rules_ms: u64,
+    encode_ms: u64,
+}
+
+impl PageTimings {
+    fn record(self, timings: &mut Timings) {
+        if let Some(ocr) = self.ocr {
+            timings.ocr_ms += (ocr.end - ocr.start).as_millis() as u64;
+        }
+        timings.rules_ms += self.rules_ms;
+        timings.encode_ms += self.encode_ms;
+    }
+
+    fn ocr_overlap_ms(&self, other: &Self) -> u64 {
+        match (&self.ocr, &other.ocr) {
+            (Some(a), Some(b)) => a
+                .end
+                .min(b.end)
+                .saturating_duration_since(a.start.max(b.start))
+                .as_millis() as u64,
+            _ => 0,
+        }
+    }
+}
+
+struct InputPage {
+    raster: Raster,
+    native_text: Option<pdf::PageText>,
+    attachment: Attachment,
+}
+
+impl InputPage {
+    async fn render(
+        renderer: &mut pdf::Renderer,
+        index: usize,
+        attachment: Attachment,
+        timings: &mut Timings,
+    ) -> Result<Self, Failure> {
+        let started = Instant::now();
+        let (pixels, native_text) = renderer.read_page(index).await?;
+        timings.decode_ms += elapsed(started);
+        Ok(Self {
+            raster: Raster {
+                pixels,
+                original: None,
+            },
+            native_text,
+            attachment,
+        })
+    }
+}
+
+struct PageProtection<'a> {
+    st: &'a Shared,
+    settings: &'a Settings,
+    backend: ocr::Backend,
+    engine: Arc<kaponir_core::Engine>,
+    span: Option<&'a Span>,
+    original_size: Mutex<usize>,
+}
+
+impl PageProtection<'_> {
+    async fn redact(
+        &self,
+        work: &Work,
+        page: InputPage,
+        page_threads: Option<usize>,
+        report_stages: bool,
+    ) -> Result<(ProcessedPage, PageTimings), Failure> {
+        let InputPage {
+            raster: Raster {
+                pixels,
+                mut original,
+            },
+            native_text,
+            mut attachment,
+        } = page;
+        let is_pdf = attachment.pdf.is_some();
+        let (w, h) = pixels.dimensions();
+        let mut timings = PageTimings::default();
+        let encoding_started = Instant::now();
+        let (pixels, input, blank) = work
+            .cpu(move |_| {
+                // A uniform PDF page has no visible content to recognize.
+                let blank = is_pdf && pixels.pixels().all(|pixel| pixel == pixels.get_pixel(0, 0));
+                let input = raster::png(&pixels)?;
+                Ok((pixels, input, blank))
+            })
+            .await?;
+        timings.encode_ms += elapsed(encoding_started);
+        if is_pdf && self.settings.save_originals {
+            original = Some((input.clone(), "image/png"));
+        }
+        if let Some((bytes, _)) = &original {
+            let mut used = self
+                .original_size
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *used = used
+                .checked_add(bytes.len())
+                .filter(|&size| size <= raster::MAX_PNG_BYTES)
+                .ok_or_else(|| Failure::new(Code::Limits))?;
+        }
+        let (png, areas, review_values) = if blank {
+            (input, Vec::new(), Vec::new())
+        } else {
+            let ocr_started = Instant::now();
+            let mut text = self
+                .backend
+                .read(self.st, self.settings, input, w, h, page_threads)
+                .await?;
+            timings.ocr = Some(ocr_started..Instant::now());
+            text.native_text = native_text;
+            let progress = self.span.filter(|_| report_stages);
+            if let Some(span) = progress {
+                set_stage(span, Stage::Masking);
+            }
+            let rules_started = Instant::now();
+            let engine = self.engine.clone();
+            let link_reviews = self.span.is_some();
+            let scope = self.st.cfg.scope;
+            let url_mask = self.settings.url_mask;
+            let (pixels, areas, review_values) = work
+                .cpu(move |cancelled| {
+                    let mut pixels = pixels;
+                    let layout::Masks {
+                        areas,
+                        review_values,
+                    } = layout::mask(
+                        &engine,
+                        &pixels,
+                        text,
+                        scope,
+                        cancelled,
+                        link_reviews,
+                        url_mask,
+                    )?;
+                    raster::paint(&mut pixels, &areas, cancelled)?;
+                    Ok((pixels, areas, review_values))
+                })
+                .await?;
+            timings.rules_ms += elapsed(rules_started);
+            if let Some(span) = progress {
+                set_stage(span, Stage::Encoding);
+            }
+            let encoding_started = Instant::now();
+            let png = work.cpu(move |_| raster::png(&pixels)).await?;
+            timings.encode_ms += elapsed(encoding_started);
+            (png, areas, review_values)
+        };
+        attachment.width = w;
+        attachment.height = h;
+        attachment.areas = areas;
+        Ok((
+            ProcessedPage {
+                attachment,
+                review_values,
+                png,
+                original,
+            },
+            timings,
+        ))
+    }
+}
+
+struct Processed {
+    pages: Vec<ProcessedPage>,
+    pdf: Option<Vec<u8>>,
+}
+impl Processed {
+    fn payload(&self) -> &[u8] {
+        self.pdf.as_deref().unwrap_or_else(|| &self.pages[0].png)
+    }
+}
+
+async fn decode(
+    work: &Work,
     images: Vec<InputImage>,
+    metadata: Vec<Attachment>,
     settings: &Settings,
-    cancelled: &AtomicBool,
-) -> Result<Vec<Normalized>, Failure> {
+) -> Result<Vec<(Decoded, Attachment)>, Failure> {
     let mut remaining_bytes = settings.max_bytes();
-    let images = images
-        .into_iter()
-        .enumerate()
-        .map(|(i, image)| {
-            if cancelled.load(Relaxed) {
-                return Err(Failure::new(Code::Cancelled));
-            }
-            image.decode(&mut remaining_bytes).map_err(|e| e.at(i))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut remaining = settings.max_pixels();
-    // Validate every header and the aggregate raster budget before decoding a raster.
-    let sources = images
-        .iter()
-        .enumerate()
-        .map(|(i, source)| raster::open(source, &mut remaining).map_err(|e| e.at(i)))
-        .collect::<Result<Vec<_>, _>>()?;
-    let decoded = sources
-        .into_iter()
-        .enumerate()
-        .map(|(i, source)| {
-            if cancelled.load(Relaxed) {
-                return Err(Failure::new(Code::Cancelled));
-            }
-            let mime = source.mime;
-            Ok((source.decode().map_err(|e| e.at(i))?, mime))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(decoded
-        .into_iter()
-        .zip(images)
-        .map(|((pixels, mime), source)| Normalized {
-            pixels,
-            original: settings.save_originals.then_some((source, mime)),
-        })
-        .collect())
+    let mut remaining_pixels = settings.max_pixels();
+    let save_originals = settings.save_originals;
+    work.cpu(move |cancelled| {
+        images
+            .into_iter()
+            .zip(metadata)
+            .enumerate()
+            .map(|(i, (image, attachment))| {
+                let decoded = || {
+                    if cancelled.load(Relaxed) {
+                        return Err(Failure::new(Code::Cancelled));
+                    }
+                    if attachment.pdf.is_some() {
+                        return image
+                            .decode(&mut remaining_bytes, Code::InvalidPdf)
+                            .map(Decoded::Pdf);
+                    }
+                    let bytes = image.decode(&mut remaining_bytes, Code::InvalidImage)?;
+                    let source = raster::open(&bytes, &mut remaining_pixels)?;
+                    let mime = source.mime;
+                    let pixels = source.decode()?;
+                    Ok(Decoded::Image(Raster {
+                        pixels,
+                        original: save_originals.then_some((bytes, mime)),
+                    }))
+                };
+                Ok((decoded().map_err(|e| e.at(i))?, attachment))
+            })
+            .collect()
+    })
+    .await
 }
 
 async fn process(
@@ -615,95 +921,185 @@ async fn process(
         wait_ms: elapsed(started),
         ..Timings::default()
     };
+    let cancel_on_drop = CancelOnDrop(Arc::new(AtomicBool::new(false)));
     let work = Work {
         ticket,
-        cancelled: CancelOnDrop(Arc::new(AtomicBool::new(false))),
+        cancelled: cancel_on_drop.0.clone(),
     };
     if let Some(span) = span {
         set_stage(span, Stage::Validating);
     }
     let decode_started = Instant::now();
-    let decode_settings = settings.clone();
-    let images = work
-        .cpu(move |cancelled| normalize(images, &decode_settings, cancelled))
-        .await?;
+    let images = decode(&work, images, metadata, &settings).await?;
     timings.decode_ms = elapsed(decode_started);
     let backend = ocr::Backend::resolve(st, &settings)?;
     backend.ready(st, &settings).await?;
-    let engine = st.engine();
-    let scope = st.cfg.scope;
+    let parallel_threads = if matches!(backend, ocr::Backend::RapidOcr) {
+        rapidocr::LocalOcr::parallel_page_threads()
+    } else {
+        None
+    };
+    let protection = PageProtection {
+        st,
+        settings: &settings,
+        backend,
+        engine: st.engine(),
+        span,
+        original_size: Mutex::default(),
+    };
     let mut output = Vec::with_capacity(images.len());
     let mut encoded_size = 0;
-    for (i, (mut image, mut attachment)) in images.into_iter().zip(metadata).enumerate() {
-        if let Some(span) = span {
-            update(span, |audit| {
-                audit.current = i + 1;
-                audit.stage = Stage::Reading;
-                audit.timings = timings;
-            });
-        }
-        let (w, h) = image.pixels.dimensions();
-        let ocr_started = Instant::now();
-        let (pixels, input) = work
-            .cpu(move |_| {
-                let input = raster::png(&image.pixels)?;
-                Ok((image.pixels, input))
-            })
-            .await
-            .map_err(|e| e.at(i))?;
-        image.pixels = pixels;
-        timings.encode_ms += elapsed(ocr_started);
-        let ocr_started = Instant::now();
-        let text = backend
-            .read(st, &settings, input, w, h)
-            .await
-            .map_err(|e| e.at(i))?;
-        timings.ocr_ms += elapsed(ocr_started);
-        if let Some(span) = span {
-            set_stage(span, Stage::Masking);
-        }
-        let rules_started = Instant::now();
-        let engine = engine.clone();
-        let link_reviews = span.is_some();
-        let (pixels, areas, review_values) = work
-            .cpu(move |cancelled| {
-                let mut pixels = image.pixels;
-                let layout::Masks {
-                    areas,
-                    review_values,
-                } = layout::mask(&engine, &pixels, text, scope, cancelled, link_reviews)?;
-                for area in &areas {
-                    for rect in &area.rectangles {
-                        rect.fill(&mut pixels);
-                    }
+    let mut wire_size = 0;
+    let mut current = 0;
+    let mut remaining_pdf_pages = MAX_PDF_PAGES;
+    let mut remaining_pdf_pixels = settings.max_pdf_pixels();
+    for (image, attachment) in images {
+        let first = current;
+        let (mut renderer, mut raster, attachments) = match image {
+            Decoded::Image(raster) => (None, Some(raster), vec![attachment]),
+            Decoded::Pdf(bytes) => {
+                if let Some(span) = span {
+                    set_stage(span, Stage::Validating);
                 }
-                Ok((pixels, areas, review_values))
-            })
-            .await
-            .map_err(|e| e.at(i))?;
-        timings.rules_ms += elapsed(rules_started);
-        if let Some(span) = span {
-            set_stage(span, Stage::Encoding);
+                let started = Instant::now();
+                let renderer = pdf::Renderer::open(
+                    &st.images.local.python(),
+                    &bytes,
+                    remaining_pdf_pages,
+                    settings.max_pixels(),
+                    &mut remaining_pdf_pixels,
+                )
+                .await
+                .map_err(|e| e.at(first))?;
+                timings.decode_ms += elapsed(started);
+                let total = renderer.len();
+                remaining_pdf_pages -= total;
+                let attachments: Vec<_> = (1..=total)
+                    .map(|number| {
+                        let mut page = attachment.clone();
+                        if number > 1 {
+                            page.id.push_str(&format!("-p{number}"));
+                        }
+                        page.pdf = Some(PdfPage { number, total });
+                        page
+                    })
+                    .collect();
+                if let Some(span) = span {
+                    update(span, |audit| {
+                        audit
+                            .attachments
+                            .splice(first..first + 1, attachments.iter().cloned());
+                    });
+                }
+                (Some(renderer), None, attachments)
+            }
+        };
+        let mut pages = Vec::with_capacity(attachments.len());
+        let mut attachments = attachments.into_iter().enumerate().peekable();
+        let mut threads = None;
+        while let Some((index, attachment)) = attachments.next() {
+            // Reuse a spare queue slot for this pair. The two raw rasters
+            // together must fit inside the existing single-page pixel limit.
+            let spare = if parallel_threads.is_some()
+                && let Some(renderer) = &renderer
+                && let Some((next, _)) = attachments.peek()
+                && renderer.pixels(index) + renderer.pixels(*next) <= settings.max_pixels()
+            {
+                work.ticket.try_borrow(settings.parallelism)
+            } else {
+                None
+            };
+            let i = current;
+            current += if spare.is_some() { 2 } else { 1 };
+            if let Some(span) = span {
+                update(span, |audit| {
+                    audit.current = current;
+                    audit.stage = Stage::Reading;
+                    audit.timings = timings;
+                });
+            }
+            let page = if let Some(renderer) = &mut renderer {
+                InputPage::render(renderer, index, attachment, &mut timings)
+                    .await
+                    .map_err(|e| e.at(i))?
+            } else {
+                InputPage {
+                    raster: raster.take().expect("one standalone image"),
+                    native_text: None,
+                    attachment,
+                }
+            };
+            let (first, second) = if let Some(ticket) = spare {
+                // The last odd page can reuse the same warm OCR process.
+                threads = parallel_threads;
+                let second_work = Work {
+                    ticket: Arc::new(ticket),
+                    cancelled: work.cancelled.clone(),
+                };
+                let (next, attachment) = attachments.next().expect("paired PDF page");
+                let renderer = renderer.as_mut().expect("PDF renderer for paired pages");
+                let next_page = InputPage::render(renderer, next, attachment, &mut timings)
+                    .await
+                    .map_err(|e| e.at(i + 1))?;
+                let (first, second) = tokio::try_join!(
+                    async {
+                        protection
+                            .redact(&work, page, threads, false)
+                            .await
+                            .map_err(|e| e.at(i))
+                    },
+                    async {
+                        protection
+                            .redact(&second_work, next_page, threads, false)
+                            .await
+                            .map_err(|e| e.at(i + 1))
+                    },
+                )?;
+                (first, Some(second))
+            } else {
+                let first = protection
+                    .redact(&work, page, threads, true)
+                    .await
+                    .map_err(|e| e.at(i))?;
+                (first, None)
+            };
+            let overlap = second
+                .as_ref()
+                .map_or(0, |(_, timings)| first.1.ocr_overlap_ms(timings));
+            for (offset, (page, page_timings)) in std::iter::once(first).chain(second).enumerate() {
+                encoded_size += page.png.len();
+                if encoded_size > raster::MAX_PNG_BYTES {
+                    return Err(Failure::new(Code::Limits).at(i + offset));
+                }
+                page_timings.record(&mut timings);
+                pages.push(page);
+            }
+            timings.ocr_ms = timings.ocr_ms.saturating_sub(overlap);
         }
-        let encoding_started = Instant::now();
-        let png = work
-            .cpu(move |_| raster::png(&pixels))
+        let pdf = if let Some(renderer) = renderer {
+            renderer.finish().await.map_err(|e| e.at(first))?;
+            if let Some(span) = span {
+                set_stage(span, Stage::Encoding);
+            }
+            let encoding_started = Instant::now();
+            let bytes = pdf::assemble(
+                &st.images.local.python(),
+                pages.iter().map(|page| page.png.as_slice()),
+                raster::MAX_PNG_BYTES - wire_size,
+            )
             .await
-            .map_err(|e| e.at(i))?;
-        timings.encode_ms += elapsed(encoding_started);
-        encoded_size += png.len();
-        if encoded_size > raster::MAX_PNG_BYTES {
-            return Err(Failure::new(Code::Limits).at(i));
+            .map_err(|e| e.at(first))?;
+            timings.encode_ms += elapsed(encoding_started);
+            Some(bytes)
+        } else {
+            None
+        };
+        let processed = Processed { pages, pdf };
+        wire_size += processed.payload().len();
+        if wire_size > raster::MAX_PNG_BYTES {
+            return Err(Failure::new(Code::Limits).at(first));
         }
-        attachment.width = w;
-        attachment.height = h;
-        attachment.areas = areas;
-        output.push(Processed {
-            attachment,
-            review_values,
-            png,
-            original: image.original,
-        });
+        output.push(processed);
     }
     Ok((output, timings))
 }
@@ -726,6 +1122,8 @@ pub(crate) async fn protect(
         .take(MAX_IMAGES)
         .map(|b| b.disposition.clone())
         .collect();
+    let timeout =
+        settings.request_timeout(metadata.iter().any(|attachment| attachment.pdf.is_some()));
     let audit = Audit {
         attachments: metadata.clone(),
         stage: if settings.enabled {
@@ -775,7 +1173,7 @@ pub(crate) async fn protect(
             st.with_vault(|_, v| {
                 crate::learning::transaction(v, || {
                     let mut output = processed;
-                    for item in &mut output {
+                    for item in output.iter_mut().flat_map(|item| &mut item.pages) {
                         use kaponir_core::Vault as _;
                         for (id, value) in item.review_values.drain(..) {
                             if let Some(area) = item.attachment.areas.get_mut(id - 1) {
@@ -813,16 +1211,20 @@ pub(crate) async fn protect(
         .map_err(|_| Failure::new(Code::Storage))?;
         Ok((output, timings))
     };
-    match tokio::time::timeout(settings.timeout(), result)
+    match tokio::time::timeout(timeout, result)
         .await
         .unwrap_or_else(|_| Err(Failure::new(Code::Timeout)))
     {
         Ok((processed, timings)) => {
             for (block, item) in blocks.iter().zip(&processed) {
-                block.replace(body, &item.png);
+                block.replace(body, item.payload());
             }
             update(span, |audit| {
-                audit.attachments = processed.into_iter().map(|item| item.attachment).collect();
+                audit.attachments = processed
+                    .into_iter()
+                    .flat_map(|item| item.pages)
+                    .map(|page| page.attachment)
+                    .collect();
                 audit.stage = Stage::Ready;
                 audit.timings = timings;
             });
@@ -835,5 +1237,33 @@ pub(crate) async fn protect(
             });
             Err(failure)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_pdf_pair_leaves_the_next_free_slot_to_a_queued_request() {
+        let queue = Arc::new(Queue::default());
+        let settings = Settings {
+            parallelism: 2,
+            ..Settings::default()
+        };
+        let first = Ticket::acquire(queue.clone(), &settings).await.unwrap();
+        let spare = first.try_borrow(settings.parallelism).unwrap();
+        assert!(first.try_borrow(settings.parallelism).is_none());
+
+        let waiting = Ticket::acquire(queue, &settings);
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        drop(spare);
+        assert!(first.try_borrow(settings.parallelism).is_none());
+
+        let next = waiting.await.unwrap();
+        assert!(first.try_borrow(settings.parallelism).is_none());
+        drop(next);
+        assert!(first.try_borrow(settings.parallelism).is_some());
     }
 }

@@ -3,6 +3,7 @@
 // в DOM только через textContent — никакого innerHTML со значениями.
 
 const $ = (sel, el = document) => el.querySelector(sel);
+const datasetAvailable = Boolean($('#tab-dataset'));
 
 // Ручной режим перекрывает системный; auto продолжает следовать настройке ОС.
 const themeMedia = matchMedia('(prefers-color-scheme: dark)');
@@ -176,6 +177,8 @@ async function api(path, { method = 'GET', body, timeoutMs = 45000 } = {}) {
   if (body !== undefined) headers['content-type'] = 'application/json';
   if (token) headers.authorization = 'Bearer ' + token;
   const r = await fetch(path, { method, headers, signal: AbortSignal.timeout(timeoutMs), body: body === undefined ? undefined : JSON.stringify(body) });
+  const availability = r.headers.get('x-kaponir-dataset-enabled');
+  if (availability !== null && (availability === 'true') !== datasetAvailable) location.reload();
   if (r.status === 401) {
     await askToken();
     return api(path, { method, body, timeoutMs });
@@ -240,13 +243,14 @@ async function loadInfo() {
   if (typeof setConnected === 'function') setConnected(true);
 }
 
-const TABS = { mask: () => {}, restore: () => {}, review: () => Promise.all([loadJournal(), loadInfo()]), rules: () => loadRules(), discover: () => { renderDiscover(); loadSearchMethod(); }, metrics: () => loadMetrics() };
+const TABS = { mask: () => maskRulesDirty ? runMask() : null, restore: () => {}, review: () => Promise.all([loadJournal(), loadInfo()]), rules: () => loadRules(), discover: () => { renderDiscover(); loadSearchMethod(); }, metrics: () => loadMetrics() };
 
 function showTab(name, push = true) {
   const route = name || 'overview';
   if (route.startsWith('jobs/')) name = 'jobs';
   if (name === 's1') name = 'analysis';
   if (name === 'lab') name = 'mask';
+  if (name === 'dataset' && !datasetAvailable) name = 'review';
   if (!TABS[name]) name = 'overview';
   const nav = {mask:'lab',restore:'lab',discover:'lab','image-lab':'lab',analysis:'settings',worker:'settings',ocr:'settings',categorization:'settings',proxy:'connect',metrics:'connect',setup:'rules'}[name] || name;
   const changed = $('#tab-' + name).hidden;
@@ -424,13 +428,20 @@ async function addRule(scope, rule, quiet = false) {
 }
 
 async function afterRulesChanged() {
-  await Promise.all([loadInfo(), runMask()]);
-  if (!$('#tab-rules').hidden) await loadRules();
-  if (!$('#tab-review').hidden) await loadJournal();
+  clearTimeout(maskTimer);
+  maskRulesDirty = true;
+  ++M.seq; // Ignore a preview computed against the old rules.
+  M.persisted = false;
+  const refreshes = [loadInfo()];
+  if (!$('#tab-rules').hidden) refreshes.push(loadRules());
+  if (!$('#tab-review').hidden) refreshes.push(loadJournal());
+  if (!$('#tab-mask').hidden) void runMask();
+  await Promise.all(refreshes);
 }
 
 // ---------- Маскирование ----------
 
+let maskRulesDirty = false;
 const M = { adhoc: [], result: null, text: '', seq: 0 };
 const input = $('#m-input');
 const backdrop = $('#m-backdrop');
@@ -466,6 +477,7 @@ function maskBody(commit) {
 }
 
 async function runMask() {
+  maskRulesDirty = false;
   M.persisted=false;
   const seq = ++M.seq;
   if (!input.value.trim()) {
@@ -770,26 +782,27 @@ $('#m-clear').addEventListener('click', () => {
   input.focus();
 });
 
-const SAMPLE = `# deployment-prod.yaml
+// Reserved example domains and documentation addresses. This demo is never a live configuration.
+const SAMPLE = `# Synthetic demo: all values are placeholders.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: prod-billing-auth
+  name: demo-billing-auth
 spec:
   template:
     spec:
       containers:
         - name: api
-          image: harbor.infra.mycompany.ru/v2/secret-billing/api:1.4.2
+          image: registry.example.invalid/demo/billing-api:1.4.2
           env:
             - name: DB_PASSWORD
-              value: "hunter2-Xk9!"
+              value: "not-a-real-password"
             - name: DATABASE_DSN
-              value: postgres://billing:pa55w0rd@pg-zorgbilling.mycompany.ru:5432/billing
+              value: postgres://demo_user:REPLACE_ME@db.example.invalid:5432/example_db
           volumeMounts:
-            - mountPath: /home/mgoloshanov/sber-pay-core/k8s/prod-values.yaml
+            - mountPath: /home/demo_user/demo-project/k8s/demo-values.yaml
               name: values
-# Владелец: m.goloshanov@mycompany.ru, ИНН 7707083893, узел 10.50.12.15
+# Owner: demo-user@example.invalid, node: 192.0.2.15
 `;
 
 $('#m-sample').addEventListener('click', () => {
@@ -915,14 +928,20 @@ function renderDiscover() {
   $('#discover-result-pane').hidden = D.view === 'input' && !D.report && !D.busy;
   $('#d-back-sessions').hidden = D.view !== 'sessions';
   $("#discover-findings").hidden=!foundKeys.length;
-  $("#discover-collect").hidden=!foundKeys.length;
-  $("#discover-collect").textContent=tr("В датасет все {{0}}",[foundKeys.length]);
+  if (datasetAvailable) {
+    $("#discover-collect").hidden = !foundKeys.length;
+    $("#discover-collect").textContent = tr("В датасет все {{0}}", [foundKeys.length]);
+  }
   $("#d-source-summary").textContent=D.scope||"";
   const destination = $("#discover-destination");
   destination.hidden = !D.report || !D.report.suggestions.length;
-  if (!destination.hidden) destination.textContent = tr(foundKeys.length ?
-    "Значения сохранены в находках. Откройте их для проверки или добавьте в датасет." :
-    "Предпросмотр документа. Для создания правила выберите значение и область действия.");
+  if (!destination.hidden) {
+    let hint = "Предпросмотр документа. Для создания правила выберите значение и область действия.";
+    if (foundKeys.length) hint = datasetAvailable
+      ? "Значения сохранены в находках. Откройте их для проверки или добавьте в датасет."
+      : "Значения сохранены в находках. Откройте их для проверки.";
+    destination.textContent = tr(hint);
+  }
   syncDiscoveryActions();
   const list = $('#d-list');
   const report = D.report;
@@ -1087,22 +1106,22 @@ $('#d-all').addEventListener('click', () => {
   renderDiscover();
 });
 $('#d-none').addEventListener('click', () => { D.selected.clear(); renderDiscover(); });
-async function decideDiscover(action) {
-  if (!D.report || !D.selected.size || D.busy) return;
+async function decideDiscover(action, ids = new Set(D.selected)) {
+  if (!D.report || !ids.size || D.busy) return;
   D.busy = true; renderDiscover();
   try {
     const result = await api('/api/v1/ui/discover/apply', { method:'POST', body:{
-      documents:D.saved ? [] : D.documents, ids:[...D.selected], scope:$('#d-scope').value, saved:D.saved, action,
+      documents:D.saved ? [] : D.documents, ids:[...ids], scope:$('#d-scope').value, saved:D.saved, action,
     }});
     if (D.view === "saved") D.report = result.report;
     else {
-      D.report.suggestions = D.report.suggestions.filter(s => !D.selected.has(s.id));
+      D.report.suggestions = D.report.suggestions.filter(s => !ids.has(s.id));
       if (D.report.finding_keys?.length) {
         const remaining = new Set(result.report.finding_keys);
         D.report.finding_keys = D.report.finding_keys.filter(key => remaining.has(key));
       }
     }
-    D.selected.clear();
+    for (const id of ids) D.selected.delete(id);
     toast(tr(action === 'mask' ? 'Сохранено MASK-правил: {{0}}' : 'Сохранено отрицательных меток: {{0}}', [result.applied]));
     if (action === 'mask') await afterRulesChanged();
   } catch(e) { fail(e); }
@@ -1111,10 +1130,16 @@ async function decideDiscover(action) {
 $('#d-apply').addEventListener('click', () => {
   const dialog=h('dialog',{class:'review-confirm'});
   const selected=D.report.suggestions.filter(s=>D.selected.has(s.id));
+  const ordinary = new Set(selected.filter(s => s.kind !== 'DOM').map(s => s.id));
   dialog.append(h('div',{class:'review-confirm-body'},h('h2',{},tr('Проверить изменения')),
-    h('p',{},tr('Будут созданы правила маскирования · {{0}}',[selected.length]),' · ',scopeLabel($('#d-scope').value)),
-    h('ul',{class:'review-confirm-list'},selected.map(s=>h('li',{},s.value,' · ',kindLabel(s.kind)))),
-    workButton('Применить изменения',()=>{dialog.close();return decideDiscover('mask');},'primary'),
+    h('p',{},tr('Будут созданы правила маскирования · {{0}}',[ordinary.size]),' · ',scopeLabel($('#d-scope').value)),
+    h('ul',{class:'review-confirm-list'},selected.map(s=>h('li',{},s.value,' · ',kindLabel(s.kind),
+      s.kind === 'DOM' ? workButton('Добавить домен', () => {
+        dialog.close();
+        const example = s.examples?.length === 1 ? s.examples[0] : {};
+        return openDomainFinding(domainForFinding({...example, value:s.value}), $('#d-scope').value);
+      }) : null))),
+    workButton('Применить изменения',()=>{dialog.close();return decideDiscover('mask', ordinary);},'primary',!ordinary.size),
     workButton('Отмена',()=>dialog.close())));
   dialog.onclose=()=>dialog.remove();document.body.append(dialog);dialog.showModal();
 });
@@ -1173,15 +1198,17 @@ function syncRuleForm() {
   $('#rf-hint').textContent = hint;
   const global = F.scope.value === 'global';
   const editing = rulePatternEdit !== null;
-  for (const field of [F.scope, F.action, F.note, F.case_sensitive]) field.disabled = editing;
+  const patternOnly = Boolean(rulePatternEdit?.finding);
+  F.scope.disabled = editing;
+  for (const field of [F.action, F.note, F.case_sensitive]) field.disabled = patternOnly;
   F.enforced.closest("label").hidden = !global;
-  F.enforced.disabled = editing || !global;
+  F.enforced.disabled = patternOnly || !global;
   if (!global) F.enforced.checked = false;
   const keep = F.action.value === 'keep';
   // У шаблона тип задают слоты {SVC}.
   const showKind = !keep && F.ptype.value !== 'template';
-  F.kind.disabled = editing || !showKind;
-  F.strategy.disabled = editing || keep;
+  F.kind.disabled = patternOnly || !showKind;
+  F.strategy.disabled = patternOnly || keep;
   F.kind.closest('label').hidden = !showKind;
   F.strategy.closest('label').hidden = keep;
   F.pattern.setCustomValidity('');
@@ -1197,18 +1224,19 @@ function openRuleEditor(scope, edit = null) {
   F.scope.value = scope;
   F.action.value = selectedRuleState().value === 'keep' ? 'keep' : 'mask';
   const excerpt = $('#rf-excerpt');
-  excerpt.hidden = !edit;
+  excerpt.hidden = !edit?.finding;
   excerpt.querySelector('blockquote').replaceChildren();
   if (edit) {
     const {rule, finding} = edit;
-    F.action.value = rule.action;
-    F.kind.value = rule.kind;
-    F.pattern.value = rule.value;
+    F.action.value = rule.action || 'mask';
+    F.kind.value = rule.kind || 'CUSTOM';
+    F.ptype.value = rule.value != null ? 'value' : rule.template != null ? 'template' : 'regex';
+    F.pattern.value = rule[F.ptype.value] || '';
     F.note.value = rule.note || '';
     F.case_sensitive.checked = Boolean(rule.case_sensitive);
     F.enforced.checked = Boolean(rule.enforced);
     F.strategy.value = rule.strategy || '';
-    excerpt.querySelector('blockquote').replaceChildren(candidateExcerpt(finding.context, finding.value, finding.context_span));
+    if (finding) excerpt.querySelector('blockquote').replaceChildren(candidateExcerpt(finding.context, finding.value, finding.context_span));
   }
   for (const [element, label] of [
     [$('#rule-editor-title'), edit ? "Изменить правило" : "Новое правило"],
@@ -1232,7 +1260,7 @@ rf.addEventListener('submit', async (event) => {
   const keep = F.action.value === 'keep';
   const scope = F.scope.value;
   const rule = {
-    kind: keep ? 'KEEP' : normKind(F.kind.value),
+    kind: keep ? 'KEEP' : edit?.rule.kind === F.kind.value ? edit.rule.kind : normKind(F.kind.value),
     action: F.action.value,
     [F.ptype.value]: F.pattern.value,
     case_sensitive: F.case_sensitive.checked,
@@ -1250,10 +1278,20 @@ rf.addEventListener('submit', async (event) => {
   try {
     if (edit) {
       await api(`/api/v1/rules/${scope}/${edit.index}`, {
-        method:'PATCH', body:{revision:edit.revision, pattern:{type:F.ptype.value, text:F.pattern.value}},
+        method:'PATCH', body:{
+          revision:edit.revision,
+          pattern:{type:F.ptype.value, text:F.pattern.value},
+          ...(edit.finding ? {} : {fields:{
+            action:rule.action, kind:rule.kind, note:rule.note,
+            case_sensitive:rule.case_sensitive, enforced:rule.enforced, strategy:rule.strategy || null,
+          }}),
+        },
       });
       if (rulePatternEdit === edit) ruleEditor.close();
-      edit.onSaved();
+      edit.onSaved?.();
+      if (!edit.finding && selectedRuleState().value !== 'all') {
+        selectRuleState(edit.rule.disabled ? 'disabled' : rule.action);
+      }
       toast(tr("Правило обновлено."));
     } else {
       await api('/api/v1/rules', {method:'POST', body:{scope, rule}});
@@ -1264,8 +1302,19 @@ rf.addEventListener('submit', async (event) => {
       toast(tr("Правило добавлено: {{0}}", [SCOPE_TITLES[scope].toLowerCase()]));
     }
     await afterRulesChanged();
+    if (edit && !edit.finding && !$('#tab-rules').hidden && ruleSection === 'rules' && ruleScope === scope) {
+      const updated = document.getElementById('rule-' + scope + '-' + (edit.rule.id || 'index-' + edit.index));
+      if (document.activeElement === document.body) {
+        (updated && !updated.hidden ? $('.rule-edit', updated) : $('#rules-query')).focus({preventScroll:true});
+      }
+    }
   } catch (error) {
-    if (ruleEditor.open && rulePatternEdit === edit) $('#rf-error').textContent = error.message;
+    if (edit && !edit.finding && error.messageKey === 'rule_list_changed') {
+      if (ruleEditor.open && rulePatternEdit === edit) ruleEditor.close();
+      await loadRules().catch(fail);
+      if (!$('#tab-rules').hidden && document.activeElement === document.body) $('#rules-query').focus();
+      fail(error);
+    } else if (ruleEditor.open && rulePatternEdit === edit) $('#rf-error').textContent = error.message;
     else fail(error);
   } finally {
     ruleSubmit.disabled = false;
@@ -1291,7 +1340,9 @@ function chooseRuleScope(scope, remember = true) {
   if (remember) sessionStorage.setItem('kaponir-rules-scope', ruleScope);
   $('#rule-scope-title').textContent = SCOPE_TITLES[ruleScope];
   $('#rule-scope-title').title = input.parentElement.title;
-  for (const group of $('#rules-domains').children) group.hidden = group.dataset.scope !== ruleScope;
+  for (const panel of [$('#rules-domains'), $('#scope-public-packs')]) {
+    for (const group of panel.children) group.hidden = group.dataset.scope !== ruleScope;
+  }
   filterRules();
 }
 $('#rules-scope').addEventListener('change', event => chooseRuleScope(event.target.value));
@@ -1319,13 +1370,15 @@ for (const tab of sectionTabs) {
 }
 if (!nativeFocusGroup) $('#rule-sections').addEventListener('keydown', event => {
   const index = sectionTabs.indexOf(event.target);
-  const next = {ArrowLeft:1-index, ArrowRight:1-index, Home:0, End:1}[event.key];
+  const n = sectionTabs.length;
+  const next = {ArrowLeft:(index+n-1)%n, ArrowRight:(index+1)%n, Home:0, End:n-1}[event.key];
   if (index < 0 || next === undefined) return;
   event.preventDefault();
   sectionTabs[next].focus();
 });
 if (nativeFocusGroup) for (const tab of sectionTabs) tab.removeAttribute('tabindex');
-if (sessionStorage.getItem('kaponir-rules-section') === 'domains') showRuleSection('domains');
+const savedSection = sessionStorage.getItem('kaponir-rules-section');
+if (sectionTabs.some(tab => tab.dataset.section === savedSection)) showRuleSection(savedSection);
 
 function selectRuleState(value) {
   $('#rules-state input[value="' + value + '"]').checked = true;
@@ -1344,8 +1397,9 @@ function filterRules() {
     group.hidden = scope !== ruleScope;
     let matches = 0;
     for (const row of group.rows) {
-      row.hidden = (state !== 'all' && state !== row.dataset.state) || !row.dataset.ruleSearch.includes(query);
-      if (!row.hidden) matches++;
+      const hidden = (state !== 'all' && state !== row.dataset.state) || !row.dataset.ruleSearch.includes(query);
+      if (row.hidden !== hidden) row.hidden = hidden;
+      if (!hidden) matches++;
     }
     const stats = $('#rules-scope input[value="' + scope + '"]').parentElement.querySelector('small');
     stats.textContent = query && ruleSection === 'rules'
@@ -1384,7 +1438,11 @@ function resetRuleFilters() {
   $('#rules-query').focus();
 }
 $('#rules-clear').onclick = resetRuleFilters;
-$('#rules-query').addEventListener('input', filterRules);
+let ruleFilterFrame = 0;
+$('#rules-query').addEventListener('input', () => {
+  cancelAnimationFrame(ruleFilterFrame);
+  ruleFilterFrame = requestAnimationFrame(filterRules);
+});
 $('#rules-state').addEventListener('change', filterRules);
 
 let ruleSortAscending = true;
@@ -1477,9 +1535,17 @@ function ruleRow(set, rule, index) {
   if (rule.case_sensitive) flags.push(tr("Учитывать регистр"));
   if (rule.strategy) flags.push(rule.strategy === 'variable' ? tr("Переменная") : rule.strategy.toUpperCase());
   const source = /^(learn-|review-|discovery-)/.test(rule.id || '');
+  const edit = () => openRuleEditor(set.scope, {rule, index, revision:set.revision});
   return h('tr', {id:'rule-'+set.scope+'-'+(rule.id || 'index-'+index), tabindex:-1,
-      dataset:{ruleSearch:ruleSearchText(rule), value, scope:set.scope, state, ruleIndex:index}},
-    h('td', {class:'rule-subject'}, h('strong', {class:'mono', title:rule.id || ''}, value),
+      dataset:{ruleSearch:ruleSearchText(rule), value, scope:set.scope, state, ruleIndex:index},
+      onclick:event => {
+        if (event.target.closest('button, a, input, select, textarea') || !window.getSelection()?.isCollapsed) return;
+        $('.rule-edit', event.currentTarget).focus({preventScroll:true});
+        edit();
+      }},
+    h('td', {class:'rule-subject'}, h('button', {class:'rule-edit text-button', type:'button',
+      'aria-label':tr("Изменить правило «{{0}}»", [value]), 'aria-haspopup':'dialog',
+      'aria-controls':'rule-editor', onclick:edit}, h('strong', {class:'mono', title:rule.id || ''}, value)),
       h('small', {}, flags.join(' · ')), rule.note ? h('span', {class:'rule-note'}, rule.note) : null,
       source ? workButton('Исходные находки', () => openRuleFindings(rule.id, set.scope), 'text-button') : null),
     h('td', {}, h('span', {class:'rule-action '+state}, tr(action === 'keep' ? 'Оставлять открытым' : 'Маскировать')),
@@ -1518,12 +1584,27 @@ async function loadRules() {
     return set;
   });
   const domainForms = $('#rules-domains');
-  const drafts = new Map([...domainForms.querySelectorAll('input')].map(input => [input.id, input.value]));
-  domainForms.replaceChildren(...groups.map(set => domainPanel(set, drafts.get('domain-' + set.scope))));
-  table.replaceChildren(table.tHead, ...groups.map(set => {
-    const rows = (set.file.rule || []).map((rule, index) => ruleRow(set, rule, index));
-    return h('tbody', {dataset:{scope:set.scope, domains:set.file.corp.domains.length}}, ...sortRuleRows(rows));
-  }));
+  const language = I18N.language;
+  const current = (node, set) => set.revision && node?.dataset.revision === set.revision && node.dataset.language === language;
+  for (const set of groups) {
+    const scope = set.scope;
+    const panel = $(`[data-scope="${scope}"]`, domainForms);
+    const body = Array.from(table.tBodies).find(group => group.dataset.scope === scope);
+    if (!current(panel, set)) {
+      const packs = $('#scope-public-packs');
+      const previous = packs.querySelector('[data-scope="' + scope + '"]');
+      const selector = publicPackPanel(set);
+      if (previous) previous.replaceWith(selector); else packs.append(selector);
+      const next = domainPanel(set, panel?.querySelector('input').value);
+      Object.assign(next.dataset, {revision:set.revision || '', language});
+      if (panel) panel.replaceWith(next); else domainForms.append(next);
+    }
+    if (!current(body, set)) {
+      const rows = (set.file.rule || []).map((rule, index) => ruleRow(set, rule, index));
+      const next = h('tbody', {dataset:{scope, domains:set.file.corp.domains.length, revision:set.revision || '', language}}, ...sortRuleRows(rows));
+      if (body) body.replaceWith(next); else table.append(next);
+    }
+  }
   if (!groups.some(set => set.scope === ruleScope)) {
     const initial = groups.find(set => set.file.rule?.some(r => !r.disabled && r.action !== 'keep')) ||
       groups.find(set => set.file.rule?.length || set.file.corp.domains.length);
@@ -1532,6 +1613,38 @@ async function loadRules() {
   chooseRuleScope(ruleScope, false);
   notice.hidden = true;
   $('#rules-workspace').hidden = false;
+}
+
+function publicPackPanel(set) {
+  const selected = new Set(set.file.public_packs || []);
+  const panel = h('fieldset', {class:'field', dataset:{scope:set.scope}},
+    h('legend', {}, tr("Публичные значения в выбранной области")));
+  for (const pack of set.public_pack_catalog || []) {
+    const paths = pack.id === 'effect-types-v1';
+    const title = tr(paths ? "Файлы типов Effect" : "Домены документации разработчика");
+    const checkbox = h('input', {type:'checkbox', checked:selected.has(pack.id)});
+    const details = h('details', {}, h('summary', {}, tr("Что останется открытым")));
+    details.addEventListener('toggle', () => {
+      if (details.open && !details.querySelector('ul')) {
+        details.append(h('ul', {}, pack.entries.map(entry => h('li', {}, h('code', {}, paths ? 'node_modules/' + entry : entry)))));
+      }
+    });
+    panel.append(h('label', {}, checkbox, ' ', title, ' · v1'), details);
+    checkbox.addEventListener('change', async () => {
+      const next = new Set(selected);
+      if (checkbox.checked) next.add(pack.id); else next.delete(pack.id);
+      panel.disabled = true;
+      try {
+        await api('/api/v1/rules/' + set.scope + '/public-packs', {method:'PUT', body:{revision:set.revision,packs:[...next]}});
+        await afterRulesChanged();
+      } catch (err) {
+        checkbox.checked = selected.has(pack.id);
+        await loadRules().catch(fail);
+        fail(err);
+      } finally { panel.disabled = false; }
+    });
+  }
+  return panel;
 }
 
 function domainPanel(set, draft = '') {

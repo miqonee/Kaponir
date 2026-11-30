@@ -40,7 +40,11 @@ pub fn router(state: Shared) -> Router {
     crate::learning::start(&state);
     crate::review::start(&state);
     crate::image_protection::start_cleanup(&state);
-    Router::new()
+    let mut routes = Router::new();
+    if state.cfg.dataset_enabled {
+        routes = routes.merge(crate::dataset::routes());
+    }
+    routes
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/messages/count_tokens", post(anthropic_messages))
         .route("/v1/chat/completions", post(openai_chat))
@@ -59,7 +63,6 @@ pub fn router(state: Shared) -> Router {
         .merge(crate::worker::routes())
         .merge(crate::learning::routes())
         .merge(crate::review::routes())
-        .merge(crate::dataset::routes())
         .merge(crate::providers::routes())
         .merge(crate::image_protection::routes())
         .layer(DefaultBodyLimit::max(64 << 20))
@@ -74,10 +77,26 @@ pub fn router(state: Shared) -> Router {
 // Время до заголовков ответа. Для SSE это НЕ полная длительность потока.
 async fn observe_request(State(st): State<Shared>, req: Request, next: Next) -> Response {
     let path = req.uri().path();
+    let ui_api = path.starts_with("/api/v1/ui/");
     let observe = path != "/api/v1/metrics"
         && (path.starts_with("/api/v1/") || path.starts_with("/v1/") || path.starts_with("/p/"));
     let started = std::time::Instant::now();
-    let response = next.run(req).await;
+    let mut response = next.run(req).await;
+    if ui_api {
+        // Open tabs learn about a deployment change on their next request or status poll.
+        response
+            .headers_mut()
+            .entry(header::CACHE_CONTROL)
+            .or_insert(HeaderValue::from_static("private, no-store"));
+        response.headers_mut().insert(
+            "x-kaponir-dataset-enabled",
+            HeaderValue::from_static(if st.cfg.dataset_enabled {
+                "true"
+            } else {
+                "false"
+            }),
+        );
+    }
     if observe {
         st.requests.observe(
             started.elapsed(),
@@ -400,25 +419,18 @@ async fn proxy_request(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let original = crate::conversation::Transcript::capture(&json);
-    let opencode = crate::opencode::session(&headers);
+    let client = crate::opencode::client(&headers, &json);
     let count_tokens = uri.path().ends_with("count_tokens");
-    let naming = crate::opencode::title_request(
-        &json,
-        opencode.is_some() || crate::opencode::user_agent(&headers),
-    );
+    let naming = crate::opencode::title_request(&json, client.known);
     let title_call = naming.is_some();
-    let (session, source) = session_id(&headers, opencode, api, &json);
-    if !title_call
-        && !count_tokens
-        && st.learning.enabled()
-        && let Some(messages) = json.get("messages")
-    {
-        *span
-            .learning_input
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(crate::learning::question::capture(messages));
-    }
+    let (session, source) = session_id(&headers, client.id, api, &json);
+    let (session, source) = if client.isolate && source != "explicit" {
+        // An affinity ID can be shared by the entire family. A child without
+        // its own ID must not inherit another chat's identity or memory.
+        (format!("unlinked-opencode:{}", span.id), "unlinked")
+    } else {
+        (session, source)
+    };
     let has_start = json
         .get("messages")
         .and_then(Value::as_array)
@@ -448,16 +460,22 @@ async fn proxy_request(
     };
     // Policies can change while an agent is running. Correlate the original
     // structured question so a newly learned mask cannot start a second turn.
-    if !title_call && let Some(session_tag) = &tag {
+    let invalid_command = |e: &crate::chat_commands::Invalid| {
+        span.set_error("", Some(400), "invalid_chat_command", e.0);
+        error(StatusCode::BAD_REQUEST, e.0)
+    };
+    let commands = crate::chat_commands::Request::read(
+        tag.as_deref().unwrap_or(&session),
+        &mut json,
+        headers.get("x-kaponir-turn").and_then(|v| v.to_str().ok()),
+        title_call,
+    )
+    .map_err(|e| invalid_command(&e))?;
+    if !title_call && tag.is_some() {
         *span
             .turn
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            crate::conversation::Turn::with_client_id(
-                session_tag,
-                &json,
-                headers.get("x-kaponir-turn").and_then(|v| v.to_str().ok()),
-            );
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = commands.turn.clone();
     }
     let image_session = tag
         .clone()
@@ -466,7 +484,16 @@ async fn proxy_request(
         *span
             .session
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((tag, source.into()));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(crate::traffic::SessionInfo {
+                tag,
+                source: source.into(),
+                opencode: if source == "explicit" {
+                    None
+                } else {
+                    client.evidence
+                },
+            });
     }
     *span
         .request_kind
@@ -494,13 +521,77 @@ async fn proxy_request(
         .cfg
         .system_hint
         .then(|| crate::system_hint(st.engine().codec().prefix()));
+    let base = match api {
+        Api::Anthropic => &st.cfg.anthropic_upstream,
+        Api::OpenAi => &st.cfg.openai_upstream,
+    };
+    let kind = api.protocol();
+    crate::providers::refresh(&st, connection_id(&uri), false).await?;
+    let model = json
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let mut attempted = Vec::new();
+    let mut provider = crate::providers::select_for_session(
+        &st,
+        kind,
+        connection_id(&uri),
+        &model,
+        &session,
+        &attempted,
+        None,
+    )?;
+    let recipient = crate::chat_commands::recipient(kind, base, provider.as_ref());
+    let chat = crate::chat_commands::namespace(&session, st.owner(), &headers);
+    let mut learning = (!title_call && !count_tokens && st.learning.enabled())
+        .then(|| json.get("messages").map(crate::learning::question::capture))
+        .flatten();
     let mask_started = std::time::Instant::now();
-    let (_, usage) = st
-        .with_usage(&session, true, |cx| match api {
-            Api::Anthropic => anthropic::mask_request(&mut json, cx, hint.as_deref()),
-            Api::OpenAi => openai::mask_request(&mut json, cx, hint.as_deref()),
+    let (disclosed, usage) = st
+        .with_usage(&session, true, |cx| {
+            cx.configure_commands(
+                &commands,
+                &chat,
+                &recipient,
+                matches!(source, "inferred" | "unlinked"),
+                title_call || count_tokens,
+            )?;
+            if let Some(capture) = &mut learning {
+                capture.commands = cx.commands.clone();
+            }
+            let mut mask = |cx: &mut crate::state::Cx<'_>, hint: Option<&str>| match api {
+                Api::Anthropic => anthropic::mask_request(&mut json, cx, hint),
+                Api::OpenAi => openai::mask_request(&mut json, cx, hint),
+            };
+            let system_prompt = if title_call {
+                None
+            } else {
+                cx.system_prompt()?
+            };
+            if cx.commands.has_open() {
+                cx.screening = true;
+                mask(cx, None)?;
+                if let Some(prompt) = &system_prompt {
+                    cx.mask(prompt)?;
+                }
+                cx.screening = false;
+            }
+            let mut instructions = hint.unwrap_or_default();
+            if let Some(prompt) = system_prompt {
+                if !instructions.is_empty() {
+                    instructions.push_str("\n\n");
+                }
+                instructions.push_str(&cx.mask(&prompt)?);
+            }
+            let instructions = (!instructions.is_empty()).then_some(instructions.as_str());
+            mask(cx, instructions)?;
+            Ok(cx.disclosed)
         })
         .map_err(|e| {
+            if let Some(e) = e.downcast_ref::<crate::chat_commands::Invalid>() {
+                return invalid_command(e);
+            }
             if e.is::<crate::inline_file::Unreadable>() {
                 span.set_error("", Some(422), "unreadable_attachment", e.to_string());
                 return error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string());
@@ -511,6 +602,10 @@ async fn proxy_request(
                 format!("masking failed, request was not sent: {e:#}"),
             )
         })?;
+    *span
+        .learning_input
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = learning;
     let mask_total_us = mask_started.elapsed().as_micros() as u64;
     let classifier_us = usage.classifier_us.min(mask_total_us);
     let mask_us = mask_total_us.saturating_sub(classifier_us);
@@ -554,23 +649,6 @@ async fn proxy_request(
     span.add(&usage);
     let body = Bytes::from(serde_json::to_vec(&json).map_err(|e| internal(e.into()))?);
 
-    let base = match api {
-        Api::Anthropic => &st.cfg.anthropic_upstream,
-        Api::OpenAi => &st.cfg.openai_upstream,
-    };
-    let kind = api.protocol();
-    crate::providers::refresh(&st, connection_id(&uri), false).await?;
-    let model = json.get("model").and_then(Value::as_str).unwrap_or("");
-    let mut attempted = Vec::new();
-    let mut provider = crate::providers::select_for_session(
-        &st,
-        kind,
-        connection_id(&uri),
-        model,
-        &session,
-        &attempted,
-        None,
-    )?;
     // Reuse exactly the same masked bytes. Never retry after forwarding response data,
     // on transport errors, or on ambiguous upstream failures (e.g. HTTP 5xx).
     let resp = loop {
@@ -629,6 +707,7 @@ async fn proxy_request(
             )
         })?;
         if resp.status() != StatusCode::TOO_MANY_REQUESTS
+            || disclosed
             || connection_id(&uri).is_some()
             || provider.as_ref().is_none_or(|p| !p.retry_on_429)
             || attempted.len() >= 64
@@ -639,7 +718,7 @@ async fn proxy_request(
             &st,
             kind,
             None,
-            model,
+            &model,
             &session,
             &attempted,
             provider.as_ref(),

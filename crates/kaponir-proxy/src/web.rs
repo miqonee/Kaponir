@@ -20,9 +20,22 @@ use serde_json::{Value, json};
 
 use crate::server::{ApiError, authorized, error, internal};
 use crate::state::RuleEditError;
-use crate::{RulePattern, Shared};
+use crate::{RuleEditFields, RulePattern, Shared};
 
 const INDEX: &str = include_str!("../assets/index.html");
+static INDEX_WITHOUT_DATASET: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let mut html = String::with_capacity(INDEX.len());
+    let mut rest = INDEX;
+    while let Some((before, section)) = rest.split_once("<!-- dataset -->") {
+        html.push_str(before);
+        rest = section
+            .split_once("<!-- /dataset -->")
+            .expect("dataset HTML section must close")
+            .1;
+    }
+    html.push_str(rest);
+    html
+});
 const APP_JS: &str = include_str!("../assets/app.js");
 const APP_CSS: &str = include_str!("../assets/app.css");
 
@@ -30,10 +43,7 @@ pub(crate) fn routes() -> Router<Shared> {
     Router::new()
         .route("/", get(|| async { Redirect::temporary("/ui/") }))
         .route("/ui", get(|| async { Redirect::permanent("/ui/") }))
-        .route(
-            "/ui/",
-            get(|| async { asset(INDEX, "text/html; charset=utf-8") }),
-        )
+        .route("/ui/", get(index))
         .route(
             "/ui/app.js",
             get(|| async { asset(APP_JS, "text/javascript; charset=utf-8") }),
@@ -161,15 +171,6 @@ pub(crate) fn routes() -> Router<Shared> {
             }),
         )
         .route(
-            "/ui/dataset.js",
-            get(|| async {
-                asset(
-                    include_str!("../assets/dataset.js"),
-                    "text/javascript; charset=utf-8",
-                )
-            }),
-        )
-        .route(
             "/ui/ocr.js",
             get(|| async {
                 asset(
@@ -194,6 +195,10 @@ pub(crate) fn routes() -> Router<Shared> {
         )
         .route("/api/v1/ui/config/export", post(export_settings))
         .route("/api/v1/ui/config/import", post(import_settings))
+        .route(
+            "/api/v1/ui/system-prompt",
+            get(get_system_prompt).put(put_system_prompt),
+        )
         .route("/api/v1/ui/s1", get(get_s1).put(put_s1))
         .route("/api/v1/ui/setup", post(setup))
         .route("/api/v1/ui/mask", post(mask))
@@ -214,7 +219,26 @@ pub(crate) fn routes() -> Router<Shared> {
             "/api/v1/rules/{scope}/{index}",
             delete(remove_rule).patch(update_rule_pattern),
         )
+        .route("/api/v1/rules/{scope}/public-packs", put(set_public_packs))
         .route("/api/v1/rules/{scope}/domains", put(set_domains))
+}
+
+async fn index(State(st): State<Shared>) -> Response {
+    asset(
+        if st.cfg.dataset_enabled {
+            INDEX
+        } else {
+            &INDEX_WITHOUT_DATASET
+        },
+        "text/html; charset=utf-8",
+    )
+}
+
+pub(crate) async fn dataset_script() -> Response {
+    asset(
+        include_str!("../assets/dataset.js"),
+        "text/javascript; charset=utf-8",
+    )
 }
 
 fn asset(body: &'static str, content_type: &'static str) -> Response {
@@ -314,6 +338,35 @@ async fn import_settings(
     Ok(Json(json!({"imported": true, "restart_required": true})).into_response())
 }
 
+#[derive(Deserialize)]
+struct SystemPrompt {
+    prompt: String,
+}
+
+async fn get_system_prompt(State(st): State<Shared>, headers: HeaderMap) -> ApiResult {
+    authorized(&st, &headers, true)?;
+    let prompt = st
+        .with_vault(|_, vault| crate::system_prompt::load(vault))
+        .map_err(internal)?
+        .unwrap_or_default();
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"prompt": prompt})),
+    )
+        .into_response())
+}
+
+async fn put_system_prompt(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<SystemPrompt>,
+) -> ApiResult {
+    authorized(&st, &headers, true)?;
+    st.with_vault(|_, vault| crate::system_prompt::save(vault, &req.prompt))
+        .map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 // ---------- info ----------
 
 async fn info(State(st): State<Shared>, headers: HeaderMap) -> ApiResult {
@@ -366,6 +419,7 @@ async fn info(State(st): State<Shared>, headers: HeaderMap) -> ApiResult {
         "prefix": engine.codec().prefix(),
         "packs": packs,
         "editable": st.control.is_some(),
+        "modules": {"dataset": st.cfg.dataset_enabled},
         "s1_mode": engine.s1_mode(),
         "uncertain_policy": uncertain_policy,
         "rules_count": rules_count,
@@ -809,6 +863,10 @@ async fn apply_discover(
                 let report = fresh.as_ref().cloned().unwrap_or_else(|| profile.report());
                 let rules = kaponir_core::discover::selected_rules(&report, &req.ids)
                     .map_err(anyhow::Error::msg)?;
+                anyhow::ensure!(
+                    req.action != DiscoverAction::Mask || !rules.iter().any(|r| r.kind == "DOM"),
+                    "use_domain_rules"
+                );
                 profile
                     .decide(&report, &req.ids, req.action == DiscoverAction::Mask)
                     .map_err(anyhow::Error::msg)?;
@@ -1596,6 +1654,7 @@ async fn rules(State(st): State<Shared>, headers: HeaderMap) -> ApiResult {
     for set in sets {
         result.push(
             json!({"scope":set.scope,"location":set.location,"file":set.file,
+            "public_pack_catalog":kaponir_core::rules::PublicPack::ALL.map(|id| json!({"id":id,"entries":id.entries()})),
             "revision":set.revision().map_err(internal)?}),
         );
     }
@@ -1662,19 +1721,57 @@ async fn remove_rule(
 struct UpdateRulePatternReq {
     revision: String,
     pattern: RulePattern,
+    fields: Option<RuleEditFields>,
 }
 
 async fn update_rule_pattern(
     State(st): State<Shared>,
     headers: HeaderMap,
     Path((scope, index)): Path<(Scope, usize)>,
-    Json(req): Json<UpdateRulePatternReq>,
+    Json(mut req): Json<UpdateRulePatternReq>,
 ) -> ApiResult {
     authorized(&st, &headers, true)?;
-    st.update_rule_pattern(scope, index, &req.revision, req.pattern)
+    if let Some(fields) = &mut req.fields {
+        if fields.enforced && scope != Scope::Global {
+            return Err(bad("enforced applies only to global rules"));
+        }
+        fields.kind = if fields.action == RuleAction::Keep {
+            fields.strategy = None;
+            "KEEP".into()
+        } else {
+            fields.kind.trim().to_ascii_uppercase()
+        };
+        if fields.kind.is_empty()
+            || !fields
+                .kind
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            return Err(bad("kind must be latin letters and digits, e.g. SVC"));
+        }
+    }
+    st.update_rule_pattern(scope, index, &req.revision, req.pattern, req.fields)
         .await
         .map_err(rule_edit_error)?;
     Ok(Json(json!({"ok": true})).into_response())
+}
+
+#[derive(Deserialize)]
+struct PublicPacksReq {
+    packs: Vec<kaponir_core::rules::PublicPack>,
+    revision: String,
+}
+async fn set_public_packs(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Path(scope): Path<Scope>,
+    Json(req): Json<PublicPacksReq>,
+) -> ApiResult {
+    authorized(&st, &headers, true)?;
+    st.set_public_packs(scope, &req.packs, &req.revision)
+        .await
+        .map_err(rule_edit_error)?;
+    Ok(Json(json!({"ok":true})).into_response())
 }
 
 #[derive(Deserialize)]

@@ -19,7 +19,6 @@ pub(crate) fn routes() -> Router<Shared> {
         .route("/api/v1/ui/worker/stop", post(stop))
         .route("/api/v1/ui/worker/jobs", post(submit))
         .route("/api/v1/ui/worker/calibrate", post(calibrate))
-        .route("/api/v1/ui/worker/privacy-suggest", post(privacy_suggest))
         .route("/api/v1/ui/worker/models/download", post(download))
         .route("/api/v1/ui/worker/models/verify", post(verify))
         .route("/api/v1/ui/worker/models/resolve", post(resolve_model))
@@ -31,10 +30,7 @@ pub(crate) async fn forward(
     path: &str,
     body: Option<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let configured = std::env::var("KAPONIR_WORKER_URL")
-        .ok()
-        .or_else(|| st.cfg.worker_url.clone());
-    let configured = configured.or_else(|| {
+    let configured = st.cfg.configured_worker_url().or_else(|| {
         st.worker_manager
             .as_ref()
             .filter(|m| m.running())
@@ -133,8 +129,7 @@ async fn status(State(st): State<Shared>, headers: HeaderMap) -> Result<Json<Val
     authorized(&st, &headers, true)?;
     if let Some(m) = &st.worker_manager
         && !m.running()
-        && std::env::var("KAPONIR_WORKER_URL").is_err()
-        && st.cfg.worker_url.is_none()
+        && st.cfg.configured_worker_url().is_none()
     {
         return Ok(Json(json!({
             "configured": true,
@@ -205,8 +200,7 @@ async fn stop(State(st): State<Shared>, headers: HeaderMap) -> Result<Json<Value
     authorized(&st, &headers, true)?;
     let _action = st.worker_actions.lock().await;
     if st.worker_manager.as_ref().is_some_and(|m| !m.running())
-        && std::env::var("KAPONIR_WORKER_URL").is_err()
-        && st.cfg.worker_url.is_none()
+        && st.cfg.configured_worker_url().is_none()
     {
         return status(State(st.clone()), headers).await;
     }
@@ -244,7 +238,7 @@ async fn submit(
     }
     forward(&st, "/jobs", Some(body)).await
 }
-async fn privacy_suggest(
+pub(crate) async fn privacy_suggest(
     State(st): State<Shared>,
     headers: HeaderMap,
     Json(body): Json<Value>,

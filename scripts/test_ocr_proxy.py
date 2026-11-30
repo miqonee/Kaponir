@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Exercise the real proxy against recording Chat and Vision HTTP servers.
 
-Requires Pillow, DejaVu Sans Mono and a Kaponir binary. The normal test also
-requires Tesseract rus+eng in PATH. All screenshots and credentials are synthetic.
+Requires the managed OCR dependencies, DejaVu Sans Mono and a Kaponir binary.
+All screenshots and credentials are synthetic.
 """
 from __future__ import annotations
 
@@ -14,11 +14,11 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import hashlib
+from importlib.metadata import version
 import json
 import math
 import os
 from pathlib import Path
-import shutil
 import signal
 import socket
 import sqlite3
@@ -29,6 +29,7 @@ import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+import zlib
 
 try:
     from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps, PngImagePlugin
@@ -55,11 +56,11 @@ class Fixture:
     mime: str = "image/png"
 
 
-def fixture(lines, size=(1000, 262), font_size=44, jpeg=False, photo=False, webp=False):
+def fixture(lines, size=(1000, 262), font_size=44, jpeg=False, photo=False, webp=False, font_path=None):
     """Pixel labels come from the drawing, independently of OCR."""
     background = (249, 250, 252)
     image = Image.new("RGB", size, background)
-    font = ImageFont.truetype(os.environ.get(
+    font = ImageFont.truetype(font_path or os.environ.get(
         "KAPONIR_TEST_MONO", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"), font_size)
     ink = (24, 35, 52)
     draw = ImageDraw.Draw(image)
@@ -108,6 +109,68 @@ def helm(**options):
     return fixture(rows, **options)
 
 
+def mixed_script_sample(p):
+    lines = [
+        ("Компания ", "Северный Ветер", " принят"),
+        ("Проект ", "Лаборатория Сосна", " принят"),
+        ("Сотрудник ", "Анна Сорокина", " принят"),
+        ("Группа ", "Новый Контур", " принят"),
+        ("Запись ", "РечьСевер", " принят"),
+        ("Перевозчик ", "S7 Airlines", " работает"),
+        ("Заявка ", "JRB-A01Z9", " открыта"),
+        ("Домен ", "edge-radar.example", " проверен"),
+        ("Узел ", "vault42.ops.example", " активен"),
+    ]
+    for index, (_, value, _) in enumerate(lines):
+        assert p.call("/api/v1/rules", {"scope": "team", "rule": {
+            "id": f"mixed-ocr-{index}", "kind": "CUSTOM", "action": "mask", "value": value,
+        }}).status == 200
+    assert p.call("/api/v1/rules", {"scope": "team", "rule": {
+        "id": "mixed-ocr-brand", "kind": "CUSTOM", "action": "mask", "value": "S7",
+    }}).status == 200
+    return fixture([(52, 25 + 62 * i, [(label, False), (value, True), (suffix, False)])
+                    for i, (label, value, suffix) in enumerate(lines)], size=(1400, 700), font_size=31)
+
+
+def pdf_fixture(scan, *, printed=None):
+    """A printed page, a scanned page and a blank page, with hidden source data."""
+    text = printed or (f'BT /F1 22 Tf 32 184 Td ({FIELDS[0][0]}{FIELDS[0][1]}) Tj '
+                       '0 -34 Td (replicas: 3) Tj 0 -30 Td 3 Tr (PDF_FIXTURE_HIDDEN_TEXT) Tj ET').encode()
+    w, h = scan.reference.size
+    def stream(data, fields=b""):
+        return b"<< /Length %d " % len(data) + fields + b" >>\nstream\n" + data + b"\nendstream"
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(source.txt) 10 0 R] >> >> >>",
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 250] /Contents 6 0 R "
+        b"/Resources << /Font << /F1 7 0 R >> >> >>",
+        (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w / 2} {h / 2}] "
+         "/Contents 8 0 R /Resources << /XObject << /Sheet 9 0 R >> >> >>").encode(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 250] >>",
+        stream(text),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>",
+        stream(f"q {w / 2} 0 0 {h / 2} 0 0 cm /Sheet Do Q".encode()),
+        stream(zlib.compress(scan.reference.tobytes()),
+               (f"/Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB "
+                "/BitsPerComponent 8 /Filter /FlateDecode").encode()),
+        b"<< /Type /Filespec /F (source.txt) /EF << /F 11 0 R >> >>",
+        stream(b"PDF_FIXTURE_EMBEDDED_VALUE", b"/Type /EmbeddedFile"),
+        b"<< /Subject (PDF_FIXTURE_PRIVATE_METADATA) >>",
+    ]
+    data = bytearray(b"%PDF-1.7\n")
+    offsets = []
+    for index, obj in enumerate(objects, 1):
+        offsets.append(len(data))
+        data += f"{index} 0 obj\n".encode() + obj + b"\nendobj\n"
+    xref = len(data)
+    data += f"xref\n0 {len(objects)+1}\n0000000000 65535 f \n".encode()
+    for offset in offsets:
+        data += f"{offset:010d} 00000 n \n".encode()
+    data += (f"trailer\n<< /Size {len(objects)+1} /Root 1 0 R /Info 12 0 R >>\n"
+             f"startxref\n{xref}\n%%EOF\n").encode()
+    return bytes(data)
+
+
 def base64_image(source):
     return base64.b64encode(source).decode("ascii")
 
@@ -132,8 +195,10 @@ def binary_parts(payload):
                 assert block["source"]["media_type"] == "image/png"
                 yield base64.b64decode(block["source"]["data"])
             elif block["type"] == "file" and block.get("file", {}).get("file_data"):
-                assert block["file"]["file_data"].startswith("data:image/png;base64,")
-                yield base64.b64decode(block["file"]["file_data"].split(",", 1)[1])
+                data = block["file"]["file_data"]
+                if not data.startswith("data:application/pdf;base64,"):
+                    assert data.startswith("data:image/png;base64,")
+                    yield base64.b64decode(data.split(",", 1)[1])
             else:
                 yield from visit(block.get("content"))
     yield from visit(payload.get("system"))
@@ -148,7 +213,7 @@ def assert_pixels(raw, sample):
     assert not image.info, image.info
     for box in sample.secrets:
         covered = image.crop(box)
-        assert covered.getextrema() == ((0, 0),) * 3, f"incomplete value at {box}"
+        assert all(low == high for low, high in covered.getextrema()), f"incomplete value at {box}"
     for box in sample.public:
         original = sample.reference.crop(box)
         cut = image.crop(box)
@@ -251,10 +316,15 @@ def free_port():
 
 
 class Proxy:
-    def __init__(self, binary, home, upstream, env=None, legacy=False, worker=None):
+    def __init__(self, binary, home, upstream, env=None, legacy=False, worker=None, use_system_python=False):
         self.binary, self.home, self.port = binary, Path(home), free_port()
         self.env = {**os.environ, **(env or {}), "KAPONIR_HOME": str(home),
-                    "KAPONIR_API_TOKEN": TOKEN, "OMP_THREAD_LIMIT": "1"}
+                    "KAPONIR_API_TOKEN": TOKEN}
+        if use_system_python:
+            self.env.pop("KAPONIR_OCR_PYTHON", None)
+            self.env.pop("KAPONIR_WORKER_PYTHON", None)
+        else:
+            self.env.setdefault("KAPONIR_OCR_PYTHON", sys.executable)
         subprocess.run([binary, "init"], env=self.env, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, check=True)
         cfg = self.home / "config.toml"
@@ -415,24 +485,43 @@ def controlled_tsv(sample, replacements=None, joined=False, omit_lines=()):
     return "\n".join(lines) + "\n"
 
 
-def run_controlled(binary, chat, sample, wrap, yaml):
+def run_controlled(binary, chat, sample, wrap, yaml, repeated):
     with tempfile.TemporaryDirectory(prefix="kaponir-tsv-") as location:
-        bin_path, tsv_path = Path(location, "tesseract"), Path(location, "selected.tsv")
+        bin_path, tsv_path = Path(location, "ocr-fixture"), Path(location, "selected.tsv")
         delay = Path(location, "delay")
         running = Path(location, "pid")
-        bin_path.write_text(f"#!{sys.executable}\n"
-                            "import os, sys, time\nfrom pathlib import Path\n"
-                            "if '--list-langs' in sys.argv: print('Available languages:\\nrus\\neng')\n"
-                            "else:\n sys.stdin.buffer.read()\n"
-                            " delay=Path(os.environ['KAPONIR_TEST_TSV']).with_name('delay')\n"
-                            " if delay.exists():\n"
-                            "  delay.with_name('pid').write_text(str(os.getpid()))\n"
-                            "  time.sleep(float(delay.read_text()))\n"
-                            " with open(os.environ['KAPONIR_TEST_TSV'],'rb') as f: sys.stdout.buffer.write(f.read())\n")
+        bin_path.write_text(f"#!{sys.executable}\n" + """\
+import os
+from pathlib import Path
+import struct
+import sys
+import time
+
+source = Path(os.environ["KAPONIR_TEST_TSV"])
+delay = source.with_name("delay")
+while header := sys.stdin.buffer.read(4):
+    frame, = struct.unpack(">I", header)
+    size = frame & ((1 << 30) - 1)
+    status = 4 if frame & (1 << 30) else 0
+    data = b""
+    sys.stdin.buffer.read(size)
+    if size and not status:
+        if delay.exists():
+            delay.with_name("pid").write_text(str(os.getpid()))
+            time.sleep(float(delay.read_text()))
+        data = source.read_bytes()
+    sys.stdout.buffer.write(struct.pack(">BI", status, len(data)) + data)
+    sys.stdout.buffer.flush()
+""")
         bin_path.chmod(0o700)
-        env = {"PATH": location + os.pathsep + os.environ["PATH"], "KAPONIR_TEST_TSV": str(tsv_path)}
+        env = {"KAPONIR_OCR_PYTHON": str(bin_path), "KAPONIR_TEST_TSV": str(tsv_path)}
         with proxy(binary, chat.url, env=env) as p:
             call = [user_message(openai_image(sample))]
+            unavailable = p.settings(profile="ru_en")
+            assert unavailable["engine_state"] == "needs_setup"
+            assert unavailable["failure"] == "profile_unavailable"
+            blocked(p, chat, call, {"profile_unavailable"}, 503)
+            assert p.settings(profile="standard")["engine_state"] == "ready"
             tsv_path.write_text(controlled_tsv(sample, {
                 (1, 2): [('AKE_001', 0.12, 0.48), ('11-Аа9_8x0', 0.52, 0.89)],
                 (2, 2): [('DEMO_7RqQ-I110_9U', 0.06, 0.93)],
@@ -449,6 +538,17 @@ def run_controlled(binary, chat, sample, wrap, yaml):
             for sample_ in (wrap, yaml):
                 tsv_path.write_text(controlled_tsv(sample_))
                 accepted(p, chat, [user_message(openai_image(sample_))], [sample_])
+            # The second value is legible, but the OCR missed its field separator.
+            tsv_path.write_text(controlled_tsv(repeated, {(2, 1): [("accessKey", 0.0, 1.0)]}))
+            event = accepted(p, chat, [user_message(openai_image(repeated))], [repeated])
+            attachment = event["inspector"]["images"]["attachments"][0]
+            assert len(attachment["areas"]) == 2
+            preview = p.call("/api/v1/ui/ocr/preview", repeated.raw,
+                             headers={"content-type": repeated.mime})
+            assert preview.status == 200
+            result = preview.json()
+            assert result["image"]["areas"] == attachment["areas"]
+            assert base64.b64decode(result["data"].split(",", 1)[1]) == next(binary_parts(chat.records[-1][2]))
             tsv_path.write_text(controlled_tsv(yaml, omit_lines=(2,)))
             details = blocked(p, chat, [user_message(openai_image(yaml), openai_image(sample))], {"boundaries"}, 422)
             assert details["field"] == "secretKey"
@@ -478,10 +578,10 @@ def run_controlled(binary, chat, sample, wrap, yaml):
                     if not child.exists():
                         break
                     time.sleep(0.02)
-                assert not child.exists(), "disconnect did not stop the Tesseract child"
+                assert not child.exists(), "disconnect did not stop the OCR child"
                 assert len(chat.records) == before + 1  # The independent text request.
                 accepted(p, chat, call, [sample])
-    return (5, 2) if sys.platform == "linux" else (4, 1)
+    return (6, 2) if sys.platform == "linux" else (5, 1)
 
 
 def exercise_worker(binary, chat, sample):
@@ -507,9 +607,16 @@ def exercise_worker(binary, chat, sample):
                     time.sleep(0.05)
             else:
                 raise RuntimeError("standalone OCR worker did not start")
-            with proxy(binary, chat.url, worker=worker_url, env={"KAPONIR_WORKER_TOKEN": key}) as p:
-                p.settings(node="worker", approved_recipient=worker_url + "/ocr/tsv")
+            with proxy(binary, chat.url, worker=f"http://127.0.0.1:{free_port()}",
+                       env={"KAPONIR_WORKER_TOKEN": key, "KAPONIR_WORKER_URL": worker_url}) as p:
+                assert p.settings()["worker"] == worker_url + "/ocr/tsv"
+                settings = p.settings(node="worker", approved_recipient=worker_url + "/ocr/tsv")
+                assert settings["engine"] == "rapidocr" and settings["engine_state"] == "ready"
                 accepted(p, chat, [user_message(openai_image(sample))], [sample])
+                mixed = mixed_script_sample(p)
+                settings = p.settings(profile="ru_en")
+                assert settings["engine"] == "rapidocr" and settings["engine_state"] == "ready", settings
+                accepted(p, chat, [user_message(openai_image(mixed))], [mixed])
                 worker.terminate()
                 worker.wait(timeout=10)
                 blocked(p, chat, [user_message(openai_image(sample))], {"unavailable"}, 503)
@@ -518,6 +625,320 @@ def exercise_worker(binary, chat, sample):
             if worker.poll() is None:
                 worker.terminate()
                 worker.wait(timeout=10)
+
+
+def exercise_managed_worker(binary, chat, sample):
+    address = f"127.0.0.1:{free_port()}"
+    recipient = f"http://{address}/ocr/tsv"
+    with proxy(binary, chat.url, env={"KAPONIR_WORKER_LISTEN": address,
+                                      "KAPONIR_WORKER_PYTHON": sys.executable}) as p:
+        current = p.settings()
+        assert current["worker_managed"] and current["worker"] == recipient
+
+        def worker_status():
+            return p.call("/api/v1/ui/worker").json()
+
+        assert worker_status()["state"] == "disabled"
+        declined = p.call("/api/v1/ui/ocr/settings", {**current["settings"], "node": "worker"}, "PUT")
+        assert declined.status == 503
+        assert worker_status()["state"] == "disabled"
+
+        settings = p.settings(node="worker", approved_recipient=recipient)
+        assert settings["engine"] == "rapidocr" and settings["engine_state"] == "ready", settings
+        state = worker_status()
+        assert state["online"] and not state["enabled"]
+        attachment = [user_message(openai_image(sample))]
+        accepted(p, chat, attachment, [sample])
+
+        p.stop()
+        p.start()
+        assert worker_status()["state"] == "disabled"
+        accepted(p, chat, attachment, [sample])
+        state = worker_status()
+        assert state["online"] and not state["enabled"]
+
+
+def exercise_russian_english(binary, chat):
+    with proxy(binary, chat.url) as p:
+        sample = mixed_script_sample(p)
+        assert p.settings()["settings"]["profile"] == "standard"
+        settings = p.settings(profile="ru_en")
+        assert settings["engine_state"] == "ready", settings
+        before = len(chat.records)
+        preview = p.call("/api/v1/ui/ocr/preview", sample.raw, headers={"Content-Type": "image/png"})
+        assert preview.status == 200, preview.body[:250]
+        assert len(chat.records) == before
+        event = accepted(p, chat, [user_message(openai_image(sample))], [sample])
+        attachment, = event["inspector"]["images"]["attachments"]
+        assert len(attachment["areas"]) == len(sample.secrets), attachment["areas"]
+        expected = base64.b64decode(preview.json()["data"].split(",", 1)[1])
+        assert list(binary_parts(chat.records[-1][2])) == [expected]
+
+
+def exercise_url_masks(p, chat):
+    domain = "auroraprivate.com"
+    sample = fixture([(64, 32, [("https://", False), (domain, True), ("/help/index.html", False)]),
+                      (64, 114, [("replicas: 3", False)])], size=(1800, 210), font_size=26)
+    assert p.call("/api/v1/rules", {"scope": "team", "rule": {
+        "id": "ocr-url-fixture", "kind": "DOM", "action": "mask", "value": domain,
+    }}).status == 200
+
+    def check(image, partial):
+        background = image.reference.getpixel((0, 0))
+        uniform = tuple((value, value) for value in background)
+
+        def painted(raw, fixture, attachment):
+            output = Image.open(BytesIO(raw))
+            assert output.format == "PNG" and output.mode == "RGB" and not output.info
+            assert output.crop(fixture.secrets[0]).getextrema() == uniform
+            for box in fixture.public[:2]:
+                if partial:
+                    before = fixture.reference.crop(box)
+                    after = output.crop(box)
+                    ink = [left == right for left, right in zip(
+                        getattr(before, "get_flattened_data", before.getdata)(),
+                        getattr(after, "get_flattened_data", after.getdata)(), strict=True,
+                    ) if left != background]
+                    assert ink and sum(ink) / len(ink) >= 0.98, box
+                else:
+                    assert output.crop(box).getextrema() == uniform
+            control = fixture.public[-1]
+            assert ImageChops.difference(output.crop(control), fixture.reference.crop(control)).getbbox() is None
+            assert attachment["areas"][0]["kind"] == "DOM"
+
+        accepted(p, chat, [user_message(openai_image(image))], [image], expected=painted)
+
+    assert p.settings()["settings"]["url_mask"] == "full"
+    check(sample, False)
+    p.settings(url_mask="partial")
+    check(sample, True)
+    dark = ImageOps.invert(sample.reference)
+    raw = BytesIO()
+    dark.save(raw, "PNG")
+    check(Fixture(raw.getvalue(), dark, sample.secrets, sample.public, sample.words), True)
+    proportional = fixture([(64, 32, [("https://", False), (domain, True), ("/help/index.html", False)]),
+                            (64, 114, [("replicas: 3", False)])], size=(1800, 210), font_size=31,
+                           font_path="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+    check(proportional, False)
+    p.settings(url_mask="full")
+
+
+def exercise_pdf(p, chat, scan):
+    import pypdfium2 as pdfium
+
+    def bytes_from_url(url):
+        return base64.b64decode(url.split(",", 1)[1])
+
+    def raster(page):
+        bitmap = page.render(scale=2, draw_annots=True)
+        try:
+            return bitmap.to_pil().convert("RGB")
+        finally:
+            bitmap.close()
+
+    data = pdf_fixture(scan)
+    raw = base64_image(data)
+    document = {"type": "document", "title": "pdf-private-title", "context": "pdf-private-context",
+                "source": {"type": "base64", "media_type": "application/pdf", "data": raw}}
+    # MIME and filename do not need to agree when the bytes are a PDF.
+    file = {"type": "file", "file": {"filename": "pdf-private-name.bin",
+            "file_data": "data:application/octet-stream;base64," + raw}}
+    p.settings(save_originals=True)
+    before = len(chat.records)
+    lab = p.call("/api/v1/ui/ocr/preview", data, headers={"content-type": "application/pdf"})
+    assert lab.status == 200 and len(chat.records) == before, lab.body[:250]
+    result = lab.json()
+    assert len(result["pages"]) == 3 and result["data"].startswith("data:application/pdf;base64,")
+    preview = [bytes_from_url(entry["data"]) for entry in result["pages"]]
+    # A pair must preserve the serial result even with different page layouts.
+    parallelism = p.settings()["settings"]["parallelism"]
+    p.settings(parallelism=1)
+    serial = p.call("/api/v1/ui/ocr/preview", data, headers={"content-type": "application/pdf"})
+    assert serial.status == 200 and serial.json()["pages"] == result["pages"], serial.body[:250]
+    p.settings(parallelism=parallelism)
+    with pdfium.PdfDocument(data) as source:
+        assert source.count_attachments() == 1
+        assert "PDF_FIXTURE_HIDDEN_TEXT" in source[0].get_textpage().get_text_range()
+        before_text = raster(source[0])
+        # The vector secret starts after 11 Courier glyphs at 13.2 pt each.
+        secret = (math.floor((32 + 11 * 13.2) * 2), 90, 910, 141)
+        public = (60, 163, 415, 215)
+        mask = Image.open(BytesIO(preview[0]))
+        assert before_text.crop(secret).getextrema()[0][0] < 120
+        assert mask.crop(secret).getextrema() == ((255, 255),) * 3
+        assert ImageChops.difference(mask.crop(public), before_text.crop(public)).getbbox() is None
+        assert_pixels(preview[1], scan)
+        assert Image.open(BytesIO(preview[2])).getextrema() == ((255,255),) * 3
+
+    def check_pdf(pdf):
+        assert pdf != data and b"PDF_FIXTURE_" not in pdf
+        with pdfium.PdfDocument(pdf) as rebuilt:
+            assert len(rebuilt) == 3 and rebuilt.count_attachments() == 0
+            assert not rebuilt.get_metadata_dict()["Subject"]
+            for i, page in enumerate(rebuilt):
+                textpage = page.get_textpage()
+                assert not textpage.get_text_range().strip()
+                textpage.close()
+                assert ImageChops.difference(raster(page), Image.open(BytesIO(preview[i]))).getbbox() is None
+                page.close()
+
+    check_pdf(bytes_from_url(result["data"]))
+    for path, part, image in [("/v1/chat/completions", file, openai_image(scan)),
+                              ("/v1/messages", document, anthropic_image(scan))]:
+        before = len(chat.records)
+        reply = request(p, [user_message(part, image)], path=path)
+        assert reply.status == 200, reply.body[:250]
+        assert len(chat.records) == before + 1
+        wire = chat.records[-1][2]["messages"][-1]["content"][1]
+        if part == file:
+            assert wire["file"]["filename"] == "protected.pdf"
+            output = bytes_from_url(wire["file"]["file_data"])
+        else:
+            assert set(wire) == {"type", "source"}
+            assert wire["source"]["media_type"] == "application/pdf"
+            output = base64.b64decode(wire["source"]["data"])
+        check_pdf(output)
+        event = p.event()
+        audit = event["inspector"]["images"]
+        assert audit["stage"] == "sent" and len(audit["attachments"]) == 4
+        for i, attachment in enumerate(audit["attachments"][:3]):
+            assert attachment["pdf"] == {"number": i+1, "total": 3}
+            assert p.call(attachment_url(event, attachment, "sent")).body == preview[i]
+        assert "pdf" not in audit["attachments"][3]
+        attachment = audit["attachments"][0]
+        original = p.call(attachment_url(event, attachment, "original"))
+        assert original.status == 200 and original.headers["Content-Type"] == "image/png"
+        assert original.body == bytes_from_url(result["pages"][0]["original"])
+        area = p.call(attachment_url(event, attachment, f"area-{attachment['areas'][0]['id']}"))
+        assert area.status == 200 and area.json()["fragments"]
+        assert raw[:250] not in json.dumps(event) and base64_image(output)[:250] not in json.dumps(event)
+
+    def pdf_part(pdf):
+        return {"type": "file", "file": {"filename": "fixture.pdf", "file_data": base64_image(pdf)}}
+
+    def page_copies(count, *, size=(500, 250), image=None):
+        with pdfium.PdfDocument.new() as pdf:
+            bitmap = pdfium.PdfBitmap.from_pil(image) if image is not None else None
+            try:
+                for _ in range(count):
+                    page = pdf.new_page(*size)
+                    try:
+                        if bitmap is not None:
+                            obj = pdfium.PdfImage.new(pdf)
+                            obj.set_bitmap(bitmap)
+                            obj.set_matrix(pdfium.PdfMatrix(image.width / 2, 0, 0, image.height / 2, 45, 650))
+                            page.insert_obj(obj)
+                            page.gen_content()
+                    finally:
+                        page.close()
+                out = BytesIO()
+                pdf.save(out)
+                return out.getvalue()
+            finally:
+                if bitmap is not None:
+                    bitmap.close()
+
+    blocked(p, chat, [user_message(file, pdf_part(b"%PDF-1.7\ndamaged"))], {"invalid_pdf"}, 422)
+    blocked(p, chat, [user_message({"type":"file","file":{"filename":"fixture.pdf","file_id":"file-id"}})],
+            {"inline_required"}, 422)
+    blocked(p, chat, [user_message(pdf_part(page_copies(16, size=(100, 100))))], {"limits"}, 413)
+    eight_pages = pdf_part(page_copies(8, size=(100, 100)))
+    blocked(p, chat, [user_message(eight_pages, eight_pages)], {"limits"}, 413)
+    p.settings(max_megapixels=1, save_originals=False)
+    # Limit one page and the aggregate separately, including multiple documents.
+    blocked(p, chat, [user_message(pdf_part(page_copies(1, size=(595, 842))))], {"limits"}, 413)
+    blocked(p, chat, [user_message(pdf_part(page_copies(5)))], {"limits"}, 413)
+    three_pages = pdf_part(page_copies(3))
+    blocked(p, chat, [user_message(three_pages, three_pages)], {"limits"}, 413)
+
+    status = p.settings(max_megapixels=20)
+    assert status["max_pdf_pages"] == 15 and status["max_pdf_megapixels"] == 40
+    a4 = page_copies(15, size=(595, 842), image=scan.reference)
+    before = len(chat.records)
+    response = request(p, [user_message(pdf_part(a4))])
+    assert response.status == 200 and len(chat.records) == before + 1, response.body[:250]
+    wire = chat.records[-1][2]["messages"][-1]["content"][1]["file"]["file_data"]
+    event = p.event()
+    audit = event["inspector"]["images"]
+    assert audit["stage"] == "sent"
+    with pdfium.PdfDocument(bytes_from_url(wire)) as rebuilt:
+        assert len(rebuilt) == len(audit["attachments"]) == 15
+        for index, (page, attachment) in enumerate(zip(rebuilt, audit["attachments"], strict=True)):
+            assert attachment["pdf"] == {"number": index+1, "total": 15}
+            assert len(attachment["areas"]) == len(scan.secrets)
+            saved = p.call(attachment_url(event, attachment, "sent")).body
+            assert ImageChops.difference(raster(page), Image.open(BytesIO(saved))).getbbox() is None
+            page.close()
+
+
+def exercise_pdf_text_rules(p, chat, vision, scan, *, path):
+    """A readable OCR response omits every rule, including the two-character code."""
+    import pypdfium2 as pdfium
+
+    url = "https://www.r9.example/docs"
+    printed = (f"BT /F1 16 Tf 32 190 Td (Catalog R9 Aero labels) Tj "
+               f"0 -30 Td (R9 short. R90 XR9 public.) Tj 0 -30 Td (Visit {url}) Tj "
+               "0 -30 Td 3 Tr (R9 Aero invisible text) Tj ET").encode()
+    source = BytesIO()
+    with pdfium.PdfDocument(pdf_fixture(scan, printed=printed)) as document:
+        page = document[0]
+        page.set_cropbox(12.1, 12.1, 480.95, 235.88)
+        page.set_rotation(90)
+        page.close()
+        document.save(source)
+    for key in ("R9", "R9 Aero"):
+        assert p.call("/api/v1/rules", {"scope":"team", "rule":{
+            "id":"pdf-"+key.replace(" ","-").lower(), "kind":"CUSTOM", "action":"mask", "value":key,
+        }}).status == 200
+    words = vision.words
+    vision.words = [{"line":1,"order":1,"text":"Public","box":[0.1,0.1,0.2,0.2]}]
+    try:
+        with pdfium.PdfDocument(source.getvalue()) as document:
+            page = document[0]
+            textpage = page.get_textpage()
+            text = textpage.get_text_range()
+            bitmap = page.render(scale=2)
+            original = bitmap.to_pil().convert("RGB")
+            convert = bitmap.get_posconv(page)
+
+            def bounds(phrase, after=""):
+                start = text.index(phrase, text.index(after))
+                points = []
+                for index in range(start, start + len(phrase)):
+                    if not text[index].isspace():
+                        l, b, r, t = textpage.get_charbox(index)
+                        points.extend([convert.to_bitmap(l,b),convert.to_bitmap(r,t)])
+                return (min(p[0] for p in points),min(p[1] for p in points),
+                        max(p[0] for p in points),max(p[1] for p in points))
+
+            data = "data:application/pdf;base64," + base64_image(source.getvalue())
+            part = {"type":"file","file":{"filename":"printed.pdf","file_data":data}}
+            for mode in ("full","partial"):
+                p.settings(url_mask=mode)
+                reply = request(p,[user_message(part)],path=path)
+                assert reply.status == 200, reply.body[:250]
+                event = p.event()
+                attachment = event["inspector"]["images"]["attachments"][0]
+                assert len(attachment["areas"]) == 3
+                png = p.call(attachment_url(event,attachment,"sent")).body
+                protected = Image.open(BytesIO(png))
+                for region in [bounds("R9 Aero","Catalog"), bounds("R9","R9 short"),
+                               bounds(url) if mode == "full" else bounds("r9",url)]:
+                    assert any(low != high for low, high in original.crop(region).getextrema()), region
+                    assert all(low == high for low, high in protected.crop(region).getextrema()), region
+                public = [bounds("Catalog"),bounds("R90 XR9")]
+                if mode == "partial":
+                    public.extend([bounds("https://www."),bounds("/docs")])
+                for region in public:
+                    assert ImageChops.difference(protected.crop(region),original.crop(region)).getbbox() is None
+                packed = chat.records[-1][2]["messages"][-1]["content"][1]["file"]["file_data"]
+                with pdfium.PdfDocument(base64.b64decode(packed.split(",",1)[1])) as sent:
+                    assert ImageChops.difference(sent[0].render(scale=2).to_pil().convert("RGB"),protected).getbbox() is None
+            textpage.close()
+            bitmap.close()
+    finally:
+        vision.words = words
+        p.settings(url_mask="full")
 
 
 def exercise_review_and_history(binary, chat):
@@ -617,8 +1038,21 @@ def run_tests(binary):
         blocked(p, chat, messages, codes, status, **kwargs)
         out["blocked"] += 1
     try:
+        with proxy(binary, chat.url, env={"KAPONIR_OCR_PYTHON": str(ROOT / "missing-ocr-python")}) as p:
+            status = p.settings()
+            assert status["engine"] == "rapidocr" and status["engine_state"] == "unavailable"
+            assert not status["can_install"]
+            install = "/api/v1/ui/ocr/install"
+            assert p.call(install, {}, "POST", auth=False).status == 401
+            assert p.call(install, b"{}", "POST", headers={"Content-Type": "text/plain"}).status == 415
+            assert p.call(install, {"python": "other"}, "POST").status == 422
+            assert p.call(install, {}, "POST").status == 403
+            assert p.call(install).json()["state"] == "idle"
+            refused(p, [user_message(openai_image(sample))], {"unavailable"}, 503)
+            assert request(p, [{"role": "user", "content": QUESTION}]).status == 200
         with proxy(binary, chat.url) as p:
             assert p.settings()["settings"]["enabled"]
+            assert p.settings()["engine"] == "rapidocr"
             assert {"rus", "eng"}.issubset(p.settings()["installed_languages"])
             first = accepted(p, chat, [user_message(openai_image(sample))], [sample])
             assert len(first["inspector"]["images"]["attachments"][0]["areas"]) == 2
@@ -668,9 +1102,7 @@ def run_tests(binary):
             refused(p, [user_message({"type": "image_url", "image_url": {"url": "https://example.invalid/pic.png"}})],
                     {"inline_required"}, 422)
             refused(p, [user_message({"type": "file", "file": {"file_id": "fixture-only"}})], {"inline_required"}, 422)
-            p.settings(languages="rus+eng+unknown")
-            refused(p, [user_message(openai_image(sample))], {"languages"}, 503)
-            assert request(p, [{"role": "user", "content": QUESTION}]).status == 200
+            assert p.settings(languages="rus+eng+unknown")["engine_state"] == "ready"
             p.settings(languages="rus+eng", save_originals=True)
             saved = accepted(p, chat, [user_message(openai_image(sample))], [sample], session="retention")
             report(sample)
@@ -680,10 +1112,25 @@ def run_tests(binary):
             assert p.call(url, auth=False).status == 401
             assert p.call(url.replace(saved["session_id"], "other-session")).status == 404
             assert p.call(url).body == sample.raw
+            selected = attachment["areas"][0]
+            area_url = attachment_url(saved, attachment, f"area-{selected['id']}")
+            assert p.call(area_url, auth=False).status == 401
+            assert p.call(area_url.replace(saved["session_id"], "other-session")).status == 404
+            assert p.call(attachment_url(saved, attachment, "area-999")).status == 404
+            cropped = p.call(area_url)
+            assert cropped.status == 200 and cropped.headers["Cache-Control"] == "private, no-store"
+            assert base64_image(sample.raw) not in cropped.body.decode()
+            for fragment, rect in zip(cropped.json()["fragments"], selected["rectangles"], strict=True):
+                assert fragment["rect"] == rect
+                x0, y0, x1, y1 = (rect[key] for key in ("x0", "y0", "x1", "y1"))
+                image = Image.open(BytesIO(base64.b64decode(fragment["data"].split(",", 1)[1])))
+                assert image.size == (x1 - x0, y1 - y0) and not image.info
+                assert ImageChops.difference(image, sample.reference.crop((x0, y0, x1, y1))).getbbox() is None
             # Expire only the encrypted original. Its subsequent read cannot return data.
             with sqlite3.connect(p.home / "vault.db") as db:
                 db.execute("UPDATE traffic_images SET expires=1 WHERE event=? AND original=1", (saved["id"],))
             assert p.call(url).status == 410
+            assert p.call(area_url).status == 410
             p.stop()
             p.start()
             assert p.settings()["settings"]["save_originals"]
@@ -712,6 +1159,10 @@ def run_tests(binary):
             assert_pixels(list(binary_parts(chat.records[-1][2]))[0], sample)
             report(sample)
             chat.mode = "good"
+            exercise_url_masks(p, chat)
+            out["url_mask_modes"] = "passed"
+            exercise_pdf(p, chat, sample)
+            out["pdf_protection"] = "passed"
 
             vision_id = p.connection(vision.url, pool=False)
             selection = {"connection_id": vision_id, "model": "fixture-vision"}
@@ -722,6 +1173,8 @@ def run_tests(binary):
             accepted(p, chat, [user_message(openai_image(sample))], [sample], path=f"/p/{managed}/v1/chat/completions")
             report(sample)
             assert len(vision.records) == 2
+            exercise_pdf_text_rules(p, chat, vision, sample, path=f"/p/{managed}/v1/chat/completions")
+            out["pdf_text_rules"] = "passed"
             vision.mode = "invalid"
             refused(p, [user_message(openai_image(sample))], {"vision_coordinates"}, 503,
                     path=f"/p/{managed}/v1/chat/completions")
@@ -746,9 +1199,12 @@ def run_tests(binary):
             assert not old.settings()["settings"]["enabled"]
             assert request(old, [user_message(openai_image(sample))]).status == 200
         exercise_worker(binary, chat, sample)
+        exercise_managed_worker(binary, chat, sample)
+        exercise_russian_english(binary, chat)
+        out["russian_english"] = "passed"
         report(sample)
         out["blocked"] += 1
-        controlled, rejected = run_controlled(binary, chat, sample, wrap, yaml)
+        controlled, rejected = run_controlled(binary, chat, sample, wrap, yaml, repeated)
         exercise_review_and_history(binary, chat)
         out["review_and_history"] = "passed"
         out["controlled_tsv_accepted"] = controlled
@@ -812,9 +1268,9 @@ def run_benchmark(binary, runs):
         "screenshot_1920x1080": helm(size=(1920, 1080)),
         "simulated_phone_jpeg_1440x1080": helm(size=(1440, 1080), photo=True),
     }
-    results = {"runs": runs, "concurrent_image_requests": 2, "tesseract_threads": 1,
-               "languages": "rus+eng", "gpu": "not used", "live_vision": "not measured",
-               "tesseract": subprocess.check_output(["tesseract", "--version"], text=True).splitlines()[0]}
+    results = {"runs": runs, "concurrent_image_requests": 2,
+               "languages": "multilingual", "gpu": "not used", "live_vision": "not measured",
+               "rapidocr": version("rapidocr"), "onnxruntime": version("onnxruntime")}
     try:
         with proxy(binary, chat.url) as p:
             route = "/v1/chat/completions"
@@ -885,13 +1341,15 @@ def run_benchmark(binary, runs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/kaponir")
-    parser.add_argument("--browser-fixture", action="store_true", help="start the proxy and a recording upstream for Playwright")
+    browser_modes = parser.add_mutually_exclusive_group()
+    browser_modes.add_argument("--browser-fixture", action="store_true", help="start the proxy and a recording upstream for Playwright")
+    browser_modes.add_argument("--browser-install-fixture", action="store_true", help="start the browser fixture without OCR to test Web UI installation")
     parser.add_argument("--benchmark", type=int, metavar="RUNS")
     args = parser.parse_args()
     if Image is None:
         parser.error("install Pillow to generate test fixtures")
     binary = str(args.binary.resolve())
-    if args.browser_fixture:
+    if args.browser_fixture or args.browser_install_fixture:
         chat = Recorder()
         running = threading.Event()
         signal.signal(signal.SIGTERM, lambda *_: running.set())
@@ -899,10 +1357,15 @@ def main():
         if hasattr(signal, "SIGHUP"):
             signal.signal(signal.SIGHUP, lambda *_: restart.set())
         try:
-            with proxy(binary, chat.url) as p:
+            with proxy(binary, chat.url, use_system_python=args.browser_install_fixture, env={
+                "KAPONIR_WORKER_LISTEN": f"127.0.0.1:{free_port()}",
+                "KAPONIR_WORKER_PYTHON": sys.executable,
+            }) as p:
                 # Simulate an existing installation so the walkthrough explicitly enables OCR.
                 p.settings(enabled=False)
                 print(json.dumps({"url": p.url, "token": TOKEN, "upstream": chat.url,
+                                  "pdf": base64_image(pdf_fixture(helm())),
+                                  "install_ocr": args.browser_install_fixture,
                                   "fixture_pid": os.getpid() if hasattr(signal, "SIGHUP") else None}), flush=True)
                 while not running.wait(0.1):
                     if restart.is_set():
@@ -913,8 +1376,6 @@ def main():
         finally:
             chat.close()
     else:
-        if not shutil.which("tesseract"):
-            parser.error("Tesseract is missing")
         if args.benchmark:
             if args.benchmark < 4:
                 parser.error("use at least 4 benchmark runs")

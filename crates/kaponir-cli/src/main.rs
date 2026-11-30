@@ -35,16 +35,24 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<std::ffi::OsString>,
     },
+    /// Настройка локального распознавания изображений RapidOCR.
+    Ocr {
+        #[command(subcommand)]
+        action: OcrCmd,
+    },
     /// Перенос настроек, правил и подключений: тот же JSON, что в Web UI.
     Config {
         #[command(subcommand)]
         action: ConfigCmd,
     },
-    /// Создать каталог данных, ключ vault, конфиг и файлы правил.
+    /// Подготовить vault, конфиг и файлы правил. Без внешнего ключа создаёт локальный.
     Init {
         /// Корпоративный домен (можно несколько): записывается в личные правила.
         #[arg(long = "corp-domain")]
         corp_domains: Vec<String>,
+        /// Отключить модуль «Датасет» и сбор обучающих примеров для этой установки.
+        #[arg(long)]
+        without_dataset: bool,
         /// Optional setup questions; Enter or EOF may skip the wizard.
         #[arg(long, conflicts_with = "learn")]
         wizard: bool,
@@ -117,6 +125,16 @@ enum Cmd {
         /// Не открывать браузер.
         #[arg(long)]
         no_open: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum OcrCmd {
+    /// Установить и проверить RapidOCR в окружении Kaponir.
+    Setup {
+        /// Исполняемый файл Python для создания окружения.
+        #[arg(long)]
+        python: Option<PathBuf>,
     },
 }
 
@@ -425,6 +443,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
     });
     match cli.cmd {
         Cmd::Worker { args } => kaponir_cli::worker::run(&home, &args),
+        Cmd::Ocr {
+            action: OcrCmd::Setup { python },
+        } => {
+            let python = python
+                .as_deref()
+                .unwrap_or_else(|| kaponir_cli::ocr::default_python());
+            kaponir_cli::ocr::setup(&home, python)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Config { action } => {
             match action {
                 ConfigCmd::Export {
@@ -447,14 +474,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Init {
             corp_domains,
+            without_dataset,
             wizard,
             setup_language,
             learn,
             select,
         } => {
-            let code = init(&home, &corp_domains)?;
+            let code = init(&home, &corp_domains, without_dataset)?;
             if wizard {
-                setup_wizard(&home, &setup_language)?;
+                setup_wizard(&home, &setup_language, without_dataset)?;
             }
             if !learn.is_empty() {
                 return discover(
@@ -503,7 +531,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
 
 // ---------- init ----------
 
-fn init(home: &Home, corp_domains: &[String]) -> Result<ExitCode> {
+fn init(home: &Home, corp_domains: &[String], without_dataset: bool) -> Result<ExitCode> {
+    let external_key = kaponir_cli::external_vault_key()?;
     std::fs::create_dir_all(home.dir.join("rules"))
         .with_context(|| format!("{}", home.dir.display()))?;
     #[cfg(unix)]
@@ -512,7 +541,11 @@ fn init(home: &Home, corp_domains: &[String]) -> Result<ExitCode> {
         std::fs::set_permissions(&home.dir, std::fs::Permissions::from_mode(0o700))?;
     }
     let mut created = Vec::new();
-    if !home.key_path().exists() {
+    if external_key.is_none() && !home.key_path().try_exists()? {
+        anyhow::ensure!(
+            !home.vault_path().try_exists()?,
+            "existing vault requires its original key: supply KAPONIR_VAULT_KEY, KAPONIR_VAULT_KEY_FILE or restore vault.key"
+        );
         let key = kaponir_vault::generate_key()?;
         kaponir_cli::write_secret(
             &home.key_path(),
@@ -520,9 +553,17 @@ fn init(home: &Home, corp_domains: &[String]) -> Result<ExitCode> {
         )?;
         created.push(home.key_path());
     }
+    // Check the supplied key before changing an existing installation's settings or rules.
+    drop(open_vault(home)?);
     if !home.config_path().exists() {
-        std::fs::write(home.config_path(), kaponir_cli::CONFIG_TEMPLATE)?;
+        let mut config = kaponir_cli::CONFIG_TEMPLATE.parse::<toml_edit::DocumentMut>()?;
+        if without_dataset {
+            config["serve"]["dataset_enabled"] = toml_edit::value(false);
+        }
+        kaponir_cli::write_secret(&home.config_path(), &config.to_string())?;
         created.push(home.config_path());
+    } else if without_dataset {
+        home.set_dataset_enabled(false)?;
     }
     for scope in [Scope::Personal, Scope::Team, Scope::Global] {
         let p = home.rules_path(scope);
@@ -534,20 +575,23 @@ fn init(home: &Home, corp_domains: &[String]) -> Result<ExitCode> {
     if !corp_domains.is_empty() {
         add_domains(home, Scope::Personal, corp_domains)?;
     }
-    // Проверяем, что всё открывается.
-    let vault = open_vault(home)?;
     engine(home)?;
-    drop(vault);
     for p in &created {
         eprintln!("created {}", p.display());
     }
     if created.is_empty() {
         eprintln!("already initialized: {}", home.dir.display());
     }
+    if external_key.is_some() {
+        eprintln!("vault key: externally managed. Keep the original secret to restore this vault.");
+    } else {
+        eprintln!(
+            "vault key: {} — back it up to restore this vault.",
+            home.key_path().display()
+        );
+    }
     eprintln!(
-        "vault key: {} — back it up; without it masked data cannot be restored.\n\
-         For identical HMAC tokens across a team, share a token key via KAPONIR_TOKEN_KEY or {}.",
-        home.key_path().display(),
+        "For identical HMAC tokens across a team, share a token key via KAPONIR_TOKEN_KEY or {}.",
         home.token_key_path().display()
     );
     Ok(ExitCode::SUCCESS)
@@ -607,6 +651,9 @@ fn discover(home: &Home, args: &DiscoverArgs) -> Result<ExitCode> {
         bail!("same id cannot be selected and rejected");
     }
     let rules = discover::selected_rules(&report, &args.select).map_err(anyhow::Error::msg)?;
+    if rules.iter().any(|r| r.kind == "DOM") {
+        bail!("Добавьте полный домен в список корпоративных доменов.");
+    }
     profile
         .decide(&report, &args.select, true)
         .map_err(anyhow::Error::msg)?;
@@ -1323,6 +1370,13 @@ fn serve(home: &Home, a: ServeArgs, open: bool) -> Result<ExitCode> {
     use std::net::ToSocketAddrs;
     let (mut cfg, engine) = engine(home)?;
     let s = &mut cfg.serve;
+    if let Ok(value) = std::env::var("KAPONIR_DATASET_ENABLED")
+        && !value.is_empty()
+    {
+        s.dataset_enabled = value
+            .parse()
+            .context("KAPONIR_DATASET_ENABLED must be true or false")?;
+    }
     if let Some(l) = a.listen {
         s.listen = l;
     }
@@ -1374,14 +1428,13 @@ fn serve(home: &Home, a: ServeArgs, open: bool) -> Result<ExitCode> {
     let control = Box::new(kaponir_cli::HomeControl {
         home: Home::new(home.dir.clone()),
     });
-    let external_worker = std::env::var("KAPONIR_WORKER_URL")
-        .ok()
-        .or_else(|| cfg.serve.worker_url.clone());
+    let external_worker = cfg.serve.configured_worker_url();
     let is_managed_worker_endpoint = external_worker
         .as_deref()
         .map(|u| u.trim_end_matches('/'))
         .is_some_and(|u| u == "http://127.0.0.1:8788" || u == "http://localhost:8788");
     let mut state = kaponir_proxy::State::new(engine, vault, cfg.owner.clone(), cfg.serve.clone())?
+        .with_ocr_runtime(Box::new(Home::new(home.dir.clone())))
         .with_control(control);
     if external_worker.is_none() || is_managed_worker_endpoint {
         match kaponir_cli::worker::ManagedWorker::new(
@@ -1479,7 +1532,7 @@ fn stats(home: &Home) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn setup_wizard(home: &Home, language: &str) -> Result<()> {
+fn setup_wizard(home: &Home, language: &str, without_dataset: bool) -> Result<()> {
     let ru = language == "ru";
     let msg = |r: &'static str, e: &'static str| if ru { r } else { e };
     fn ask(prompt: &str) -> Result<Option<String>> {
@@ -1578,6 +1631,16 @@ fn setup_wizard(home: &Home, language: &str) -> Result<()> {
     }
     if !plan.domains.is_empty() {
         add_domains(home, Scope::Personal, &plan.domains)?;
+    }
+    if !without_dataset
+        && home.load_config()?.serve.dataset_enabled
+        && let Some(answer) = ask(msg(
+            "Оставить модуль «Датасет» для сбора и разметки примеров? [Y/n]",
+            "Keep the Dataset module for collecting and labeling examples? [Y/n]",
+        ))?
+        && ["n", "no", "н", "нет"].contains(&answer.to_lowercase().as_str())
+    {
+        home.set_dataset_enabled(false)?;
     }
     println!(
         "{}",

@@ -1,0 +1,4 @@
+Приёмка в Minikube для Kaponir Enterprise
+
+Полный текст перенесён в docs/enterprise/minikube-prompt.txt.
+https://github.com/miqonee/Kaponir/blob/main/docs/enterprise/minikube-prompt.txt

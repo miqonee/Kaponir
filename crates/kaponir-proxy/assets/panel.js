@@ -109,6 +109,8 @@ let dashboard = null,
   dashboardPending = false,
   eventFilter = "all",
   eventsView = "sessions";
+const HOUR_MS = 3600000;
+const overviewFilter = { interval: null, errorsOnly: false, collapsed: new Set(), issues: new Set() };
 const expandedSessions = new Set();
 const CATEGORY_LABELS = [
   "Пароли и ключи",
@@ -135,7 +137,7 @@ function time(v, options) {
 }
 function periodBuckets() {
   const count = Number($("#period").value),
-    current = Math.floor(Date.now() / 3600000);
+    current = Math.floor(Date.now() / HOUR_MS);
   const saved = new Map(
     (dashboard?.traffic?.hours || []).map((b) => [b.hour, b]),
   );
@@ -150,31 +152,65 @@ function periodBuckets() {
       },
   );
 }
+function chartGroups(buckets) {
+  const byDay = buckets.length > 24;
+  const groups = [];
+  for (const bucket of buckets) {
+    const date = new Date(bucket.hour * HOUR_MS);
+    const key = byDay
+      ? `day-${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`
+      : `hour-${bucket.hour}`;
+    if (groups.at(-1)?.key !== key) {
+      groups.push({ key, start: bucket.hour, end: bucket.hour, requests: 0, errors: 0 });
+    }
+    const group = groups.at(-1);
+    group.end = bucket.hour + 1;
+    group.requests += bucket.requests;
+    group.errors += bucket.errors || 0;
+  }
+  return groups;
+}
+function intervalLabel({ start, end }) {
+  return new Intl.DateTimeFormat(I18N.language, {
+    month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+  }).formatRange(start * HOUR_MS, end * HOUR_MS);
+}
 function sessionTitle(id) {
   const title = dashboard?.traffic?.session_titles?.[id];
   return typeof title === "string" ? title : "";
 }
-function filteredEvents(applyFilter = true) {
-  const cutoff =
-    (Math.floor(Date.now() / 3600000) - Number($("#period").value) + 1) *
-    3600000;
-  const query =
-    location.hash === "#events"
-      ? ($("#events-search").value || "").toLowerCase()
-      : "";
+function sessionRelation(id) {
+  return dashboard?.traffic?.session_relations?.[id];
+}
+function sessionName(event) {
+  const id = event.session_id;
+  if (!id) return tr("Запрос {{0}}", [event.id]);
+  const kind = sessionRelation(id)?.kind;
+  const title = sessionTitle(id);
+  if (!kind) return title || tr("Сессия {{0}}", [id.slice(0,8)]);
+  const label = {subagent:"Субагент", child:"Дочерняя сессия", possible_subagent:"Возможный субагент"}[kind];
+  return tr(label) + " · " + (title || id.slice(0,8));
+}
+function sessionParentLabel(relation) {
+  if (!relation) return "";
+  const parent = relation.parent_id;
+  if (parent) return tr("Родительская сессия · {{0}}", [sessionTitle(parent) || parent.slice(0,8)]);
+  if (relation.pending_parent_id) return tr("Родитель пока не найден по ID · {{0}}", [relation.pending_parent_id.slice(0,8)]);
+  return tr("Родительская сессия не подтверждена");
+}
+function periodEvents(startHour) {
   return [
     ...(dashboard?.traffic?.active || []),
     ...(dashboard?.traffic?.events || []),
-  ].filter(
-    (e) =>
-      e.time_ms >= cutoff &&
-      (!applyFilter || eventFilter !== "issues" || hasIssue(e)) &&
-      (!query ||
-        [sessionTitle(e.session_id), e.model, e.session_id, e.connection_id, e.provider, String(e.id)]
-          .join(" ")
-          .toLowerCase()
-          .includes(query)),
-  );
+  ].filter((event) => event.time_ms >= startHour * HOUR_MS);
+}
+function matchesEventSearch(event, query) {
+  return [sessionName(event), sessionParentLabel(sessionRelation(event.session_id)),
+    event.model, event.session_id, event.connection_id, event.provider, event.id]
+    .join(" ").toLowerCase().includes(query);
+}
+function isRequestError(event) {
+  return event.outcome === "error" || event.outcome === "restore_error";
 }
 const reviewReasonLabels = {
   detector_uncertain: "Спорное решение детектора", legacy_uncertain: "Спорные решения без сохранённой связи",
@@ -226,7 +262,8 @@ function renderCards(buckets) {
       "Ошибки",
       sum("errors"),
       tr("Прервано: {{0}}", [number(sum("cancelled"))]),
-      "eye-off",
+      "arrow",
+      true,
     ],
     [
       "Токены LLM",
@@ -239,16 +276,15 @@ function renderCards(buckets) {
     ],
   ];
   $("#summary-cards").replaceChildren(
-    ...cards.map(([title, value, caption, symbol]) =>
+    ...cards.map(([title, value, caption, symbol, filtersErrors]) =>
       h(
-        "article",
-        { class: "metric-card" },
-        h(
-          "div",
-          { class: "metric-top" },
-          h("span", {}, tr(title)),
-          icon(symbol),
-        ),
+        filtersErrors ? "button" : "article",
+        filtersErrors ? {
+          type: "button", class: "metric-card metric-filter", id: "overview-error-filter",
+          "aria-pressed": String(overviewFilter.errorsOnly), "aria-controls": "recent-events",
+          onclick: () => applyOverviewFilter(overviewFilter.interval, !overviewFilter.errorsOnly),
+        } : { class: "metric-card" },
+        h("span", { class: "metric-top" }, h("span", {}, tr(title)), icon(symbol)),
         h("strong", { class: "metric-value" }, number(value)),
         h("span", { class: "metric-caption" }, caption),
       ),
@@ -266,12 +302,8 @@ function renderCards(buckets) {
     : "Вставьте текст или откройте документ, чтобы увидеть первые значения для проверки.");
 }
 $("#home-open-pending").addEventListener("click", () => showReview());
-function renderLatency() {
-  const hours = Number($("#period").value),
-    cutoff = (Math.floor(Date.now() / 3600000) - hours + 1) * 3600000;
-  const events = (dashboard?.traffic?.events || []).filter(
-    (e) => e.time_ms >= cutoff && e.timings && proxyUs(e) > 0,
-  );
+function renderLatency(events) {
+  events = events.filter((e) => e.outcome !== "in_progress" && e.timings && proxyUs(e) > 0);
   const p50 = percentile(events.map(proxyUs), 0.5),
     p95 = percentile(events.map(proxyUs), 0.95);
   $("#latency-summary").replaceChildren(
@@ -295,18 +327,24 @@ function renderLatency() {
     ),
   );
 }
-function renderChart(buckets) {
+function chartFilterAttrs(group, source) {
+  return {
+    type: "button", id: `traffic-${source}-${group.key}`,
+    "aria-controls": "recent-events", "aria-pressed": String(overviewFilter.interval === group.key),
+    onclick: () => {
+      if (source === "table") $(".chart-data").open = false;
+      applyOverviewFilter(overviewFilter.interval === group.key ? null : group.key, overviewFilter.errorsOnly);
+    },
+  };
+}
+function renderChart(groups, byDay, events) {
   const chart = $("#traffic-chart");
-  const groups =
-    buckets.length > 24
-      ? Array.from({ length: 7 }, (_, i) => {
-          const slice = buckets.slice(i * 24, i * 24 + 24);
-          return {
-            hour: slice[0].hour,
-            requests: slice.reduce((n, b) => n + b.requests, 0),
-          };
-        })
-      : buckets;
+  const previousTimeline = chart.querySelector(".chart-timeline");
+  const followLatest = !previousTimeline ||
+    previousTimeline.scrollLeft + previousTimeline.clientWidth >= previousTimeline.scrollWidth - 1;
+  $("#traffic-chart-description").textContent = tr(byDay
+    ? "Выберите день, чтобы увидеть его запросы."
+    : "Выберите час, чтобы увидеть его запросы.");
   const hasRequests = groups.some((b) => b.requests);
   const max = Math.max(1, ...groups.map((b) => b.requests));
   const top = max <= 5 ? max : Math.ceil(max / 5) * 5;
@@ -317,16 +355,11 @@ function renderChart(buckets) {
   });
   const tooltip = h("div", {
     class: "chart-tooltip",
-    role: "status",
+    "aria-hidden": "true",
     hidden: true,
   });
   for (const bucket of groups) {
-    const period = time(
-      bucket.hour * 3600000,
-      groups.length === 7
-        ? { month: "short", day: "numeric" }
-        : { month: "short", day: "numeric", hour: "2-digit" },
-    );
+    const period = intervalLabel(bucket);
     const value = tr("Запросов: {{0}}", [number(bucket.requests)]);
     const label = period + " · " + value;
     const showTip = () => {
@@ -340,8 +373,10 @@ function renderChart(buckets) {
       h(
         "button",
         {
+          ...chartFilterAttrs(bucket, "bar"),
           class: "chart-bar",
           "aria-label": label,
+          "aria-describedby": "traffic-chart-description",
           onmouseenter: showTip,
           onfocus: showTip,
           onmouseleave: () => {
@@ -349,9 +384,6 @@ function renderChart(buckets) {
           },
           onblur: () => {
             tooltip.hidden = true;
-          },
-          onclick: () => {
-            $("#traffic-period-note").textContent = label;
           },
         },
         h("span", {
@@ -368,31 +400,26 @@ function renderChart(buckets) {
     h("span", {}, number(top / 2)),
     h("span", {}, "0"),
   );
+  const ticks = new Set([groups[0], groups[Math.floor((groups.length - 1) / 2)], groups.at(-1)]);
   const labels = h(
     "div",
     { class: "chart-labels" },
-    ...[
-      groups[0],
-      groups[Math.floor((groups.length - 1) / 2)],
-      groups[groups.length - 1],
-    ].map((b) =>
+    ...[...ticks].map((b) =>
       h(
         "span",
         {},
         time(
-          b.hour * 3600000,
-          groups.length === 7
+          b.start * HOUR_MS,
+          byDay
             ? { day: "numeric", month: "short" }
             : { hour: "2-digit", minute: "2-digit" },
         ),
       ),
     ),
   );
-  chart.replaceChildren(
-    h("div", { class: "chart-plot" }, axis, bars),
-    labels,
-    tooltip,
-  );
+  const timeline = h("div", { class: "chart-timeline", style: `--chart-columns:${groups.length}` }, bars, labels);
+  chart.replaceChildren(h("div", { class: "chart-plot" }, axis, timeline), tooltip);
+  timeline.scrollLeft = followLatest ? timeline.scrollWidth : previousTimeline.scrollLeft;
   if (!hasRequests)
     chart.append(
       h(
@@ -410,7 +437,7 @@ function renderChart(buckets) {
       h(
         "thead",
         {},
-        h("tr", {}, h("th", {}, tr("Время")), h("th", {}, tr("Запросы"))),
+        h("tr", {}, h("th", { scope: "col" }, tr("Время")), h("th", { scope: "col" }, tr("Запросы"))),
       ),
       h(
         "tbody",
@@ -420,19 +447,9 @@ function renderChart(buckets) {
             "tr",
             {},
             h(
-              "td",
-              {},
-              time(
-                b.hour * 3600000,
-                groups.length === 7
-                  ? { day: "numeric", month: "short" }
-                  : {
-                      day: "numeric",
-                      month: "short",
-                      hour: "2-digit",
-                      minute: "2-digit",
-                    },
-              ),
+              "th",
+              { scope: "row" },
+              h("button", { ...chartFilterAttrs(b, "table"), class: "text-button" }, intervalLabel(b)),
             ),
             h("td", { class: "num" }, number(b.requests)),
           ),
@@ -443,7 +460,7 @@ function renderChart(buckets) {
   $("#traffic-period-note").textContent = tr("В обработке: {{0}}", [
     number(dashboard.traffic.in_flight),
   ]);
-  const latencies = filteredEvents(false)
+  const latencies = events
     .filter((e) => e.outcome !== "in_progress")
     .map((e) => e.duration_ms)
     .sort((a, b) => a - b);
@@ -509,11 +526,11 @@ function outcomeLabel(e) {
   return tr(label[e.outcome] || "Состояние неизвестно") + (e.status >= 400 ? " · HTTP " + e.status : "");
 }
 const collapsedRequestGroups = new Set(), issueGroups = new Set();
-function toggleGroup(key, expanded, requests) {
-  if (requests) {
-    if (expanded) collapsedRequestGroups.delete(key); else collapsedRequestGroups.add(key);
+function toggleGroup(key, expanded, collapsed, selectedIssues) {
+  if (collapsed) {
+    if (expanded) collapsed.delete(key); else collapsed.add(key);
   } else if (expanded) expandedSessions.add(key); else expandedSessions.delete(key);
-  if (!expanded) issueGroups.delete(key);
+  if (!expanded) selectedIssues.delete(key);
   renderEventViews();
 }
 function requestRow(event, prefix) {
@@ -534,7 +551,34 @@ function requestRow(event, prefix) {
     h("td", {class:"num traffic-masks"}, number(event.usage?.replacements)),
     state, h("td", {class:"traffic-action"}, action));
 }
-function sessionsTable(events, compact = false) {
+// Display each family at its most recent activity. A filtered-out parent
+// leaves its child visible with the parent label from the full snapshot.
+function sessionFamilyRows(entries) {
+  const byId = new Map(entries.map(entry => [entry.key, entry]));
+  const children = new Map();
+  const parentOf = entry => byId.get(sessionRelation(entry.key)?.parent_id);
+  for (const entry of entries) {
+    const parent = parentOf(entry);
+    if (parent) {
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent).push(entry);
+    }
+  }
+  const rows = [], seen = new Set();
+  function append(entry, depth) {
+    seen.add(entry);
+    rows.push({...entry, depth});
+    for (const child of children.get(entry) || []) append(child, depth + 1);
+  }
+  for (const entry of entries) {
+    if (seen.has(entry)) continue;
+    let root = entry;
+    while (parentOf(root)) root = parentOf(root);
+    append(root, 0);
+  }
+  return rows;
+}
+function sessionsTable(events, { compact = false, filtered = false, emptyLabel } = {}) {
   const groups = new Map();
   for (const e of events) {
     if (e.request_kind === "session_title") continue;
@@ -543,33 +587,36 @@ function sessionsTable(events, compact = false) {
     groups.get(key).push(e);
   }
   const requests = !compact && eventsView === "requests";
+  const collapsed = filtered ? overviewFilter.collapsed : requests ? collapsedRequestGroups : null;
+  const selectedIssues = filtered ? overviewFilter.issues : issueGroups;
   const onlyIssues = !compact && eventFilter === "issues";
   let entries = [...groups].map(([key, rows]) => {
     rows.sort((a,b) => b.time_ms - a.time_ms || b.id - a.id);
     return {key, rows, issues:rows.filter(hasIssue)};
   }).filter(group => !onlyIssues || group.issues.length).sort((a,b) => b.rows[0].time_ms - a.rows[0].time_ms);
-  if (compact) entries = entries.slice(0,5);
+  if (compact && !filtered) entries = entries.slice(0,5);
   if (!entries.length) {
     const searching = !compact && $("#events-search").value.trim();
     return h("div", {class:"empty-state"}, icon("chat"),
-      h("strong", {}, tr(onlyIssues ? "Запросов, требующих внимания, нет" : searching ? "Совпадений в сессиях нет" : "Сессий за период нет")),
+      h("strong", {}, tr(emptyLabel || (onlyIssues ? "Запросов, требующих внимания, нет" : searching ? "Совпадений в сессиях нет" : "Сессий за период нет"))),
       searching ? workButton("Очистить поиск", () => { $("#events-search").value=""; renderEventViews(); $("#events-search").focus(); }) :
         onlyIssues ? workButton("Все запросы", () => $("#events-filter [data-filter=all]").click()) : null);
   }
   const prefix = compact ? "recent" : "traffic";
-  return h("table", {class:"sessions-table"}, h("thead", {}, h("tr", {},
+  return h("table", {class:"console-table sessions-table"}, h("thead", {}, h("tr", {},
     ["Сессия / запрос","Последняя активность","Модель","Запросы","Замены","Состояние","Действия"].map(title => h("th", {scope:"col"}, tr(title))))),
-    entries.map(({key,rows,issues}) => {
+    sessionFamilyRows(entries).map(({key,rows,issues,depth}) => {
       const latest = rows[0], active = rows.filter(e=>e.outcome === "in_progress").length;
       const messages = conversationTurns([...rows].sort((a,b)=>a.id-b.id)).filter(g=>g.linked).length;
-      const expanded = requests ? !collapsedRequestGroups.has(key) : expandedSessions.has(key);
-      const issueOnly = onlyIssues || issueGroups.has(key);
+      const expanded = collapsed ? !collapsed.has(key) : expandedSessions.has(key);
+      const issueOnly = onlyIssues || selectedIssues.has(key);
       const title = sessionTitle(latest.session_id);
-      const name = title || (latest.session_id ? tr("Сессия {{0}}", [key.slice(0,8)]) : tr("Запрос {{0}}", [latest.id]));
+      const name = sessionName(latest);
+      const context = sessionParentLabel(sessionRelation(key)) || (title ? "ID · " + key.slice(0,8) : "");
       const trigger = h("button", {class:"session-toggle", "data-session-key":key, "aria-expanded":String(expanded),
-        onclick:()=>toggleGroup(key,!expanded,requests), onkeydown:e=>{
-          if (e.key === "ArrowRight" || e.key === "ArrowLeft") { e.preventDefault(); toggleGroup(key,e.key === "ArrowRight",requests); }
-        }}, icon("chevron"), h("span", {class:"session-label"}, name, title ? h("small", {}, "ID · " + key.slice(0,8)) : null));
+        onclick:()=>toggleGroup(key,!expanded,collapsed,selectedIssues), onkeydown:e=>{
+          if (e.key === "ArrowRight" || e.key === "ArrowLeft") { e.preventDefault(); toggleGroup(key,e.key === "ArrowRight",collapsed,selectedIssues); }
+        }}, icon("chevron"), h("span", {class:"session-label"}, name, context ? h("small", {}, context) : null));
       const summary = h("td", {class:"traffic-status"});
       if (active) summary.append(h("span", {class:"event-status in_progress"}, tr("Выполняется · {{0}}", [active])));
       if (issues.length) {
@@ -578,13 +625,13 @@ function sessionsTable(events, compact = false) {
         const label = tr("Требуют внимания · {{0}} из {{1}}", [issues.length,rows.length]);
         summary.append(h("button", {class:"issue-button", "data-session-issues":key, "aria-expanded":String(expanded && issueOnly),
           title:[...counts].map(([note,n])=>note+" · "+n).join("\n"), onclick:()=>{
-            if (expanded && issueOnly) { toggleGroup(key,false,requests); return; }
-            issueGroups.add(key); toggleGroup(key,true,requests);
+            if (expanded && issueOnly) { toggleGroup(key,false,collapsed,selectedIssues); return; }
+            selectedIssues.add(key); toggleGroup(key,true,collapsed,selectedIssues);
           }}, label, icon("chevron")));
       } else if (!active) summary.append(h("span", {class:"event-status ok"}, tr("Без замечаний")));
       const open = h("button", {class:"session-open", "data-session-open":key, title:tr("Открыть переписку"),
         "aria-label":tr("Открыть переписку") + " · " + name, onclick:()=>openSession(latest)}, icon("chat"), h("span", {},tr("Переписка")));
-      return h("tbody", {}, h("tr", {class:"session-row"},
+      return h("tbody", depth ? {class:"session-branch", style:"--session-depth:" + Math.min(depth, 5)} : {}, h("tr", {class:"session-row"},
         h("th", {scope:"row", title:latest.session_source==="inferred" ? tr("Сгруппировано автоматически по началу переписки") : name},trigger),
         h("td", {class:"traffic-time"}, sessionTime(latest.time_ms)),
         h("td", {class:"traffic-model"}, [...new Set(rows.map(e=>e.model||e.provider))].join(", ")),
@@ -594,7 +641,54 @@ function sessionsTable(events, compact = false) {
         expanded ? (issueOnly ? issues : rows).map(e=>requestRow(e,prefix)) : []);
     }));
 }
-function renderEventViews() {
+function applyOverviewFilter(interval, errorsOnly) {
+  overviewFilter.interval = interval;
+  overviewFilter.errorsOnly = errorsOnly;
+  overviewFilter.collapsed.clear();
+  overviewFilter.issues.clear();
+  renderDashboard();
+  $("#recent-events-title").focus();
+}
+$("#overview-filter-reset").addEventListener("click", () => applyOverviewFilter(null, false));
+
+function renderOverviewEvents(events, groups) {
+  const selected = groups.find((group) => group.key === overviewFilter.interval);
+  const { errorsOnly } = overviewFilter;
+  const filtered = Boolean(selected || errorsOnly);
+  const recent = $("#recent-events");
+  const summary = $("#overview-filter-summary");
+  $("#overview-filter-reset").hidden = !filtered;
+  recent.classList.toggle("overview-filtered", filtered);
+  if (!filtered) {
+    if (summary.textContent) summary.textContent = "";
+    recent.replaceChildren(sessionsTable(events, { compact: true }));
+    return;
+  }
+
+  const matching = events.filter((event) =>
+    (!selected || (event.time_ms >= selected.start * HOUR_MS && event.time_ms < selected.end * HOUR_MS)) &&
+    (!errorsOnly || isRequestError(event)));
+  const chosen = selected ? [selected] : groups;
+  const total = chosen.reduce((sum, group) => sum + (errorsOnly ? group.errors : group.requests), 0);
+  const retained = matching.filter((event) => event.outcome !== "in_progress").length;
+  const service = matching.filter((event) => event.request_kind === "session_title").length;
+
+  const period = selected ? intervalLabel(selected) : $("#period").selectedOptions[0].textContent;
+  const description = [period];
+  if (errorsOnly) description.unshift(tr("Только ошибки"));
+  if (total > retained) description.push(tr("Детали доступны для {{0}} из {{1}} завершённых запросов. Хранятся последние 200 записей.", [number(retained), number(total)]));
+  if (service) description.push(tr("Служебные запросы вне списка: {{0}}", [number(service)]));
+  const message = description.join(" · ");
+  if (summary.textContent !== message) summary.textContent = message;
+
+  let emptyLabel;
+  if (total > 0 && retained === 0) emptyLabel = "Детали за этот интервал недоступны";
+  else if (service && matching.length === service) emptyLabel = "В этом интервале только служебные запросы";
+  else if (errorsOnly) emptyLabel = "Ошибок за этот интервал нет";
+  recent.replaceChildren(sessionsTable(matching, { compact: true, filtered: true, emptyLabel }));
+}
+
+function renderEventViews(buckets = periodBuckets(), groups = chartGroups(buckets), events = periodEvents(buckets[0].hour)) {
   if ($("#inspector-dialog").open) return;
   if ($("#session-dialog").open) { refreshOpenSession?.(); return; }
   const focused = document.activeElement;
@@ -603,17 +697,16 @@ function renderEventViews() {
     .find(attr => focused?.hasAttribute(attr));
   const value = attribute && focused.getAttribute(attribute);
   $("#events-filter-note").hidden = eventFilter !== "issues";
-  $("#recent-events").replaceChildren(
-    sessionsTable(filteredEvents(false), true),
-  );
+  renderOverviewEvents(events, groups);
+  const query = $("#events-search").value.toLowerCase();
   $("#events-table").replaceChildren(
-    sessionsTable(filteredEvents(false)),
+    sessionsTable(query ? events.filter((event) => matchesEventSearch(event, query)) : events),
   );
   if (origin && value) {
     const target = [
       ...origin.querySelectorAll("[" + attribute + "]"),
     ].find((el) => el.getAttribute(attribute) === value);
-    (target || $("#events-refresh")).focus({ preventScroll: true });
+    (target || (origin.id === "recent-events" ? $("#recent-events-title") : $("#events-refresh"))).focus({ preventScroll: true });
   }
 }
 function inspectorComparison(insp,usage,response) {
@@ -888,14 +981,25 @@ window.openInspector = openInspector;
 function renderDashboard() {
   if (!dashboard?.traffic) return;
   const buckets = periodBuckets();
+  const groups = chartGroups(buckets);
+  const events = periodEvents(buckets[0].hour);
+  const focused = document.activeElement;
+  const control = focused?.matches("#overview-error-filter, #traffic-chart button, #traffic-table button") ? focused.id : null;
+  if (overviewFilter.interval && !groups.some((group) => group.key === overviewFilter.interval)) {
+    overviewFilter.interval = null;
+    overviewFilter.collapsed.clear();
+    overviewFilter.issues.clear();
+  }
   renderCards(buckets);
-  renderChart(buckets);
+  renderChart(groups, buckets.length > 24, events);
   renderCategories(buckets);
-  renderLatency();
-  renderEventViews();
+  renderLatency(events);
+  renderEventViews(buckets, groups, events);
+  if (control) (document.getElementById(control) || $("#period")).focus({ preventScroll: true });
+  if (focused?.id === "overview-filter-reset" && focused.hidden) $("#recent-events-title").focus();
   const last = dashboard.traffic.events?.[0];
   const alert = $("#provider-alert");
-  alert.hidden = !last || !["error", "restore_error"].includes(last.outcome);
+  alert.hidden = !last || !isRequestError(last);
   if (!alert.hidden)
     alert.replaceChildren(
       h(
@@ -940,8 +1044,13 @@ async function loadDashboard() {
 }
 for (const id of ["overview-refresh", "events-refresh"])
   $("#" + id).addEventListener("click", () => loadDashboard().catch(fail));
-$("#period").addEventListener("change", renderDashboard);
-$("#events-search").addEventListener("input", renderEventViews);
+$("#period").addEventListener("change", () => {
+  overviewFilter.interval = null;
+  overviewFilter.collapsed.clear();
+  overviewFilter.issues.clear();
+  renderDashboard();
+});
+$("#events-search").addEventListener("input", () => renderEventViews());
 for (const b of $("#events-filter").querySelectorAll("button"))
   b.addEventListener("click", () => {
     eventFilter = b.dataset.filter;
@@ -1002,6 +1111,7 @@ function renderSettings() {
       ),
     ),
   );
+  return loadSystemPrompt();
 }
 async function loadAnalysis() {
   await Promise.all([loadLearningSettings(), loadWorkerSummary(), loadLearningHistory()]);
@@ -1420,6 +1530,56 @@ $("#setup-form").addEventListener("submit", async (e) => {
   }
 });
 
+const systemPromptPath = "/api/v1/ui/system-prompt";
+const systemPromptInput = $("#system-prompt");
+const systemPromptSave = $("#system-prompt-save");
+const systemPromptExample = $("#system-prompt-example");
+const systemPromptStatus = $("#system-prompt-status");
+let savedSystemPrompt;
+
+async function loadSystemPrompt() {
+  const saved = savedSystemPrompt;
+  const { prompt } = await api(systemPromptPath);
+  if (saved !== savedSystemPrompt || (saved !== undefined && systemPromptInput.value !== saved)) return;
+  systemPromptInput.value = prompt;
+  savedSystemPrompt = systemPromptInput.value;
+  if (saved === undefined) {
+    systemPromptInput.disabled = systemPromptSave.disabled = systemPromptExample.disabled = false;
+  }
+}
+
+systemPromptExample.addEventListener("click", () => {
+  const prefix = info.prefix || "ANON";
+  const example = [
+    `For \`${prefix}_AMOUNT_*\` calculations, run Python immediately via \`bash\` or \`shell\`.`,
+    "Pass tokens unchanged as separate quoted arguments. Kaponir restores values before execution.",
+    "Avoid environment variables and `$((…))`. Use `Decimal` and print only the result.",
+  ].join(" ");
+  const current = systemPromptInput.value.trimEnd();
+  if (!current.includes(example)) systemPromptInput.value = current ? current + "\n\n" + example : example;
+  systemPromptStatus.textContent = "";
+  systemPromptInput.focus();
+});
+
+$("#system-prompt-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (systemPromptSave.disabled) return;
+  const draft = systemPromptInput.value;
+  const prompt = draft.trim() ? draft : "";
+  systemPromptSave.disabled = true;
+  systemPromptStatus.textContent = "";
+  try {
+    await api(systemPromptPath, { method: "PUT", body: { prompt } });
+    if (systemPromptInput.value === draft) systemPromptInput.value = prompt;
+    savedSystemPrompt = prompt;
+    systemPromptStatus.textContent = tr("Настройки сохранены");
+  } catch (error) {
+    systemPromptStatus.textContent = error.message;
+  } finally {
+    systemPromptSave.disabled = false;
+  }
+});
+
 Object.assign(TABS, {
   overview: loadDashboard,
   events: loadDashboard,
@@ -1509,7 +1669,7 @@ $("#config-import").addEventListener("click", async () => {
     await api("/api/v1/ui/config/import", { method: "POST", body: bundle });
     window.dispatchEvent(new Event("kaponir-settings-imported"));
     await loadInfo();
-    renderSettings();
+    await renderSettings();
     $("#config-json").value = "";
     $("#config-file").value = "";
     refreshFilePickers();

@@ -1,5 +1,6 @@
 //! Model review and decisions for saved findings.
 mod automatic;
+pub(crate) use automatic::review_question;
 pub(crate) mod coverage;
 mod path_prefixes;
 pub(crate) mod paths;
@@ -162,6 +163,13 @@ pub(crate) fn pending_count(st: &Shared, rules: &ActiveRules) -> anyhow::Result<
                     &row.kind,
                 )
                 .is_none()
+                && !rules.published_detector_type(
+                    &row.kind,
+                    &row.value,
+                    &row.context,
+                    row.context_span,
+                    row.category == "credential",
+                )
             {
                 values.insert(paths::pending_id(
                     &row.kind,
@@ -344,7 +352,10 @@ pub(crate) fn items(st: &Shared) -> anyhow::Result<Vec<Value>> {
                 records("review-decision")?,
                 records("review-declined")?,
                 records("review-deferred")?,
-                crate::dataset::example_index(v)?,
+                st.cfg
+                    .dataset_enabled
+                    .then(|| crate::dataset::example_index(v))
+                    .transpose()?,
             ))
         })?;
     for item in &mut all {
@@ -364,13 +375,15 @@ pub(crate) fn items(st: &Shared) -> anyhow::Result<Vec<Value>> {
         {
             item["deferred_at"] = record["created"].clone();
         }
-        let dataset_id = crate::dataset::finding_id(item);
         item["excerpt_id"] = json!(excerpt_signature(item));
-        let status = dataset.status(&dataset_id);
-        item["in_dataset"] = json!(status.is_some());
-        if let Some(status) = status {
-            item["dataset_id"] = json!(dataset_id);
-            item["dataset_status"] = json!(status);
+        if let Some(index) = &dataset {
+            let id = crate::dataset::finding_id(item);
+            let status = index.status(&id);
+            item["in_dataset"] = json!(status.is_some());
+            if let Some(status) = status {
+                item["dataset_id"] = json!(id);
+                item["dataset_status"] = json!(status);
+            }
         }
     }
     Ok(all)
@@ -548,8 +561,11 @@ pub(crate) fn traffic_summary(st: &Shared) -> Value {
     let titles = st
         .with_vault(|_, v| Ok(v.session_titles(&sessions)?))
         .unwrap_or_default();
+    let relations =
+        crate::opencode::session_relations(traffic.events.iter().chain(&traffic.active));
     let mut snapshot = json!(traffic);
     snapshot["session_titles"] = json!(titles);
+    snapshot["session_relations"] = json!(relations);
     let states = st
         .with_vault(|_, v| Ok(v.journal_states()?))
         .unwrap_or_default();
@@ -579,9 +595,11 @@ fn cleanup(st: &Shared) {
             "review-job-cancelled",
             "review-recommendation",
             "review-selection",
-            "dataset-collection",
             "review-deferred",
-        ] {
+        ]
+        .into_iter()
+        .chain(st.cfg.dataset_enabled.then_some("dataset-collection"))
+        {
             for (id, bytes) in v.app_records(kind, 4000)? {
                 let record: Value = serde_json::from_slice(&bytes)?;
                 if now_ms().saturating_sub(record["created"].as_u64().unwrap_or(0))
@@ -706,6 +724,10 @@ fn filtered(st: &Shared, q: &Filters) -> anyhow::Result<(usize, Vec<Value>)> {
         })
         .collect::<HashSet<_>>()
         .len();
+    let question_keys = match &q.learning_job {
+        Some(id) => st.with_vault(|_, v| learning::question_detector_keys(v, id))?,
+        None => BTreeSet::new(),
+    };
     let mut selected: Vec<_> = all
         .into_iter()
         .filter(|item| {
@@ -728,12 +750,15 @@ fn filtered(st: &Shared, q: &Filters) -> anyhow::Result<(usize, Vec<Value>)> {
                 })
                 && q.learning_job
                     .as_ref()
-                    .is_none_or(|id| item["job_id"] == *id)
+                    .is_none_or(|id| item["job_id"] == *id || question_keys.contains(key))
                 && job_keys.as_ref().is_none_or(|set| set.contains(key))
                 && match q.status.as_deref() {
                     Some("all" | "selection") => true,
                     Some("history") => !is_pending,
                     Some("proposals") => is_pending && item["proposal"]["declined"] == false,
+                    Some("without_proposals") => {
+                        is_pending && item["proposal"]["declined"] != false
+                    }
                     _ => is_pending,
                 }
                 && q.source
@@ -810,18 +835,34 @@ fn filtered(st: &Shared, q: &Filters) -> anyhow::Result<(usize, Vec<Value>)> {
     Ok((pending, selected))
 }
 
+// A group can be closed together only when each record has the same kind,
+// recommended scope and closing action (dismiss detector vs reject learning).
+fn finding_group_key(item: &Value) -> (&str, &str, &str, Scope) {
+    let kind = item["kind"].as_str().unwrap_or_default();
+    let scope = item["scope"]
+        .as_str()
+        .or_else(|| item["recommended_scope"].as_str())
+        .and_then(|scope| scope.parse().ok())
+        .unwrap_or_else(|| kaponir_core::s1::default_scope_for_kind(kind));
+    (
+        item["value"].as_str().unwrap_or_default(),
+        item["origin"].as_str().unwrap_or_default(),
+        kind,
+        scope,
+    )
+}
+
 // Keep a deterministic representative and the exact records matched by the current filters.
 fn group_values(rows: Vec<Value>) -> Vec<Value> {
     let mut positions = HashMap::<_, usize>::new();
     let mut groups: Vec<Value> = Vec::new();
     for row in rows {
-        let value = row["value"].as_str().unwrap_or_default();
         if row["path_group"].is_object() {
             groups.push(row);
             continue;
         }
-        let path_scope = (row["kind"] == "PATH").then(|| paths::scope(&row));
-        let group_key = (value.to_owned(), path_scope);
+        let (value, origin, kind, scope) = finding_group_key(&row);
+        let group_key = (value.to_owned(), origin.to_owned(), kind.to_owned(), scope);
         if let Some(index) = positions.get(&group_key) {
             let first = &mut groups[*index];
             let mut keys = match first["occurrence_keys"].take() {
@@ -1052,9 +1093,10 @@ async fn list(
                 .collect::<anyhow::Result<Vec<_>>>()
         })
         .map_err(internal)?;
-    let capture_review = st
-        .with_vault(|_, v| crate::dataset::capture_enabled(v))
-        .map_err(internal)?;
+    let capture_review = st.cfg.dataset_enabled
+        && st
+            .with_vault(|_, v| crate::dataset::capture_enabled(v))
+            .map_err(internal)?;
     let engine = st.engine();
     let sample_id = if engine.policy().strategy("PATH") == kaponir_core::Strategy::Hmac {
         kaponir_core::TokenId::Hash("a1b2c3".into())
@@ -1718,7 +1760,7 @@ async fn run(st: Shared, submitted: Value, targets: Vec<Target>) {
                     }
                     Err(anyhow::anyhow!("automatic_review_stopped"))
                 },
-                (result, last) = st.learning.activity.track(id, run_packets(&st, &mut job, work)) => {
+                (result, last) = st.learning.activity.track(id, run_packets(&st, &mut job, work, true)) => {
                     job["last_call"] = json!(last);
                     result
                 }
@@ -1751,7 +1793,12 @@ async fn run(st: Shared, submitted: Value, targets: Vec<Target>) {
     }
 }
 
-async fn run_packets(st: &Shared, job: &mut Value, targets: &[Target]) -> anyhow::Result<()> {
+async fn run_packets(
+    st: &Shared,
+    job: &mut Value,
+    targets: &[Target],
+    standalone: bool,
+) -> anyhow::Result<()> {
     let settings = st.learning.snapshot();
     let inference = if job["source"]["role"] == "analysis" {
         &settings.analysis.inference
@@ -1838,7 +1885,9 @@ async fn run_packets(st: &Shared, job: &mut Value, targets: &[Target]) -> anyhow
     };
     job["slots"] = json!(slots);
     job["active"] = json!(active);
-    save(job)?;
+    if standalone {
+        save(job)?;
+    }
     let mut first_error = None;
     while let Some((index, batch, result, seconds)) = packets.next().await {
         job["last_packet_seconds"] = json!(seconds);
@@ -1873,7 +1922,9 @@ async fn run_packets(st: &Shared, job: &mut Value, targets: &[Target]) -> anyhow
         if is_automatic {
             let policy = st.learning.snapshot().analysis;
             anyhow::ensure!(
-                policy.enabled && policy.auto_review,
+                policy.enabled
+                    && policy.auto_review
+                    && (standalone || policy.review_after_answer()),
                 "automatic_review_stopped"
             );
             if policy.auto_apply {
@@ -1903,16 +1954,18 @@ async fn run_packets(st: &Shared, job: &mut Value, targets: &[Target]) -> anyhow
                         &serde_json::to_vec(rec)?,
                     )?;
                 }
-                v.put_app_record(
-                    &format!("packet:{id}:{}:{index}", settings.revision),
-                    &format!("review-results:{id}"),
-                    &serde_json::to_vec(&outcomes)?,
-                )?;
-                v.put_app_record(
-                    &format!("review-job:{id}"),
-                    "review-job-running",
-                    &serde_json::to_vec(&job)?,
-                )?;
+                if standalone {
+                    v.put_app_record(
+                        &format!("packet:{id}:{}:{index}", settings.revision),
+                        &format!("review-results:{id}"),
+                        &serde_json::to_vec(&outcomes)?,
+                    )?;
+                    v.put_app_record(
+                        &format!("review-job:{id}"),
+                        "review-job-running",
+                        &serde_json::to_vec(&job)?,
+                    )?;
+                }
                 Ok(())
             })
         })?;
@@ -2299,6 +2352,14 @@ async fn apply(
         .map_err(internal)?;
         return Ok(Json(json!({"ok":true,"state":"deferred"})));
     }
+    if !req.occurrences.is_empty()
+        && matches!(
+            (origin.as_str(), action.as_str()),
+            ("detector", "dismiss") | ("learning", "reject")
+        )
+    {
+        return close_group(&st, &item, &req.occurrences);
+    }
     let manual_whole_path = req.whole_path && action == "mask" && !req.use_recommendation;
     let mut kind = req
         .kind
@@ -2361,6 +2422,9 @@ async fn apply(
         scope = serde_json::from_value(rec["scope"].clone()).map_err(|_| bad("invalid_scope"))?;
         action = rec["action"].as_str().unwrap().into();
     }
+    if action == "mask" && kind.eq_ignore_ascii_case("DOM") {
+        return Err(bad("use_domain_rules"));
+    }
     if matches!(action.as_str(), "mask" | "keep") && !item["unmatched_rule"].is_null() {
         return Err(unmatched_rule_error(&item));
     }
@@ -2402,37 +2466,108 @@ async fn apply(
             rule["kind"].as_str().unwrap_or(&kind)
         } else {
             &kind
-        };
+        }
+        .to_owned();
         let confirmed = seen
             && (result["already_covered"] != true
                 || (applied_kind == kind && rule["scope"] == json!(scope)));
-        let label =
-            matches!(action.as_str(), "mask" | "keep").then_some((action.as_str(), applied_kind));
-        let captured = st.with_vault(|_, v| {
-            learning::transaction(v, || {
-                if !crate::dataset::capture_enabled(v)? {
-                    return Ok(Value::Null);
+        let label = matches!(action.as_str(), "mask" | "keep")
+            .then_some((action.as_str(), applied_kind.as_str()));
+        crate::dataset::record_review(&st, &mut result, |v| {
+            if !crate::dataset::capture_enabled(v)? {
+                return Ok(Value::Null);
+            }
+            let mut checked = 0;
+            let mut drafts = 0;
+            let mut record = |row: &Value, label, seen| -> anyhow::Result<()> {
+                use crate::dataset::Capture;
+                match crate::dataset::capture_finding(v, row, label, seen)? {
+                    Capture::Checked => checked += 1,
+                    Capture::Draft => drafts += 1,
+                    Capture::Unchanged => {}
                 }
-                let mut checked = 0;
-                let mut drafts = 0;
-                let mut record = |row: &Value, label, seen| -> anyhow::Result<()> {
-                    use crate::dataset::Capture;
-                    match crate::dataset::capture_finding(v, row, label, seen)? {
-                        Capture::Checked => checked += 1,
-                        Capture::Draft => drafts += 1,
-                        Capture::Unchanged => {}
-                    }
-                    Ok(())
-                };
-                record(&item, label, confirmed)?;
-                related_occurrences(v, &item, &req.occurrences, |row| record(row, None, false))?;
-                Ok(json!({"checked":checked,"drafts":drafts}))
-            })
+                Ok(())
+            };
+            record(&item, label, confirmed)?;
+            related_occurrences(v, &item, &req.occurrences, |row| record(row, None, false))?;
+            Ok(json!({"checked":checked,"drafts":drafts}))
         });
-        // Rule application and optional collection have independent outcomes.
-        result["dataset"] = captured.unwrap_or_else(|_| json!({"error":"dataset_capture_failed"}));
     }
     Ok(result)
+}
+
+fn close_group(st: &Shared, item: &Value, keys: &[String]) -> ResultJson {
+    let (origin, id) = (
+        item["origin"].as_str().unwrap(),
+        item["id"].as_str().unwrap(),
+    );
+    let rules = active_rules(st).map_err(internal)?;
+    let closed = st
+        .with_vault(|_, v| {
+            learning::transaction(v, || {
+                let mut current = raw_finding(v, origin, id)?
+                    .ok_or_else(|| anyhow::anyhow!("entry_not_found"))?;
+                rules.project(&mut current);
+                anyhow::ensure!(needs_decision(&current), "entry_not_pending");
+                anyhow::ensure!(
+                    excerpt_signature(&current) == excerpt_signature(item),
+                    "review_stale"
+                );
+
+                let mut closed = vec![current];
+                related_occurrences(v, item, keys, |other| {
+                    if finding_group_key(other) == finding_group_key(item) {
+                        let mut other = other.clone();
+                        rules.project(&mut other);
+                        if needs_decision(&other) {
+                            closed.push(other);
+                        }
+                    }
+                    Ok(())
+                })?;
+                for row in &closed {
+                    let id = row["id"].as_str().unwrap();
+                    if origin == "detector" {
+                        v.set_journal_status(id.parse()?, "dismissed")?;
+                        v.delete_app_record(&format!(
+                            "review-deferred:{}",
+                            row["key"].as_str().unwrap()
+                        ))?;
+                    } else {
+                        learning::reject_pending(v, id)?;
+                    }
+                }
+                Ok(closed)
+            })
+        })
+        .map_err(|error| match error.to_string().as_str() {
+            "entry_not_found" => bad("entry_not_found"),
+            "entry_not_pending" => bad("entry_not_pending"),
+            "review_stale" => bad("review_stale"),
+            _ => internal(error),
+        })?;
+    let state = if origin == "detector" {
+        "dismissed"
+    } else {
+        "rejected"
+    };
+    let mut result = json!({"ok":true,"state":state,"updated":closed.len()});
+    crate::dataset::record_review(st, &mut result, |v| {
+        if !crate::dataset::capture_enabled(v)? {
+            return Ok(Value::Null);
+        }
+        let mut drafts = 0;
+        for row in &closed {
+            if matches!(
+                crate::dataset::capture_finding(v, row, None, false)?,
+                crate::dataset::Capture::Draft
+            ) {
+                drafts += 1;
+            }
+        }
+        Ok(json!({"checked":0,"drafts":drafts}))
+    });
+    Ok(Json(result))
 }
 
 fn related_occurrences(
@@ -2483,27 +2618,22 @@ async fn skip_selected(
             Err(error) => failures.push(json!({"value":item["value"],"error":error.message()})),
         }
     }
-    let dataset = st
-        .with_vault(|_, v| {
-            learning::transaction(v, || {
-                let mut drafts = 0;
-                if !closed.is_empty() && crate::dataset::capture_enabled(v)? {
-                    for item in &closed {
-                        if matches!(
-                            crate::dataset::capture_finding(v, item, None, false)?,
-                            crate::dataset::Capture::Draft
-                        ) {
-                            drafts += 1;
-                        }
-                    }
+    let mut result = json!({"skipped":closed.len(),"failures":failures});
+    crate::dataset::record_review(&st, &mut result, |v| {
+        let mut drafts = 0;
+        if !closed.is_empty() && crate::dataset::capture_enabled(v)? {
+            for item in &closed {
+                if matches!(
+                    crate::dataset::capture_finding(v, item, None, false)?,
+                    crate::dataset::Capture::Draft
+                ) {
+                    drafts += 1;
                 }
-                Ok(json!({"drafts":drafts}))
-            })
-        })
-        .unwrap_or_else(|_| json!({"error":"dataset_capture_failed"}));
-    Ok(Json(
-        json!({"skipped":closed.len(),"failures":failures,"dataset":dataset}),
-    ))
+            }
+        }
+        Ok(json!({"drafts":drafts}))
+    });
+    Ok(Json(result))
 }
 
 fn apply_effect(

@@ -57,6 +57,8 @@ impl Drop for Temp {
 fn full_transfer_round_trip_and_cli_format() {
     let source = Temp::new();
     source.seed();
+    let prompt = "Use Decimal for ANON_AMOUNT_* calculations.";
+    kaponir_proxy::system_prompt::save(&source.vault(), prompt).unwrap();
     let target = Temp::new();
     let file: PathBuf = target.0.dir.join("settings.json");
     let result = Command::new(env!("CARGO_BIN_EXE_kaponir"))
@@ -72,6 +74,7 @@ fn full_transfer_round_trip_and_cli_format() {
         String::from_utf8_lossy(&result.stderr)
     );
     let exported: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(exported["system_prompt"], prompt);
     assert_eq!(exported, source.0.export_settings(true).unwrap());
     let imported = Command::new(env!("CARGO_BIN_EXE_kaponir"))
         .arg("--home")
@@ -133,8 +136,10 @@ fn redacted_transfer_preserves_matching_keys_and_disables_new_connections() {
         Some("fixture-access-key")
     );
     let target = Temp::new();
+    target.0.set_dataset_enabled(false).unwrap();
     target.0.import_settings(bundle.clone()).unwrap();
     let output = target.0.export_settings(true).unwrap();
+    assert_eq!(output["config"]["serve"]["dataset_enabled"], false);
     assert_eq!(output["providers"]["connections"][0]["enabled"], false);
     assert!(
         output["providers"]["connections"][0]

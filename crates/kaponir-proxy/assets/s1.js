@@ -360,6 +360,7 @@ function learningFormVisibility() {
   }
   $("#analysis-local-fields").hidden = a !== "local";
   $("#analysis-api-fields").hidden = a !== "api";
+  $("#analysis-review-timing").hidden = !$("#analysis-auto-review").checked;
   $("#categorization-local-fields").hidden = c !== "local";
   $("#categorization-api-fields").hidden = !["api", "s1"].includes(c);
   const legacy = LearningUI.categorization?.settings;
@@ -440,6 +441,7 @@ function renderLearningForms() {
       $("#analysis-url").value = s.url;
       $("#analysis-background").checked = s.background;
       $("#analysis-auto-review").checked = s.auto_review;
+      $(`#analysis-review-timing [value="${s.review_timing === "after_answer" ? "after_answer" : "as_found"}"]`).checked = true;
       $("#analysis-auto").checked = s.auto_apply;
       $("#analysis-threshold").value = Math.round(s.threshold * 100);
       $("#analysis-timeout").value = s.timeout_seconds;
@@ -481,6 +483,7 @@ function readLearningForm(role) {
       url: $("#analysis-url").value.trim(),
       background: $("#analysis-background").checked,
       auto_review: $("#analysis-auto-review").checked,
+      review_timing: $("#analysis-review-timing input:checked").value,
       auto_apply: $("#analysis-auto").checked,
       threshold: Number($("#analysis-threshold").value) / 100,
       timeout_seconds: Number($("#analysis-timeout").value),

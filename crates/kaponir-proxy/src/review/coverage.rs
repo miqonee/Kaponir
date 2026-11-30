@@ -1,5 +1,6 @@
 //! Resolve a saved finding against the same literal, template and regex matcher as the proxy.
 use crate::RuleSet;
+use kaponir_core::rules::PublicPack;
 use kaponir_core::{
     AnalyzeCtx, Candidate, Engine, Input, Lexicon, Origin, Polarity, Recognizer, rules::ScopedRules,
 };
@@ -7,6 +8,7 @@ use kaponir_recognizers::RulesRecognizer;
 use serde_json::{Value, json};
 
 pub(crate) struct ActiveRules {
+    effect_types: bool,
     matcher: RulesRecognizer,
     rules: Vec<Value>,
 }
@@ -35,6 +37,9 @@ impl ActiveRules {
     pub(crate) fn new(sets: Vec<RuleSet>) -> anyhow::Result<Self> {
         let mut rules = Vec::new();
         let mut scoped = Vec::with_capacity(sets.len());
+        let effect_types = sets
+            .iter()
+            .any(|set| set.file.public_packs.contains(&PublicPack::EffectTypesV1));
         for set in sets {
             for (index, rule) in set
                 .file
@@ -55,6 +60,7 @@ impl ActiveRules {
             });
         }
         Ok(Self {
+            effect_types,
             matcher: RulesRecognizer::with_rule_indices(&scoped)?,
             rules,
         })
@@ -202,6 +208,47 @@ impl ActiveRules {
         None
     }
 
+    // The draft excerpt can be truncated. Require the complete filename, a
+    // following delimiter, and a verified UTF-8 range pointing to its stem.
+    pub(super) fn published_detector_type(
+        &self,
+        kind: &str,
+        value: &str,
+        text: &str,
+        span: Option<[usize; 2]>,
+        protected: bool,
+    ) -> bool {
+        if !self.effect_types || protected || !matches!(kind, "PROJ" | "PATH") {
+            return false;
+        }
+        let Some([a, b]) = span else {
+            return false;
+        };
+        if value.is_empty() || text.get(a..b) != Some(value) {
+            return false;
+        }
+        let prefix = &text[..a];
+        let has_root = [
+            ("node_modules/effect/dist/", '/'),
+            (r"node_modules\effect\dist\", '\\'),
+        ]
+        .into_iter()
+        .any(|(path, sep)| {
+            prefix.strip_suffix(path).is_some_and(|before| {
+                before.is_empty() || before.ends_with(sep) || before.ends_with(char::is_whitespace)
+            })
+        });
+        has_root
+            && text[b..]
+                .strip_prefix(".d.ts")
+                .and_then(|tail| tail.chars().next())
+                .is_some_and(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '`'))
+            && PublicPack::EffectTypesV1
+                .entries()
+                .binary_search(&format!("effect/dist/{value}.d.ts").as_str())
+                .is_ok()
+    }
+
     pub(crate) fn project(&self, item: &mut Value) {
         let previous_conflict = item["state"] == "conflict" && item["reason"] == "existing_rule";
         let protected = item["protected"] == true || item["kind"] == "SECRET";
@@ -220,6 +267,18 @@ impl ActiveRules {
             if previous_conflict || matches!(item["state"].as_str(), Some("open" | "pending")) {
                 item["state"] = json!("covered");
             }
+        } else if matches!(item["state"].as_str(), Some("open" | "pending"))
+            && item["origin"] == "detector"
+            && self.published_detector_type(
+                item["kind"].as_str().unwrap_or_default(),
+                item["value"].as_str().unwrap_or_default(),
+                item["context"].as_str().unwrap_or_default(),
+                serde_json::from_value(item["context_span"].clone()).ok(),
+                protected,
+            )
+        {
+            item["public_pack"] = json!(PublicPack::EffectTypesV1);
+            item["state"] = json!("covered");
         } else {
             if previous_conflict {
                 item["state"] = json!("pending");
@@ -256,6 +315,25 @@ mod tests {
             },
             location: String::new(),
         }
+    }
+
+    #[test]
+    fn published_type_covers_only_the_anchored_detector_finding() {
+        let mut scope = set(Scope::Team, Vec::new());
+        scope.file.public_packs.push(PublicPack::EffectTypesV1);
+        let active = ActiveRules::new(vec![scope]).unwrap();
+        let text = "путь /node_modules/effect/dist/Deferred.d.ts and Deferred";
+        let row = |start: usize| json!({"value":"Deferred","context":text,"context_span":[start,start+8],"kind":"PROJ","origin":"detector","state":"open"});
+        let mut published = row(text.find("Deferred").unwrap());
+        let mut private = row(text.rfind("Deferred").unwrap());
+        let mut protected = published.clone();
+        protected["protected"] = json!(true);
+        active.project(&mut published);
+        active.project(&mut private);
+        active.project(&mut protected);
+        assert_eq!(published["public_pack"], "effect-types-v1");
+        assert_eq!(private["state"], "open");
+        assert_eq!(protected["state"], "open");
     }
 
     fn literal(value: &str) -> Rule {

@@ -31,8 +31,11 @@ jobs:
       - name: OCR proxy regression
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng tesseract-ocr-rus fonts-dejavu-core python3-pil
-          /usr/bin/python3 scripts/test_ocr_proxy.py --binary target/release/kaponir
+          sudo apt-get install -y --no-install-recommends fonts-dejavu-core python3-venv
+          ocr_home=$(mktemp -d)
+          target/release/kaponir --home "$ocr_home" ocr setup
+          ocr_python=("$ocr_home"/ocr/venv-*/bin/python)
+          "${ocr_python[0]}" scripts/test_ocr_proxy.py --binary target/release/kaponir
       - name: Browser console regression
         run: |
           python3 -m venv .venv-browser

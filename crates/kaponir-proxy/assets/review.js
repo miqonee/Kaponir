@@ -14,6 +14,7 @@ const reviewReasons = {
   type_format_conflict: "Предложенный тип противоречит формату значения. Автоматическое применение запрещено.",
   type_rechecked: "Исходный тип противоречил формату значения и был перепроверен категоризатором.",
   protected_credential: "Защищённые учётные данные не передаются модели для пересмотра.",
+  use_domain_rules: "Домен добавляется в «Правила доменов», отдельно от обычных правил.",
   review_inconclusive: "Модели недостаточно данных. Выберите решение вручную или повторите пересмотр.",
   review_partial_failure: "Часть ответов модели некорректна. Остальные рекомендации сохранены; записи с ошибками можно пересмотреть отдельно.",
   review_stale: "Рекомендация устарела. Пересмотрите запись заново.",
@@ -39,6 +40,7 @@ function reviewError(code) { return tr(reviewReasons[code] || learningErrors[cod
 function reviewState(item) {
   if (item.document_rule?.path_prefix && item.value.startsWith(item.document_rule.path_prefix)) return tr("Скрывается начало пути");
   if (item.state === "rejected" && item.reason === "human_keep") return tr("Оставлено открытым");
+  if (item.public_pack === "effect-types-v1") return tr("Учтено пакетом Effect");
   if (item.state === "covered") return tr(item.document_rule?.action === "keep" ? "Оставляется по правилу" : "Скрывается по правилу");
   return tr(({ open: "На проверку", pending: "На проверку", masked: "Создано правило маскирования", kept: "Создано исключение",
     dismissed: "Закрыто без правила", rejected: "Находка отклонена", rolled_back: "Правило отменено", active: "Правило действует", covered: "Правило действует" })[item.state] || learningStates[item.state] || item.state);
@@ -64,6 +66,7 @@ function detectorReason(item) {
 function showReview(keys = [], view = "pending", source = "all") {
   clearPicking(); ReviewUI.filterSet=null; ReviewUI.browseSet=null; ReviewUI.jobId=null; ReviewUI.learningJob=null; ReviewUI.detailKey=null;
   setReviewFeedback("");
+  $("#review-advice-all").checked = true;
   for(const [id,value] of [["review-source",source],["review-query",""],["review-action",""],["review-kind",""]]) $("#"+id).value=value;
   ReviewUI.keys = keys.join(","); ReviewUI.offset = 0; ReviewUI.view = view; ReviewUI.selected.clear();
   const url = new URL(location.href);
@@ -111,9 +114,9 @@ function reviewIssue(item) {
 function decisionStatus(item) {
   if (item.path_group) return tr("Проверить общий каталог");
   if (!pendingFinding(item)) return reviewState(item);
-  if (item.proposal_conflict) return tr("Предложения ИИ различаются");
   const job = activeReview(item);
   if (job) return tr(job.state === "queued" ? "В очереди на проверку ИИ" : "Идёт проверка ИИ");
+  if (item.proposal_conflict) return tr("Предложения ИИ различаются");
   if (item.proposal?.declined) return tr("Предложение отклонено");
   if (item.proposal) return tr(item.proposal.action === "mask" ? "ИИ предлагает скрыть" : "ИИ предлагает оставить");
   const rec = item.recommendation;
@@ -156,6 +159,46 @@ function decisionEffect(item, action, prefix) {
 function closeFindingAction(item) {
   return item.origin === "detector" ? "dismiss" : "reject";
 }
+function usesDomainRules(action, kind) {
+  return action === "mask" && kind === "DOM";
+}
+
+function bareReviewDomain(value) {
+  const host = value.trim().replace(/\.$/, "").toLowerCase();
+  const labels = host.split(".");
+  if (host.length > 253 || labels.length < 2 || /^\d+$/.test(labels.at(-1)) ||
+      !labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return null;
+  return host;
+}
+
+function domainForFinding(item) {
+  const full = bareReviewDomain(item.value);
+  if (full || item.occurrence_keys?.length > 1 || !item.context || !/^[a-z0-9-]+$/i.test(item.value)) return full;
+  const span = item.context_span;
+  if (!Array.isArray(span) || span.length !== 2 || !span.every(Number.isSafeInteger)) return null;
+  const index = byteMap(item.context), start = index(span[0]), end = index(span[1]);
+  if (item.context.slice(start,end).toLowerCase() !== item.value.toLowerCase()) return null;
+  // A stored excerpt may end halfway through the host. Require a visible delimiter.
+  const suffix = item.context.slice(end).match(/^(?:\.[a-z0-9-]+)+(?=\.?(?:[\s/:?#,;)"'<>]|\]))/i);
+  return suffix ? bareReviewDomain(item.value + suffix[0]) : null;
+}
+
+async function openDomainFinding(domain, scope) {
+  showRuleSection("domains");
+  chooseRuleScope(scope);
+  await showTab("rules");
+  if (location.hash !== "#rules" || ruleSection !== "domains" || ruleScope !== scope) return;
+  const input = document.getElementById("domain-" + scope);
+  if (!input) return;
+  // Do not overwrite an unsubmitted draft; focus it and let the user replace it.
+  if (domain && !input.value.trim()) {
+    input.value = domain;
+    input.dispatchEvent(new Event("input"));
+  }
+  input.focus();
+  input.select();
+}
+
 function effectLabel(item, action, scope, prefix) {
   if (prefix) return tr("Скрывать каталог · {{0}}", [scopeLabel(scope)]);
   if (action === "keep" && item.origin === "learning") return tr("Оставить открытым");
@@ -198,7 +241,7 @@ function pathGroupCard(item) {
     h("div",{class:"path-preview-heading"},h("h3",{},tr("Пример действия правила")),summary),examples);
 }
 
-function reviewCard(item) {
+function reviewCard(item, selectedPane) {
   if (item.path_group) return pathGroupCard(item);
   const pending = pendingFinding(item), proposal = item.proposal, rec = item.recommendation;
   const ro = !ReviewUI.data.editable, currentJob = activeReview(item);
@@ -211,7 +254,7 @@ function reviewCard(item) {
     h("div", {class:"finding-meta"}, findingOrigin(item), h("span", {}, kindLabel(item.kind))),
     h("h2", {class:"review-value", tabindex:-1}, item.value));
   const verdict = h("section", {class:"decision-summary", "data-tone":hasProposal ? "proposal" : "neutral"},
-    h("h3", {}, decisionStatus(item)));
+    h("h3", {tabindex:-1}, decisionStatus(item)));
   if (item.deferred_at) heading.append(h("small", {class:"hint"}, tr("Отложено")));
   const primary = h("div", {class:"decision-actions"});
   const target = pending && !unmatched && !item.proposal_conflict && !currentJob
@@ -220,12 +263,19 @@ function reviewCard(item) {
     verdict.append(h("p", {}, reviewError("rule_misses_occurrence")), ruleConflict(unmatched, item, ro));
   } else if (hasProposal) {
     const why = proposal.reason;
-    verdict.append(h("p", {}, decisionEffect(item, proposal.action, target)));
+    const domain = usesDomainRules(proposal.action, proposal.kind);
+    verdict.append(h("p", {}, domain
+      ? tr("Домен добавляется в «Правила доменов», отдельно от обычных правил.")
+      : decisionEffect(item, proposal.action, target)));
     if (why && why !== "configured_categorizer") verdict.append(h("p", {class:"decision-reason"}, learningError(why)));
     verdict.append(h("p", {class:"hint"}, [modelName(proposal.model), kindLabel(proposal.kind), scopeLabel(proposal.scope)].filter(Boolean).join(" · ")));
-    const accept = workButton(effectLabel(item, proposal.action, proposal.scope, target), () => decideProposal(item, true), "primary", ro);
-    accept.dataset.acceptProposal = "";
-    primary.append(accept);
+    if (domain) {
+      primary.append(workButton("Добавить домен", () => openDomainFinding(domainForFinding(item), proposal.scope), "primary", ro));
+    } else {
+      const accept = workButton(effectLabel(item, proposal.action, proposal.scope, target), () => decideProposal(item, true), "primary", ro);
+      accept.dataset.acceptProposal = "";
+      primary.append(accept);
+    }
   } else if (pending) {
     let note;
     if (currentJob) {
@@ -242,12 +292,14 @@ function reviewCard(item) {
     else if (item.protected) note = reviewError("protected_credential");
     else note = tr(canAsk ? "Решения о маскировании пока нет. Проверьте фрагмент или запросите предложение модели." : "Проверьте фрагмент и выберите ручное решение.");
     verdict.append(h("p", {}, note));
-    if (reviewIssue(item) === "type_format_conflict" && canAsk) {
-      primary.append(workButton("Уточнить тип моделью", () => requestReview([item], "standard"), "primary", ro));
+    if (!currentJob && reviewIssue(item) === "type_format_conflict" && canAsk) {
+      primary.append(workButton("Уточнить тип моделью", () => requestReview(item, "standard"), "primary", ro));
     } else if (!item.proposal_conflict && reviewIssue(item) !== "type_format_conflict") {
       const draft = reviewDraft(item);
-      primary.prepend(workButton(effectLabel(item, "mask", draft.scope, target), () =>
-        item.validation_reason ? confirmReview([item], "mask", true) : applyReview([{item, action:"mask", kind:draft.kind, scope:draft.scope}], true), "primary", ro));
+      primary.prepend(usesDomainRules("mask", draft.kind)
+        ? workButton("Добавить домен", () => openDomainFinding(domainForFinding(item), draft.scope), "primary", ro)
+        : workButton(effectLabel(item, "mask", draft.scope, target), () =>
+          item.validation_reason ? confirmReview([item], "mask", true) : applyReview([{item, action:"mask", kind:draft.kind, scope:draft.scope}], true), "primary", ro));
     }
   } else if (item.document_rule || item.state === "active" || item.state === "masked" || item.state === "kept") {
     primary.append(workButton("Открыть правило", () => openFindingRule(item), "secondary"));
@@ -311,8 +363,11 @@ function reviewCard(item) {
   if (item.event_id) sourceLinks.append(workButton(tr("Открыть запрос {{0}}",[item.event_id]), () => openInspector(item.event_id,"review")));
   if (item.job_id && !item.job_id.startsWith("document/"))
     sourceLinks.append(workButton("Открыть задание", () => showTab("jobs/learning/"+encodeURIComponent(item.job_id))));
-  if (rec?.job_id) sourceLinks.append(workButton("Задание пересмотра", () => showTab("jobs/review/"+encodeURIComponent(rec.job_id))));
-  if (hasProposal && canAsk) sourceLinks.append(workButton("Запросить повторную проверку", () => requestReview([item]), "text-button", ro));
+  if (rec?.job_id && rec.job_id !== item.job_id) {
+    const family = rec.job_id.startsWith("learning:job:question:") ? "learning" : "review";
+    sourceLinks.append(workButton("Задание пересмотра", () => showTab(`jobs/${family}/`+encodeURIComponent(rec.job_id))));
+  }
+  if (hasProposal && canAsk) sourceLinks.append(workButton("Запросить повторную проверку", () => requestReview(item), "text-button", ro));
   if (sourceLinks.childElementCount || item.origin === "detector") origin.append(sourceLinks);
   if (item.origin === "detector" && /^\d+$/.test(item.id)) {
     api("/api/v1/ui/ocr/review-links/" + item.id).then(links=>{
@@ -330,18 +385,18 @@ function reviewCard(item) {
       openFindingSet(snap);
     }, "text-button"));
   const tabs = contentTabs("Подробности находки", [
-    {key:"excerpt", title:"Фрагмент", content:excerpt}, {key:"origin", title:"Происхождение", content:origin}]);
+    {key:"excerpt", title:"Фрагмент", content:excerpt}, {key:"origin", title:"Происхождение", content:origin}], selectedPane);
   const footer = h("footer", {class:"decision-footer"});
   if (hasProposal) footer.append(workButton("Отклонить предложение", () => decideProposal(item, false), "text-button", ro));
   else if (!currentJob && canAsk && reviewIssue(item) !== "type_format_conflict") {
     const issue = reviewIssue(item);
     const label = issue ? "Повторить проверку" : "Получить предложение ИИ";
-    footer.append(workButton(label, () => requestReview([item]), "text-button", ro));
+    footer.append(workButton(label, () => requestReview(item), "text-button", ro));
   }
   if (item.state === "dismissed") footer.append(workButton("Вернуть на проверку", () => applyReview([{item,action:"reopen"}]), "secondary", ro));
   if (item.state === "active" || item.decision?.rule_id && ["masked","kept"].includes(item.state))
     footer.append(workButton("Отменить правило", () => confirmReview([item],"rollback"), "secondary", ro));
-  footer.append(item.in_dataset
+  if (datasetAvailable) footer.append(item.in_dataset
     ? workButton("Открыть в датасете", () => openFindingExample(item.dataset_id), "text-button")
     : workButton("В датасет", async () => collectFindings(await selectedPayload([item], true)), "text-button", ro));
   article.append(heading, tabs, verdict, footer);
@@ -376,20 +431,25 @@ function manualDecision(item) {
     const directory = directoryTarget(item, action.value, kind.value);
     targetField.hidden = !directory;
     const prefix = directory && target.value === "directory" ? directory : null;
-    effect.textContent = decisionEffect(item, action.value, prefix);
+    const domain = usesDomainRules(action.value, kind.value);
+    effect.textContent = domain ? tr("Домен добавляется в «Правила доменов», отдельно от обычных правил.") : decisionEffect(item, action.value, prefix);
+    submit.textContent = tr(domain ? "Добавить домен" : "Применить решение");
     preview.replaceChildren(...(prefix ? [directoryPreview(item, prefix)] : []));
   }
   kind.onchange = () => { draft.kind = kind.value; if (!draft.scopeChanged) scope.value = draft.scope = defaultScopeForKind(kind.value); update(); };
   scope.onchange = () => { draft.scopeChanged = true; draft.scope = scope.value; };
   if (!item.proposal?.declined && item.proposal?.action === "keep") action.value = "keep";
+  const submit = h("button", {id:"review-confirm-apply",class:"primary",type:"button",onclick:()=>{
+    dialog.close();
+    if (usesDomainRules(action.value, kind.value)) return openDomainFinding(domainForFinding(item), scope.value).catch(fail);
+    applyReview([{item, action:action.value, kind:kind.value, scope:scope.value, whole_path:!targetField.hidden && target.value === "whole"}], true, seen);
+  }});
   target.onchange = action.onchange = update; update();
   const cancel = h("button", {type:"button",class:"secondary",onclick:()=>dialog.close()}, tr("Отмена"));
   dialog.replaceChildren(h("div", {class:"review-confirm-body"}, h("h2",{id:"review-confirm-title"},tr("Ручное решение")),
     h("code", {class:"decision-value"}, item.value), reviewField("decision-action", "Действие", action),
     h("div", {class:"manual-fields"}, kindField,scopeField), targetField, effect, preview,
-    h("div", {class:"dialog-actions"},cancel,h("button", {id:"review-confirm-apply",class:"primary",type:"button",onclick:()=>{
-      dialog.close(); applyReview([{item, action:action.value, kind:kind.value, scope:scope.value, whole_path:!targetField.hidden && target.value === "whole"}], true, seen);
-    }},tr("Применить решение")))));
+    h("div", {class:"dialog-actions"},cancel,submit)));
   dialog.showModal();
 }
 function decideProposal(item, accept) {
@@ -407,8 +467,11 @@ function inferenceDetails(job) {
         h("td",{},`${trace.completion_tokens??"—"} / ${trace.max_output_tokens??"—"}`),h("td",{},trace.context_tokens??"—"),
         h("td",{},trace.finish_reason||"—",trace.finish_reason==="length"?" · "+tr(trace.token_count_method==="runtime_tokenizer"&&(trace.total_tokens??0)>=(trace.context_tokens??Infinity)?"Исчерпан контекст":(trace.completion_tokens??0)>=(trace.max_output_tokens??Infinity)?"Достигнут лимит ответа":"Провайдер остановил ответ по лимиту"):"",trace.http_status>=400?` · HTTP ${trace.http_status}`:"",trace.runtime_exit_code!=null?` · exit ${trace.runtime_exit_code}`:"",trace.error?" · "+learningError(trace.error):"",trace.structured_output?h("div",{class:"hint"},tr(trace.structured_output==="json_prompt"?"JSON по инструкции":"Ограничение JSON Schema")):null)))))));
 }
+function reviewStatus() {
+  return ReviewUI.view === "pending" ? $("#review-advice-filter input:checked").value : ReviewUI.view;
+}
 function reviewFilters() {
-  const query = {status: ReviewUI.view, source: $("#review-source").value, sort: $("#review-sort").value,
+  const query = {status: reviewStatus(), source: $("#review-source").value, sort: $("#review-sort").value,
     q: $("#review-query").value, kind: $("#review-kind").value, action: $("#review-action").value};
   if (ReviewUI.learningJob) query.learning_job=ReviewUI.learningJob;
   if (ReviewUI.keys) query.keys = ReviewUI.keys;
@@ -558,17 +621,18 @@ async function adjacentFinding(key, step) {
 function showFinding(item, moveFocus = true) {
   if (moveFocus) ++findingNavigation;
   const detail=$("#finding-detail");
+  const selectedPane = !moveFocus && item?.key === ReviewUI.detailKey
+    ? detail.querySelector('[data-pane][aria-selected="true"]')?.dataset.pane : undefined;
   ReviewUI.detailKey=item?.key;
   detail.hidden=!item;
   detail.parentElement.classList.toggle("with-detail",!!item);
   for (const button of $("#review-list").querySelectorAll(".finding-value")) {
     const current = button.id === "finding-" + item?.key;
     button.setAttribute("aria-expanded", String(current));
-    button.closest("tr")?.classList.toggle("previewing", current);
   }
   if (!item) { detail.replaceChildren(); return; }
   ReviewUI.detailVersion = JSON.stringify([item, activeReview(item)?.id, activeReview(item)?.state, I18N.language, ReviewUI.data.editable]);
-  const card=reviewCard(item);
+  const card=reviewCard(item, selectedPane);
   if(item.job_recommendation && item.job_recommendation.job_id!==item.recommendation?.job_id){
     card.prepend(h("p",{class:"inline-notice"},tr("Решение в этом задании")," · ",item.job_recommendation.reason||reviewError(item.job_recommendation.error)));
   }
@@ -604,7 +668,7 @@ function findingRow(item) {
     h("td",{},record,item.path_group ? h("small",{class:"hint"},pathGroupCounts(item.path_group.paths)) : item.occurrence_keys ? h("small",{class:"hint"},tr("Вхождений · {{0}}",[number(item.occurrence_keys.length)])) : null,h("small",{class:"mobile-source"},findingSource(item))),
     h("td",{class:"source-cell"},findingSource(item)),h("td",{},kindLabel(rule?.kind && rule.kind !== "KEEP" ? rule.kind : item.kind), " / ",
       h("span",{class:"hint"},withoutRule ? tr("Без правила") : scope ? scopeLabel(scope) : tr("Область не задана"))),
-    h("td",{},h("span",{class:"table-verdict", "data-proposal":!!item.proposal && !item.proposal.declined && pendingFinding(item)},decisionStatus(item)),issue ? h("small",{class:"hint review-issue"},reviewError(issue)) : null,item.deferred_at ? h("small",{class:"hint"},tr("Отложено")) : null,item.in_dataset?h("small",{class:"hint"},datasetMark(item)):null));
+    h("td",{},h("span",{class:"event-status finding-status", "data-issue":!!issue, "data-proposal":!!item.proposal && !item.proposal.declined && pendingFinding(item)},decisionStatus(item)),issue ? h("small",{class:"hint review-issue"},reviewError(issue)) : null,item.deferred_at ? h("small",{class:"hint"},tr("Отложено")) : null,item.in_dataset?h("small",{class:"hint"},datasetMark(item)):null));
   return row;
 }
 function syncPageCheck() {
@@ -615,35 +679,44 @@ function syncPageCheck() {
 function renderReview() {
   const data=ReviewUI.data;
   if (!data) return;
-  const advice = ReviewUI.view === "proposals";
-  for (const button of document.querySelectorAll("[data-review-view]"))
-    button.setAttribute("aria-pressed", String(button.dataset.reviewView === (advice ? "pending" : ReviewUI.view)));
-  $("#review-advice-filter").checked = advice;
-  $("#review-advice-filter").closest("label").hidden = !["pending","proposals"].includes(ReviewUI.view);
+  $("#review-groups").disabled = !data.items.length;
   const nodes=[];
   const filters=reviewFilters();
   const filtered=!!(filters.q || filters.kind || filters.action || filters.source!=="all" || filters.sort!=="recent");
-  $("#review-clear-filters").hidden=!filtered && !advice;
-  $("#review-match-count").textContent=tr(["pending","proposals"].includes(ReviewUI.view) ? "Значений в выборке · {{0}}" : "Находок в выборке · {{0}}", [number(data.total)]);
+  const hasFilters = filtered || filters.status !== ReviewUI.view;
+  $("#review-clear-filters").hidden = !hasFilters;
+  $("#review-match-count").textContent=tr(ReviewUI.view === "pending" ? "Значений в выборке · {{0}}" : "Находок в выборке · {{0}}", [number(data.total)]);
   if (ReviewUI.keys || ReviewUI.filterSet || ReviewUI.jobId || ReviewUI.learningJob) nodes.push(h("div",{class:"inline-notice"},tr(ReviewUI.view === "all" ? "Все вхождения, включая обработанные" : ReviewUI.jobId || ReviewUI.learningJob ? "Результаты выбранного запуска" : "Находки из выбранных источников"),
     workButton("Все находки",()=>showReview())));
-  function table(items) {
-    return h("table",{class:"findings-table"},h("thead",{},h("tr",{},...["","Значение","Источник","Тип / область правила","Состояние"].map((title,i)=>h("th",{class:i===2?"source-cell":""},tr(title))))),h("tbody",{},items.map(findingRow)));
+  function table(items, title) {
+    const columns = ["Выбрать значение", "Значение", "Источник", "Тип / область правила", "Состояние"];
+    return h("table", {class:"console-table findings-table"},
+      h("caption", {class:"sr-only"}, title),
+      h("thead", {}, h("tr", {}, columns.map((label, index) =>
+        h("th", {scope:"col", class:index === 2 ? "source-cell" : null},
+          index === 0 ? h("span", {class:"sr-only"}, tr(label)) : tr(label))))),
+      h("tbody", {}, items.map(findingRow)));
   }
   if(!data.items.length) {
     const scoped=!!(ReviewUI.jobId || ReviewUI.learningJob || ReviewUI.keys || ReviewUI.filterSet);
-    nodes.push(h("div",{class:"empty-state"}, icon("search"), h("strong",{},tr(ReviewUI.view === "proposals" && !filtered ? "Готовых предложений ИИ пока нет" : "Находок по этим условиям нет")),
-      ReviewUI.view === "proposals" && !filtered ? h("p", {}, tr("Откройте находку на проверку и запросите предложение ИИ.")) : null,
-      filters.q && ["pending","proposals"].includes(ReviewUI.view)
+    const emptyProposals = filters.status === "proposals" && !filtered;
+    nodes.push(h("div",{class:"empty-state"}, icon("search"), h("strong",{},tr(emptyProposals ? "Готовых предложений ИИ пока нет" : "Находок по этим условиям нет")),
+      emptyProposals ? h("p", {}, tr("Откройте находку на проверку и запросите предложение ИИ.")) : null,
+      filters.q && ReviewUI.view === "pending"
         ? workButton("Искать в разобранных", () => $("#review-navigation [data-review-view=history]").click()) :
-      filtered ? workButton("Сбросить фильтры", resetReviewFilters) :
-        ReviewUI.view === "proposals" ? workButton("Нужно решить", () => $("#review-navigation [data-review-view=pending]").click()) :
+      emptyProposals ? workButton("Нужно решить", () => $("#review-navigation [data-review-view=pending]").click()) :
+        hasFilters ? workButton("Сбросить фильтры", resetReviewFilters) :
         scoped || ReviewUI.view==="history" ? workButton("Открыть находки",()=>showReview()) :
           workButton("Найти значения в документе",()=>{showTab("discover");showDiscoverView("input");})));
   }
   else if(ReviewUI.groups) {
-    for(const kind of new Set(data.items.map(i=>i.kind)))nodes.push(h("details",{open:true,class:"review-group"},h("summary",{},kindLabel(kind)),table(data.items.filter(i=>i.kind===kind))));
-  } else nodes.push(table(data.items));
+    const groups = new Map();
+    for (const item of data.items) {
+      if (!groups.has(item.kind)) groups.set(item.kind, []);
+      groups.get(item.kind).push(item);
+    }
+    for (const [kind, items] of groups) nodes.push(h("details",{open:true,class:"review-group"},h("summary",{},kindLabel(kind)),table(items,kindLabel(kind))));
+  } else nodes.push(table(data.items,tr("Находки")));
   $("#review-list").replaceChildren(...nodes);
   $("#review-pagination").replaceChildren(workButton("Назад",()=>{ReviewUI.offset-=data.limit;loadReview(true);},"secondary",!ReviewUI.offset),
     h("span",{class:"hint"},tr("{{0}}–{{1}} из {{2}}",[data.total?data.offset+1:0,data.offset+data.items.length,data.total])),
@@ -651,9 +724,11 @@ function renderReview() {
   if(ReviewUI.detailKey) {
     const item=data.items.find(i=>i.key===ReviewUI.detailKey);
     if (item && ReviewUI.detailVersion !== JSON.stringify([item, activeReview(item)?.id, activeReview(item)?.state, I18N.language, data.editable])) {
-      const focused = $("#finding-detail").contains(document.activeElement);
+      const detail = $("#finding-detail"), focused = document.activeElement;
+      const focusTarget = focused?.matches(".decision-summary h3") ? ".decision-summary h3" : "h2";
+      const restoreFocus = detail.contains(focused);
       showFinding(item, false);
-      if (focused) $("#finding-detail h2").focus({preventScroll:true});
+      if (restoreFocus) detail.querySelector(focusTarget)?.focus({preventScroll:true});
     }
     else if(!item)showFinding(null,false);
   }
@@ -698,28 +773,30 @@ function renderReviewSelection() {
   };
   const list = [...ReviewUI.selected.values()];
   const manualCount = ReviewUI.snapshot ? pickedCount() : list.filter(pendingFinding).length;
-  if (ReviewUI.view !== "history" && ReviewUI.view !== "proposals") {
+  const proposalView = reviewStatus() === "proposals";
+  if (ReviewUI.view !== "history" && !proposalView) {
     const label = manualCount && (!ReviewUI.snapshot || ReviewUI.view === "pending")
       ? tr("Создать правила маскирования · {{0}}", [manualCount]) : tr("Создать правила маскирования");
     if (selected) controls.append(batchButton(label, manualCount === selected ? tr("Скрыть") : label, maskSelectedFindings, "primary", busy || !manualCount));
     if (source) controls.append(batchButton(tr(selected || modelCount!==count ? "Проверить моделью · {{0}}" : "Проверить моделью все {{0}}", [modelCount]),
-      tr("Проверить моделью"), () => requestReview(), manualCount ? "secondary" : "primary", busy));
+      tr("Проверить"), () => requestReview(), manualCount ? "secondary" : "primary", busy));
   }
   if (selected && manualCount && ReviewUI.view !== "history") {
     const skip = workButton("Пропустить", skipSelectedFindings, "secondary", busy);
     skip.title = tr("Закрыть без правила");
     controls.append(skip);
   }
-  controls.append(batchButton(modelCount!==count ? tr("Добавить примеры в датасет") : tr(selected?"В датасет · {{0}}":"В датасет все {{0}}",[count]), tr("В датасет"),async()=>collectFindings(await selectedPayload(null, true)),"secondary",busy));
+  if (datasetAvailable) controls.append(batchButton(modelCount!==count ? tr("Добавить примеры в датасет") : tr(selected?"В датасет · {{0}}":"В датасет все {{0}}",[count]), tr("В датасет"),async()=>collectFindings(await selectedPayload(null, true)),"secondary",busy));
   quick.replaceChildren();
-  if(!ReviewUI.snapshot && data.total>selected)quick.append(workButton(tr("Выбрать все {{0}} по фильтру",[data.total]),async()=>{
+  const selectAll = $("#review-select-all");
+  selectAll.replaceChildren();
+  if(!ReviewUI.snapshot && data.total>selected)selectAll.append(workButton(tr("Выбрать все {{0}} по фильтру",[data.total]),async()=>{
     const version = ReviewUI.selectionVersion;
     const snap = await api("/api/v1/ui/review/selection", {method:"POST", body:reviewFilters()});
     if (location.hash !== "#review" || version !== ReviewUI.selectionVersion) return;
     clearPicking();ReviewUI.snapshot=snap;renderReview();
   }));
   if(selected)selectionHead.append(workButton("Снять выбор",()=>{clearPicking();renderReview(); $("#review-select-page").focus({preventScroll:true});}));
-  const proposalView = ReviewUI.view === "proposals";
   const eligible = item => pendingFinding(item) && item.proposal && !item.proposal.declined &&
     (!ReviewUI.jobId || item.proposal.job === ReviewUI.jobId);
   if (proposalView || list.length && list.every(eligible) || ReviewUI.jobId && ReviewUI.outcome === "succeeded") {
@@ -860,13 +937,19 @@ function confirmReview(items, operation, fromCard = false) {
     return {item, action:operation, kind:draft.kind, scope:draft.scope, effect:operation};
   });
   if (!entries.length) return;
+  const domainEntry = entry => entry.action !== "decline-proposal" && usesDomainRules(entry.effect, entry.kind);
+  const ordinary = entries.filter(entry => !domainEntry(entry));
   const origin = document.activeElement;
   dialog.replaceChildren(h("div", { class: "review-confirm-body" }, h("h2", { id: "review-confirm-title" }, tr("Проверить изменения")),
     h("p", { class: "hint" }, tr("Записей: {{0}}", [entries.length])),
     operation === "mask" ? h("p", {}, tr("Выбранные значения будут скрываться в будущих запросах.")) : null,
     h("div", { class: "review-confirm-list" }, ...entries.map((entry) => h("div", {}, h("code", {}, operation !== "decline-proposal" && directoryTarget(entry.item, entry.effect, entry.kind) || entry.item.value),
-      h("p", {}, `${kindLabel(entry.kind)} · ${scopeLabel(entry.scope)}`), operation === "mask" ? null : h("p", { class: "hint" }, operation === "decline-proposal" ? tr("Находка останется на ручной проверке.") : decisionEffect(entry.item,entry.effect,directoryTarget(entry.item,entry.effect,entry.kind))), entry.item.validation_reason ? h("p",{class:"hint"},reviewError(entry.item.validation_reason)) : null))),
-    h("div", { class: "form-actions" }, h("button", { class: "primary", id: "review-confirm-apply", onclick: () => { dialog.close(); origin?.focus(); applyReview(entries, fromCard, seen); } }, tr("Применить изменения")),
+      h("p", {}, `${kindLabel(entry.kind)} · ${scopeLabel(entry.scope)}`),
+      domainEntry(entry) ? workButton("Добавить домен", () => {
+        dialog.close();
+        openDomainFinding(domainForFinding(entry.item), entry.scope).catch(fail);
+      }) : null, operation === "mask" ? null : h("p", { class: "hint" }, operation === "decline-proposal" ? tr("Находка останется на ручной проверке.") : decisionEffect(entry.item,entry.effect,directoryTarget(entry.item,entry.effect,entry.kind))), entry.item.validation_reason ? h("p",{class:"hint"},reviewError(entry.item.validation_reason)) : null))),
+    h("div", { class: "form-actions" }, h("button", { class: "primary", id: "review-confirm-apply", disabled: !ordinary.length, onclick: () => { dialog.close(); origin?.focus(); applyReview(ordinary, fromCard, seen); } }, ordinary.length === entries.length ? tr("Применить изменения") : tr("Применить остальные · {{0}}", [number(ordinary.length)])),
       h("button", { class: "secondary", autofocus:true, onclick: () => { dialog.close(); origin?.focus(); } }, tr("Отмена")))));
   dialog.showModal();
 }
@@ -924,7 +1007,10 @@ async function applyReview(entries, fromCard = false, seen = fromCard ? displaye
     captureError ? tr("Решение сохранено. Добавьте пример из разобранных находок в датасете.") : ""].filter(Boolean).join(" · ");
   setReviewFeedback(summary, failures);
   const sameCard = advance && !failures.length && ReviewUI.detailKey === first.item.key;
-  let [updated] = await Promise.all([loadReview(true), loadInfo()]);
+  // Refresh the list independently of the sidebar metrics. A failed GET must
+  // not re-submit an already saved decision.
+  void loadInfo().catch(() => {});
+  let updated = await loadReview();
   if (!sameCard || !updated || navigation !== findingNavigation || location.hash !== "#review" || (ReviewUI.detailKey && ReviewUI.detailKey !== first.item.key)) return;
   const key = first.item.key;
   let next = following.map(id=>updated.items.find(i=>i.key===id)).find(Boolean);
@@ -948,30 +1034,47 @@ async function applyReview(entries, fromCard = false, seen = fromCard ? displaye
     $("#review-result").focus({preventScroll:true});
   }
 }
-async function requestReview(items, scenario) {
+async function requestReview(item, scenario) {
   if(ReviewUI.busy)return;
   if(!ReviewUI.data?.sources.some(s=>s.provider!=="none")){showTab("settings");return;}
   setReviewBusy(true);renderReviewSelection();
   try {
-    const selection=await selectedPayload(items);
+    const selection=await selectedPayload(item ? [item] : undefined);
     const modelSource = ReviewUI.modelSource || "auto";
     const source = ReviewUI.data.sources.find(s => s.role === modelSource);
     const body = {...selection, model_source: modelSource};
     if (source?.supports_scenarios) body.scenario = scenario || ReviewUI.scenario || undefined;
     const job=await postOnce("/api/v1/ui/review/jobs",body);
-    rememberFindings(job.id);showTab("jobs/review/"+job.id);
-  } catch(e){setReviewFeedback(reviewError(e.messageKey||e.message));}
+    rememberFindings(job.id);
+    if (!item) {
+      showTab("jobs/review/"+job.id);
+      return;
+    }
+  } catch(e){
+    setReviewFeedback(reviewError(e.messageKey||e.message));
+    return;
+  }
   finally{setReviewBusy(false);renderReviewSelection();}
+  // A short review may finish before the queue poll sees it.
+  desk.reviewProgress = null;
+  if (location.hash !== "#review") return;
+  void refreshJobs();
+  const updated = await loadReview({background:true});
+  if (updated && location.hash === "#review" && ReviewUI.detailKey === item.key && document.activeElement === document.body)
+    $("#finding-detail .decision-summary h3")?.focus({preventScroll:true});
 }
 function lockReviewResults(locked) {
-  for (const id of ["review-pagination", "review-list", "review-selection", "review-quick-actions"]) $("#" + id).inert = locked;
-  $("#review-select-page").disabled = locked;
+  for (const id of ["review-pagination", "review-list", "review-selection", "review-quick-actions", "review-select-all"]) $("#" + id).inert = locked;
+  $("#review-select-page").disabled = locked || !ReviewUI.data?.items.length;
 }
 async function loadReview(options) {
   clearTimeout(ReviewUI.filterTimer);
   const preferenceVersion = captureVersion;
   const request=++ReviewUI.request;
   const background = options?.background === true;
+  for (const button of document.querySelectorAll("[data-review-view]"))
+    button.setAttribute("aria-pressed", String(button.dataset.reviewView === ReviewUI.view));
+  $("#review-advice-filter").hidden = ReviewUI.view !== "pending";
   if (!background) lockReviewResults(true);
   $("#review-list").setAttribute("aria-busy", "true");
   try {
@@ -994,6 +1097,7 @@ async function loadReview(options) {
     const rowId = focus?.closest("#review-list tr")?.querySelector(".finding-value")?.id;
     renderReview();
     lockReviewResults(false);
+    $("#finding-detail").inert = ReviewUI.busy;
     if (rowId) {
       const value = document.getElementById(rowId);
       (focus.matches("input") ? value?.closest("tr")?.querySelector("input") : value)?.focus({preventScroll:true});
@@ -1001,8 +1105,19 @@ async function loadReview(options) {
     $("#review-result .review-load-error")?.remove();
     return data;
   }catch(e){
-    if(request===ReviewUI.request)$("#review-result").replaceChildren(h("span",{class:"review-load-error"},
-      reviewError(e.messageKey||e.message), workButton("Повторить",loadReview)));
+    if (request === ReviewUI.request) {
+      const result = $("#review-result");
+      result.querySelector(".review-load-error")?.remove();
+      result.append(h("span", {class:"review-load-error"},
+        reviewError(e.messageKey || e.message), workButton("Повторить", () => loadReview())));
+      // Keep stale rows inspectable, but do not act on an old bulk selection
+      // under a different filter or repeat a completed decision.
+      if (ReviewUI.data && !background) {
+        $("#review-list").inert = false;
+        for (const input of $("#review-list").querySelectorAll('input[type="checkbox"]')) input.disabled = true;
+        $("#finding-detail").inert = true;
+      }
+    }
   }
   finally{if(request===ReviewUI.request)$("#review-list").setAttribute("aria-busy", "false");}
 }
@@ -1022,15 +1137,24 @@ function changedFilter(event) {
   ReviewUI.filterTimer = setTimeout(loadReview, 250);
 }
 function resetReviewFilters() {
-  if (ReviewUI.view === "proposals") ReviewUI.view = "pending";
+  $("#review-advice-all").checked = true;
   for(const [key, value] of [["source","all"],["sort","recent"],["query",""],["kind",""],["action",""]])
     $("#review-"+key).value=value;
   changedFilter();
   $("#review-query").focus();
 }
-$("#review-advice-filter").onchange = event => { ReviewUI.view = event.target.checked ? "proposals" : "pending"; changedFilter(); };
+$("#review-actions-toggle").onclick = event => {
+  const actions = $("#review-actions");
+  actions.hidden = !actions.hidden;
+  event.currentTarget.setAttribute("aria-expanded", String(!actions.hidden));
+};
+$("#review-advice-filter").onchange = changedFilter;
 $("#review-clear-filters").onclick=resetReviewFilters;
-for(const b of document.querySelectorAll("[data-review-view]")) b.onclick=()=>{ReviewUI.view=b.dataset.reviewView;changedFilter();};
+for (const button of document.querySelectorAll("[data-review-view]")) button.onclick = () => {
+  ReviewUI.view = button.dataset.reviewView;
+  $("#review-advice-all").checked = true;
+  changedFilter();
+};
 for(const id of ["review-source","review-sort","review-kind","review-action"])$("#"+id).onchange=changedFilter;
 $("#review-query").oninput=changedFilter;
 $("#review-refresh").onclick=()=>{ReviewUI.browseSet=null;loadReview();};

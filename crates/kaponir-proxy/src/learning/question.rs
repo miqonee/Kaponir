@@ -14,11 +14,20 @@ use std::{collections::BTreeSet, time::Duration};
 pub(crate) struct Capture {
     messages: Value,
     pub answer: Answer,
+    pub(crate) commands: crate::chat_commands::Active,
 }
 
 impl Capture {
     pub(crate) fn into_input(mut self) -> Value {
         if self.messages.is_object() {
+            if let Some(parts) = self.messages["parts"].as_array_mut() {
+                for part in parts {
+                    if let Some(Value::String(s)) = part.get_mut("content") {
+                        self.commands.redact_for_learning(s);
+                    }
+                }
+            }
+            self.commands.redact_for_learning(&mut self.answer.text);
             self.messages["answer"] = Value::String(self.answer.text);
             self.messages["answer_truncated"] = Value::Bool(self.answer.truncated);
         }
@@ -68,6 +77,7 @@ pub(crate) fn capture(messages: &Value) -> Capture {
     Capture {
         messages: capture_parts(messages),
         answer: Answer::default(),
+        commands: Default::default(),
     }
 }
 
@@ -155,6 +165,12 @@ pub(super) struct Question {
     events: BTreeSet<u64>,
     seen: BTreeSet<String>,
     pending: Vec<Piece>,
+    #[serde(default)]
+    pending_review: BTreeSet<i64>,
+    #[serde(default)]
+    current_review: BTreeSet<i64>,
+    #[serde(default)]
+    reviewed: BTreeSet<i64>,
     // Byte boundaries in Job.source for the current batch, used by findings.
     origins: Vec<(usize, u64)>,
     pub(super) deadline: u64,
@@ -168,10 +184,27 @@ pub(super) struct Question {
 }
 
 impl Question {
+    fn has_pending(&self) -> bool {
+        !self.pending.is_empty() || !self.pending_review.is_empty()
+    }
+
+    pub(super) fn review_ids(&self) -> &BTreeSet<i64> {
+        &self.current_review
+    }
+
+    pub(super) fn detector_keys(&self) -> BTreeSet<String> {
+        self.reviewed
+            .iter()
+            .chain(&self.current_review)
+            .map(|id| format!("detector:{id}"))
+            .collect()
+    }
+
     pub(super) fn summary(&self) -> Value {
         json!({"session_id":self.session_id,"turn_id":self.turn_id,"number":self.number,
             "event_id":self.events.first(),"requests":self.events.len(),"release":self.current_release.or(self.release),
-            "passes":self.passes,"partial":self.partial})
+            "passes":self.passes,"partial":self.partial,
+            "detector_findings":self.reviewed.len()+self.current_review.len()})
     }
 
     fn add(&mut self, event: u64, text: &str) {
@@ -193,6 +226,8 @@ impl Question {
 
     pub(super) fn clear_input(&mut self) {
         self.pending.clear();
+        self.pending_review.clear();
+        self.current_review.clear();
         self.origins.clear();
     }
 
@@ -271,6 +306,9 @@ pub(super) fn collect(
                 events: BTreeSet::new(),
                 seen: BTreeSet::new(),
                 pending: Vec::new(),
+                pending_review: BTreeSet::new(),
+                current_review: BTreeSet::new(),
+                reviewed: BTreeSet::new(),
                 origins: Vec::new(),
                 deadline: now + IDLE_MS,
                 release: None,
@@ -287,29 +325,42 @@ pub(super) fn collect(
     if !q.events.insert(event.id) {
         return Ok(());
     }
-    for part in parts {
-        if matches!(part["role"].as_str(), Some("user" | "tool" | "function"))
-            && let Some(text) = part["content"].as_str()
-        {
+    let final_answer = answer(event, input);
+    if settings.analysis.review_after_answer() {
+        q.pending_review.extend(
+            event
+                .usage
+                .review_ids
+                .iter()
+                .copied()
+                .filter(|id| !q.reviewed.contains(id) && !q.current_review.contains(id)),
+        );
+    }
+    if settings.analysis.background {
+        for part in parts {
+            if matches!(part["role"].as_str(), Some("user" | "tool" | "function"))
+                && let Some(text) = part["content"].as_str()
+            {
+                q.add(event.id, text);
+            }
+        }
+        q.partial |=
+            input["partial"] == true || final_answer.is_some() && input["answer_truncated"] == true;
+        if let Some(text) = final_answer {
             q.add(event.id, text);
         }
     }
-    let final_answer = answer(event, input);
-    q.partial |=
-        input["partial"] == true || final_answer.is_some() && input["answer_truncated"] == true;
-    if let Some(text) = final_answer {
-        q.add(event.id, text);
-    }
-    if q.events.last() == Some(&event.id) && (!q.pending.is_empty() || final_answer.is_some()) {
+    if q.events.last() == Some(&event.id) && (q.has_pending() || final_answer.is_some()) {
         q.deadline = now + IDLE_MS;
         q.release = final_answer.is_some().then_some(Release::Answer);
     }
-    if previous_state.is_none() && q.pending.is_empty() {
+    if previous_state.is_none() && !q.has_pending() {
         return Ok(());
     }
-    if !q.pending.is_empty()
+    if q.has_pending()
         && !matches!(job.state.as_str(), "running" | "failed")
         && job.source.is_empty()
+        && q.current_review.is_empty()
     {
         let ready = q.release.is_some();
         job.requeue();
@@ -375,11 +426,12 @@ pub(super) fn release_due(
 }
 
 pub(super) fn claim(job: &mut Job) {
-    let Some(q) = &mut job.question else { return };
-    if !job.source.is_empty() {
+    if job.has_claimed_input() {
         return;
     } // retry or process restart
+    let Some(q) = &mut job.question else { return };
     q.current_release = q.release;
+    q.current_review = std::mem::take(&mut q.pending_review);
     q.pending.sort_by_key(|part| part.event);
     q.origins.clear();
     for part in &q.pending {
@@ -411,18 +463,19 @@ pub(super) fn finish(
         return (None, 0);
     }
     q.processing_ms += elapsed.as_millis() as u64;
+    q.reviewed.append(&mut q.current_review);
     let completion_time =
-        (q.pending.is_empty() && !q.completed_once).then(|| Duration::from_millis(q.processing_ms));
+        (!q.has_pending() && !q.completed_once).then(|| Duration::from_millis(q.processing_ms));
     q.completed_once |= completion_time.is_some();
     let batch_release = q.current_release.take();
-    if q.pending.is_empty() {
+    if !q.has_pending() {
         q.release = batch_release.or(q.release);
     }
     let extracted = job.extracted.saturating_sub(q.counted);
     q.counted = job.extracted;
     q.passes += 1;
     q.origins.clear();
-    if !q.pending.is_empty() {
+    if q.has_pending() {
         if q.deadline <= job.updated && q.release.is_none() {
             q.release = Some(Release::Inactivity);
         }
@@ -499,6 +552,55 @@ mod tests {
         );
         store_job(v, job).unwrap();
         (elapsed.is_some(), extracted)
+    }
+
+    #[test]
+    fn deferred_detector_review_reuses_the_question_job() {
+        let v = vault();
+        let mut settings = Settings::default();
+        settings.analysis.background = false;
+        settings.analysis.auto_review = true;
+        settings.analysis.review_timing = super::super::ReviewTiming::AfterAnswer;
+        let input = json!({"parts": [{"role":"user","content":"do not retain this"}]});
+        let turn = Turn::from_payload("session", &json!({"messages":input["parts"]})).unwrap();
+        let id = format!("learning:job:question:{}", turn.id);
+        let mut event: Event = serde_json::from_value(json!({"id":1,"time_ms":100,"provider":"openai",
+            "status":200,"outcome":"ok","duration_ms":1,"sent":true,"usage":Usage::default(),"session_id":"session"})).unwrap();
+        event.inspector = Some(EventInspector::default());
+        event.usage.review_ids = vec![42, 43];
+        collect(&v, &settings, &event, &turn, &input, 100).unwrap();
+        assert_eq!(read(&v, &id).state, "collecting");
+        release_due(&v, 101, &BTreeSet::new()).unwrap();
+        assert_eq!(read(&v, &id).state, "collecting");
+
+        event.id = 2;
+        event.usage.review_ids = vec![43, 44];
+        collect(
+            &v,
+            &settings,
+            &event,
+            &turn,
+            &json!({"parts":[],"answer":"done"}),
+            110,
+        )
+        .unwrap();
+        let mut job = start_job(&v, &id);
+        assert!(job.source.is_empty());
+        assert_eq!(
+            *job.question.as_ref().unwrap().review_ids(),
+            BTreeSet::from([42, 43, 44])
+        );
+        assert_eq!(complete(&v, &mut job, 120), (true, 0));
+
+        event.id = 3;
+        event.usage.review_ids = vec![43, 45];
+        collect(&v, &settings, &event, &turn, &input, 130).unwrap();
+        release_due(&v, 130 + IDLE_MS, &BTreeSet::new()).unwrap();
+        let job = start_job(&v, &id);
+        assert_eq!(
+            *job.question.as_ref().unwrap().review_ids(),
+            BTreeSet::from([45])
+        );
     }
 
     #[test]

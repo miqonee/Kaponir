@@ -9,6 +9,7 @@
 //! ```
 
 pub mod anthropic;
+mod chat_commands;
 mod conversation;
 mod dataset;
 pub mod discovery;
@@ -25,17 +26,22 @@ mod review;
 mod server;
 pub mod sse;
 mod state;
+pub mod system_prompt;
 mod traffic;
 mod walk;
 mod web;
 mod worker;
 
-use kaponir_core::rules::{Rule, RuleFile};
+use kaponir_core::rules::{Rule, RuleAction, RuleFile};
+use kaponir_core::score::Strategy;
 use kaponir_core::{Engine, Scope};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+pub use image_protection::InstallFailure as OcrInstallFailure;
+pub use image_protection::Profile as ImageProtectionProfile;
 pub use image_protection::Settings as ImageProtectionSettings;
+pub use image_protection::UrlMask as ImageProtectionUrlMask;
 pub use server::router;
 pub use state::{Cx, RuleEditError, State};
 
@@ -47,6 +53,15 @@ pub trait WorkerManager: Send + Sync {
     fn start(&self) -> anyhow::Result<()>;
     fn stop(&self) -> anyhow::Result<()>;
     fn running(&self) -> bool;
+}
+
+/// Host integration for installing and finding the managed RapidOCR environment.
+pub trait OcrRuntime: Send + Sync {
+    fn managed_python(&self) -> Option<std::path::PathBuf>;
+    fn install(&self) -> anyhow::Result<()>;
+    fn install_profile(&self, _profile: ImageProtectionProfile) -> anyhow::Result<()> {
+        self.install()
+    }
 }
 
 /// Правила одного контура, как они лежат в хранилище правил.
@@ -72,6 +87,16 @@ pub enum RulePattern {
     Value(String),
     Template(String),
     Regex(String),
+}
+
+#[derive(Deserialize)]
+pub struct RuleEditFields {
+    pub action: RuleAction,
+    pub kind: String,
+    pub case_sensitive: bool,
+    pub enforced: bool,
+    pub strategy: Option<Strategy>,
+    pub note: String,
 }
 
 /// Хранилище правил контуров и сборка движка из них. Реализуется приложением (файлы в `KAPONIR_HOME`),
@@ -112,6 +137,7 @@ pub trait Control: Send + Sync {
         _index: usize,
         _revision: &str,
         _pattern: RulePattern,
+        _fields: Option<RuleEditFields>,
     ) -> anyhow::Result<Engine> {
         anyhow::bail!("rule editing is unavailable")
     }
@@ -136,6 +162,13 @@ pub trait Control: Send + Sync {
     }
     /// Заменяет список корпоративных доменов контура.
     fn set_corp_domains(&self, scope: Scope, domains: &[String]) -> anyhow::Result<()>;
+    fn set_public_packs(
+        &self,
+        _scope: Scope,
+        _packs: &[kaponir_core::rules::PublicPack],
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("public packs unavailable")
+    }
     fn build_engine(&self) -> anyhow::Result<Engine>;
     /// Автоматическое переобучение локальной модели S1 (ngram) при появлении новых меток.
     fn auto_train_s1(&self) -> anyhow::Result<bool> {
@@ -150,6 +183,8 @@ pub struct ProxyConfig {
     pub listen: String,
     /// Optional management API of the separate document worker.
     pub worker_url: Option<String>,
+    /// Installation-wide availability of dataset collection, editing and export.
+    pub dataset_enabled: bool,
     /// Protection for inline images on the proxy request path.
     pub ocr: ImageProtectionSettings,
     /// Куда уходят запросы Anthropic Messages (провайдер или следующий прокси, например 9router).
@@ -174,6 +209,7 @@ impl Default for ProxyConfig {
         Self {
             listen: "127.0.0.1:8787".into(),
             worker_url: None,
+            dataset_enabled: true,
             ocr: ImageProtectionSettings::default(),
             anthropic_upstream: "https://api.anthropic.com".into(),
             openai_upstream: "https://api.openai.com".into(),
@@ -184,6 +220,14 @@ impl Default for ProxyConfig {
             public_occurrences: None,
             scope: Scope::Personal,
         }
+    }
+}
+
+impl ProxyConfig {
+    pub fn configured_worker_url(&self) -> Option<String> {
+        std::env::var("KAPONIR_WORKER_URL")
+            .ok()
+            .or_else(|| self.worker_url.clone())
     }
 }
 

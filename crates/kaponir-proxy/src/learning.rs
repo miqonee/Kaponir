@@ -171,6 +171,14 @@ impl Default for ChunkSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewTiming {
+    #[default]
+    AsFound,
+    AfterAnswer,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AnalysisSettings {
@@ -183,6 +191,7 @@ pub struct AnalysisSettings {
     pub url: String,
     pub background: bool,
     pub auto_review: bool,
+    pub review_timing: ReviewTiming,
     pub auto_apply: bool,
     pub threshold: f64,
     pub timeout_seconds: u64,
@@ -200,12 +209,24 @@ impl Default for AnalysisSettings {
             url: String::new(),
             background: true,
             auto_review: false,
+            review_timing: ReviewTiming::AsFound,
             auto_apply: true,
             threshold: 0.85,
             timeout_seconds: 180,
             inference: InferenceSettings::default(),
             chunking: ChunkSettings::default(),
         }
+    }
+}
+impl AnalysisSettings {
+    pub(crate) fn review_after_answer(&self) -> bool {
+        self.auto_review && self.review_timing == ReviewTiming::AfterAnswer
+    }
+
+    fn sync_review_queue(&self, v: &SqliteVault) -> anyhow::Result<()> {
+        v.set_automatic_finding_review(self.auto_review)?;
+        v.set_queue_detector_findings(!self.review_after_answer())?;
+        Ok(())
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -379,6 +400,7 @@ enum LearningProgress {
     Saving {
         found: usize,
     },
+    Reviewing,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -529,6 +551,14 @@ fn list<T: DeserializeOwned>(v: &SqliteVault, kind: &str, limit: usize) -> anyho
         .collect()
 }
 impl Job {
+    fn has_claimed_input(&self) -> bool {
+        !self.source.is_empty()
+            || self
+                .question
+                .as_ref()
+                .is_some_and(|q| !q.review_ids().is_empty())
+    }
+
     fn clear_input(&mut self) {
         self.source.clear();
         self.context.clear();
@@ -560,7 +590,7 @@ fn store_job_meta(v: &SqliteVault, j: &Job, question: Option<Value>) -> anyhow::
         v,
         &format!("meta:{}", j.id),
         "learning-job-meta",
-        &json!({"id":j.id,"question":question,"request_key":j.request_key,"name":j.name,"model":j.model,"scenario":j.scenario,"kind":j.kind,"state":j.state,"created":j.created,"updated":j.updated,"started":j.started,"progress":j.progress,"last_call":j.last_call,"extracted":j.extracted,"error":j.error,"inference":j.inference,"retryable":!j.source.is_empty()&&j.state=="failed"}),
+        &json!({"id":j.id,"question":question,"request_key":j.request_key,"name":j.name,"model":j.model,"scenario":j.scenario,"kind":j.kind,"state":j.state,"created":j.created,"updated":j.updated,"started":j.started,"progress":j.progress,"last_call":j.last_call,"extracted":j.extracted,"error":j.error,"inference":j.inference,"retryable":j.has_claimed_input()&&j.state=="failed"}),
     )
 }
 fn forget_alias(v: &SqliteVault, id: &str, key: Option<&str>) -> anyhow::Result<()> {
@@ -641,9 +671,19 @@ pub(crate) fn transaction<T>(
     }
 }
 fn job_entry_count(v: &SqliteVault, id: &str) -> anyhow::Result<usize> {
-    Ok(record::<Vec<String>>(v, &format!("learning:index:{id}"))?
-        .unwrap_or_default()
-        .len())
+    Ok(job_entries(v, id)?.len())
+}
+fn job_entries(v: &SqliteVault, id: &str) -> anyhow::Result<Vec<String>> {
+    Ok(record(v, &format!("learning:index:{id}"))?.unwrap_or_default())
+}
+pub(crate) fn question_detector_keys(
+    v: &SqliteVault,
+    id: &str,
+) -> anyhow::Result<BTreeSet<String>> {
+    Ok(record::<Job>(v, id)?
+        .and_then(|job| job.question)
+        .map(|q| q.detector_keys())
+        .unwrap_or_default())
 }
 fn counter(v: &SqliteVault, f: impl FnOnce(&mut Counters)) -> anyhow::Result<()> {
     let mut c: Counters = private(v, "learning:counters")?;
@@ -714,6 +754,7 @@ impl Learning {
             job.requeue();
             store_job(v, &job)?;
         }
+        settings.analysis.sync_review_queue(v)?;
         let automatic_review = settings.analysis.enabled && settings.analysis.auto_review;
         Ok(Arc::new(Self {
             activity_since_ms,
@@ -729,7 +770,9 @@ impl Learning {
             .settings
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        s.analysis.enabled && s.analysis.provider != "none" && s.analysis.background
+        s.analysis.enabled
+            && s.analysis.provider != "none"
+            && (s.analysis.background || s.analysis.review_after_answer())
     }
     pub(crate) fn queue_wait(&self) -> Option<QueueWait> {
         *self
@@ -928,7 +971,7 @@ pub(crate) fn enqueue_event(
     let settings = learning.snapshot();
     if !settings.analysis.enabled
         || settings.analysis.provider == "none"
-        || !settings.analysis.background
+        || !(settings.analysis.background || settings.analysis.review_after_answer())
         || !(event.outcome == "ok"
             || event.outcome == "cancelled" && event.sent && event.turn.is_some())
         || matches!(
@@ -944,6 +987,9 @@ pub(crate) fn enqueue_event(
     }
     if let (Some(turn), Some(input)) = (&event.turn, messages) {
         return question::collect(v, &settings, event, turn, input, now_ms());
+    }
+    if !settings.analysis.background {
+        return Ok(());
     }
     let Some(messages) = messages.and_then(|value| value.get("parts").unwrap_or(value).as_array())
     else {
@@ -1527,8 +1573,10 @@ fn save_settings(
                     &serde_json::to_vec(&previous.analysis.parallelism)?,
                 )?;
             }
-            if settings.analysis.auto_review != previous.analysis.auto_review {
-                v.set_automatic_finding_review(settings.analysis.auto_review)?;
+            if settings.analysis.auto_review != previous.analysis.auto_review
+                || settings.analysis.review_timing != previous.analysis.review_timing
+            {
+                effective.analysis.sync_review_queue(v)?;
             }
             v.set_private_setting(SETTINGS, &serde_json::to_vec(&settings)?)?;
             v.commit()?;
@@ -3152,6 +3200,38 @@ fn report_progress(st: &Shared, job: &mut Job, progress: LearningProgress) -> an
 }
 
 async fn process(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Result<usize> {
+    let discovery = if job.source.is_empty() {
+        Ok(0)
+    } else {
+        discover_in_job(st, job, s).await
+    };
+    if s.analysis.review_after_answer()
+        && let Some(question) = &job.question
+    {
+        let keys = st.with_vault(|_, v| {
+            let mut keys: BTreeSet<_> = question
+                .review_ids()
+                .iter()
+                .map(|id| format!("detector:{id}"))
+                .collect();
+            keys.extend(
+                job_entries(v, &job.id)?
+                    .into_iter()
+                    .map(|id| format!("learning:{id}")),
+            );
+            Ok(keys.into_iter().collect())
+        })?;
+        report_progress(st, job, LearningProgress::Reviewing)?;
+        let reviewed = crate::review::review_question(st, &job.id, s, keys).await;
+        discovery?;
+        reviewed?;
+    } else {
+        discovery?;
+    }
+    st.with_vault(|_, v| job_entry_count(v, &job.id))
+}
+
+async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Result<usize> {
     let mut categorization = s.categorization.clone();
     categorization.scenario = job
         .scenario
@@ -3597,6 +3677,7 @@ async fn process(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Result<usi
             && policy.auto_apply;
         st.with_vault(|_, v| {
             if policy.auto_review
+                && !(policy.review_after_answer() && job.question.is_some())
                 && is_new
                 && !eligible
                 && e.state == "pending"
@@ -3827,6 +3908,25 @@ pub(crate) async fn action(
 }
 
 // Rule and entry mutations share the caller's rule_changes guard.
+/// Reject one explicitly selected pending occurrence inside the caller's transaction.
+pub(crate) fn reject_pending(v: &SqliteVault, id: &str) -> anyhow::Result<()> {
+    let mut entry = record::<Entry>(v, id)?.ok_or_else(|| anyhow::anyhow!("entry_not_found"))?;
+    // A previous rule conflict can be pending in the current policy projection.
+    anyhow::ensure!(
+        entry.state == "pending" || entry.state == "conflict" && entry.reason == "existing_rule",
+        "entry_not_pending"
+    );
+    entry.state = "rejected".into();
+    entry.updated = now_ms();
+    put(
+        v,
+        &block_id(&entry.value),
+        "learning-block",
+        &json!({"created":now_ms()}),
+    )?;
+    store_entry(v, &entry)
+}
+
 pub(crate) fn change_entry(
     st: &State,
     id: &str,
@@ -3840,7 +3940,7 @@ pub(crate) fn change_entry(
                 let mut job =
                     record::<Job>(v, id)?.ok_or_else(|| anyhow::anyhow!("job_not_found"))?;
                 anyhow::ensure!(
-                    job.state != "running" && !job.source.is_empty(),
+                    job.state != "running" && job.has_claimed_input(),
                     "job_not_retryable"
                 );
                 job.requeue();

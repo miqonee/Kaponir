@@ -126,7 +126,7 @@ function jobGroup(job) {
   return ["queued", "collecting", "paused"].includes(job.state) ? job.state : "history";
 }
 function jobTitle(job) {
-  if (job.family === "ocr") return tr("Защита изображений");
+  if (job.family === "ocr") return tr("Защита изображений и PDF");
   if (job.family === "review" && job.automatic)
     return tr("Автопроверка находок · {{0}}", [number(job.total)]);
   if (job.family === "review") return job.total != null ? tr("Проверка находок · {{0}}", [number(job.total)]) : tr("Проверка находок");
@@ -180,7 +180,7 @@ function jobActivity(job) {
   if (group === "history") {
     let result;
     if (job.family === "learning" && job.extracted != null && ["succeeded","failed"].includes(job.state))
-      result = tr("Сохранено находок · {{0}}", [number(job.extracted)]);
+      result = tr("Сохранено находок · {{0}}", [number(job.extracted + (job.question?.detector_findings || 0))]);
     else if (job.family === "review" && job.total > 0)
       result = tr("Обработано {{0}} из {{1}}", [number(job.processed ?? job.completed ?? 0), number(job.total)]);
     else if (job.kind === "scan" && job.state === "succeeded" && job.total === 0)
@@ -203,6 +203,7 @@ function jobActivity(job) {
     if (pr?.stage === "detecting") return count("Поиск значений", "Фрагменты · {{0}} из {{1}}", pr.completed, pr.total);
     if (pr?.stage === "categorizing") return count("Категоризация находок", "Значения · {{0}} из {{1}}", pr.completed, pr.total);
     if (pr?.stage === "saving") return {label:tr("Сохранение результатов"), text:tr("Найдено кандидатов · {{0}}", [number(pr.found)])};
+    if (pr?.stage === "reviewing") return {label:tr("Проверка моделью"), indeterminate:true};
     return {label:tr(pr?.stage === "preparing" ? "Подготовка текста" : "Идёт фоновый анализ"), indeterminate:true};
   }
   if (job.kind === "download") {
@@ -421,7 +422,7 @@ function renderJob(job, family) {
         actions.append(workButton(tr("Открыть запрос №{{0}}", [job.event_id]), () => openInspector(job.event_id), "secondary"));
       else if (job.kind === "session" && job.session_id)
         actions.append(workButton("Открыть переписку",async()=>{await loadDashboard();openSession({session_id:job.session_id});},"secondary"));
-      if (job.extracted > 0 && ["failed","succeeded"].includes(job.state))
+      if ((job.extracted > 0 || job.question?.detector_findings > 0) && ["failed","succeeded"].includes(job.state))
         actions.append(workButton("Открыть находки этого запуска", () => openLearningResults(job.id), "secondary"));
       if (job.retryable) actions.append(workButton("Повторить", () => learningAction(job.id, "retry")));
       if (job.state === "queued" && job.queue_wait?.reason)
@@ -495,8 +496,11 @@ async function refreshJobs() {
         $("#review-list").getAttribute("aria-busy") !== "true" && !document.querySelector("#tab-review dialog[open]")) {
       const activity = data.review_activity || (data.preview || []).filter(job => job.family === "review").map(job => [job.id,job.state,job.completed]);
       const signature = JSON.stringify(activity), previous = desk.reviewProgress;
-      desk.reviewProgress = signature;
-      if (previous !== signature && (previous != null || activity.length)) void loadReview({background:true});
+      if (previous !== signature && (previous !== undefined || activity.length)) {
+        void loadReview({background:true}).then(updated => {
+          if (updated && seq === desk.sequence) desk.reviewProgress = signature;
+        });
+      } else desk.reviewProgress = signature;
     }
     const first = (data.preview || data.jobs)[0];
     const home = $("#home-job");
@@ -700,7 +704,7 @@ for (const input of document.querySelectorAll("[data-capture-review]")) input.on
     syncCapturePreference(input.checked, info.editable);
   }
 };
-$("#dataset-collect-form").onsubmit = async event => {
+if (datasetAvailable) $("#dataset-collect-form").onsubmit = async event => {
   event.preventDefault();
   const button = $("#dataset-collect");
   if (button.disabled) return;
@@ -1083,7 +1087,7 @@ async function loadVaultDataset(continueAt = null, example = null) {
   if (focusedFilter) filter.querySelector('[aria-pressed="true"]')?.focus({preventScroll:true});
   refreshFilePickers();
 }
-$("#dataset-migrate").onclick = async () => {
+if (datasetAvailable) $("#dataset-migrate").onclick = async () => {
   try {
     const items = await datasetOperation("readonly", (store, done) => {
       const req = store.getAll();
@@ -1102,7 +1106,7 @@ $("#dataset-migrate").onclick = async () => {
     fail(e);
   }
 };
-TABS.dataset = async () => {
+if (datasetAvailable) TABS.dataset = async () => {
   const example = desk.openExample;
   desk.openExample = null;
   desk.edit = null;
@@ -1407,7 +1411,7 @@ async function refreshWorkerReadings() {
   } finally { desk.readingsPending = false; }
 }
 
-$("#discover-collect").onclick = async () => {
+if (datasetAvailable) $("#discover-collect").onclick = async () => {
   try {
     const receipt = await postOnce("/api/v1/ui/dataset/collect", { keys: D.report.finding_keys });
     $("#d-source-summary").replaceChildren(

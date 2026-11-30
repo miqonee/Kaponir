@@ -211,6 +211,226 @@ async fn entries(base: &str) -> i64 {
 const PATH_TEXT: &str = "deploy to /srv/zorgbilling/releases";
 
 #[tokio::test]
+async fn deferred_review_batches_detector_findings_from_one_question() {
+    assert_eq!(run_review_timing("after_answer").await, [2]);
+}
+
+#[tokio::test]
+async fn immediate_review_processes_the_same_findings_in_two_calls() {
+    assert_eq!(run_review_timing("as_found").await, [1, 1]);
+}
+
+async fn run_review_timing(timing: &str) -> Vec<usize> {
+    let packets = Arc::new(Mutex::new(Vec::new()));
+    let model_packets = packets.clone();
+    let chat_payloads = Arc::new(Mutex::new(Vec::new()));
+    let upstream_payloads = chat_payloads.clone();
+    let service = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let model_packets = model_packets.clone();
+            let upstream_payloads = upstream_payloads.clone();
+            async move {
+                if body["model"] == "chat" {
+                    upstream_payloads.lock().unwrap().push(body.clone());
+                }
+                let (message, finish) = if body["model"] == "fixture-review" {
+                    let input: Value = serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+                    let items = input["items"].as_array().unwrap();
+                    model_packets.lock().unwrap().push(items.len());
+                    let decisions = items.iter().map(|item| json!({"id":item["id"], "action":"review",
+                        "kind":"PROJ", "scope":"team", "confidence":0.7, "reason":"Insufficient context."})).collect::<Vec<_>>();
+                    (json!({"role":"assistant","content":json!({"decisions":decisions}).to_string()}), "stop")
+                } else if body["messages"].as_array().unwrap().len() == 1 {
+                    (json!({"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}), "tool_calls")
+                } else {
+                    (json!({"role":"assistant","content":"Done."}), "stop")
+                };
+                axum::Json(json!({"choices":[{"index":0,"message":message,"finish_reason":finish}]}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+
+    let st = State::new(
+        engine(&[], None),
+        SqliteVault::open_in_memory(&[1; 32]).unwrap(),
+        "me",
+        ProxyConfig {
+            openai_upstream: upstream.clone(),
+            system_hint: false,
+            ..ProxyConfig::default()
+        },
+    )
+    .unwrap()
+    .with_control(Box::<MemControl>::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, kaponir_proxy::router(Arc::new(st)))
+            .await
+            .unwrap()
+    });
+
+    let (status, saved) = call("PUT", format!("{base}/api/v1/ui/analysis"), Some(json!({"settings":{
+        "provider":"api", "url":format!("{upstream}/v1/chat/completions"), "model":"fixture-review",
+        "enabled":true, "background":false, "auto_review":true, "review_timing":timing, "auto_apply":false
+    }}))).await;
+    assert_eq!(status, 200, "{saved}");
+    const CREDENTIAL: &str = "FixtureOnly_987654321";
+    let user = json!({"role":"user","content":format!("{PATH_TEXT}\npassword: {CREDENTIAL}")});
+    let chat = format!("{base}/v1/chat/completions");
+    let (status, first) = call(
+        "POST",
+        chat.clone(),
+        Some(json!({"model":"chat","messages":[user]})),
+    )
+    .await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["choices"][0]["finish_reason"], "tool_calls");
+    assert!(
+        !chat_payloads.lock().unwrap()[0]
+            .to_string()
+            .contains(CREDENTIAL)
+    );
+    let deferred = timing == "after_answer";
+    let waiting = if deferred {
+        let (_, waiting) = call("GET", format!("{base}/api/v1/ui/jobs"), None).await;
+        assert_eq!(waiting["jobs"][0]["state"], "collecting", "{waiting}");
+        assert!(packets.lock().unwrap().is_empty());
+        waiting
+    } else {
+        wait_for_review_jobs(&base, 1).await
+    };
+
+    let (status, reply) = call("POST", chat, Some(json!({"model":"chat","messages":[
+        user, first["choices"][0]["message"], {"role":"tool","tool_call_id":"call_1","content":"deploy to /srv/UncertainReview/releases"}
+    ]}))).await;
+    assert_eq!(status, 200, "{reply}");
+    let jobs = wait_for_review_jobs(&base, if deferred { 1 } else { 2 }).await;
+    if deferred {
+        let job = &jobs["jobs"][0];
+        assert_eq!(job["id"], waiting["jobs"][0]["id"]);
+        assert_eq!(job["question"]["requests"], 2);
+        assert_eq!(job["question"]["detector_findings"], 2);
+        let (_, findings) = call(
+            "GET",
+            format!(
+                "{base}/api/v1/ui/review?learning_job={}",
+                job["id"].as_str().unwrap()
+            ),
+            None,
+        )
+        .await;
+        let items = findings["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "{findings}");
+        assert!(
+            items
+                .iter()
+                .all(|item| item["recommendation"]["job_id"] == job["id"])
+        );
+    }
+    packets.lock().unwrap().clone()
+}
+
+async fn wait_for_review_jobs(base: &str, count: usize) -> Value {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let (_, result) = call("GET", format!("{base}/api/v1/ui/jobs"), None).await;
+            let jobs = result["jobs"].as_array().unwrap();
+            assert!(jobs.len() <= count, "{result}");
+            assert!(jobs.iter().all(|job| job["state"] != "failed"), "{result}");
+            if jobs.len() == count && jobs.iter().all(|job| job["state"] == "succeeded") {
+                break result;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("review jobs did not finish")
+}
+
+#[tokio::test]
+async fn grouped_close_updates_only_explicit_compatible_occurrences() {
+    let vault = SqliteVault::open_in_memory(&[1; 32]).unwrap();
+    for (name, source, scope, updated) in [
+        ("a", "doc-a", "team", 4),
+        ("b", "doc-b", "team", 3),
+        ("unselected", "doc-c", "team", 2),
+        ("personal", "doc-d", "personal", 1),
+    ] {
+        let id = format!("learning:entry:{name}");
+        let record = json!({
+            "id": id, "job_id": format!("document/{source}"), "source": source,
+            "created": updated, "updated": updated, "value": "SyntheticFixtureProject",
+            "quote": format!("{source}: SyntheticFixtureProject"), "kind": "PROJ",
+            "scope": scope, "model": "", "classifier": "", "state": "pending",
+            "reason": "", "rule_id": "", "automatic": false,
+        });
+        vault
+            .put_app_record(
+                &id,
+                "learning-entry-pending",
+                &serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+    }
+    let st = State::new(engine(&[], None), vault, "me", ProxyConfig::default())
+        .unwrap()
+        .with_control(Box::<MemControl>::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, kaponir_proxy::router(Arc::new(st)))
+            .await
+            .unwrap();
+    });
+
+    let review = format!("{base}/api/v1/ui/review");
+    let (status, before) = call("GET", review.clone(), None).await;
+    assert_eq!(status, 200, "{before}");
+    let cards = before["items"].as_array().unwrap();
+    assert_eq!(cards.len(), 2, "{before}");
+    let group = cards.iter().find(|row| row["scope"] == "team").unwrap();
+    assert_eq!(group["id"], "learning:entry:a", "{before}");
+    assert_eq!(group["occurrence_keys"].as_array().unwrap().len(), 3);
+
+    let (status, result) = call(
+        "POST",
+        format!("{review}/learning/learning:entry:a/reject"),
+        Some(json!({
+            "seen_excerpt": group["excerpt_id"],
+            "occurrences": [
+                "learning:learning:entry:a", "learning:learning:entry:b",
+                "learning:learning:entry:b", "learning:learning:entry:personal", "missing",
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["updated"], 2, "{result}");
+    let (_, after) = call("GET", format!("{review}?status=all"), None).await;
+    let remaining = after["items"].as_array().unwrap();
+    for (id, state) in [
+        ("learning:entry:a", "rejected"),
+        ("learning:entry:b", "rejected"),
+        ("learning:entry:unselected", "pending"),
+        ("learning:entry:personal", "pending"),
+    ] {
+        assert!(
+            remaining
+                .iter()
+                .any(|row| row["id"] == id && row["state"] == state),
+            "{id} should be {state}: {after}",
+        );
+    }
+    let (_, rules) = call("GET", format!("{base}/api/v1/rules"), None).await;
+    assert!(!rules.to_string().contains("SyntheticFixtureProject"));
+}
+
+#[tokio::test]
 async fn unified_review_distinguishes_closing_exceptions_and_rollback() {
     let base = spawn(None).await;
     mask(&base, PATH_TEXT, json!({"commit":true})).await;
@@ -406,6 +626,36 @@ async fn model_review_is_async_durable_and_stale_results_cannot_be_applied() {
     assert_eq!(list["items"][0]["probability"], item["probability"]);
     assert_eq!(list["items"][0]["recommendation"]["kind"], item["kind"]);
     assert_eq!(list["items"][0]["recommendation"]["verdict_only"], true);
+    let review_url = format!("{base}/api/v1/ui/review");
+    let finding_key = key.as_str().unwrap();
+    for (filter, total) in [("pending", 1), ("proposals", 1), ("without_proposals", 0)] {
+        let (status, page) = call(
+            "GET",
+            format!("{review_url}?keys={finding_key}&status={filter}&limit=1"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "{page}");
+        assert_eq!(page["total"], total, "{filter}: {page}");
+    }
+    let (status, result) = call(
+        "POST",
+        format!(
+            "{review_url}/detector/{}/decline-proposal",
+            item["id"].as_str().unwrap()
+        ),
+        Some(json!({"proposal_id":list["items"][0]["proposal"]["id"]})),
+    )
+    .await;
+    assert_eq!(status, 200, "{result}");
+    let (status, selection) = call(
+        "POST",
+        format!("{review_url}/selection"),
+        Some(json!({"keys":finding_key,"status":"without_proposals"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{selection}");
+    assert_eq!(selection["total"], 1);
     let rules = call("GET", format!("{base}/api/v1/rules"), None).await.1;
     assert!(!rules.to_string().contains("review-"));
     mask(

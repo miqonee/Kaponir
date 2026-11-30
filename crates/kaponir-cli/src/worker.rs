@@ -44,24 +44,32 @@ pub fn run(
     home: &crate::Home,
     args: &[std::ffi::OsString],
 ) -> anyhow::Result<std::process::ExitCode> {
-    let python = std::env::var_os("KAPONIR_WORKER_PYTHON").unwrap_or_else(|| {
-        if cfg!(windows) {
-            "python".into()
-        } else {
-            "python3".into()
-        }
-    });
+    let configured_python = std::env::var_os("KAPONIR_WORKER_PYTHON");
+    let python = configured_python
+        .clone()
+        .or_else(|| crate::ocr::managed_python(home).map(PathBuf::into_os_string))
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "python".into()
+            } else {
+                "python3".into()
+            }
+        });
     // A file-backed stdin also works under Windows' short command-line limit.
-    let code = concat!(
-        include_str!("../../../scripts/benchmark_resources.py"),
-        "\n",
-        include_str!("../../../scripts/kaponir_inference.py"),
-        "\n",
-        include_str!("../../../scripts/kaponir_worker.py")
+    let ocr_script = serde_json::to_string(include_str!("../../../scripts/kaponir_rapidocr.py"))?;
+    let code = format!(
+        "KAPONIR_RAPIDOCR_SOURCE = {ocr_script}\n{}",
+        concat!(
+            include_str!("../../../scripts/benchmark_resources.py"),
+            "\n",
+            include_str!("../../../scripts/kaponir_inference.py"),
+            "\n",
+            include_str!("../../../scripts/kaponir_worker.py")
+        )
     );
     let nonce = kaponir_vault::key_to_hex(&kaponir_vault::generate_key()?);
     let path = std::env::temp_dir().join(format!("kaponir-worker-{nonce}.py"));
-    crate::write_secret(&path, code)?;
+    crate::write_secret(&path, &code)?;
     let script = std::fs::File::open(&path)?;
     std::fs::remove_file(path)?;
     let mut command = std::process::Command::new(python);
@@ -71,6 +79,11 @@ pub fn run(
         .args(args)
         .env("KAPONIR_HOME", &home.dir)
         .env("KAPONIR_EXECUTABLE", std::env::current_exe()?);
+    if configured_python.is_none() {
+        command.env("KAPONIR_MANAGED_OCR_RUNTIME", crate::ocr::runtime_dir(home));
+    } else {
+        command.env_remove("KAPONIR_MANAGED_OCR_RUNTIME");
+    }
     #[cfg(unix)]
     {
         // Python becomes PID 1 in the worker container and receives stop signals directly.
