@@ -1144,7 +1144,7 @@ td small { display: block; }
 .console-table {width:100%; border-collapse:collapse}
 .console-table tbody :is(th,td) {padding:5px 10px; vertical-align:middle; text-align:start}
 .sessions-table tbody th {position:static; font-size:13px; background:var(--panel); text-transform:none; letter-spacing:normal}
-.sessions-table .num {text-align:end}
+.sessions-table .num,.sessions-table thead th:nth-child(4),.sessions-table thead th:nth-child(5) {text-align:center}
 .sessions-table .traffic-action {text-align:end; width:1%; white-space:nowrap}
 .sessions-table .traffic-model {overflow-wrap:anywhere; white-space:normal; max-width:26ch}
 .sessions-table .session-open,.session-toggle,.request-leaf {display:inline-flex; align-items:center; margin:0; gap:6px; white-space:nowrap; color:var(--text)}
