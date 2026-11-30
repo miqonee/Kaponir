@@ -131,8 +131,11 @@ def check_navigation(page, output):
         issue = root.locator('[data-session-issues="8b31a6f0902c"]')
         expect(issue).to_have_text('Требуют внимания · 6 из 22')
         expect(root.locator('.session-row')).to_have_count(2)
-        by_session = root.locator('.session-row').first
-        assert by_session.locator('.session-open').bounding_box()['y'] < by_session.bounding_box()['y'] + 18
+        page.wait_for_function('''() => {
+            const open = document.querySelector('#events-table [data-session-open="8b31a6f0902c"]');
+            return open?.getClientRects().length &&
+                open.getBoundingClientRect().top < open.closest('tr').getBoundingClientRect().top + 18;
+        }''')
         page.screenshot(path=str(output / 'sessions-summary.png'))
         issue.click()
         expect(root.locator('.session-children')).to_have_count(6)
