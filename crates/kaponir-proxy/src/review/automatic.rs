@@ -43,6 +43,67 @@ pub(super) fn finding(v: &SqliteVault, key: &str) -> anyhow::Result<Option<Value
     }
 }
 
+fn targets(st: &Shared, keys: &[String], skip_reviewed: bool) -> anyhow::Result<Vec<Target>> {
+    let rules = active_rules(st)?;
+    st.with_vault(|_, v| {
+        let mut targets = Vec::new();
+        for key in keys {
+            let Some(mut item) = finding(v, key)? else {
+                continue;
+            };
+            rules.project(&mut item);
+            if !needs_decision(&item) || item["protected"] == true {
+                continue;
+            }
+            let fingerprint = fingerprint(&item);
+            if skip_reviewed && let Some(bytes) = v.app_record(&format!("review-rec:{key}"))? {
+                let rec: Value = serde_json::from_slice(&bytes)?;
+                if rec["fingerprint"] == fingerprint
+                    && rec["state"] != "failed"
+                    && recommendation_revision(&rec) == Some(st.learning.snapshot().revision)
+                {
+                    continue;
+                }
+            }
+            targets.push(Target {
+                key: key.clone(),
+                fingerprint,
+            });
+        }
+        Ok(targets)
+    })
+}
+
+pub(crate) async fn review_question(
+    st: &Shared,
+    id: &str,
+    settings: &learning::Settings,
+    keys: Vec<String>,
+) -> anyhow::Result<()> {
+    let _queue = st.review_queue.lock().await;
+    let policy = st.learning.snapshot().analysis;
+    if !policy.enabled || !policy.review_after_answer() {
+        return Ok(());
+    }
+    let targets = {
+        let _rules = st.rule_changes.lock().await;
+        targets(st, &keys, true)?
+    };
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let source = learning::automatic_review_source(settings)?;
+    let mut job = json!({
+        "id": id, "revision": source["revision"], "source": source,
+        "automatic": true, "total": targets.len(), "error": ""
+    });
+    run_packets(st, &mut job, &targets, false).await?;
+    if let Some(error) = job["error"].as_str().filter(|e| !e.is_empty()) {
+        anyhow::bail!(error.to_owned());
+    }
+    Ok(())
+}
+
 async fn next_job(st: &Shared) -> anyhow::Result<Option<(Value, Vec<Target>)>> {
     let _settings = st.learning_changes.lock().await;
     let settings = st.learning.snapshot();
@@ -58,21 +119,9 @@ async fn next_job(st: &Shared) -> anyhow::Result<Option<(Value, Vec<Target>)>> {
     }
     let source = learning::automatic_review_source(&settings)?;
     let _rules = st.rule_changes.lock().await;
-    let rules = active_rules(st)?;
+    let targets = targets(st, &keys, false)?;
     st.with_vault(|_, v| {
         learning::transaction(v, || {
-            let mut targets = Vec::new();
-            for key in &keys {
-                if let Some(mut item) = finding(v, key)? {
-                    rules.project(&mut item);
-                    if needs_decision(&item) && item["protected"] != true {
-                        targets.push(Target {
-                            key: key.clone(),
-                            fingerprint: fingerprint(&item),
-                        });
-                    }
-                }
-            }
             let job = if targets.is_empty() {
                 None
             } else {

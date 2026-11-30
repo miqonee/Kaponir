@@ -100,12 +100,16 @@ CREATE TABLE IF NOT EXISTS learning_question_deadlines (
 );
 CREATE INDEX IF NOT EXISTS learning_questions_due ON learning_question_deadlines(deadline);
 CREATE TABLE IF NOT EXISTS finding_review_queue (finding_key TEXT PRIMARY KEY NOT NULL);
-CREATE TRIGGER IF NOT EXISTS queue_new_journal_finding AFTER INSERT ON journal
+BEGIN IMMEDIATE;
+DROP TRIGGER IF EXISTS queue_new_journal_finding;
+CREATE TRIGGER IF NOT EXISTS queue_new_journal_finding_v2 AFTER INSERT ON journal
 WHEN NEW.category != 'credential'
     AND EXISTS (SELECT 1 FROM meta WHERE key = 'private:review:automatic')
+    AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'private:review:detector-deferred')
 BEGIN
     INSERT OR IGNORE INTO finding_review_queue (finding_key) VALUES ('detector:' || NEW.id);
 END;
+COMMIT;
 "#;
 
 fn now() -> i64 {
@@ -564,6 +568,14 @@ impl SqliteVault {
             .execute("DELETE FROM finding_review_queue", [])
             .map_err(db)?;
         Ok(())
+    }
+
+    pub fn set_queue_detector_findings(&self, enabled: bool) -> Result<(), VaultError> {
+        if enabled {
+            self.delete_private_setting("review:detector-deferred")
+        } else {
+            self.set_private_setting("review:detector-deferred", b"1")
+        }
     }
 
     pub fn queue_finding_review(&self, key: &str) -> Result<(), VaultError> {
@@ -1424,6 +1436,39 @@ mod tests {
         assert_eq!(rows[0].context_span, Some([5, 9]));
         assert!(v.set_journal_status(rows[0].id, "resolved").unwrap());
         assert!(v.journal(Some("open"), 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn deferring_detector_review_keeps_journal_and_document_queue() {
+        let mut v = SqliteVault::open_in_memory(&[3; 32]).unwrap();
+        v.set_automatic_finding_review(true).unwrap();
+        v.set_queue_detector_findings(false).unwrap();
+        let mut entry = JournalEntry {
+            kind: "PROJ".into(),
+            category: kaponir_core::Category::Infra,
+            recognizer: "paths".into(),
+            value: "deferred".into(),
+            shape: "x".into(),
+            context: "deferred".into(),
+            context_span: Some([0, 8]),
+            probability: 0.6,
+            applied: kaponir_core::Verdict::Mask,
+            evidence: vec![],
+        };
+        v.record(&entry).unwrap();
+        assert!(v.journal_id(&entry.kind, &entry.value).unwrap().is_some());
+        assert!(v.pending_finding_reviews(10).unwrap().is_empty());
+        v.queue_finding_review("learning:document").unwrap();
+        v.set_queue_detector_findings(true).unwrap();
+        entry.value = "immediate".into();
+        entry.context = entry.value.clone();
+        entry.context_span = Some([0, entry.value.len()]);
+        v.record(&entry).unwrap();
+        let id = v.journal_id(&entry.kind, &entry.value).unwrap().unwrap();
+        assert_eq!(
+            v.pending_finding_reviews(10).unwrap(),
+            ["learning:document".to_owned(), format!("detector:{id}")]
+        );
     }
 
     #[test]

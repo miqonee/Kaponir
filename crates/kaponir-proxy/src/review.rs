@@ -1,5 +1,6 @@
 //! Model review and decisions for saved findings.
 mod automatic;
+pub(crate) use automatic::review_question;
 pub(crate) mod coverage;
 mod path_prefixes;
 pub(crate) mod paths;
@@ -716,6 +717,10 @@ fn filtered(st: &Shared, q: &Filters) -> anyhow::Result<(usize, Vec<Value>)> {
         })
         .collect::<HashSet<_>>()
         .len();
+    let question_keys = match &q.learning_job {
+        Some(id) => st.with_vault(|_, v| learning::question_detector_keys(v, id))?,
+        None => BTreeSet::new(),
+    };
     let mut selected: Vec<_> = all
         .into_iter()
         .filter(|item| {
@@ -738,7 +743,7 @@ fn filtered(st: &Shared, q: &Filters) -> anyhow::Result<(usize, Vec<Value>)> {
                 })
                 && q.learning_job
                     .as_ref()
-                    .is_none_or(|id| item["job_id"] == *id)
+                    .is_none_or(|id| item["job_id"] == *id || question_keys.contains(key))
                 && job_keys.as_ref().is_none_or(|set| set.contains(key))
                 && match q.status.as_deref() {
                     Some("all" | "selection") => true,
@@ -1732,7 +1737,7 @@ async fn run(st: Shared, submitted: Value, targets: Vec<Target>) {
                     }
                     Err(anyhow::anyhow!("automatic_review_stopped"))
                 },
-                (result, last) = st.learning.activity.track(id, run_packets(&st, &mut job, work)) => {
+                (result, last) = st.learning.activity.track(id, run_packets(&st, &mut job, work, true)) => {
                     job["last_call"] = json!(last);
                     result
                 }
@@ -1765,7 +1770,12 @@ async fn run(st: Shared, submitted: Value, targets: Vec<Target>) {
     }
 }
 
-async fn run_packets(st: &Shared, job: &mut Value, targets: &[Target]) -> anyhow::Result<()> {
+async fn run_packets(
+    st: &Shared,
+    job: &mut Value,
+    targets: &[Target],
+    standalone: bool,
+) -> anyhow::Result<()> {
     let settings = st.learning.snapshot();
     let inference = if job["source"]["role"] == "analysis" {
         &settings.analysis.inference
@@ -1852,7 +1862,9 @@ async fn run_packets(st: &Shared, job: &mut Value, targets: &[Target]) -> anyhow
     };
     job["slots"] = json!(slots);
     job["active"] = json!(active);
-    save(job)?;
+    if standalone {
+        save(job)?;
+    }
     let mut first_error = None;
     while let Some((index, batch, result, seconds)) = packets.next().await {
         job["last_packet_seconds"] = json!(seconds);
@@ -1887,7 +1899,9 @@ async fn run_packets(st: &Shared, job: &mut Value, targets: &[Target]) -> anyhow
         if is_automatic {
             let policy = st.learning.snapshot().analysis;
             anyhow::ensure!(
-                policy.enabled && policy.auto_review,
+                policy.enabled
+                    && policy.auto_review
+                    && (standalone || policy.review_after_answer()),
                 "automatic_review_stopped"
             );
             if policy.auto_apply {
@@ -1917,16 +1931,18 @@ async fn run_packets(st: &Shared, job: &mut Value, targets: &[Target]) -> anyhow
                         &serde_json::to_vec(rec)?,
                     )?;
                 }
-                v.put_app_record(
-                    &format!("packet:{id}:{}:{index}", settings.revision),
-                    &format!("review-results:{id}"),
-                    &serde_json::to_vec(&outcomes)?,
-                )?;
-                v.put_app_record(
-                    &format!("review-job:{id}"),
-                    "review-job-running",
-                    &serde_json::to_vec(&job)?,
-                )?;
+                if standalone {
+                    v.put_app_record(
+                        &format!("packet:{id}:{}:{index}", settings.revision),
+                        &format!("review-results:{id}"),
+                        &serde_json::to_vec(&outcomes)?,
+                    )?;
+                    v.put_app_record(
+                        &format!("review-job:{id}"),
+                        "review-job-running",
+                        &serde_json::to_vec(&job)?,
+                    )?;
+                }
                 Ok(())
             })
         })?;

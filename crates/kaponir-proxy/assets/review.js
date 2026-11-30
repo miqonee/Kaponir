@@ -312,7 +312,10 @@ function reviewCard(item, selectedPane) {
   if (item.event_id) sourceLinks.append(workButton(tr("Открыть запрос {{0}}",[item.event_id]), () => openInspector(item.event_id,"review")));
   if (item.job_id && !item.job_id.startsWith("document/"))
     sourceLinks.append(workButton("Открыть задание", () => showTab("jobs/learning/"+encodeURIComponent(item.job_id))));
-  if (rec?.job_id) sourceLinks.append(workButton("Задание пересмотра", () => showTab("jobs/review/"+encodeURIComponent(rec.job_id))));
+  if (rec?.job_id && rec.job_id !== item.job_id) {
+    const family = rec.job_id.startsWith("learning:job:question:") ? "learning" : "review";
+    sourceLinks.append(workButton("Задание пересмотра", () => showTab(`jobs/${family}/`+encodeURIComponent(rec.job_id))));
+  }
   if (hasProposal && canAsk) sourceLinks.append(workButton("Запросить повторную проверку", () => requestReview(item), "text-button", ro));
   if (sourceLinks.childElementCount || item.origin === "detector") origin.append(sourceLinks);
   if (item.origin === "detector" && /^\d+$/.test(item.id)) {

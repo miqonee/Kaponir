@@ -211,6 +211,148 @@ async fn entries(base: &str) -> i64 {
 const PATH_TEXT: &str = "deploy to /srv/zorgbilling/releases";
 
 #[tokio::test]
+async fn deferred_review_batches_detector_findings_from_one_question() {
+    assert_eq!(run_review_timing("after_answer").await, [2]);
+}
+
+#[tokio::test]
+async fn immediate_review_processes_the_same_findings_in_two_calls() {
+    assert_eq!(run_review_timing("as_found").await, [1, 1]);
+}
+
+async fn run_review_timing(timing: &str) -> Vec<usize> {
+    let packets = Arc::new(Mutex::new(Vec::new()));
+    let model_packets = packets.clone();
+    let chat_payloads = Arc::new(Mutex::new(Vec::new()));
+    let upstream_payloads = chat_payloads.clone();
+    let service = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let model_packets = model_packets.clone();
+            let upstream_payloads = upstream_payloads.clone();
+            async move {
+                if body["model"] == "chat" {
+                    upstream_payloads.lock().unwrap().push(body.clone());
+                }
+                let (message, finish) = if body["model"] == "fixture-review" {
+                    let input: Value = serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+                    let items = input["items"].as_array().unwrap();
+                    model_packets.lock().unwrap().push(items.len());
+                    let decisions = items.iter().map(|item| json!({"id":item["id"], "action":"review",
+                        "kind":"PROJ", "scope":"team", "confidence":0.7, "reason":"Insufficient context."})).collect::<Vec<_>>();
+                    (json!({"role":"assistant","content":json!({"decisions":decisions}).to_string()}), "stop")
+                } else if body["messages"].as_array().unwrap().len() == 1 {
+                    (json!({"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}), "tool_calls")
+                } else {
+                    (json!({"role":"assistant","content":"Done."}), "stop")
+                };
+                axum::Json(json!({"choices":[{"index":0,"message":message,"finish_reason":finish}]}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+
+    let st = State::new(
+        engine(&[], None),
+        SqliteVault::open_in_memory(&[1; 32]).unwrap(),
+        "me",
+        ProxyConfig {
+            openai_upstream: upstream.clone(),
+            system_hint: false,
+            ..ProxyConfig::default()
+        },
+    )
+    .unwrap()
+    .with_control(Box::<MemControl>::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, kaponir_proxy::router(Arc::new(st)))
+            .await
+            .unwrap()
+    });
+
+    let (status, saved) = call("PUT", format!("{base}/api/v1/ui/analysis"), Some(json!({"settings":{
+        "provider":"api", "url":format!("{upstream}/v1/chat/completions"), "model":"fixture-review",
+        "enabled":true, "background":false, "auto_review":true, "review_timing":timing, "auto_apply":false
+    }}))).await;
+    assert_eq!(status, 200, "{saved}");
+    const CREDENTIAL: &str = "FixtureOnly_987654321";
+    let user = json!({"role":"user","content":format!("{PATH_TEXT}\npassword: {CREDENTIAL}")});
+    let chat = format!("{base}/v1/chat/completions");
+    let (status, first) = call(
+        "POST",
+        chat.clone(),
+        Some(json!({"model":"chat","messages":[user]})),
+    )
+    .await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["choices"][0]["finish_reason"], "tool_calls");
+    assert!(
+        !chat_payloads.lock().unwrap()[0]
+            .to_string()
+            .contains(CREDENTIAL)
+    );
+    let deferred = timing == "after_answer";
+    let waiting = if deferred {
+        let (_, waiting) = call("GET", format!("{base}/api/v1/ui/jobs"), None).await;
+        assert_eq!(waiting["jobs"][0]["state"], "collecting", "{waiting}");
+        assert!(packets.lock().unwrap().is_empty());
+        waiting
+    } else {
+        wait_for_review_jobs(&base, 1).await
+    };
+
+    let (status, reply) = call("POST", chat, Some(json!({"model":"chat","messages":[
+        user, first["choices"][0]["message"], {"role":"tool","tool_call_id":"call_1","content":"deploy to /srv/UncertainReview/releases"}
+    ]}))).await;
+    assert_eq!(status, 200, "{reply}");
+    let jobs = wait_for_review_jobs(&base, if deferred { 1 } else { 2 }).await;
+    if deferred {
+        let job = &jobs["jobs"][0];
+        assert_eq!(job["id"], waiting["jobs"][0]["id"]);
+        assert_eq!(job["question"]["requests"], 2);
+        assert_eq!(job["question"]["detector_findings"], 2);
+        let (_, findings) = call(
+            "GET",
+            format!(
+                "{base}/api/v1/ui/review?learning_job={}",
+                job["id"].as_str().unwrap()
+            ),
+            None,
+        )
+        .await;
+        let items = findings["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "{findings}");
+        assert!(
+            items
+                .iter()
+                .all(|item| item["recommendation"]["job_id"] == job["id"])
+        );
+    }
+    packets.lock().unwrap().clone()
+}
+
+async fn wait_for_review_jobs(base: &str, count: usize) -> Value {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let (_, result) = call("GET", format!("{base}/api/v1/ui/jobs"), None).await;
+            let jobs = result["jobs"].as_array().unwrap();
+            assert!(jobs.len() <= count, "{result}");
+            assert!(jobs.iter().all(|job| job["state"] != "failed"), "{result}");
+            if jobs.len() == count && jobs.iter().all(|job| job["state"] == "succeeded") {
+                break result;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("review jobs did not finish")
+}
+
+#[tokio::test]
 async fn unified_review_distinguishes_closing_exceptions_and_rollback() {
     let base = spawn(None).await;
     mask(&base, PATH_TEXT, json!({"commit":true})).await;

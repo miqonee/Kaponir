@@ -180,7 +180,7 @@ function jobActivity(job) {
   if (group === "history") {
     let result;
     if (job.family === "learning" && job.extracted != null && ["succeeded","failed"].includes(job.state))
-      result = tr("Сохранено находок · {{0}}", [number(job.extracted)]);
+      result = tr("Сохранено находок · {{0}}", [number(job.extracted + (job.question?.detector_findings || 0))]);
     else if (job.family === "review" && job.total > 0)
       result = tr("Обработано {{0}} из {{1}}", [number(job.processed ?? job.completed ?? 0), number(job.total)]);
     else if (job.kind === "scan" && job.state === "succeeded" && job.total === 0)
@@ -203,6 +203,7 @@ function jobActivity(job) {
     if (pr?.stage === "detecting") return count("Поиск значений", "Фрагменты · {{0}} из {{1}}", pr.completed, pr.total);
     if (pr?.stage === "categorizing") return count("Категоризация находок", "Значения · {{0}} из {{1}}", pr.completed, pr.total);
     if (pr?.stage === "saving") return {label:tr("Сохранение результатов"), text:tr("Найдено кандидатов · {{0}}", [number(pr.found)])};
+    if (pr?.stage === "reviewing") return {label:tr("Проверка моделью"), indeterminate:true};
     return {label:tr(pr?.stage === "preparing" ? "Подготовка текста" : "Идёт фоновый анализ"), indeterminate:true};
   }
   if (job.kind === "download") {
@@ -421,7 +422,7 @@ function renderJob(job, family) {
         actions.append(workButton(tr("Открыть запрос №{{0}}", [job.event_id]), () => openInspector(job.event_id), "secondary"));
       else if (job.kind === "session" && job.session_id)
         actions.append(workButton("Открыть переписку",async()=>{await loadDashboard();openSession({session_id:job.session_id});},"secondary"));
-      if (job.extracted > 0 && ["failed","succeeded"].includes(job.state))
+      if ((job.extracted > 0 || job.question?.detector_findings > 0) && ["failed","succeeded"].includes(job.state))
         actions.append(workButton("Открыть находки этого запуска", () => openLearningResults(job.id), "secondary"));
       if (job.retryable) actions.append(workButton("Повторить", () => learningAction(job.id, "retry")));
       if (job.state === "queued" && job.queue_wait?.reason)
