@@ -243,7 +243,7 @@ async function loadInfo() {
   if (typeof setConnected === 'function') setConnected(true);
 }
 
-const TABS = { mask: () => {}, restore: () => {}, review: () => Promise.all([loadJournal(), loadInfo()]), rules: () => loadRules(), discover: () => { renderDiscover(); loadSearchMethod(); }, metrics: () => loadMetrics() };
+const TABS = { mask: () => maskRulesDirty ? runMask() : null, restore: () => {}, review: () => Promise.all([loadJournal(), loadInfo()]), rules: () => loadRules(), discover: () => { renderDiscover(); loadSearchMethod(); }, metrics: () => loadMetrics() };
 
 function showTab(name, push = true) {
   const route = name || 'overview';
@@ -428,13 +428,20 @@ async function addRule(scope, rule, quiet = false) {
 }
 
 async function afterRulesChanged() {
-  await Promise.all([loadInfo(), runMask()]);
-  if (!$('#tab-rules').hidden) await loadRules();
-  if (!$('#tab-review').hidden) await loadJournal();
+  clearTimeout(maskTimer);
+  maskRulesDirty = true;
+  ++M.seq; // Ignore a preview computed against the old rules.
+  M.persisted = false;
+  const refreshes = [loadInfo()];
+  if (!$('#tab-rules').hidden) refreshes.push(loadRules());
+  if (!$('#tab-review').hidden) refreshes.push(loadJournal());
+  if (!$('#tab-mask').hidden) void runMask();
+  await Promise.all(refreshes);
 }
 
 // ---------- Маскирование ----------
 
+let maskRulesDirty = false;
 const M = { adhoc: [], result: null, text: '', seq: 0 };
 const input = $('#m-input');
 const backdrop = $('#m-backdrop');
@@ -470,6 +477,7 @@ function maskBody(commit) {
 }
 
 async function runMask() {
+  maskRulesDirty = false;
   M.persisted=false;
   const seq = ++M.seq;
   if (!input.value.trim()) {
@@ -774,26 +782,27 @@ $('#m-clear').addEventListener('click', () => {
   input.focus();
 });
 
-const SAMPLE = `# deployment-prod.yaml
+// Reserved example domains and documentation addresses. This demo is never a live configuration.
+const SAMPLE = `# Synthetic demo: all values are placeholders.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: prod-billing-auth
+  name: demo-billing-auth
 spec:
   template:
     spec:
       containers:
         - name: api
-          image: harbor.infra.mycompany.ru/v2/secret-billing/api:1.4.2
+          image: registry.example.invalid/demo/billing-api:1.4.2
           env:
             - name: DB_PASSWORD
-              value: "hunter2-Xk9!"
+              value: "not-a-real-password"
             - name: DATABASE_DSN
-              value: postgres://billing:pa55w0rd@pg-zorgbilling.mycompany.ru:5432/billing
+              value: postgres://demo_user:REPLACE_ME@db.example.invalid:5432/example_db
           volumeMounts:
-            - mountPath: /home/mgoloshanov/sber-pay-core/k8s/prod-values.yaml
+            - mountPath: /home/demo_user/demo-project/k8s/demo-values.yaml
               name: values
-# Владелец: m.goloshanov@mycompany.ru, ИНН 7707083893, узел 10.50.12.15
+# Owner: demo-user@example.invalid, node: 192.0.2.15
 `;
 
 $('#m-sample').addEventListener('click', () => {
@@ -1183,15 +1192,17 @@ function syncRuleForm() {
   $('#rf-hint').textContent = hint;
   const global = F.scope.value === 'global';
   const editing = rulePatternEdit !== null;
-  for (const field of [F.scope, F.action, F.note, F.case_sensitive]) field.disabled = editing;
+  const patternOnly = Boolean(rulePatternEdit?.finding);
+  F.scope.disabled = editing;
+  for (const field of [F.action, F.note, F.case_sensitive]) field.disabled = patternOnly;
   F.enforced.closest("label").hidden = !global;
-  F.enforced.disabled = editing || !global;
+  F.enforced.disabled = patternOnly || !global;
   if (!global) F.enforced.checked = false;
   const keep = F.action.value === 'keep';
   // У шаблона тип задают слоты {SVC}.
   const showKind = !keep && F.ptype.value !== 'template';
-  F.kind.disabled = editing || !showKind;
-  F.strategy.disabled = editing || keep;
+  F.kind.disabled = patternOnly || !showKind;
+  F.strategy.disabled = patternOnly || keep;
   F.kind.closest('label').hidden = !showKind;
   F.strategy.closest('label').hidden = keep;
   F.pattern.setCustomValidity('');
@@ -1207,18 +1218,19 @@ function openRuleEditor(scope, edit = null) {
   F.scope.value = scope;
   F.action.value = selectedRuleState().value === 'keep' ? 'keep' : 'mask';
   const excerpt = $('#rf-excerpt');
-  excerpt.hidden = !edit;
+  excerpt.hidden = !edit?.finding;
   excerpt.querySelector('blockquote').replaceChildren();
   if (edit) {
     const {rule, finding} = edit;
-    F.action.value = rule.action;
-    F.kind.value = rule.kind;
-    F.pattern.value = rule.value;
+    F.action.value = rule.action || 'mask';
+    F.kind.value = rule.kind || 'CUSTOM';
+    F.ptype.value = rule.value != null ? 'value' : rule.template != null ? 'template' : 'regex';
+    F.pattern.value = rule[F.ptype.value] || '';
     F.note.value = rule.note || '';
     F.case_sensitive.checked = Boolean(rule.case_sensitive);
     F.enforced.checked = Boolean(rule.enforced);
     F.strategy.value = rule.strategy || '';
-    excerpt.querySelector('blockquote').replaceChildren(candidateExcerpt(finding.context, finding.value, finding.context_span));
+    if (finding) excerpt.querySelector('blockquote').replaceChildren(candidateExcerpt(finding.context, finding.value, finding.context_span));
   }
   for (const [element, label] of [
     [$('#rule-editor-title'), edit ? "Изменить правило" : "Новое правило"],
@@ -1242,7 +1254,7 @@ rf.addEventListener('submit', async (event) => {
   const keep = F.action.value === 'keep';
   const scope = F.scope.value;
   const rule = {
-    kind: keep ? 'KEEP' : normKind(F.kind.value),
+    kind: keep ? 'KEEP' : edit?.rule.kind === F.kind.value ? edit.rule.kind : normKind(F.kind.value),
     action: F.action.value,
     [F.ptype.value]: F.pattern.value,
     case_sensitive: F.case_sensitive.checked,
@@ -1260,10 +1272,20 @@ rf.addEventListener('submit', async (event) => {
   try {
     if (edit) {
       await api(`/api/v1/rules/${scope}/${edit.index}`, {
-        method:'PATCH', body:{revision:edit.revision, pattern:{type:F.ptype.value, text:F.pattern.value}},
+        method:'PATCH', body:{
+          revision:edit.revision,
+          pattern:{type:F.ptype.value, text:F.pattern.value},
+          ...(edit.finding ? {} : {fields:{
+            action:rule.action, kind:rule.kind, note:rule.note,
+            case_sensitive:rule.case_sensitive, enforced:rule.enforced, strategy:rule.strategy || null,
+          }}),
+        },
       });
       if (rulePatternEdit === edit) ruleEditor.close();
-      edit.onSaved();
+      edit.onSaved?.();
+      if (!edit.finding && selectedRuleState().value !== 'all') {
+        selectRuleState(edit.rule.disabled ? 'disabled' : rule.action);
+      }
       toast(tr("Правило обновлено."));
     } else {
       await api('/api/v1/rules', {method:'POST', body:{scope, rule}});
@@ -1274,8 +1296,19 @@ rf.addEventListener('submit', async (event) => {
       toast(tr("Правило добавлено: {{0}}", [SCOPE_TITLES[scope].toLowerCase()]));
     }
     await afterRulesChanged();
+    if (edit && !edit.finding && !$('#tab-rules').hidden && ruleSection === 'rules' && ruleScope === scope) {
+      const updated = document.getElementById('rule-' + scope + '-' + (edit.rule.id || 'index-' + edit.index));
+      if (document.activeElement === document.body) {
+        (updated && !updated.hidden ? $('.rule-edit', updated) : $('#rules-query')).focus({preventScroll:true});
+      }
+    }
   } catch (error) {
-    if (ruleEditor.open && rulePatternEdit === edit) $('#rf-error').textContent = error.message;
+    if (edit && !edit.finding && error.messageKey === 'rule_list_changed') {
+      if (ruleEditor.open && rulePatternEdit === edit) ruleEditor.close();
+      await loadRules().catch(fail);
+      if (!$('#tab-rules').hidden && document.activeElement === document.body) $('#rules-query').focus();
+      fail(error);
+    } else if (ruleEditor.open && rulePatternEdit === edit) $('#rf-error').textContent = error.message;
     else fail(error);
   } finally {
     ruleSubmit.disabled = false;
@@ -1487,9 +1520,17 @@ function ruleRow(set, rule, index) {
   if (rule.case_sensitive) flags.push(tr("Учитывать регистр"));
   if (rule.strategy) flags.push(rule.strategy === 'variable' ? tr("Переменная") : rule.strategy.toUpperCase());
   const source = /^(learn-|review-|discovery-)/.test(rule.id || '');
+  const edit = () => openRuleEditor(set.scope, {rule, index, revision:set.revision});
   return h('tr', {id:'rule-'+set.scope+'-'+(rule.id || 'index-'+index), tabindex:-1,
-      dataset:{ruleSearch:ruleSearchText(rule), value, scope:set.scope, state, ruleIndex:index}},
-    h('td', {class:'rule-subject'}, h('strong', {class:'mono', title:rule.id || ''}, value),
+      dataset:{ruleSearch:ruleSearchText(rule), value, scope:set.scope, state, ruleIndex:index},
+      onclick:event => {
+        if (event.target.closest('button, a, input, select, textarea') || !window.getSelection()?.isCollapsed) return;
+        $('.rule-edit', event.currentTarget).focus({preventScroll:true});
+        edit();
+      }},
+    h('td', {class:'rule-subject'}, h('button', {class:'rule-edit text-button', type:'button',
+      'aria-label':tr("Изменить правило «{{0}}»", [value]), 'aria-haspopup':'dialog',
+      'aria-controls':'rule-editor', onclick:edit}, h('strong', {class:'mono', title:rule.id || ''}, value)),
       h('small', {}, flags.join(' · ')), rule.note ? h('span', {class:'rule-note'}, rule.note) : null,
       source ? workButton('Исходные находки', () => openRuleFindings(rule.id, set.scope), 'text-button') : null),
     h('td', {}, h('span', {class:'rule-action '+state}, tr(action === 'keep' ? 'Оставлять открытым' : 'Маскировать')),
@@ -1528,12 +1569,23 @@ async function loadRules() {
     return set;
   });
   const domainForms = $('#rules-domains');
-  const drafts = new Map([...domainForms.querySelectorAll('input')].map(input => [input.id, input.value]));
-  domainForms.replaceChildren(...groups.map(set => domainPanel(set, drafts.get('domain-' + set.scope))));
-  table.replaceChildren(table.tHead, ...groups.map(set => {
-    const rows = (set.file.rule || []).map((rule, index) => ruleRow(set, rule, index));
-    return h('tbody', {dataset:{scope:set.scope, domains:set.file.corp.domains.length}}, ...sortRuleRows(rows));
-  }));
+  const language = I18N.language;
+  const current = (node, set) => set.revision && node?.dataset.revision === set.revision && node.dataset.language === language;
+  for (const set of groups) {
+    const scope = set.scope;
+    const panel = $(`[data-scope="${scope}"]`, domainForms);
+    const body = Array.from(table.tBodies).find(group => group.dataset.scope === scope);
+    if (!current(panel, set)) {
+      const next = domainPanel(set, panel?.querySelector('input').value);
+      Object.assign(next.dataset, {revision:set.revision || '', language});
+      if (panel) panel.replaceWith(next); else domainForms.append(next);
+    }
+    if (!current(body, set)) {
+      const rows = (set.file.rule || []).map((rule, index) => ruleRow(set, rule, index));
+      const next = h('tbody', {dataset:{scope, domains:set.file.corp.domains.length, revision:set.revision || '', language}}, ...sortRuleRows(rows));
+      if (body) body.replaceWith(next); else table.append(next);
+    }
+  }
   if (!groups.some(set => set.scope === ruleScope)) {
     const initial = groups.find(set => set.file.rule?.some(r => !r.disabled && r.action !== 'keep')) ||
       groups.find(set => set.file.rule?.length || set.file.corp.domains.length);

@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::server::{ApiError, authorized, error, internal};
 use crate::state::RuleEditError;
-use crate::{RulePattern, Shared};
+use crate::{RuleEditFields, RulePattern, Shared};
 
 const INDEX: &str = include_str!("../assets/index.html");
 static INDEX_WITHOUT_DATASET: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -1715,16 +1715,36 @@ async fn remove_rule(
 struct UpdateRulePatternReq {
     revision: String,
     pattern: RulePattern,
+    fields: Option<RuleEditFields>,
 }
 
 async fn update_rule_pattern(
     State(st): State<Shared>,
     headers: HeaderMap,
     Path((scope, index)): Path<(Scope, usize)>,
-    Json(req): Json<UpdateRulePatternReq>,
+    Json(mut req): Json<UpdateRulePatternReq>,
 ) -> ApiResult {
     authorized(&st, &headers, true)?;
-    st.update_rule_pattern(scope, index, &req.revision, req.pattern)
+    if let Some(fields) = &mut req.fields {
+        if fields.enforced && scope != Scope::Global {
+            return Err(bad("enforced applies only to global rules"));
+        }
+        fields.kind = if fields.action == RuleAction::Keep {
+            fields.strategy = None;
+            "KEEP".into()
+        } else {
+            fields.kind.trim().to_ascii_uppercase()
+        };
+        if fields.kind.is_empty()
+            || !fields
+                .kind
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            return Err(bad("kind must be latin letters and digits, e.g. SVC"));
+        }
+    }
+    st.update_rule_pattern(scope, index, &req.revision, req.pattern, req.fields)
         .await
         .map_err(rule_edit_error)?;
     Ok(Json(json!({"ok": true})).into_response())

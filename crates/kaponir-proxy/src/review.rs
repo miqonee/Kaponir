@@ -828,18 +828,34 @@ fn filtered(st: &Shared, q: &Filters) -> anyhow::Result<(usize, Vec<Value>)> {
     Ok((pending, selected))
 }
 
+// A group can be closed together only when each record has the same kind,
+// recommended scope and closing action (dismiss detector vs reject learning).
+fn finding_group_key(item: &Value) -> (&str, &str, &str, Scope) {
+    let kind = item["kind"].as_str().unwrap_or_default();
+    let scope = item["scope"]
+        .as_str()
+        .or_else(|| item["recommended_scope"].as_str())
+        .and_then(|scope| scope.parse().ok())
+        .unwrap_or_else(|| kaponir_core::s1::default_scope_for_kind(kind));
+    (
+        item["value"].as_str().unwrap_or_default(),
+        item["origin"].as_str().unwrap_or_default(),
+        kind,
+        scope,
+    )
+}
+
 // Keep a deterministic representative and the exact records matched by the current filters.
 fn group_values(rows: Vec<Value>) -> Vec<Value> {
     let mut positions = HashMap::<_, usize>::new();
     let mut groups: Vec<Value> = Vec::new();
     for row in rows {
-        let value = row["value"].as_str().unwrap_or_default();
         if row["path_group"].is_object() {
             groups.push(row);
             continue;
         }
-        let path_scope = (row["kind"] == "PATH").then(|| paths::scope(&row));
-        let group_key = (value.to_owned(), path_scope);
+        let (value, origin, kind, scope) = finding_group_key(&row);
+        let group_key = (value.to_owned(), origin.to_owned(), kind.to_owned(), scope);
         if let Some(index) = positions.get(&group_key) {
             let first = &mut groups[*index];
             let mut keys = match first["occurrence_keys"].take() {
@@ -2329,6 +2345,14 @@ async fn apply(
         .map_err(internal)?;
         return Ok(Json(json!({"ok":true,"state":"deferred"})));
     }
+    if !req.occurrences.is_empty()
+        && matches!(
+            (origin.as_str(), action.as_str()),
+            ("detector", "dismiss") | ("learning", "reject")
+        )
+    {
+        return close_group(&st, &item, &req.occurrences);
+    }
     let manual_whole_path = req.whole_path && action == "mask" && !req.use_recommendation;
     let mut kind = req
         .kind
@@ -2460,6 +2484,80 @@ async fn apply(
         });
     }
     Ok(result)
+}
+
+fn close_group(st: &Shared, item: &Value, keys: &[String]) -> ResultJson {
+    let (origin, id) = (
+        item["origin"].as_str().unwrap(),
+        item["id"].as_str().unwrap(),
+    );
+    let rules = active_rules(st).map_err(internal)?;
+    let closed = st
+        .with_vault(|_, v| {
+            learning::transaction(v, || {
+                let mut current = raw_finding(v, origin, id)?
+                    .ok_or_else(|| anyhow::anyhow!("entry_not_found"))?;
+                rules.project(&mut current);
+                anyhow::ensure!(needs_decision(&current), "entry_not_pending");
+                anyhow::ensure!(
+                    excerpt_signature(&current) == excerpt_signature(item),
+                    "review_stale"
+                );
+
+                let mut closed = vec![current];
+                related_occurrences(v, item, keys, |other| {
+                    if finding_group_key(other) == finding_group_key(item) {
+                        let mut other = other.clone();
+                        rules.project(&mut other);
+                        if needs_decision(&other) {
+                            closed.push(other);
+                        }
+                    }
+                    Ok(())
+                })?;
+                for row in &closed {
+                    let id = row["id"].as_str().unwrap();
+                    if origin == "detector" {
+                        v.set_journal_status(id.parse()?, "dismissed")?;
+                        v.delete_app_record(&format!(
+                            "review-deferred:{}",
+                            row["key"].as_str().unwrap()
+                        ))?;
+                    } else {
+                        learning::reject_pending(v, id)?;
+                    }
+                }
+                Ok(closed)
+            })
+        })
+        .map_err(|error| match error.to_string().as_str() {
+            "entry_not_found" => bad("entry_not_found"),
+            "entry_not_pending" => bad("entry_not_pending"),
+            "review_stale" => bad("review_stale"),
+            _ => internal(error),
+        })?;
+    let state = if origin == "detector" {
+        "dismissed"
+    } else {
+        "rejected"
+    };
+    let mut result = json!({"ok":true,"state":state,"updated":closed.len()});
+    crate::dataset::record_review(st, &mut result, |v| {
+        if !crate::dataset::capture_enabled(v)? {
+            return Ok(Value::Null);
+        }
+        let mut drafts = 0;
+        for row in &closed {
+            if matches!(
+                crate::dataset::capture_finding(v, row, None, false)?,
+                crate::dataset::Capture::Draft
+            ) {
+                drafts += 1;
+            }
+        }
+        Ok(json!({"checked":0,"drafts":drafts}))
+    });
+    Ok(Json(result))
 }
 
 fn related_occurrences(

@@ -95,6 +95,20 @@ def check_domains(page, api, output):
     page.reload()
     expect(page.locator('#rule-scope-title')).to_have_text('Личные правила')
 
+    assert page.evaluate("bareReviewDomain('corp')") is None
+    assert page.evaluate("bareReviewDomain('https://support.example/path')") is None
+    assert page.evaluate("bareReviewDomain('192.0.2.1')") is None
+    await_domain = "openDomainFinding(bareReviewDomain('support.example.'), 'team')"
+    page.evaluate(await_domain)
+    expect(field).to_be_focused()
+    expect(field).to_have_value('support.example')
+    add.click()
+    expect(list_entries).to_have_count(2)
+    assert rule_files() == before
+    page.evaluate("openDomainFinding(bareReviewDomain('support'), 'team')")
+    expect(field).to_have_value('')
+    rules_tab.click()
+
 
 def check(page, api, output):
     states = page.locator('#rules-state')
@@ -173,8 +187,49 @@ def check(page, api, output):
     expect(page.locator('#rule-scope-title')).to_have_text('Правила команды')
     expect(created).to_have_attribute('data-scope', 'team')
 
+    # Edit the existing row, retaining its identity and scoped domain list.
+    created.get_by_role('button', name='Изменить правило «CedarDesk»').focus()
+    page.keyboard.press('Enter')
+    expect(form.locator('[name=pattern]')).to_have_value('CedarDesk')
+    expect(form.locator('[name=scope]')).to_be_disabled()
+    expect(form.locator('[name=case_sensitive]')).to_be_checked()
+    form.locator('[name=pattern]').fill('CedarDesk-Updated')
+    form.locator('[name=note]').fill('Отредактированный проект')
+    form.locator('[name=kind]').fill('SVC')
+    form.locator('[name=strategy]').select_option('hmac')
+    # A populated but hidden preview must not fire a masking request when saving a rule.
+    page.locator('#m-input').evaluate("(input) => { input.value = 'CedarDesk-Updated'; }")
+    hidden_masks = []
+    def track_mask(request):
+        if request.url.endswith('/api/v1/ui/mask'):
+            hidden_masks.append(request.url)
+    page.on('request', track_mask)
+    form.get_by_role('button', name='Сохранить изменения').click()
+    expect(form).to_be_hidden()
+    edited = next(s for s in api('/api/v1/rules') if s['scope'] == 'team')['file']
+    updated = next(rule for rule in edited['rule'] if rule.get('value') == 'CedarDesk-Updated')
+    assert updated['kind'] == 'SVC' and updated['strategy'] == 'hmac'
+    assert updated['note'] == 'Отредактированный проект' and updated['case_sensitive']
+    assert edited['corp']['domains'] == ['company.example', 'support.example']
+    expect(created.get_by_role('button', name='Изменить правило «CedarDesk-Updated»')).to_be_focused()
+    assert not hidden_masks
+    with page.expect_request(lambda request: request.url.endswith('/api/v1/ui/mask')):
+        page.evaluate("showTab('mask')")
+    assert len(hidden_masks) == 1
+    page.remove_listener('request', track_mask)
+    page.evaluate("showTab('rules')")
+
+    # Opening a regex exposes its type and value rather than a blank literal editor.
+    select_scope(page, 'global')
+    rows.get_by_role('button', name='Изменить правило «FIN-[0-9]{4}»').click()
+    expect(form.locator('[name=ptype]')).to_have_value('regex')
+    expect(form.locator('[name=pattern]')).to_have_value('FIN-[0-9]{4}')
+    page.keyboard.press('Escape')
+    expect(rows.get_by_role('button', name='Изменить правило «FIN-[0-9]{4}»')).to_be_focused()
+    select_scope(page, 'team')
+
     # Keep a confirmation open while a different client deletes an earlier row.
-    created.get_by_role('button', name='Удалить правило «CedarDesk»').click()
+    created.get_by_role('button', name='Удалить правило «CedarDesk-Updated»').click()
     dialog = page.locator('#rule-delete')
     expect(dialog.get_by_role('button', name='Отмена')).to_be_focused()
     team = next(s for s in api('/api/v1/rules') if s['scope'] == 'team')
@@ -182,10 +237,10 @@ def check(page, api, output):
     dialog.get_by_role('button', name='Удалить правило', exact=True).click()
     expect(page.locator('#toast')).to_contain_text('Список изменился')
     expect(created).to_have_count(1)
-    created.get_by_role('button', name='Удалить правило «CedarDesk»').click()
+    created.get_by_role('button', name='Удалить правило «CedarDesk-Updated»').click()
     page.keyboard.press('Escape')
     expect(created).to_have_count(1)
-    created.get_by_role('button', name='Удалить правило «CedarDesk»').click()
+    created.get_by_role('button', name='Удалить правило «CedarDesk-Updated»').click()
     dialog.get_by_role('button', name='Удалить правило', exact=True).click()
     expect(created).to_have_count(0)
     assert any(r.get('id') == 'tracker' for s in api('/api/v1/rules') for r in s['file']['rule'])
@@ -234,7 +289,7 @@ def check(page, api, output):
     expect(page.locator('#rules-export')).to_have_text('Download all rules')
     expect(rows).to_contain_text('Disabled')
     expect(page.locator('#rule-scope-title')).to_have_text('Team rules')
-    expect(page.locator('#scope-domains-tab')).to_have_text('Domains')
+    expect(page.locator('#scope-domains-tab')).to_have_text('Domain rules')
     choose_preference(page, 'theme', 'light')
     page.set_viewport_size({'width': 390, 'height': 844})
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')

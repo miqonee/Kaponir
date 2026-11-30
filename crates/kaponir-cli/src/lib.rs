@@ -691,6 +691,7 @@ impl kaponir_proxy::Control for HomeControl {
         index: usize,
         revision: &str,
         pattern: kaponir_proxy::RulePattern,
+        fields: Option<kaponir_proxy::RuleEditFields>,
     ) -> Result<Engine> {
         use kaponir_proxy::RulePattern;
         use toml_edit::{Item, TableLike, Value};
@@ -723,6 +724,24 @@ impl kaponir_proxy::Control for HomeControl {
             }
         }
         table.insert(field, toml_edit::value(text));
+        if let Some(fields) = fields {
+            let action = match fields.action {
+                kaponir_core::rules::RuleAction::Mask => "mask",
+                kaponir_core::rules::RuleAction::Keep => "keep",
+            };
+            table.insert("action", toml_edit::value(action));
+            table.insert("kind", toml_edit::value(fields.kind));
+            table.insert("case_sensitive", toml_edit::value(fields.case_sensitive));
+            table.insert("enforced", toml_edit::value(fields.enforced));
+            table.insert("note", toml_edit::value(fields.note));
+            if let Some(strategy) = fields.strategy {
+                let name = serde_json::to_value(strategy)?;
+                let name = name.as_str().ok_or_else(|| anyhow!("invalid strategy"))?;
+                table.insert("strategy", toml_edit::value(name));
+            } else {
+                table.remove("strategy");
+            }
+        }
         let updated = doc.to_string();
         let mut rules = self.home.load_rules()?;
         let set = rules

@@ -394,7 +394,7 @@
       </header>
       <div class="scope-tabs" id="rule-sections" role="tablist" focusgroup="tablist nomemory" aria-labelledby="rule-scope-title">
         <button type="button" id="scope-rules-tab" role="tab" aria-selected="true" focusgroupstart data-section="rules" data-i18n="Правила">Правила</button>
-        <button type="button" id="scope-domains-tab" role="tab" aria-selected="false" tabindex="-1" data-section="domains" data-i18n="Домены">Домены</button>
+        <button type="button" id="scope-domains-tab" role="tab" aria-selected="false" tabindex="-1" data-section="domains" data-i18n="Правила доменов">Правила доменов</button>
       </div>
       <section id="scope-rules" role="tabpanel" aria-labelledby="scope-rules-tab">
         <search class="rules-controls" id="rule-filters" aria-label="Поиск правил" data-i18n-aria-label="Поиск правил">
@@ -423,7 +423,7 @@
         </div>
       </section>
       <section id="scope-domains" role="tabpanel" aria-labelledby="scope-domains-tab" hidden>
-        <p class="hint domain-description" data-i18n="Эти домены и их поддомены распознаются при маскировании адресов.">Эти домены и их поддомены распознаются при маскировании адресов.</p>
+        <p class="hint domain-description" data-i18n="Добавляйте домены отдельно от обычных правил. Маскирование действует и для поддоменов.">Добавляйте домены отдельно от обычных правил. Маскирование действует и для поддоменов.</p>
         <div id="rules-domains"></div>
       </section>
     </article>
@@ -453,7 +453,7 @@
       <label class="field" for="rf-action"><span data-i18n="Действие">Действие</span><select id="rf-action" name="action"><option data-i18n="Маскировать" value="mask">Маскировать</option><option data-i18n="Оставлять открытым" value="keep">Оставлять открытым</option></select></label>
       <label class="field" for="rf-scope"><span data-i18n="Область">Область</span><select id="rf-scope" name="scope"><option data-i18n="Личные" value="personal">Личные</option><option data-i18n="Команда" value="team">Команда</option><option data-i18n="Корпоративные" value="global">Корпоративные</option></select></label>
       <label class="field" for="rf-kind"><span data-i18n="Тип токена">Тип токена</span><input id="rf-kind" list="kinds" name="kind" spellcheck="false" value="CUSTOM"></label>
-      <label class="field" for="rf-strategy"><span data-i18n="Подстановка">Подстановка</span><select id="rf-strategy" name="strategy"><option data-i18n="По умолчанию" value="">По умолчанию</option><option data-i18n="Переменная" value="variable">Переменная</option><option value="hmac">HMAC</option></select></label>
+      <label class="field" for="rf-strategy"><span data-i18n="Подстановка">Подстановка</span><select id="rf-strategy" name="strategy"><option data-i18n="По умолчанию" value="">По умолчанию</option><option data-i18n="Переменная" value="variable">Переменная</option><option value="hmac">HMAC</option><option value="surrogate" data-i18n="С сохранением формата">С сохранением формата</option></select></label>
       <label class="field rule-full" for="rf-note"><span data-i18n="Заметка">Заметка</span><input id="rf-note" name="note"></label>
     </div>
     <div class="rule-checks"><label for="rf-case"><input id="rf-case" name="case_sensitive" type="checkbox"><span data-i18n="Учитывать регистр">Учитывать регистр</span></label><label for="rf-enforced"><input id="rf-enforced" name="enforced" type="checkbox"><span data-i18n="Запретить переопределение в других областях">Запретить переопределение в других областях</span></label></div>

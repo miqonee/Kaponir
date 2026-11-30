@@ -157,6 +157,34 @@ function decisionEffect(item, action, prefix) {
 function closeFindingAction(item) {
   return item.origin === "detector" ? "dismiss" : "reject";
 }
+function usesDomainRules(action, kind) {
+  return action === "mask" && kind === "DOM";
+}
+
+function bareReviewDomain(value) {
+  const host = value.trim().replace(/\.$/, "").toLowerCase();
+  const labels = host.split(".");
+  if (host.length > 253 || labels.length < 2 || /^\d+$/.test(labels.at(-1)) ||
+      !labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return null;
+  return host;
+}
+
+async function openDomainFinding(domain, scope) {
+  showRuleSection("domains");
+  chooseRuleScope(scope);
+  await showTab("rules");
+  if (location.hash !== "#rules" || ruleSection !== "domains" || ruleScope !== scope) return;
+  const input = document.getElementById("domain-" + scope);
+  if (!input) return;
+  // Do not overwrite an unsubmitted draft; focus it and let the user replace it.
+  if (domain && !input.value.trim()) {
+    input.value = domain;
+    input.dispatchEvent(new Event("input"));
+  }
+  input.focus();
+  input.select();
+}
+
 function effectLabel(item, action, scope, prefix) {
   if (prefix) return tr("Скрывать каталог · {{0}}", [scopeLabel(scope)]);
   if (action === "keep" && item.origin === "learning") return tr("Оставить открытым");
@@ -221,12 +249,19 @@ function reviewCard(item, selectedPane) {
     verdict.append(h("p", {}, reviewError("rule_misses_occurrence")), ruleConflict(unmatched, item, ro));
   } else if (hasProposal) {
     const why = proposal.reason;
-    verdict.append(h("p", {}, decisionEffect(item, proposal.action, target)));
+    const domain = usesDomainRules(proposal.action, proposal.kind);
+    verdict.append(h("p", {}, domain
+      ? tr("Домен добавляется в «Правила доменов», отдельно от обычных правил.")
+      : decisionEffect(item, proposal.action, target)));
     if (why && why !== "configured_categorizer") verdict.append(h("p", {class:"decision-reason"}, learningError(why)));
     verdict.append(h("p", {class:"hint"}, [modelName(proposal.model), kindLabel(proposal.kind), scopeLabel(proposal.scope)].filter(Boolean).join(" · ")));
-    const accept = workButton(effectLabel(item, proposal.action, proposal.scope, target), () => decideProposal(item, true), "primary", ro);
-    accept.dataset.acceptProposal = "";
-    primary.append(accept);
+    if (domain) {
+      primary.append(workButton("Добавить домен", () => openDomainFinding(bareReviewDomain(item.value), proposal.scope), "primary", ro));
+    } else {
+      const accept = workButton(effectLabel(item, proposal.action, proposal.scope, target), () => decideProposal(item, true), "primary", ro);
+      accept.dataset.acceptProposal = "";
+      primary.append(accept);
+    }
   } else if (pending) {
     let note;
     if (currentJob) {
@@ -247,8 +282,10 @@ function reviewCard(item, selectedPane) {
       primary.append(workButton("Уточнить тип моделью", () => requestReview(item, "standard"), "primary", ro));
     } else if (!item.proposal_conflict && reviewIssue(item) !== "type_format_conflict") {
       const draft = reviewDraft(item);
-      primary.prepend(workButton(effectLabel(item, "mask", draft.scope, target), () =>
-        item.validation_reason ? confirmReview([item], "mask", true) : applyReview([{item, action:"mask", kind:draft.kind, scope:draft.scope}], true), "primary", ro));
+      primary.prepend(usesDomainRules("mask", draft.kind)
+        ? workButton("Добавить домен", () => openDomainFinding(bareReviewDomain(item.value), draft.scope), "primary", ro)
+        : workButton(effectLabel(item, "mask", draft.scope, target), () =>
+          item.validation_reason ? confirmReview([item], "mask", true) : applyReview([{item, action:"mask", kind:draft.kind, scope:draft.scope}], true), "primary", ro));
     }
   } else if (item.document_rule || item.state === "active" || item.state === "masked" || item.state === "kept") {
     primary.append(workButton("Открыть правило", () => openFindingRule(item), "secondary"));
@@ -380,20 +417,25 @@ function manualDecision(item) {
     const directory = directoryTarget(item, action.value, kind.value);
     targetField.hidden = !directory;
     const prefix = directory && target.value === "directory" ? directory : null;
-    effect.textContent = decisionEffect(item, action.value, prefix);
+    const domain = usesDomainRules(action.value, kind.value);
+    effect.textContent = domain ? tr("Домен добавляется в «Правила доменов», отдельно от обычных правил.") : decisionEffect(item, action.value, prefix);
+    submit.textContent = tr(domain ? "Добавить домен" : "Применить решение");
     preview.replaceChildren(...(prefix ? [directoryPreview(item, prefix)] : []));
   }
   kind.onchange = () => { draft.kind = kind.value; if (!draft.scopeChanged) scope.value = draft.scope = defaultScopeForKind(kind.value); update(); };
   scope.onchange = () => { draft.scopeChanged = true; draft.scope = scope.value; };
   if (!item.proposal?.declined && item.proposal?.action === "keep") action.value = "keep";
+  const submit = h("button", {id:"review-confirm-apply",class:"primary",type:"button",onclick:()=>{
+    dialog.close();
+    if (usesDomainRules(action.value, kind.value)) return openDomainFinding(bareReviewDomain(item.value), scope.value).catch(fail);
+    applyReview([{item, action:action.value, kind:kind.value, scope:scope.value, whole_path:!targetField.hidden && target.value === "whole"}], true, seen);
+  }});
   target.onchange = action.onchange = update; update();
   const cancel = h("button", {type:"button",class:"secondary",onclick:()=>dialog.close()}, tr("Отмена"));
   dialog.replaceChildren(h("div", {class:"review-confirm-body"}, h("h2",{id:"review-confirm-title"},tr("Ручное решение")),
     h("code", {class:"decision-value"}, item.value), reviewField("decision-action", "Действие", action),
     h("div", {class:"manual-fields"}, kindField,scopeField), targetField, effect, preview,
-    h("div", {class:"dialog-actions"},cancel,h("button", {id:"review-confirm-apply",class:"primary",type:"button",onclick:()=>{
-      dialog.close(); applyReview([{item, action:action.value, kind:kind.value, scope:scope.value, whole_path:!targetField.hidden && target.value === "whole"}], true, seen);
-    }},tr("Применить решение")))));
+    h("div", {class:"dialog-actions"},cancel,submit)));
   dialog.showModal();
 }
 function decideProposal(item, accept) {
@@ -940,7 +982,10 @@ async function applyReview(entries, fromCard = false, seen = fromCard ? displaye
     captureError ? tr("Решение сохранено. Добавьте пример из разобранных находок в датасете.") : ""].filter(Boolean).join(" · ");
   setReviewFeedback(summary, failures);
   const sameCard = advance && !failures.length && ReviewUI.detailKey === first.item.key;
-  let [updated] = await Promise.all([loadReview(true), loadInfo()]);
+  // Refresh the list independently of the sidebar metrics. A failed GET must
+  // not re-submit an already saved decision.
+  void loadInfo().catch(() => {});
+  let updated = await loadReview();
   if (!sameCard || !updated || navigation !== findingNavigation || location.hash !== "#review" || (ReviewUI.detailKey && ReviewUI.detailKey !== first.item.key)) return;
   const key = first.item.key;
   let next = following.map(id=>updated.items.find(i=>i.key===id)).find(Boolean);
@@ -1027,6 +1072,7 @@ async function loadReview(options) {
     const rowId = focus?.closest("#review-list tr")?.querySelector(".finding-value")?.id;
     renderReview();
     lockReviewResults(false);
+    $("#finding-detail").inert = ReviewUI.busy;
     if (rowId) {
       const value = document.getElementById(rowId);
       (focus.matches("input") ? value?.closest("tr")?.querySelector("input") : value)?.focus({preventScroll:true});
@@ -1034,8 +1080,19 @@ async function loadReview(options) {
     $("#review-result .review-load-error")?.remove();
     return data;
   }catch(e){
-    if(request===ReviewUI.request)$("#review-result").replaceChildren(h("span",{class:"review-load-error"},
-      reviewError(e.messageKey||e.message), workButton("Повторить",loadReview)));
+    if (request === ReviewUI.request) {
+      const result = $("#review-result");
+      result.querySelector(".review-load-error")?.remove();
+      result.append(h("span", {class:"review-load-error"},
+        reviewError(e.messageKey || e.message), workButton("Повторить", () => loadReview())));
+      // Keep stale rows inspectable, but do not act on an old bulk selection
+      // under a different filter or repeat a completed decision.
+      if (ReviewUI.data && !background) {
+        $("#review-list").inert = false;
+        for (const input of $("#review-list").querySelectorAll('input[type="checkbox"]')) input.disabled = true;
+        $("#finding-detail").inert = true;
+      }
+    }
   }
   finally{if(request===ReviewUI.request)$("#review-list").setAttribute("aria-busy", "false");}
 }

@@ -3908,6 +3908,25 @@ pub(crate) async fn action(
 }
 
 // Rule and entry mutations share the caller's rule_changes guard.
+/// Reject one explicitly selected pending occurrence inside the caller's transaction.
+pub(crate) fn reject_pending(v: &SqliteVault, id: &str) -> anyhow::Result<()> {
+    let mut entry = record::<Entry>(v, id)?.ok_or_else(|| anyhow::anyhow!("entry_not_found"))?;
+    // A previous rule conflict can be pending in the current policy projection.
+    anyhow::ensure!(
+        entry.state == "pending" || entry.state == "conflict" && entry.reason == "existing_rule",
+        "entry_not_pending"
+    );
+    entry.state = "rejected".into();
+    entry.updated = now_ms();
+    put(
+        v,
+        &block_id(&entry.value),
+        "learning-block",
+        &json!({"created":now_ms()}),
+    )?;
+    store_entry(v, &entry)
+}
+
 pub(crate) fn change_entry(
     st: &State,
     id: &str,

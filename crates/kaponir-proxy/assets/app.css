@@ -1246,6 +1246,9 @@ body:has(#tab-review:not([hidden]) #review-selection:not([hidden])) .toast {top:
 .rule-sort:hover { color:var(--accent); background:transparent; }
 .rule-subject strong, .rule-subject small, .rule-subject .rule-note, .rule-off { display:block; }
 .rule-subject strong { font-size:13px; }
+.rule-subject .rule-edit { max-width:100%; margin:0; color:var(--text); text-align:start; overflow-wrap:anywhere; }
+.rule-edit:hover, .rule-edit:focus-visible { color:var(--accent); text-decoration:underline; }
+.rules-table tbody tr:hover { cursor:pointer; }
 .rule-subject small, .rule-note, .rule-off, #audit-list td small { color:var(--dim); font-size:12px; line-height:1.5; }
 .rule-subject .text-button { margin-top:2px; padding:0; min-height:24px; }
 .rule-action, .audit-state { display:inline-block; padding:2px 8px; border-radius:6px; background:var(--panel-subtle); color:var(--dim); font-size:12px; font-weight:600; line-height:1.55; }

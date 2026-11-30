@@ -353,6 +353,84 @@ async fn wait_for_review_jobs(base: &str, count: usize) -> Value {
 }
 
 #[tokio::test]
+async fn grouped_close_updates_only_explicit_compatible_occurrences() {
+    let vault = SqliteVault::open_in_memory(&[1; 32]).unwrap();
+    for (name, source, scope, updated) in [
+        ("a", "doc-a", "team", 4),
+        ("b", "doc-b", "team", 3),
+        ("unselected", "doc-c", "team", 2),
+        ("personal", "doc-d", "personal", 1),
+    ] {
+        let id = format!("learning:entry:{name}");
+        let record = json!({
+            "id": id, "job_id": format!("document/{source}"), "source": source,
+            "created": updated, "updated": updated, "value": "SyntheticFixtureProject",
+            "quote": format!("{source}: SyntheticFixtureProject"), "kind": "PROJ",
+            "scope": scope, "model": "", "classifier": "", "state": "pending",
+            "reason": "", "rule_id": "", "automatic": false,
+        });
+        vault
+            .put_app_record(
+                &id,
+                "learning-entry-pending",
+                &serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+    }
+    let st = State::new(engine(&[], None), vault, "me", ProxyConfig::default())
+        .unwrap()
+        .with_control(Box::<MemControl>::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, kaponir_proxy::router(Arc::new(st)))
+            .await
+            .unwrap();
+    });
+
+    let review = format!("{base}/api/v1/ui/review");
+    let (status, before) = call("GET", review.clone(), None).await;
+    assert_eq!(status, 200, "{before}");
+    let cards = before["items"].as_array().unwrap();
+    assert_eq!(cards.len(), 2, "{before}");
+    let group = cards.iter().find(|row| row["scope"] == "team").unwrap();
+    assert_eq!(group["id"], "learning:entry:a", "{before}");
+    assert_eq!(group["occurrence_keys"].as_array().unwrap().len(), 3);
+
+    let (status, result) = call(
+        "POST",
+        format!("{review}/learning/learning:entry:a/reject"),
+        Some(json!({
+            "seen_excerpt": group["excerpt_id"],
+            "occurrences": [
+                "learning:learning:entry:a", "learning:learning:entry:b",
+                "learning:learning:entry:b", "learning:learning:entry:personal", "missing",
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["updated"], 2, "{result}");
+    let (_, after) = call("GET", format!("{review}?status=all"), None).await;
+    let remaining = after["items"].as_array().unwrap();
+    for (id, state) in [
+        ("learning:entry:a", "rejected"),
+        ("learning:entry:b", "rejected"),
+        ("learning:entry:unselected", "pending"),
+        ("learning:entry:personal", "pending"),
+    ] {
+        assert!(
+            remaining
+                .iter()
+                .any(|row| row["id"] == id && row["state"] == state),
+            "{id} should be {state}: {after}",
+        );
+    }
+    let (_, rules) = call("GET", format!("{base}/api/v1/rules"), None).await;
+    assert!(!rules.to_string().contains("SyntheticFixtureProject"));
+}
+
+#[tokio::test]
 async fn unified_review_distinguishes_closing_exceptions_and_rollback() {
     let base = spawn(None).await;
     mask(&base, PATH_TEXT, json!({"commit":true})).await;

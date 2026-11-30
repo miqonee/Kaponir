@@ -32,7 +32,8 @@ mod walk;
 mod web;
 mod worker;
 
-use kaponir_core::rules::{Rule, RuleFile};
+use kaponir_core::rules::{Rule, RuleAction, RuleFile};
+use kaponir_core::score::Strategy;
 use kaponir_core::{Engine, Scope};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -88,6 +89,16 @@ pub enum RulePattern {
     Regex(String),
 }
 
+#[derive(Deserialize)]
+pub struct RuleEditFields {
+    pub action: RuleAction,
+    pub kind: String,
+    pub case_sensitive: bool,
+    pub enforced: bool,
+    pub strategy: Option<Strategy>,
+    pub note: String,
+}
+
 /// Хранилище правил контуров и сборка движка из них. Реализуется приложением (файлы в `KAPONIR_HOME`),
 /// прокси о раскладке файлов не знает. После каждого изменения UI пересобирает движок.
 pub trait Control: Send + Sync {
@@ -112,6 +123,7 @@ pub trait Control: Send + Sync {
         _index: usize,
         _revision: &str,
         _pattern: RulePattern,
+        _fields: Option<RuleEditFields>,
     ) -> anyhow::Result<Engine> {
         anyhow::bail!("rule editing is unavailable")
     }

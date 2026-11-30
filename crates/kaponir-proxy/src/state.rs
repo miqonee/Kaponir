@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::traffic::{Traffic, Usage};
-use crate::{Control, ProxyConfig, RulePattern, RuleSet};
+use crate::{Control, ProxyConfig, RuleEditFields, RulePattern, RuleSet};
 
 pub(crate) enum RuleEditError {
     ReadOnly,
@@ -475,12 +475,13 @@ impl State {
         index: usize,
         revision: &str,
         pattern: RulePattern,
+        fields: Option<RuleEditFields>,
     ) -> Result<(), RuleEditError> {
         let _rules = self.rule_changes.lock().await;
         let ctl = self.control.as_deref().ok_or(RuleEditError::ReadOnly)?;
         check_rule_revision(ctl, scope, Some(revision))?;
         let engine = ctl
-            .update_rule_pattern(scope, index, revision, pattern)
+            .update_rule_pattern(scope, index, revision, pattern, fields)
             .map_err(|err| {
                 if err.to_string() == "rule_list_changed" {
                     RuleEditError::Conflict(err)
