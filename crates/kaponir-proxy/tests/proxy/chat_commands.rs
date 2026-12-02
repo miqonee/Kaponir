@@ -348,3 +348,24 @@ async fn inferred_chats_share_only_witnessed_decisions_and_explicit_turns_link_d
     .await;
     assert_ne!(last(), "Северка");
 }
+
+#[tokio::test]
+async fn one_time_disclosure_bypasses_mask_cache_even_with_a_warm_entry() {
+    let (base, seen) = fixture().await;
+    let path = "/v1/chat/completions";
+    let headers = [("x-kaponir-session", "cache-grant")];
+    let values = ["Северка", "кпн открой Северка\nСеверка", "Северка"];
+    for (index, text) in values.iter().enumerate() {
+        let result = send(&base, path, &[user(text)], &headers).await;
+        assert!(result.status().is_success());
+        result.bytes().await.unwrap();
+        let snapshot = traffic_snapshot(&base, index as u64 + 1).await;
+        let cache = &snapshot["traffic"]["events"][0]["usage"]["mask_cache"];
+        let last = seen.lock().unwrap().last().unwrap()["messages"][0]["content"].clone();
+        assert_eq!(last.as_str().unwrap().contains("Северка"), index == 1);
+        assert_eq!(cache["measured_requests"], 1);
+        assert_eq!(cache["bypassed"], u64::from(index == 1));
+        assert_eq!(cache["hits"], u64::from(index == 2));
+        assert_eq!(cache["misses"], u64::from(index == 0));
+    }
+}

@@ -556,8 +556,16 @@ impl State {
         tx: bool,
         f: impl FnOnce(&mut Cx<'_>) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
+        self.with_usage(session, tx, f).map(|(value, _)| value)
+    }
+
+    pub(crate) fn with_usage<T>(
+        &self,
+        session: &str,
+        tx: bool,
+        f: impl FnOnce(&mut Cx<'_>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<(T, Usage)> {
         self.with_capture(session, tx, None, None, f)
-            .map(|(value, _)| value)
     }
 
     pub(crate) fn with_mask_usage<T>(
