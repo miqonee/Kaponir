@@ -25,9 +25,17 @@ struct Bundle {
     s1_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     system_prompt: Option<String>,
+    // Accept the previous local preview without changing serialized v1.
+    #[serde(default, rename = "stop_phrase_rules_omitted", skip_serializing)]
+    _legacy_stop_phrase_rules_omitted: Option<usize>,
 }
 
 impl Home {
+    pub fn omitted_stop_phrase_count(&self) -> Result<usize> {
+        let vault = SqliteVault::open(&self.vault_path(), &self.master_key()?)?;
+        kaponir_proxy::omitted_stop_phrase_count(&vault)
+    }
+
     pub fn export_settings(&self, include_secrets: bool) -> Result<Value> {
         let vault = SqliteVault::open(&self.vault_path(), &self.master_key()?)?;
         let mut config = self.load_config()?;
@@ -65,6 +73,7 @@ impl Home {
                 None
             },
             system_prompt: system_prompt::load(&vault)?,
+            _legacy_stop_phrase_rules_omitted: None,
         })?)
     }
 
