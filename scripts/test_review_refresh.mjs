@@ -6,15 +6,16 @@ import vm from "node:vm";
 const asset = await readFile(new URL("../crates/kaponir-proxy/assets/review.js", import.meta.url), "utf8");
 const source = asset.slice(asset.indexOf("function lockReviewResults("), asset.indexOf("function localizeReviewKinds("));
 
-function harness() {
+function harness(started=true) {
   const elements = new Map();
   const element = (selector) => {
     if (selector === "#review-result .review-load-error") return elements.get("#review-result")?.querySelector(".review-load-error");
     if (!elements.has(selector)) elements.set(selector, {
       inert: false, attrs: new Map(), children: [],
+      replaceChildren(...nodes) { this.children=nodes; },
       setAttribute(name, value) { this.attrs.set(name, value); },
       querySelector(name) { return this.children.find(x => x.class === name.slice(1)); },
-      querySelectorAll() { return this.children.filter(x => x.type === "checkbox"); },
+      querySelectorAll(selector) { return this.children.filter(x => x.type === "checkbox" || x.type === "button" && selector.includes(".review-window")); },
       append(child) {
         child.remove = () => { this.children = this.children.filter(x => x !== child); };
         this.children.push(child);
@@ -22,11 +23,13 @@ function harness() {
     });
     return elements.get(selector);
   };
-  const row = {type: "checkbox", disabled: false};
-  element("#review-list").children.push(row);
+  const row = {type: "checkbox", disabled: false}, windowButton={type:"button",disabled:false};
+  element("#review-list").children.push(row,windowButton);
   element("#review-result").append({class: "saved-feedback"});
   const data = {items:[{key:"detector:1"}], jobs:[], offset:0, limit:50, total:1};
-  const state = {request:0, offset:0, selected:new Map(), data, busy:false};
+  element("#review-size").value="50";
+  const signature=JSON.stringify({status:"pending",snapshot:null,offset:0,limit:"50"});
+  const state = {request:0, offset:0, selected:new Map(), data:started?data:null, signature:started?signature:null, busy:false};
   const calls = [];
   const requests = [];
   const loadReview = vm.runInNewContext(source + "\nloadReview", {
@@ -38,16 +41,17 @@ function harness() {
       calls.push(url);
       return new Promise((resolve, reject) => requests.push({resolve, reject}));
     },
-    renderReview() { row.disabled = false; },
+    renderReview() { row.disabled = windowButton.disabled = false; },
+    tr: text=>text,
     reviewError: (err) => err,
     workButton: (text, click) => ({text, click}),
     h: (_tag, props, ...parts) => ({...props, parts}),
   });
-  return {data, row, requests, element, loadReview, calls};
+  return {data,state,row,windowButton,requests,element,loadReview,calls};
 }
 
 test("failed GET leaves old rows inspectable and keeps saved feedback; retry is GET only", async () => {
-  const {data, row, requests, element, loadReview, calls} = harness();
+  const {data,row,windowButton,requests,element,loadReview,calls} = harness();
   const list = element("#review-list"), result = element("#review-result");
   const loading = loadReview();
   assert.equal(list.inert, true);
@@ -56,6 +60,7 @@ test("failed GET leaves old rows inspectable and keeps saved feedback; retry is 
   assert.equal(list.inert, false);
   assert.equal(list.attrs.get("aria-busy"), "false");
   assert.equal(row.disabled, true);
+  assert.equal(windowButton.disabled,true);
   assert.equal(element("#review-quick-actions").inert, true);
   assert.equal(element("#finding-detail").inert, true);
   assert.ok(result.querySelector(".saved-feedback"));
@@ -67,6 +72,7 @@ test("failed GET leaves old rows inspectable and keeps saved feedback; retry is 
   assert.equal(element("#finding-detail").inert, false);
   assert.equal(element("#review-quick-actions").inert, false);
   assert.equal(row.disabled, false);
+  assert.equal(windowButton.disabled,false);
 });
 
 test("late failure does not unlock or replace a newer request", async () => {
@@ -81,4 +87,13 @@ test("late failure does not unlock or replace a newer request", async () => {
   requests[1].resolve(data);
   await b;
   assert.equal(element("#review-list").inert, false);
+});
+
+test("initial loading and failed first request do not render an empty state",async()=>{
+  const {loadReview,requests,state,element}=harness(false);
+  const get=loadReview();
+  assert.equal(element("#review-load-state").textContent,"Загружаем находки…");
+  requests[0].reject(new Error("offline")); await get;
+  assert.equal(state.data,null);
+  assert.equal(element("#review-load-state").textContent,"Не удалось загрузить находки.");
 });

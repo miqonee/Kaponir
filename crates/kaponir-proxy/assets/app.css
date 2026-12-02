@@ -1582,6 +1582,8 @@ body:has(#tab-review:not([hidden]) #review-selection:not([hidden])) .toast {top:
   display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; padding: 8px 14px;
 }
 .finding-count, .finding-view-tools { display: inline-flex; align-items: center; gap: 8px; }
+.review-load-state { margin: .6rem 1rem; }
+.review-window { display:flex; gap:.6rem; flex-wrap:wrap; align-items:center; padding:.4rem 1rem; }
 .finding-results-head { border-bottom: 1px solid var(--line); }
 .finding-count { font-weight: 600; }
 .finding-count .row-check { cursor: pointer; }
