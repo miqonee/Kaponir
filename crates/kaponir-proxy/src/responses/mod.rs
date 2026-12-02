@@ -2,12 +2,14 @@
 //! the shared conversation, policy, masking and provider pipeline.
 mod egress;
 mod schema;
+mod stream;
 use crate::{state::Cx, walk};
 use axum::http::{HeaderMap, HeaderValue, header};
 pub(crate) use egress::{Edits, Evidence};
 use egress::{Path, Trust};
 use kaponir_core::Escape;
 use serde_json::{Value, json};
+pub(crate) use stream::StreamRewriter;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -109,8 +111,8 @@ pub(crate) fn normalize(body: &mut Value) -> Result<()> {
     }
     body["store"] = json!(false);
     check(
-        optional(body, "stream", |v| v == false),
-        "Streaming Responses is not enabled in this build",
+        optional(body, "stream", Value::is_boolean),
+        "Invalid Responses streaming option",
     )?;
     check(
         optional(body, "parallel_tool_calls", Value::is_boolean),

@@ -37,7 +37,7 @@ Detection depends on your policy and data; review representative examples before
 | **Mask text and files** | Secrets, infrastructure identifiers, personal data, and custom values; text, JSON, YAML, TOML, ENV, and INI; CLI pipelines, preview, and explanations. |
 | **Restore original values** | Stable tokens, DNS-compatible forms, HMAC pseudonyms, and IP surrogates; encrypted mappings; text, escaped JSON, and streaming restoration. An irreversible mode is also available. |
 | **Set your own policy** | Exact values, regex, Composite DSL templates, MASK/KEEP, per-kind strategies, and Personal/Team/Global scopes with enforced global rules. Language/domain packs and custom dictionaries extend detection. |
-| **Connect an AI agent** | OpenAI Chat Completions and Anthropic Messages; supported message text, tool results and arguments, buffered responses, SSE, and session memory. |
+| **Connect an AI agent** | OpenAI Chat Completions, Anthropic Messages, and [stateless Responses](docs/RESPONSES_API.md) for text and client function tools; JSON and SSE. |
 | **Protect attachments** | Mask sensitive areas of inline PNG, JPEG, WebP, and PDF files before forwarding them. Download or inspect the processed copy. |
 | **Manage provider connections** | Up to 64 connections with encrypted keys, custom compatible endpoints, model pools, session affinity, and opt-in HTTP 429 retry. |
 | **Build rules from documents** | Search text, images, PDFs, and saved sessions with fast detectors or optional model-based discovery. Review findings and turn confirmed decisions into rules. |
@@ -181,7 +181,7 @@ additional data-processing modules, and gateway integrations.
 | **Policy and exceptions** | MASK/KEEP, Personal/Team/Global priority, enforced global rules, and per-kind strategies. | Entity selection, score thresholds, allow-lists, recognizer configuration, and per-entity operators; application-level policy is assembled by the integrator. |
 | **Replacement strategies** | Numbered tokens, HMAC pseudonyms, DNS forms, IP surrogates, and irreversible HMAC mode. | Replace, redact, mask, hash, encrypt, and custom operators. The operator sets are not identical. |
 | **Reversible processing** | Encrypted local vault, stable mappings, session memory, and restoration built into CLI/API/proxy. | Encrypt/decrypt operators and mapping-based pseudonymization examples; persistence and session lifecycle depend on the integration. |
-| **LLM requests and responses** | Built-in Chat Completions/Anthropic proxy, SSE restoration, and supported tool arguments/results. | Documented gateway integrations, including LiteLLM; protocol handling, streaming, and restoration depend on the chosen integration. |
+| **LLM requests and responses** | Built-in Chat Completions, Anthropic Messages and stateless Responses proxy; SSE restoration for supported fields. | Documented gateway integrations, including LiteLLM; protocol handling, streaming, and restoration depend on the chosen integration. |
 | **Gateway integration and routing** | Sidecar REST with per-session streaming restoration, up to 64 provider connections, model pools, session affinity, and opt-in HTTP 429 retry. | Analyzer/anonymizer HTTP services; provider routing, keys, and session handling are supplied by the gateway or application integration. |
 | **Files and structured data** | CLI pipelines, configuration formats, and REST; discovery over text and extracted document content. | Python/REST, batch processing, and a dedicated structured/semi-structured data package. |
 | **Images and PDF** | The proxy masks pixels in supported inline images and rebuilds PDFs from masked pages. The document worker extracts text for finding and reviewing sensitive values. | Image-redactor uses OCR and detection to redact image pixels. |
@@ -364,7 +364,7 @@ Understand these boundaries before using Kaponir with real data:
 - **Uncertain does not always mean secret.** Extra masks are possible; review them through rules and review.
 - **Reversibility requires the vault and keys.** Regular `--strategy hmac` restores through the vault;
   `--irreversible` does not save new mappings. Losing the vault or its key prevents restoration.
-- **The proxy does not support the OpenAI Responses API.** Supported interfaces are Chat Completions, Anthropic Messages, and sidecar REST.
+- **Responses is a limited, stateless subset.** Send full text and client-function history. No provider-side continuation, stored/background responses, reasoning-item replay, built-in tools or attachments. This is not full Codex compatibility. See [the Responses contract](docs/RESPONSES_API.md).
 - **Not every model will preserve meaning.** Substitutions change the text visible to the model; exact restoration is possible only for tokens returned without distortion.
 - **Traffic inspection is bounded.** The latest 200 inspectors and persistent counters are separate from the learning history.
 - **Helm checks before forwarding.** Pasted YAML, tool output and inline `.yaml` or `.yml` attachments go through local masking. For a packaged chart (`.tgz`, `.tar.gz`) or a YAML reference without accessible contents, the gateway returns HTTP 422. Send `values.yaml` or the output of `helm template`.

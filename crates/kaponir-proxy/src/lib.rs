@@ -1,5 +1,5 @@
 //! Прозрачный прокси для LLM-агентов и sidecar REST поверх ядра. Маскирует запросы
-//! (Anthropic Messages, OpenAI Chat Completions), восстанавливает ответы, в том числе потоковые
+//! (Anthropic Messages, OpenAI Chat Completions и stateless Responses), восстанавливает ответы, в том числе потоковые
 //! и аргументы вызовов инструментов.
 //!
 //! ```text

@@ -887,12 +887,9 @@ async fn proxy_request(
         let rw: Box<dyn Rewriter> = match api {
             Api::Anthropic => Box::<anthropic::StreamRewriter>::default(),
             Api::OpenAi => Box::<openai::StreamRewriter>::default(),
-            Api::Responses => {
-                return Err(error(
-                    StatusCode::BAD_GATEWAY,
-                    "Provider sent an unexpected Responses stream",
-                ));
-            }
+            Api::Responses => Box::new(crate::responses::StreamRewriter::new(
+                reply_scope.expect("Responses target"),
+            )),
         };
         span.streaming.store(true, Relaxed);
         let stream = restore_stream(
