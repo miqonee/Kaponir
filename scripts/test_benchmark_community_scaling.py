@@ -1,9 +1,10 @@
 import hashlib
-from contextlib import redirect_stderr
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from http.server import ThreadingHTTPServer
 from io import StringIO
 import json
 from pathlib import Path
+import sys
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from benchmark_community_scaling import (
-    LOOPBACK, PROXY, Fixture, Load, Mock, annotate_overlap, call, grouped,
+    LOOPBACK, PROXY, Fixture, Load, Mock, annotate_overlap, call, grouped, main,
     mask_cache, operation, parse_args, percentiles, phase_order, pinned_binary,
     separated_ints, traffic_relation, valid_browser_rows, window_samples,
 )
@@ -22,6 +23,25 @@ def span(start, end):
 
 
 class BenchmarkCommunityScalingTests(unittest.TestCase):
+    def test_main_writes_a_completed_small_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "kaponir"
+            binary.write_text("#!/bin/sh\nprintf 'synthetic version\\n'\n")
+            output = Path(tmp) / "report.json"
+            argv = ["benchmark_community_scaling", "--binary", str(binary), "--no-browser",
+                    "--sizes", "", "--empty-history", "1", "--load", "off", "--output", str(output)]
+            with patch.object(sys, "argv", argv), redirect_stdout(StringIO()), redirect_stderr(StringIO()), \
+                    patch("benchmark_community_scaling.environment", return_value=nullcontext((1, 1))), \
+                    patch.object(Fixture, "prepare") as prepare, \
+                    patch("benchmark_community_scaling.report_case", return_value={}):
+                main()
+            prepare.assert_called_once_with(0, 1)
+            result = json.loads(output.read_text())
+            self.assertEqual(result["status"], "completed")
+            self.assertTrue(result["config"]["platform"])
+            self.assertEqual(result["config"]["binary"]["version"], "synthetic version")
+            self.assertEqual(result["cases"][0]["fixture"], "empty-pending-1")
+
     def test_p95_is_omitted_for_short_samples(self):
         self.assertEqual(percentiles([]), {"n": 0, "p50_ms": None, "p95_ms": None})
         self.assertEqual(percentiles([1, 2, 3, 4]), {"n": 4, "p50_ms": 2.5, "p95_ms": None})
