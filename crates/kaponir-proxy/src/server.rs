@@ -22,7 +22,7 @@ use crate::sse::{Rewriter, SseParser};
 use crate::{Shared, anthropic, openai};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Api {
+pub(crate) enum Api {
     Anthropic,
     OpenAi,
     Responses,
@@ -491,7 +491,9 @@ async fn proxy_request(
         "completion"
     }
     .into();
-    if let Some(response) = crate::stop_phrases::gate(&st, &span, &json, api == Api::Anthropic) {
+    // Responses has already normalized wire items into role-typed messages.
+    // Apply the same policy before inspector retention, OCR or routing.
+    if let Some(response) = crate::stop_phrases::gate(&st, &span, &json, api) {
         return Ok(response);
     }
     let original = span

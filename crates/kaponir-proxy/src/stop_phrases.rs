@@ -1,5 +1,5 @@
 //! Instance-local literal policy. Only recognized, role-typed request text is inspected.
-use crate::server::{ApiError, authorized, error, internal};
+use crate::server::{Api, ApiError, authorized, error, internal};
 use crate::{Shared, traffic::Span};
 use aho_corasick::AhoCorasick;
 use anyhow::{Result, ensure};
@@ -158,7 +158,7 @@ impl Policy {
         Ok(Self { config, groups })
     }
 
-    fn evaluate(&self, body: &Value, anthropic: bool) -> Option<Hit> {
+    fn evaluate(&self, body: &Value, api: Api) -> Option<Hit> {
         if self.groups.is_empty() {
             return None;
         }
@@ -188,7 +188,8 @@ impl Policy {
                 }
             }
         };
-        if anthropic {
+        let anthropic = api == Api::Anthropic;
+        if matches!(api, Api::Anthropic | Api::Responses) {
             text_content(&body["system"], Field::System, &mut visit);
         }
         for msg in body["messages"].as_array().into_iter().flatten() {
@@ -287,13 +288,13 @@ pub(crate) fn active_rule_count(st: &Shared) -> usize {
         .len()
 }
 
-pub(crate) fn gate(st: &Shared, span: &Span, body: &Value, anthropic: bool) -> Option<Response> {
+pub(crate) fn gate(st: &Shared, span: &Span, body: &Value, api: Api) -> Option<Response> {
     let policy = st
         .stop_phrases
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let hit = policy.evaluate(body, anthropic)?;
+    let hit = policy.evaluate(body, api)?;
     let denied = hit.action == Action::Deny;
     *span
         .stop_phrase
@@ -304,6 +305,7 @@ pub(crate) fn gate(st: &Shared, span: &Span, body: &Value, anthropic: bool) -> O
     }
     span.set_error("", Some(403), "policy_blocked", DENIED);
     let id = span.id.to_string();
+    let anthropic = api == Api::Anthropic;
     let body = if anthropic {
         json!({"type":"error","request_id":id,"error":{"type":"permission_error","code":"policy_blocked","message":DENIED}})
     } else {
@@ -402,32 +404,42 @@ mod tests {
             {"role":"system","content":[{"type":"text","text":"Server\nmarker"}]}
         ]});
         assert_eq!(
-            policy.evaluate(&history, true).unwrap().field,
+            policy.evaluate(&history, Api::Anthropic).unwrap().field,
             Field::System
         );
         assert_eq!(
-            policy.evaluate(&history, true).unwrap().action,
+            policy.evaluate(&history, Api::Anthropic).unwrap().action,
             Action::Deny
         );
         let ai = |role| json!({"messages":[{"role":role,"tool_calls":[{"type":"custom","custom":{"input":"Tool marker"}}]}]});
         assert_eq!(
-            policy.evaluate(&ai("assistant"), false).unwrap().field,
+            policy
+                .evaluate(&ai("assistant"), Api::OpenAi)
+                .unwrap()
+                .field,
             Field::Tool
         );
-        assert!(policy.evaluate(&ai("user"), false).is_none());
-        assert!(policy.evaluate(&ai("assistant"), true).is_none());
+        assert!(policy.evaluate(&ai("user"), Api::OpenAi).is_none());
+        assert!(policy.evaluate(&ai("assistant"), Api::Anthropic).is_none());
         assert!(
             policy
-                .evaluate(&json!({"system":"server marker"}), false)
+                .evaluate(&json!({"system":"server marker"}), Api::OpenAi)
                 .is_none()
         );
         let blocks = |role| json!({"messages":[{"role":role,"content":[{"type":"tool_result","content":"tool marker"}]}]});
         assert_eq!(
-            policy.evaluate(&blocks("user"), true).unwrap().field,
+            policy
+                .evaluate(&blocks("user"), Api::Anthropic)
+                .unwrap()
+                .field,
             Field::Tool
         );
-        assert!(policy.evaluate(&blocks("assistant"), true).is_none());
-        assert!(policy.evaluate(&json!({"messages":[{"role":"user","content":[{"type":"text","text":"garden"},{"type":"text","text":"note"}]}]}), false).is_none());
+        assert!(
+            policy
+                .evaluate(&blocks("assistant"), Api::Anthropic)
+                .is_none()
+        );
+        assert!(policy.evaluate(&json!({"messages":[{"role":"user","content":[{"type":"text","text":"garden"},{"type":"text","text":"note"}]}]}), Api::OpenAi).is_none());
     }
     #[test]
     fn vault_reload_and_validation() {
@@ -448,7 +460,7 @@ mod tests {
                 .unwrap()
                 .evaluate(
                     &json!({"messages":[{"role":"user","content":"QUIET GARDEN"}]}),
-                    false
+                    Api::OpenAi
                 )
                 .unwrap()
                 .revision,

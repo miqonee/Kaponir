@@ -46,6 +46,82 @@ async fn setup_responses() -> (String, Seen) {
     .await;
     (spawn(kaponir_proxy::router(state(&up, None))).await, seen)
 }
+#[tokio::test]
+async fn stop_phrases_gate_normalized_responses_before_provider() {
+    const PHRASE: &str = "garden notebook";
+    let seen = Seen::default();
+    let up = spawn(
+        Router::new()
+            .route("/v1/responses", post(provider))
+            .with_state(seen.clone()),
+    )
+    .await;
+    let vault = SqliteVault::open_in_memory(&[1; 32]).unwrap();
+    vault
+        .set_private_setting(
+            "proxy:stop-phrases:v1",
+            &serde_json::to_vec(&json!({"revision":1,"rules":[
+                {"id":"a".repeat(32),"name":"Fixture policy","phrase":PHRASE,"action":"deny","field":"all"}
+            ]}))
+            .unwrap(),
+        )
+        .unwrap();
+    let st = Arc::new(
+        State::new(
+            engine(),
+            vault,
+            "me",
+            ProxyConfig {
+                openai_upstream: up,
+                ..ProxyConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let url = format!("{}/v1/responses", spawn(kaponir_proxy::router(st)).await);
+    let fixtures = [
+        json!({"model":"m","input":PHRASE}),
+        json!({"model":"m","input":[{"role":"user","content":[{"type":"input_text","text":PHRASE}]}]}),
+        json!({"model":"m","input":"Check the weather","instructions":PHRASE}),
+        json!({"model":"m","input":[
+            {"role":"user","content":"Make a note"},
+            {"type":"function_call","call_id":"call_safe","name":"write_note",
+             "arguments":json!({"note":PHRASE}).to_string()}
+        ]}),
+        json!({"model":"m","input":[
+            {"role":"user","content":"Read a note"},
+            {"type":"function_call","call_id":"call_safe","name":"read_note","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_safe","output":PHRASE}
+        ]}),
+    ];
+    for input in fixtures {
+        let r = post_json(url.clone(), &input, &[]).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        let request_id = r.headers()["x-request-id"].to_str().unwrap().to_owned();
+        assert!(!request_id.is_empty());
+        let error: Value = r.json().await.unwrap();
+        assert_eq!(error["request_id"], request_id);
+        assert_eq!(error["error"]["type"], "permission_error");
+        assert_eq!(error["error"]["code"], "policy_blocked");
+        assert!(!error.to_string().contains(PHRASE));
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "denied input reached the provider"
+        );
+    }
+
+    let r = post_json(url, &json!({"model":"m","input":"Check the weather"}), &[]).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let response: Value = r.json().await.unwrap();
+    assert_eq!(
+        response["output"][0]["content"][0]["text"],
+        "Check the weather"
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0]["input"][0]["content"], "Check the weather");
+}
+
 fn tool() -> Value {
     json!({"type":"function","name":"read_status","description":format!("Checks {HOST}"),
         "parameters":{"type":"object","properties":{
