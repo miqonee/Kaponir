@@ -551,6 +551,64 @@ mod tests {
     }
 
     #[test]
+    fn completed_provider_answers_do_not_depend_on_inspector_or_server_tools() {
+        let st = crate::State::new(
+            kaponir_core::Engine::builder([4; 32]).build().unwrap(),
+            vault(),
+            "test",
+            crate::ProxyConfig::default(),
+        )
+        .unwrap();
+        let mut event: Event =
+            serde_json::from_value(json!({"id":1,"time_ms":100,"provider":"openai",
+            "status":200,"outcome":"ok","duration_ms":1,"sent":true,"usage":Usage::default()}))
+            .unwrap();
+        let input = json!({"answer":"A finished fixture answer"});
+        for (mut body, anthropic, complete) in [
+            (
+                json!({"choices":[{"finish_reason":"stop","message":{"content":"A finished fixture answer","function_call":null,"tool_calls":null}}]}),
+                false,
+                true,
+            ),
+            (
+                json!({"choices":[{"finish_reason":"function_call","message":{"function_call":{"name":"fixture","arguments":"{}"}}}]}),
+                false,
+                false,
+            ),
+            (
+                json!({"stop_reason":"end_turn","content":[
+                    {"type":"server_tool_use","id":"srvtool_fixture","name":"fixture_search","input":{"query":"rain"}},
+                    {"type":"web_search_tool_result","tool_use_id":"srvtool_fixture","content":[]},
+                    {"type":"text","text":"A finished fixture answer"}
+                ]}),
+                true,
+                true,
+            ),
+            (
+                json!({"stop_reason":"tool_use","content":[
+                    {"type":"tool_use","id":"tool_fixture","name":"fixture","input":{}}
+                ]}),
+                true,
+                false,
+            ),
+        ] {
+            let (_, usage) = st
+                .with_usage("fixture", false, |cx| {
+                    if anthropic {
+                        crate::anthropic::restore_response(&mut body, cx)
+                    } else {
+                        crate::openai::restore_response(&mut body, cx)
+                    }
+                })
+                .unwrap();
+            event.usage = usage;
+            assert!(event.inspector.is_none());
+            assert_eq!(answer(&event, &input).is_some(), complete);
+            assert_eq!(event.usage.primary_tool_call, !complete);
+        }
+    }
+
+    #[test]
     fn deferred_detector_review_reuses_the_question_job() {
         let v = vault();
         let mut settings = Settings::default();
