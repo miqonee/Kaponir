@@ -231,7 +231,17 @@ select option {
 .seg button[aria-pressed="true"], .seg input:checked + label { background: var(--soft-strong); color: var(--accent); }
 .seg input:focus-visible + label { outline: 3px solid var(--focus); outline-offset: 2px; }
 @media (forced-colors: active) {
-  .seg input:checked + label { forced-color-adjust: none; background: Highlight; color: HighlightText; outline-color: Highlight; }
+  .choice-switch input:checked + span,
+  .seg input:checked + label,
+  .seg button[aria-pressed="true"] {
+    forced-color-adjust: none;
+    background: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
+  }
+  .choice-switch input:focus-visible + span,
+  .seg input:focus-visible + label,
+  .seg button:focus-visible { outline-color: CanvasText; }
 }
 @media (pointer: coarse) {
   .seg label { min-width: 48px; min-height: 48px; }
@@ -654,7 +664,9 @@ dialog input { width: 100%; margin-top: 8px; }
   *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
 }
 @media (forced-colors: active) {
+  .chart-bar { --chart: CanvasText; --chart-hover: CanvasText; }
   .chart-bar-fill, .category-fill { forced-color-adjust: none; }
+  .chart-bar:hover:not(:focus-visible) { outline: 1px dashed CanvasText; outline-offset: -2px; }
   .chart-bar:focus-visible { outline: 2px solid Highlight; }
   .chart-bar[aria-pressed="true"] { border: 1px solid Highlight; }
 }
