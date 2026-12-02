@@ -304,9 +304,13 @@ button.metric-filter:hover, button.metric-filter[aria-pressed="true"] { border-c
 .chart-data summary { color: var(--accent); font-size: 11px; cursor: pointer; list-style: none; }
 .chart-data summary::-webkit-details-marker { display: none; }
 .chart-data summary::before { content: '▦'; margin-right: 6px; }
-.chart-data > div { position: absolute; top: 28px; right: 0; z-index: 12; width: 320px; max-height: 300px; overflow: auto; border: 1px solid var(--line); border-radius: 11px; background: var(--panel); box-shadow: var(--shadow-lg); }
+.chart-data > div { position: absolute; inset-block-start: 28px; inset-inline-end: 0; z-index: 12; inline-size: min(36rem, 80vw); max-block-size: min(300px, 60vh); overflow: auto; border: 1px solid var(--line); border-radius: 11px; background: var(--panel); box-shadow: var(--shadow-lg); }
+.chart-data > div:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .chart-data th, .chart-data td { padding: 8px 12px; font-size: 11px; }
-.chart-data tbody th { position: static; background: var(--panel); }
+.chart-data table { border-collapse: separate; border-spacing: 0; }
+.chart-data thead th { position: sticky; inset-block-start: 0; z-index: 1; background: var(--panel); }
+/* Keep dates in the scrolling content; cross-year labels can be wider than their viewport. */
+.chart-data th button, .chart-data td { white-space: nowrap; }
 .chart-data button[aria-pressed="true"] { text-decoration: underline; }
 .overview-sessions-heading { flex-wrap: wrap; }
 .overview-sessions-heading > div:first-child { flex: 1 1 160px; }
@@ -634,7 +638,6 @@ dialog input { width: 100%; margin-top: 8px; }
   .wizard-aside .quiet-note { padding-top: 10px; }
   .wizard { padding: 24px; }
   .s1-guide { grid-template-columns: 1fr; }
-  .chart-data > div { width: min(320px, 80vw); }
 }
 @media (max-width: 480px) {
   .connection-state span { display: none; }
