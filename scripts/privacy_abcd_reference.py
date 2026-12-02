@@ -8,6 +8,7 @@ from privacy_policy_experiment import strict_json
 from summarize_privacy_policy import require
 
 REFERENCE = 'research/privacy-policy-phase2/reference-gemma-abcd-plan.json.gz'
+REFERENCE_KINDS = 'research/privacy-policy-phase2/reference-gemma-abcd-kinds.rs.txt'
 REFERENCE_SHA = 'f4ccb15602d6319a6edca89e9f0c7dc7eebbe7f3581df73c89fb125ca2e154cb'
 FIELDS = ('batch_size', 'context_tokens', 'output_tokens', 'retry_output_tokens',
           'reserve_tokens', 'reasoning_budget', 'response_format', 'temperature',
@@ -15,10 +16,22 @@ FIELDS = ('batch_size', 'context_tokens', 'output_tokens', 'retry_output_tokens'
           'threads', 'slots', 'gpu_layers')
 
 
-def reference():
-    raw = gzip.decompress((ROOT / REFERENCE).read_bytes())
+def reference(root=None):
+    root = ROOT if root is None else Path(root)
+    raw = gzip.decompress((root / REFERENCE).read_bytes())
     require(hashlib.sha256(raw).hexdigest() == REFERENCE_SHA, 'paired_reference_source_changed')
     return strict_json(raw.decode())
+
+
+def frozen_kind_source(root=None):
+    """Find the exact pre-Effect/RSA source used by the historical reference."""
+    root = ROOT if root is None else Path(root)
+    path = root / REFERENCE_KINDS
+    require(path.is_file(), 'paired_reference_frozen_kind_source_missing')
+    archived_sha = reference(root)['signature']['kind_source_sha256']
+    require(hashlib.sha256(path.read_bytes()).hexdigest() == archived_sha,
+            'paired_reference_frozen_kind_source_changed')
+    return path
 
 
 def contract(plan):
