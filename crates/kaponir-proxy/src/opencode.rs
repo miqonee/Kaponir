@@ -403,6 +403,10 @@ fn save_title(
         // A repair must not invent instrumentation for historical traffic.
         st.with(mask_session, true, |cx| cx.mask(line))?
     };
+    // A log-only match keeps the normal masking path, not its derived title.
+    if span.is_some_and(|span| !span.retain_inspector_text()) {
+        return Ok(());
+    }
     if text.chars().count() > 100 {
         text = text.chars().take(97).collect();
         text.push_str("...");

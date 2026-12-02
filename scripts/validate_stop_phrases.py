@@ -16,16 +16,18 @@ from playwright.sync_api import expect, sync_playwright
 from validate_console import free_port, wait_for
 
 
-def api(base, path, body=None, method=None):
+def api(base, path, body=None, method=None, headers=None):
     data = None if body is None else json.dumps(body).encode()
-    req = Request(base + path, data=data, method=method,
-                  headers={"Content-Type": "application/json"} if data else {})
+    request_headers = {"Content-Type": "application/json"} if data else {}
+    request_headers.update(headers or {})
+    req = Request(base + path, data=data, method=method, headers=request_headers)
     try:
         r = urlopen(req, timeout=10)
     except HTTPError as error:
         r = error
     with r:
-        return r.code, r.headers, json.load(r)
+        content = r.read().decode() if "text/event-stream" in r.headers.get("content-type", "") else json.load(r)
+        return r.code, r.headers, content
 
 
 @contextmanager
@@ -44,6 +46,45 @@ def proxy(binary, home, upstream, env):
             process.wait(timeout=10)
 
 
+def check_title_receipts(base):
+    """JSON and SSE retain ordinary titles, never replace them from log-only events."""
+    for stream in (False, True):
+        mode = "SSE" if stream else "JSON"
+        headers = {"x-opencode-session-id": f"fixture-title-{mode.lower()}"}
+        previous_tag = None
+        for logged in (False, True):
+            title = f"{mode} garden title " + ("logged" if logged else "normal")
+            question = "тихий сад" if logged else "Open the weekly garden schedule."
+            body = {"model":title, "stream":stream, "messages":[{
+                "role":"user",
+                "content":f"Here is the first message of the conversation:\n\n<message>\n{question}\n</message>\n\nReply with only the title.",
+            }]}
+            status, _, response = api(base, "/v1/chat/completions", body, headers=headers)
+            assert status == 200
+            if stream:
+                assert title in response and "data: [DONE]" in response
+            else:
+                assert response["choices"][0]["message"]["content"] == title
+            def finalized():
+                traffic = api(base, "/api/v1/metrics")[2]["traffic"]
+                if traffic["in_flight"] == 0 and traffic["events"][0]["request_kind"] == "session_title":
+                    return traffic
+            traffic = wait_for(finalized)
+            event = traffic["events"][0]
+            assert event["outcome"] == "ok" and event["sent"]
+            assert event.get("stop_phrase", {}).get("action") == ("log" if logged else None)
+            titles = traffic["session_titles"]
+            if logged:
+                assert event["session_id"] == previous_tag
+                assert titles[previous_tag] == f"{mode} garden title normal"
+                assert title not in titles.values()
+                assert not event.get("inspector")
+            else:
+                previous_tag = event["session_id"]
+                assert titles[previous_tag] == title
+    return {"JSON garden title normal", "SSE garden title normal"}
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
@@ -57,11 +98,18 @@ def main():
         def do_POST(self):
             data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(data)
-            payload = {"choices":[{"finish_reason":"stop","message":{"content":"Fixture reply","function_call":None}}]}
+            title = data["model"] if data["model"].startswith(("JSON garden title ", "SSE garden title ")) else "Fixture reply"
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps(payload).encode())
+            if data.get("stream"):
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                chunk = {"choices":[{"index":0,"finish_reason":"stop","delta":{"content":title}}]}
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode())
+            else:
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                payload = {"choices":[{"finish_reason":"stop","message":{"content":title,"function_call":None}}]}
+                self.wfile.write(json.dumps(payload).encode())
 
         def log_message(self, *_):
             pass
@@ -144,13 +192,17 @@ def main():
                 detail = api(base, f"/api/v1/ui/events/{entry['id']}")[2]
                 assert detail["sent"] and detail["outcome"] == "ok" and not detail.get("inspector")
                 assert "тихий сад" not in json.dumps(detail, ensure_ascii=False)
+                titles = check_title_receipts(base)
                 page.locator("#stop-phrases-list button").click()
                 page.locator("#stop-phrases-save").click()
                 wait_for(lambda: not api(base, "/api/v1/ui/stop-phrases")[2]["rules"])
+            with proxy(binary, home, url, env) as base:
+                persisted = api(base, "/api/v1/metrics")[2]["traffic"]["session_titles"]
+                assert set(persisted.values()) == titles
             browser.close()
     finally:
         upstream.shutdown()
-    print("Stop phrases: RU/EN, multiline restart, stale revision, deny/log, receipts, v1 export/import passed.")
+    print("Stop phrases: RU/EN, multiline restart, stale revision, deny/log, JSON/SSE title receipts, v1 export/import passed.")
 
 
 if __name__ == "__main__":
