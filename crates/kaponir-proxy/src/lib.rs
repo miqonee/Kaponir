@@ -22,6 +22,7 @@ mod occurrences;
 pub mod openai;
 mod opencode;
 pub mod providers;
+mod responses;
 mod review;
 mod server;
 pub mod sse;

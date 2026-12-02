@@ -59,6 +59,7 @@ fn check_rule_revision(
 struct CachedMask {
     text: String,
     usage: Usage,
+    responses_edits: Option<crate::responses::Edits>,
 }
 
 /// Сколько замаскированных блоков держать в кэше сессии.
@@ -89,6 +90,9 @@ pub(crate) struct Session {
     cache: HashMap<[u8; 32], CachedMask>,
     /// Потоки sidecar-восстановления по id.
     streams: HashMap<String, StreamRestorer>,
+    response_ids: std::collections::VecDeque<[u8; 32]>,
+    responses_known_cursor: usize,
+
     last_used: Instant,
     dirty: bool,
 }
@@ -97,8 +101,11 @@ impl Session {
     fn new(known: Vec<Known>) -> Self {
         let seen = known.iter().cloned().collect();
         Self {
+            responses_known_cursor: known.len(),
+            response_ids: Default::default(),
             known,
             seen,
+
             cache: HashMap::new(),
             streams: HashMap::new(),
             last_used: Instant::now(),
@@ -642,6 +649,8 @@ impl State {
             disclosed: false,
             screening: false,
             answer,
+            responses_evidence: None,
+            responses_edits: None,
             usage: &mut usage,
             engine: &engine,
             occurrences: &self.occurrences,
@@ -688,6 +697,9 @@ pub struct Cx<'a> {
     pub(crate) disclosed: bool,
     pub(crate) screening: bool,
     answer: Option<&'a mut crate::learning::question::Answer>,
+    pub(crate) responses_evidence: Option<crate::responses::Evidence>,
+    // Outer option means capture is active; inner option marks available exact offsets.
+    responses_edits: Option<Option<crate::responses::Edits>>,
     usage: &'a mut Usage,
     engine: &'a Engine,
     occurrences: &'a crate::occurrences::OccurrencePolicy,
@@ -698,6 +710,68 @@ pub struct Cx<'a> {
 }
 
 impl Cx<'_> {
+    pub(crate) fn refresh_responses_knowledge(&mut self) -> bool {
+        let known = &self.session.known;
+        let last = std::mem::replace(&mut self.session.responses_known_cursor, known.len());
+        let learned = known.get(last..).is_none_or(|new| {
+            new.iter().any(|k| {
+                kaponir_core::kinds::category(&k.kind) == kaponir_core::Category::Credential
+            })
+        });
+        if learned {
+            self.session.cache.clear();
+        }
+        learned
+    }
+    pub(crate) fn remember_response_id(&mut self, digest: [u8; 32]) {
+        let ids = &mut self.session.response_ids;
+        if !ids.contains(&digest) {
+            if ids.len() >= 512 {
+                ids.pop_front();
+            }
+            ids.push_back(digest);
+        }
+    }
+    pub(crate) fn issued_response_id_policy(&self, digest: &[u8; 32], id: &str) -> Option<bool> {
+        if !self.session.response_ids.contains(digest) {
+            return None;
+        }
+        self.structural_id_entropy(id)
+    }
+    // Only whole-identifier statistical ambiguity qualifies for an issuer exception.
+    // Actual rules, credentials, and session-known values never do.
+    pub(crate) fn structural_id_entropy(&self, id: &str) -> Option<bool> {
+        use kaponir_core::score::{UncertainAction, Verdict};
+        if self.commands.may_match(id)
+            || self.occurrences.may_have_grants(id)
+            || self
+                .session
+                .known
+                .iter()
+                .any(|k| !k.text.is_empty() && id.contains(&k.text))
+        {
+            return None;
+        }
+        let policy = self.engine.policy();
+        let mut would_mask = false;
+        for c in self.engine.analyze(&Input::text(id)) {
+            if !(c.start == 0
+                && c.end == id.len()
+                && !c.hard
+                && c.recognizer == "secrets"
+                && c.origin == kaponir_core::Origin::Builtin
+                && c.evidence.iter().any(|e| e.source.starts_with("entropy:")))
+            {
+                return None;
+            }
+            would_mask |= match policy.thresholds(c.category).verdict(c.probability()) {
+                Verdict::Mask => true,
+                Verdict::Keep => false,
+                Verdict::Uncertain => policy.uncertain == UncertainAction::Mask,
+            };
+        }
+        Some(would_mask)
+    }
     pub(crate) fn whole_rsa_enabled(&self) -> bool {
         self.engine.lexicon().whole_rsa_private_key
     }
@@ -802,6 +876,20 @@ impl Cx<'_> {
         self.usage.reply.get_or_insert_with(Default::default)
     }
 
+    pub(crate) fn mask_responses_edits(
+        &mut self,
+        text: &str,
+        field: Option<&str>,
+    ) -> anyhow::Result<(String, Option<crate::responses::Edits>)> {
+        self.responses_edits = Some(Some(Default::default()));
+        let r = if let Some(k) = field {
+            self.mask_tool_field(k, text)
+        } else {
+            self.mask(text)
+        };
+        let edits = self.responses_edits.take().flatten();
+        Ok((r?, edits))
+    }
     /// Маскирует блок текста с кэшем сессии.
     pub fn mask(&mut self, text: &str) -> anyhow::Result<String> {
         if self.screen(text, None) {
@@ -818,13 +906,33 @@ impl Cx<'_> {
             return Ok(self.mask_full(&Input::text(text))?.text);
         }
         let key = *blake3::hash(text.as_bytes()).as_bytes();
-        if let Some(m) = self.session.cache.get(&key) {
+        if let Some(m) = self.session.cache.get(&key)
+            && (self.responses_evidence.is_none() || m.responses_edits.is_some())
+        {
+            if let (Some(e), Some(edits)) = (&mut self.responses_evidence, &m.responses_edits) {
+                e.observe_cached(text, edits)?;
+            }
+            if let Some(t) = &mut self.responses_edits {
+                *t = m.responses_edits.clone();
+            }
             self.usage.mask_cache.hits += 1;
             self.usage.add_cached(&m.usage);
             return Ok(m.text.clone());
         }
         self.usage.mask_cache.misses += 1;
         let m = self.mask_full(&Input::text(text))?;
+        let responses_edits = if self.responses_evidence.is_some() {
+            let edits = match &self.responses_edits {
+                Some(t) => t.clone(),
+                None => crate::responses::Edits::capture(&m)?,
+            };
+            let Some(edits) = edits else {
+                return Ok(m.text);
+            };
+            Some(edits)
+        } else {
+            None
+        };
         if self.session.cache.len() >= CACHE_LIMIT {
             self.session.cache.clear();
         }
@@ -833,6 +941,7 @@ impl Cx<'_> {
             CachedMask {
                 text: m.text.clone(),
                 usage: Usage::masked(&m),
+                responses_edits,
             },
         );
         Ok(m.text)
@@ -879,6 +988,13 @@ impl Cx<'_> {
         };
         self.session.known = std::mem::take(&mut self.opts.known);
         let mut m = r?;
+        if let Some(t) = &mut self.responses_edits {
+            *t = crate::responses::Edits::capture(&m)?;
+        }
+        if let Some(e) = &mut self.responses_evidence {
+            e.observe(input.text, &m)?;
+        }
+
         if may_disclose && !self.disclosed {
             self.disclosed = self.commands.open_in(&m.text);
         }

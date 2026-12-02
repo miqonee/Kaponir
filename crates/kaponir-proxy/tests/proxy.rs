@@ -6,6 +6,8 @@
 mod chat_commands;
 #[path = "proxy/mock_provider.rs"]
 mod mock_provider;
+#[path = "proxy/responses.rs"]
+mod responses;
 
 use axum::Router;
 use axum::extract::{Json, State as Axs};
