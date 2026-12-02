@@ -2,11 +2,13 @@
 import argparse
 import json
 import os
+import re
 from contextlib import contextmanager
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import tomllib
 from urllib.request import Request, urlopen
 
 from playwright.sync_api import expect, sync_playwright
@@ -72,7 +74,7 @@ def check_domains(page, api, output):
     add.click()
     expect(page.locator('#toast')).to_contain_text('Список доменов обновлён')
     expect(field).to_have_value('private.example.co.uk')
-    expect(page.locator('.domain-preview:visible')).to_contain_text('[DOM_1].example.co.uk')
+    expect(page.locator('.domain-preview:visible .masked')).to_have_text('anon-sub-1.anon-dom-1')
     expect(list_entries).to_have_count(2)
     add.click()
     expect(list_entries).to_have_count(3)
@@ -158,7 +160,7 @@ def check_domains(page, api, output):
     expect(list_entries.get_by_role('button', name='Изменить домен «lab.example»')).to_be_visible()
     assert rule_files() == before
     preview = api('/api/v1/ui/mask', {'text':'https://git.lab.example/docs', 'commit': False})
-    assert {(r['original'], r['kind']) for r in preview['replacements']} >= {('lab', 'DOM'), ('git', 'SUB')}
+    assert {(r['original'], r['kind']) for r in preview['replacements']} >= {('lab.example', 'DOM'), ('git', 'SUB')}
     rules_tab.click()
 
 
@@ -432,6 +434,52 @@ def check(page, api, output):
     expect(page.locator('#rules-new')).to_be_focused()
 
 
+def check_legacy_domains(page, api, output):
+    def group():
+        return next(s for s in api('/api/v1/rules') if s['scope'] == 'global')
+
+    current = group()
+    corp = current['file']['corp']
+    assert corp['domains'].count('group.q7') == 1 and 'q7.ru' in corp['domains']
+    assert not any(r['kind'].upper() == 'DOM' for r in current['file']['rule'])
+    rich = {r['id']: r for r in corp['rule']}
+    assert rich['legacy-zone']['note'] == 'From the old catalog'
+    assert rich['legacy-pattern']['disabled'] and rich['legacy-pattern']['enforced']
+
+    select_scope(page, 'global')
+    page.locator('#scope-domains-tab').click()
+    rows = page.locator('.scope-domain-list:visible')
+    simple = rows.get_by_role('button', name='Изменить домен «group.q7»')
+    expect(simple).to_be_visible()
+    rows.get_by_role('button', name='Изменить правило «hqcorp.ru»').click()
+    expect(page.locator('#rf-note')).to_have_value('From the old catalog')
+    page.locator('#rf-pattern').fill('opszone.ru')
+    page.locator('#rf').get_by_role('button', name='Сохранить изменения').click()
+    expect(rows.get_by_role('button', name='Изменить правило «opszone.ru»')).to_be_visible()
+    assert group()['file']['corp']['rule'][0]['id'] == 'legacy-zone'
+    field = page.locator('.domain-add:visible input')
+    field.fill('OPSZONE.RU')
+    page.locator('.domain-add:visible button').click()
+    assert field.evaluate('el => !el.validity.valid')
+    field.fill('group.q7')
+    expect(page.locator('.domain-preview:visible .masked')).to_have_text('anon-sub-1.anon-dom-1')
+    field.fill('')
+    page.screenshot(path=output/'legacy-domains.png', animations='disabled')
+    left = simple.bounding_box()
+    right = rows.get_by_role('button', name='Удалить group.q7', exact=True).bounding_box()
+    assert 0 <= right['x'] - left['x'] - left['width'] <= 12
+    page.set_viewport_size({'width':390,'height':844})
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.screenshot(path=output/'legacy-domains-mobile.png', animations='disabled')
+    for host in ['group.q7', 'q7.ru', 'opszone.ru']:
+        source = 'https://git.' + host + ':8443/docs'
+        result = api('/api/v1/ui/mask', {'text':source, 'commit':False})
+        assert {(r['original'], r['kind']) for r in result['replacements']} >= {(host,'DOM'),('git','SUB')}, result
+        tokenized = api('/api/v1/anonymize', {'text':source, 'session':'legacy-domains'})['text']
+        assert re.fullmatch(r'https://anon-sub-\d+\.anon-dom-\d+:8443/docs', tokenized), tokenized
+        assert api('/api/v1/deanonymize', {'text':tokenized, 'session':'legacy-domains'})['text'] == source
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
@@ -494,6 +542,51 @@ def main():
             assert any(p['id'] == 'linux-commands-v1' and p['enabled'] for p in saved['public'])
             assert any(p['key'] == 'region-ru' and not p['enabled'] for p in saved['data'])
             assert all(p['id'] != 'region-ru' for p in api('/api/v1/ui/info')['packs'])
+        # Start from legacy files, including duplicate host spellings and indexed corporate rules.
+        path = Path(home) / 'rules' / 'global.toml'
+        with path.open('a') as rules:
+            rules.write('''
+[[rule]]
+kind = "DOM"
+value = "GROUP.Q7."
+[[rule]]
+kind = "dom"
+value = "group.q7"
+[[rule]]
+id = "legacy-zone"
+kind = "DOM"
+value = "hqcorp.ru"
+note = "From the old catalog"
+[[rule]]
+id = "between-domains"
+kind = "PROJ"
+value = "CedarBetween"
+[[rule]]
+kind = "DOM"
+value = "q7.ru"
+[[rule]]
+id = "legacy-pattern"
+kind = "DOM"
+regex = "DNS-[0-9]+"
+enforced = true
+disabled = true
+''')
+        with server(args.binary):
+            page = browser.new_page(viewport={'width':1440,'height':960}, locale='ru-RU', color_scheme='light')
+            page.goto(base+'/ui/#rules')
+            check_legacy_domains(page, api, args.output)
+            page.close()
+        with server(args.binary):
+            current = next(s for s in api('/api/v1/rules') if s['scope'] == 'global')
+            stored = tomllib.loads(path.read_text())
+            assert all(r.get('kind', '').upper() != 'DOM' for r in stored['rule'])
+            assert any(r.get('value') == 'opszone.ru' and r.get('note') == 'From the old catalog' for r in stored['corp']['rule'])
+            offset = next(i for i, r in enumerate(current['file']['corp']['rule']) if r['id'] == 'legacy-pattern')
+            api(f"/api/v1/rules/global/{current['domain_indices'][offset]}?revision={current['revision']}", method='DELETE')
+            remaining = tomllib.loads(path.read_text())
+            assert any(r.get('id') == 'between-domains' for r in remaining['rule'])
+            assert [r['id'] for r in remaining['corp']['rule']] == ['legacy-zone']
+            assert set(remaining['corp']['domains']) >= {'group.q7', 'q7.ru'}
         browser.close()
     print('Verified pack switches, inherited selections, rule examples, three rule groups, scoped domains, cross-group search, all-scope export, guarded edits and audit.')
 

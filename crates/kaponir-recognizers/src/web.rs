@@ -1,5 +1,5 @@
-//! Домены, URL и email. Технические поддомены и публичные домены сохраняются, корпоративное ядро
-//! и неизвестные метки становятся слотами: `harbor.infra.mycorp.ru` → `harbor.anon-sub-1.anon-dom-1.ru`.
+//! Домены, URL и email. Если в правилах указан `mycorp.ru`, то `git.mycorp.ru`
+//! маскируется как `anon-sub-1.anon-dom-1`.
 
 use kaponir_core::{AnalyzeCtx, Candidate, Category, Input, Lexicon, Recognizer};
 use regex::Regex;
@@ -81,7 +81,8 @@ fn host(
         let corp_parts = corp_dom.split('.').filter(|s| !s.is_empty()).count();
         if n >= corp_parts && corp_parts >= 1 {
             let reg = n - corp_parts;
-            let (a, b) = labels[reg];
+            let (a, _) = labels[reg];
+            let b = he;
             out.push(
                 Candidate::new(a, b, "DOM", Category::Infra, ID, 0.99)
                     .hard()
@@ -457,10 +458,10 @@ mod tests {
             .into_iter()
             .map(|c| (c.kind.clone(), text[c.start..c.end].to_string()))
             .collect();
-        assert!(f.contains(&("DOM".into(), "company".into())), "{f:?}");
-        assert!(f.contains(&("DOM".into(), "acme".into())), "{f:?}");
+        assert!(f.contains(&("DOM".into(), "company.com".into())), "{f:?}");
+        assert!(f.contains(&("DOM".into(), "acme.io".into())), "{f:?}");
         assert!(f.contains(&("SUB".into(), "git".into())), "{f:?}");
-        assert!(f.contains(&("DOM".into(), "intranet".into())), "{f:?}");
+        assert!(f.contains(&("DOM".into(), "intranet.corp".into())), "{f:?}");
         assert!(f.contains(&("SUB".into(), "api".into())), "{f:?}");
     }
 }

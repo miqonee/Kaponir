@@ -59,6 +59,34 @@ pub fn unambiguous_path(path: &str, separator: char) -> bool {
 }
 
 impl Rule {
+    pub fn is_domain_rule(&self) -> bool {
+        self.kind.eq_ignore_ascii_case("DOM")
+    }
+
+    /// Full hosts with default masking also cover their subdomains. Explicit
+    /// exceptions, overrides and patterns retain their original matching semantics.
+    pub fn domain_host(&self) -> Option<&str> {
+        if !self.is_domain_rule()
+            || self.action != RuleAction::Mask
+            || self.disabled
+            || self.case_sensitive
+            || self.enforced
+            || self.strategy.is_some()
+            || self.form.is_some()
+            || self.template.is_some()
+            || self.regex.is_some()
+            || self.category.is_some_and(|c| c != Category::Infra)
+        {
+            return None;
+        }
+        full_host(self.value.as_deref()?.trim().trim_start_matches('.'))
+    }
+
+    pub fn plain_domain(&self) -> Option<&str> {
+        self.domain_host()
+            .filter(|_| self.id.is_empty() && self.note.is_empty() && self.category.is_none())
+    }
+
     /// A component-bounded self. Capture just the directory so restoration retains the separator.
     pub fn for_directory(prefix: &str, scope: Scope) -> Option<Self> {
         if prefix.len() < 2 || !prefix.ends_with(['/', '\\']) {
@@ -112,9 +140,12 @@ fn default_kind() -> String {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CorpSection {
-    /// Корпоративные домены: метка регистрируемого домена маскируется всегда.
+    /// Корпоративный домен маскируется целиком, включая доменную зону.
     #[serde(default)]
     pub domains: Vec<String>,
+    /// Domain rules that carry an identity, pattern or explicit matching options.
+    #[serde(default, rename = "rule", skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<Rule>,
     /// Identity of an automatically installed domain, used to guard finding rollback.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub domain_rule_ids: std::collections::BTreeMap<String, String>,
@@ -317,7 +348,39 @@ pub struct RuleFile {
 
 impl RuleFile {
     pub fn parse(s: &str) -> Result<Self, String> {
-        toml::from_str(s).map_err(|e: toml::de::Error| e.to_string())
+        let file: Self = toml::from_str(s).map_err(|e: toml::de::Error| e.to_string())?;
+        Ok(file.into_runtime())
+    }
+
+    pub fn into_storage(mut self) -> Self {
+        let mut ordinary = Vec::new();
+        let mut domains = Vec::new();
+        for rule in self.rules.into_iter().chain(self.corp.rules) {
+            if let Some(host) = rule.plain_domain() {
+                if !self
+                    .corp
+                    .domains
+                    .iter()
+                    .any(|d| d.trim_matches('.').eq_ignore_ascii_case(host))
+                {
+                    self.corp.domains.push(host.to_ascii_lowercase());
+                }
+            } else if rule.is_domain_rule() {
+                domains.push(rule);
+            } else {
+                ordinary.push(rule);
+            }
+        }
+        self.rules = ordinary;
+        self.corp.rules = domains;
+        self
+    }
+
+    /// Rule addresses are ordinary rules first, then domain rules with metadata.
+    pub fn into_runtime(self) -> Self {
+        let mut file = self.into_storage();
+        file.rules.append(&mut file.corp.rules);
+        file
     }
 
     /// Вклад файла в общий словарь: однословные «никогда не маскировать» и корпоративные домены.
@@ -341,6 +404,12 @@ impl RuleFile {
             };
             target.extend(pack.entries().iter().map(|s| (*s).to_owned()));
         }
+        lex.corp_domains.extend(
+            self.rules
+                .iter()
+                .filter_map(Rule::domain_host)
+                .map(str::to_ascii_lowercase),
+        );
         for d in &self.corp.domains {
             lex.corp_domains
                 .insert(d.trim().trim_start_matches('.').to_lowercase());

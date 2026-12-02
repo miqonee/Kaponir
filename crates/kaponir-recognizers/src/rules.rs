@@ -145,7 +145,7 @@ impl RulesRecognizer {
                     action: r.action,
                     category: r.category.unwrap_or(Category::Custom),
                     strategy: r.strategy,
-                    form: r.form,
+                    form: r.form.or_else(|| r.domain_host().map(|_| TokenForm::Dns)),
                     directory_domain: r.directory_domain(set.scope),
                 });
                 let kinds = usize::from(r.value.is_some())

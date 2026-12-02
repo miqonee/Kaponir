@@ -400,9 +400,20 @@ async fn info(State(st): State<Shared>, headers: HeaderMap) -> ApiResult {
         .unwrap_or_default();
     let rules_count: usize = sets
         .iter()
-        .map(|s| s.file.rules.iter().filter(|r| !r.disabled).count())
+        .map(|s| {
+            s.file
+                .rules
+                .iter()
+                .filter(|r| !r.disabled && !r.is_domain_rule())
+                .count()
+        })
         .sum();
-    let corp_domains_count: usize = sets.iter().map(|s| s.file.corp.domains.len()).sum();
+    let corp_domains_count: usize = sets
+        .iter()
+        .map(|s| {
+            s.file.corp.domains.len() + s.file.rules.iter().filter(|r| r.is_domain_rule()).count()
+        })
+        .sum();
     let rules = crate::review::coverage::ActiveRules::new(sets).map_err(internal)?;
     let review_pending = crate::review::pending_count(&st, &rules).map_err(internal)?;
     let uncertain_policy = match engine.policy().uncertain {
@@ -1695,11 +1706,24 @@ async fn rules(State(st): State<Shared>, headers: HeaderMap) -> ApiResult {
     let sets = control(&st)?.rules().map_err(internal)?;
     let mut result = Vec::with_capacity(sets.len());
     for set in sets {
-        result.push(
-            json!({"scope":set.scope,"location":set.location,"file":set.file,
+        let revision = set.revision().map_err(internal)?;
+        let mut ordinary = Vec::new();
+        let mut domain = Vec::new();
+        let mut domain_hosts = Vec::new();
+        for (index, rule) in set.file.rules.iter().enumerate() {
+            if !rule.is_domain_rule() {
+                ordinary.push(index);
+            } else if rule.plain_domain().is_none() {
+                domain.push(index);
+                if let Some(host) = rule.domain_host() {
+                    domain_hosts.push(host.to_ascii_lowercase());
+                }
+            }
+        }
+        result.push(json!({"scope":set.scope, "location":set.location, "file":set.file.into_storage(),
+            "rule_indices":ordinary, "domain_indices":domain, "domain_hosts":domain_hosts,
             "public_pack_catalog":kaponir_core::rules::PublicPack::ALL.map(|id| json!({"id":id,"entries":id.entries()})),
-            "revision":set.revision().map_err(internal)?}),
-        );
+            "revision":revision}));
     }
     Ok(Json(result).into_response())
 }
@@ -1890,7 +1914,12 @@ async fn update_rule_pattern(
         }
         fields.kind = if fields.action == RuleAction::Keep {
             fields.strategy = None;
-            "KEEP".into()
+            if fields.kind.trim().eq_ignore_ascii_case("DOM") {
+                "DOM"
+            } else {
+                "KEEP"
+            }
+            .into()
         } else {
             fields.kind.trim().to_ascii_uppercase()
         };

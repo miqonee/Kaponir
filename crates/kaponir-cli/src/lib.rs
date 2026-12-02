@@ -19,6 +19,7 @@ pub const DEFAULT_PACKS: &[&str] = &[
     "region-ru",
 ];
 
+mod domain_rules;
 pub mod ocr;
 mod rule_packs;
 pub mod s1;
@@ -305,12 +306,16 @@ impl Home {
 
     pub fn set_corp_domains(&self, scope: Scope, domains: &[String]) -> Result<PathBuf> {
         let p = self.rules_path(scope);
-        let existing = std::fs::read_to_string(&p).unwrap_or_default();
+        let existing = match std::fs::read_to_string(&p) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e).with_context(|| format!("{}", p.display())),
+        };
         let updated = set_corp_domains(&existing, domains)?;
         if let Some(d) = p.parent() {
             std::fs::create_dir_all(d)?;
         }
-        std::fs::write(&p, updated)?;
+        save_domain_rule_file(&p, &existing, &updated)?;
         Ok(p)
     }
 
@@ -324,11 +329,21 @@ impl Home {
         if let Some(d) = p.parent() {
             std::fs::create_dir_all(d)?;
         }
+        let is_domain = rule.is_domain_rule();
         let text = toml::to_string(&One { rule: vec![rule] })?;
         // Проверяем, что файл останется валидным.
-        let existing = std::fs::read_to_string(&p).unwrap_or_default();
+        let existing = match std::fs::read_to_string(&p) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
         let combined = format!("{existing}\n{text}");
         RuleFile::parse(&combined).map_err(|e| anyhow!("rule would break {}: {e}", p.display()))?;
+        if is_domain {
+            let text = domain_rules::stored(&combined)?;
+            save_domain_rule_file(&p, &existing, &text)?;
+            return Ok(p);
+        }
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -505,7 +520,7 @@ pub fn set_corp_domains(existing: &str, domains: &[String]) -> Result<String> {
 
 fn write_corp_section(existing: &str, corp: &kaponir_core::rules::CorpSection) -> Result<String> {
     use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
-    let mut doc = existing.parse::<DocumentMut>()?;
+    let mut doc = domain_rules::stored(existing)?.parse::<DocumentMut>()?;
     let table = doc
         .entry("corp")
         .or_insert_with(|| Item::Table(Table::new()))
@@ -536,11 +551,16 @@ pub fn remove_rule_block(existing: &str, index: usize) -> Result<(String, Rule)>
         .get(index)
         .cloned()
         .ok_or_else(|| anyhow!("no rule #{index}"))?;
-    let lines: Vec<&str> = existing.split_inclusive('\n').collect();
+    let indexed = domain_rules::indexed(existing)?;
+    let lines: Vec<&str> = indexed.split_inclusive('\n').collect();
     let headers: Vec<usize> = lines
         .iter()
         .enumerate()
-        .filter(|(_, l)| l.trim() == "[[rule]]")
+        .filter(|(_, l)| {
+            l.split('#')
+                .next()
+                .is_some_and(|header| header.trim() == "[[rule]]")
+        })
         .map(|(i, _)| i)
         .collect();
     if headers.len() != before.rules.len() {
@@ -570,7 +590,7 @@ pub fn remove_rule_block(existing: &str, index: usize) -> Result<(String, Rule)>
     {
         bail!("could not remove the rule cleanly — edit the file manually");
     }
-    Ok((out, removed))
+    Ok((domain_rules::stored(&out)?, removed))
 }
 
 /// Обновляет только поля S1, сохраняя комментарии и остальные секции конфигурации.
@@ -671,6 +691,16 @@ fn check_removal_access(path: &Path) -> Result<()> {
     );
     drop(file);
     Ok(())
+}
+
+fn save_domain_rule_file(path: &Path, original: &str, updated: &str) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    drop(options.open(path)?);
+    check_removal_access(path)?;
+    replace_rule_file(path, original, updated)
 }
 
 fn replace_rule_file(path: &Path, original: &str, updated: &str) -> Result<()> {
@@ -816,7 +846,7 @@ impl kaponir_proxy::Control for HomeControl {
         let path = self.home.rules_path(scope);
         let original = read_rule_file(&path, Some(revision))?;
 
-        let mut doc = original.parse::<toml_edit::DocumentMut>()?;
+        let mut doc = domain_rules::indexed(&original)?.parse::<toml_edit::DocumentMut>()?;
         let table: &mut dyn TableLike = match doc.get_mut("rule") {
             Some(Item::ArrayOfTables(rules)) => rules.get_mut(index).map(|rule| rule as _),
             Some(Item::Value(Value::Array(rules))) => rules
@@ -850,7 +880,7 @@ impl kaponir_proxy::Control for HomeControl {
                 table.remove("strategy");
             }
         }
-        let updated = doc.to_string();
+        let updated = domain_rules::stored(&doc.to_string())?;
         let engine = self.engine_for_rule_edit(scope, &updated)?;
         replace_rule_file(&path, &original, &updated)?;
         Ok(engine)
@@ -880,7 +910,7 @@ impl kaponir_proxy::Control for HomeControl {
             .to_hex()
             .to_string();
         anyhow::ensure!(current == revision, "rules changed; refresh the audit");
-        let mut doc = original.parse::<toml_edit::DocumentMut>()?;
+        let mut doc = domain_rules::indexed(&original)?.parse::<toml_edit::DocumentMut>()?;
         let tables = doc
             .get_mut("rule")
             .and_then(|r| r.as_array_of_tables_mut())
@@ -891,7 +921,7 @@ impl kaponir_proxy::Control for HomeControl {
                 .ok_or_else(|| anyhow!("rule not found"))?;
             table.insert("disabled", toml_edit::value(disabled));
         }
-        let updated = doc.to_string();
+        let updated = domain_rules::stored(&doc.to_string())?;
         RuleFile::parse(&updated).map_err(|e| anyhow!("{e}"))?;
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         std::fs::write(&tmp, updated)?;

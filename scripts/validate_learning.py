@@ -284,7 +284,7 @@ def main():
                 assert file['corp']['domains'].count(value)==1, file['corp']
                 assert not any(r.get('value','').lower()==value for r in file['rule'])
                 masked=api('/api/v1/ui/mask', {'text':'https://git.'+value+'/page', 'commit':False})
-                assert {(r['original'], r['kind']) for r in masked['replacements']} >= {(value.split('.')[0],'DOM'),('git','SUB')}
+                assert {(r['original'], r['kind']) for r in masked['replacements']} >= {(value,'DOM'),('git','SUB')}
             domain='northbridge.example'
             api('/api/v1/ui/analysis/documents',{'documents':[{'name':'infra.txt','text':'Internal DNS zone '+domain}]})
             result=wait_for(completed)

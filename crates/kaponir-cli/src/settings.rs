@@ -45,7 +45,7 @@ impl Home {
                     loaded
                         .iter()
                         .find(|r| r.scope == scope)
-                        .map(|r| r.file.clone())
+                        .map(|r| r.file.clone().into_storage())
                         .unwrap_or_default(),
                 )
             })
@@ -108,7 +108,7 @@ impl Home {
             .into_iter()
             .map(|scope| ScopedRules {
                 scope,
-                file: bundle.rules[&scope.to_string()].clone(),
+                file: bundle.rules[&scope.to_string()].clone().into_runtime(),
             })
             .collect();
         let registry = providers::prepare_import(&vault, bundle.providers)?;
@@ -148,7 +148,7 @@ impl Home {
         for set in &rules {
             files.push((
                 self.rules_path(set.scope),
-                toml::to_string_pretty(&set.file)?,
+                toml::to_string_pretty(&set.file.clone().into_storage())?,
             ));
         }
         std::fs::create_dir_all(self.dir.join("rules"))?;

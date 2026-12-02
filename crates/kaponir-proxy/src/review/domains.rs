@@ -29,7 +29,9 @@ pub(crate) fn change(
         if corp
             .domains
             .iter()
-            .any(|d| d.trim_matches('.').eq_ignore_ascii_case(domain))
+            .map(String::as_str)
+            .chain(set.file.rules.iter().filter_map(|r| r.domain_host()))
+            .any(|host| host.trim_matches('.').eq_ignore_ascii_case(domain))
         {
             return Ok(false);
         }

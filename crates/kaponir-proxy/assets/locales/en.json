@@ -1,4 +1,5 @@
 {
+  "Домен маскируется целиком, включая зону. Вложенные поддомены маскируются отдельно.": "The entire domain is masked, including its suffix. Subdomains are masked separately.",
   "Администрирование": "Administration",
   "Модуль датасета": "Dataset module",
   "Автоматически собирать примеры": "Automatically collect examples",

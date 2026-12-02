@@ -140,6 +140,10 @@ kaponir rule add --scope global --enforced --value 'Internal Project' --kind PRO
 kaponir rule domain example.internal --scope team
 ```
 
+Указанный домен маскируется целиком, включая зону. Например, для правила `example.internal`
+адрес `git.example.internal` принимает вид `anon-sub-1.anon-dom-1`.
+Сохранённые правила типа `DOM` доступны во вкладке «Правила доменов» своей группы.
+
 Файлы `rules/{personal,team,global}.toml` могут содержать конфиденциальные значения открытым текстом.
 После ручного редактирования выполните `rule check`; работающий сервер перезагружает правила при
 изменениях через UI, а не обещает отслеживать любые внешние правки файлов.

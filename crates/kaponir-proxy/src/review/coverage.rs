@@ -76,11 +76,17 @@ impl ActiveRules {
                 .enumerate()
                 .filter(|(_, r)| !r.disabled)
             {
-                rules.push(json!({
+                let descriptor = json!({
                     "id": rule.id, "scope": set.scope, "index": index,
                     "action": rule.action, "kind": rule.kind, "literal": rule.value.is_some(),
                     "path_prefix": rule.directory_prefix(set.scope), "value": rule.value
-                }));
+                });
+                if let Some(host) = rule.domain_host() {
+                    domains
+                        .entry(host.to_ascii_lowercase())
+                        .or_insert_with(|| descriptor.clone());
+                }
+                rules.push(descriptor);
             }
             scoped.push(ScopedRules {
                 scope: set.scope,

@@ -525,6 +525,16 @@ async function openFindingRule(item) {
   showRuleSection("rules");
   showRulesView("list", false);
   await showTab("rules");
+  const set = catalogSets.find(s => s.scope === scope);
+  const offset = (set?.file.corp.rule || []).findIndex((r, i) => rule?.index != null
+    ? set.domain_indices[i] === rule.index && (!rule.id || rule.id === r.id) : r.id === id);
+  if (offset >= 0) {
+    showRuleSection("domains");
+    const button = document.querySelector('#rules-domains [data-scope="'+scope+'"] [data-rule-index="'+set.domain_indices[offset]+'"] .domain-name');
+    button.focus();
+    button.click();
+    return;
+  }
   const rowId = "rule-" + scope + "-" + id;
   const row = rule?.index == null ? document.getElementById(rowId) :
     [...$("#rules-list").querySelectorAll("[data-rule-index]")].find(row =>
@@ -552,7 +562,7 @@ function ruleConflict(rule, finding, disabled = false) {
 async function editFindingRule(target, finding) {
   const sets = await api("/api/v1/rules");
   const set = sets.find(set => set.scope === target.scope);
-  const rule = set?.file.rule?.[target.index];
+  const rule = set?.file.rule?.[set.rule_indices.indexOf(target.index)] || set?.file.corp.rule?.[set.domain_indices.indexOf(target.index)];
   if (!rule || rule.disabled || (rule.id || "") !== target.id || rule.value !== target.value ||
       rule.kind !== target.kind || rule.action !== target.action) {
     await loadReview(true);
