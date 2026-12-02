@@ -193,6 +193,8 @@ pub struct Usage {
     #[serde(default)]
     pub denied_tokens: Vec<String>,
     #[serde(skip)]
+    pub(crate) contains_rsa: bool,
+    #[serde(skip)]
     pub raw_response_buf: String,
     #[serde(skip)]
     pub(crate) reply: Option<crate::conversation::Reply>,
@@ -211,6 +213,7 @@ impl Usage {
     }
 
     pub fn add(&mut self, other: &Self) {
+        self.contains_rsa |= other.contains_rsa;
         for item in &other.review_items {
             if self.review_items.len() < 128 {
                 self.review_items.push(item.clone());
@@ -273,6 +276,7 @@ impl Usage {
     /// Учитывает попадание в кэш истории диалога: не увеличивает счётчик новых скрытых значений `replacements`,
     /// а записывает подстановки в `cached_replacements`.
     pub fn add_cached(&mut self, cached: &Self) {
+        self.contains_rsa |= cached.contains_rsa;
         self.cached_replacements += cached.replacements + cached.cached_replacements;
         for item in &cached.masked_items {
             if self.masked_items.len() < MAX_ITEMS_PER_EVENT {
@@ -300,6 +304,8 @@ impl Usage {
                 kaponir_core::Category::Contact => (4, "contact"),
                 kaponir_core::Category::Custom => (5, "custom"),
             };
+            let rsa = replacement.kind == "RSA";
+            usage.contains_rsa |= rsa;
             usage.categories[group] += 1;
             usage.replacements += 1;
             if usage.masked_items.len() < MAX_ITEMS_PER_EVENT {
@@ -307,7 +313,11 @@ impl Usage {
                     token: replacement.token.clone(),
                     kind: replacement.kind.clone(),
                     category: cat_str.into(),
-                    original: replacement.original.clone(),
+                    original: if rsa {
+                        replacement.token.clone()
+                    } else {
+                        replacement.original.clone()
+                    },
                     verdict: format!("{:?}", replacement.verdict).to_lowercase(),
                     from_cache: false,
                     recognizer: Some(replacement.recognizer.clone()),
@@ -335,6 +345,7 @@ impl Usage {
             }
         }
         Self {
+            contains_rsa: r.known.iter().any(|known| known.kind == "RSA"),
             restored: r.restored as u64,
             restore_marks: r.marks.clone(),
             unknown: r.unknown.len() as u64,
@@ -840,6 +851,16 @@ impl Span {
             }
             if insp.restored_response.is_empty() {
                 insp.restored_response = usage.restored_response_buf.clone();
+            }
+            if usage.contains_rsa {
+                insp.restored_response.clone_from(&insp.raw_response);
+                if let Some(reply) = &mut usage.reply {
+                    for part in &mut reply.parts {
+                        if part.kind == crate::conversation::PartKind::Text {
+                            part.text.clone_from(&part.wire);
+                        }
+                    }
+                }
             }
             // A plain answer is already saved byte-for-byte in the inspector.
             // Keep an explicit empty reply for reasoning-only responses.

@@ -11,6 +11,8 @@
   "Русский язык": "Russian language",
   "Техническая лексика": "Technical vocabulary",
   "Доменные зоны и адреса": "Domain names and suffixes",
+  "Секреты": "Secrets",
+  "Заменяет полный блок RSA PRIVATE KEY одним маркером RSA.": "Replaces a complete RSA PRIVATE KEY block with one RSA token.",
   "Российские реквизиты": "Russian identifiers",
   "Состав пакета · {{0}}": "Pack contents · {{0}}",
   "Пользовательский словарь из каталога пакета.": "Custom dictionary from a pack directory.",

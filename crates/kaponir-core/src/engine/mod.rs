@@ -332,12 +332,7 @@ fn subtract_ranges(range: Range<usize>, cuts: &[Range<usize>]) -> Vec<Range<usiz
 
 fn fragment<'a>(s: &Scored, range: &Range<usize>) -> (Cow<'a, Scored>, usize) {
     let mut s = s.clone();
-    s.c.start = range.start;
-    s.c.end = range.end;
-    s.c.canonical = None;
-    s.c.inflection = None;
-    // A fragment of a typed value (e.g. an IPv4 address) may need a regular token.
-    s.c.strategy = Some(Strategy::Variable);
+    s.c.clip_to(range);
     (Cow::Owned(s), range.end)
 }
 
@@ -489,9 +484,26 @@ impl Engine {
         let text = input.text;
         let mut result = Masked::default();
 
+        let mut cands = self.analyze(input);
+        // Resolve a complete envelope atomically, even if its body contains a rule,
+        // a session value or text resembling an already-issued token.
+        let mut envelopes: Vec<_> = cands
+            .iter()
+            .filter(|c| c.is_rsa_envelope())
+            .map(|c| c.start..c.end)
+            .collect();
+        envelopes.sort_unstable_by_key(|r| r.start);
+        let in_envelope = |start, end| {
+            let i = envelopes.partition_point(|r| r.start <= start);
+            i > 0 && end <= envelopes[i - 1].end
+        };
+
         // 1. Токены, уже присутствующие во входе: свои не трогаем, чужие резервируем как литералы.
         let mut protected: Vec<(usize, usize)> = Vec::new();
         for m in self.codec.find_iter(text) {
+            if in_envelope(m.start, m.end) {
+                continue;
+            }
             if vault.resolve(&m.kind, &m.id)?.is_none() && !opts.irreversible {
                 vault.reserve(&m.kind, &m.id)?;
                 result.literals += 1;
@@ -500,14 +512,41 @@ impl Engine {
         }
 
         // 2–3. Кандидаты и контекст.
-        let mut cands = self.analyze(input);
         cands.extend(known_candidates(
             text,
             &opts.known,
             &self.packs,
             minimum_known_length,
         ));
-        cands.retain(|c| !protected.iter().any(|&(a, b)| c.start < b && a < c.end));
+        if !envelopes.is_empty() {
+            // Protect the rest of a longer overlapping rule as well. Leaving it
+            // to winner-takes-all conflict resolution could expose either side.
+            let mut fragments = Vec::new();
+            cands.retain(|c| {
+                if c.is_rsa_envelope() || c.polarity == Polarity::Keep {
+                    return true;
+                }
+                let first = envelopes.partition_point(|e| e.end <= c.start);
+                let cuts = &envelopes[first..];
+                if cuts.first().is_none_or(|e| e.start >= c.end) {
+                    return true;
+                }
+                for part in subtract_ranges(c.start..c.end, cuts) {
+                    let mut piece = c.clone();
+                    piece.clip_to(&part);
+                    fragments.push(piece);
+                }
+                false
+            });
+            cands.extend(fragments);
+        }
+        cands.retain(|c| {
+            !(c.kind == "RSA"
+                && c.recognizer == SESSION
+                && !self.lexicon.whole_rsa_private_key
+                && c.surface(text).starts_with(crate::kinds::RSA_PEM_HEADER))
+                && !protected.iter().any(|&(a, b)| c.start < b && a < c.end)
+        });
         if let Some(edits) = positions
             && !(edits.chat_open.is_empty() && edits.chat_hide.is_empty())
         {
@@ -661,7 +700,11 @@ impl Engine {
                     (c.end - inf.ending, c.end, inf.lemma.as_str(), canonical)
                 }
                 None => {
-                    let end = absorb_tail(text, c.end, next_start, strategy);
+                    let end = if c.is_rsa_envelope() {
+                        c.end
+                    } else {
+                        absorb_tail(text, c.end, next_start, strategy)
+                    };
                     let base = c
                         .canonical
                         .clone()
@@ -696,7 +739,13 @@ impl Engine {
             let token = self.codec.format(&c.kind, &id, c.form);
             // Bound clipped tokens explicitly so a retained digit cannot become
             // part of the vault ID. The codec already restores this wrapper.
-            let token = if matches!(s, Cow::Owned(_))
+            let wrap_envelope = c.is_rsa_envelope()
+                && (text[..c.start].ends_with('$')
+                    || text[..c.start]
+                        .trim_end_matches([' ', '\t'])
+                        .ends_with("${")
+                    || absorb_tail(text, end, next_start, strategy) > end);
+            let token = if (matches!(s, Cow::Owned(_)) || wrap_envelope)
                 && (c.start > 0 || end < text.len())
                 && !matches!(&id, TokenId::Surrogate(_))
             {
@@ -799,6 +848,7 @@ impl Engine {
             let c = &s.c;
             let end = match &c.inflection {
                 Some(inf) => c.end - inf.ending,
+                None if c.is_rsa_envelope() => c.end,
                 None => absorb_tail(text, c.end, limit, self.strategy_for(c, opts)),
             };
             let range = c.start..end;

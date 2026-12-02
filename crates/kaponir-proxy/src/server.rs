@@ -602,6 +602,15 @@ async fn proxy_request(
                 format!("masking failed, request was not sent: {e:#}"),
             )
         })?;
+    // Capture masked strings before the learning queue truncates them for storage.
+    if usage.contains_rsa
+        && let Some(capture) = &mut learning
+        && let Some(messages) = json.get("messages")
+    {
+        let commands = std::mem::take(&mut capture.commands);
+        *capture = crate::learning::question::capture(messages);
+        capture.commands = commands;
+    }
     *span
         .learning_input
         .lock()
@@ -613,6 +622,11 @@ async fn proxy_request(
     span.classifier_us.fetch_add(classifier_us, Relaxed);
     {
         let masked = crate::conversation::Transcript::capture(&json);
+        let original = if usage.contains_rsa {
+            &masked
+        } else {
+            &original
+        };
         let masked_payload_json = if has_images {
             serde_json::to_string_pretty(&crate::image_protection::wire::omit_images(&json))
         } else {

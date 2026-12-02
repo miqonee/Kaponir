@@ -1139,9 +1139,15 @@ pub(crate) async fn protect(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let inspector = lock.get_or_insert_with(EventInspector::default);
-        inspector.original_request = crate::traffic::cap_str(&original.text, 32_768);
-        inspector.last_user_offset = original.last_user_offset.filter(|&i| i < 32_768);
-        inspector.user_span = original.user_span.filter(|s| s[1] <= 32_768);
+        // With envelope protection active, wait for text masking before retaining
+        // a transcript. Image processing can fail or publish progress first.
+        if !(st.engine().lexicon().whole_rsa_private_key
+            && original.text.contains(kaponir_core::kinds::RSA_PEM_HEADER))
+        {
+            inspector.original_request = crate::traffic::cap_str(&original.text, 32_768);
+            inspector.last_user_offset = original.last_user_offset.filter(|&i| i < 32_768);
+            inspector.user_span = original.user_span.filter(|s| s[1] <= 32_768);
+        }
         inspector.tool_results = crate::conversation::incoming_tools(body)
             .into_iter()
             .map(|mut result| {

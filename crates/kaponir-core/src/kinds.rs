@@ -2,6 +2,9 @@
 use crate::Category;
 use regex::Regex;
 use std::sync::OnceLock;
+
+pub const RSA_PEM_HEADER: &str = "-----BEGIN RSA PRIVATE KEY-----";
+
 // The first 16 kinds preserve the compact discovery schema. Append fine-grained
 // categories after AMOUNT; changing the discovery vocabulary requires quality evaluation.
 pub const STANDARD: &[&str] = &[
@@ -11,7 +14,7 @@ pub const STANDARD: &[&str] = &[
 ];
 pub fn category(kind: &str) -> Category {
     match kind {
-        "SECRET" | "PASSWORD" | "TOKEN" | "KEY" => Category::Credential,
+        "SECRET" | "RSA" | "PASSWORD" | "TOKEN" | "KEY" => Category::Credential,
         "PERSON" | "FNAME" | "MNAME" | "LNAME" | "USER" | "PASS" | "SNILS" => Category::Identity,
         "EMAIL" | "PHONE" => Category::Contact,
         "AMOUNT" | "ACCT" | "BIK" => Category::Financial,

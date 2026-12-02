@@ -239,6 +239,22 @@ pub struct Inflection {
 }
 
 impl Candidate {
+    pub(crate) fn clip_to(&mut self, range: &std::ops::Range<usize>) {
+        self.start = range.start;
+        self.end = range.end;
+        self.canonical = None;
+        self.inflection = None;
+        // A fragment of a structured value may no longer support a surrogate.
+        self.strategy = Some(Strategy::Variable);
+    }
+
+    pub(crate) fn is_rsa_envelope(&self) -> bool {
+        self.kind == "RSA"
+            && self.recognizer == "secrets"
+            && self.hard
+            && self.origin == Origin::Builtin
+    }
+
     /// A temporary chat disclosure may override ordinary masking decisions only.
     pub fn requires_chat_mask(&self) -> bool {
         self.polarity == Polarity::Mask

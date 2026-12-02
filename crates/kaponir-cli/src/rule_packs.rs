@@ -6,8 +6,9 @@ use kaponir_proxy::DataPackSetting;
 use std::sync::LazyLock;
 
 static BUILTINS: LazyLock<Vec<kaponir_core::PackInfo>> = LazyLock::new(|| {
-    DEFAULT_PACKS
-        .iter()
+    kaponir_packs::builtin_ids()
+        .into_iter()
+        .chain(["region-ru"])
         .map(|id| builtin_pack(id).expect("registered builtin").info().clone())
         .collect()
 });
@@ -106,7 +107,7 @@ impl Home {
         let text = original.as_deref().unwrap_or("");
         let mut cfg: Config = toml::from_str(text)?;
         let mut doc = text.parse::<toml_edit::DocumentMut>()?;
-        if DEFAULT_PACKS.contains(&key) {
+        if BUILTINS.iter().any(|info| info.id == key) {
             if cfg.packs.iter().any(|id| id == key) != enabled {
                 if enabled {
                     cfg.packs.push(key.into());

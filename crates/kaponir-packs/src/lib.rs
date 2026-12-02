@@ -39,6 +39,8 @@ struct Manifest {
 #[derive(Default, Deserialize)]
 struct LexiconSection {
     #[serde(default)]
+    whole_rsa_private_key: bool,
+    #[serde(default)]
     inflections: Vec<String>,
 }
 
@@ -144,6 +146,7 @@ impl DataPack {
         let m: Manifest = toml::from_str(manifest).map_err(|e| err(e.to_string()))?;
         let mut lex = Lexicon {
             inflections: m.lexicon.inflections,
+            whole_rsa_private_key: m.lexicon.whole_rsa_private_key,
             ..Lexicon::default()
         };
         for name in LIST_FILES {
@@ -268,6 +271,7 @@ const EMBEDDED: &[Embedded] = &[
             "collisions.txt"
         ]
     ),
+    embedded!("secrets", []),
     embedded!("domain-tech", ["words.txt"]),
     embedded!(
         "domain-web",

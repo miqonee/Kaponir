@@ -7,6 +7,8 @@ use crate::pack::Gender;
 
 #[derive(Clone, Debug, Default)]
 pub struct Lexicon {
+    /// Mask a complete, matching PKCS#1 PEM envelope in the secrets recognizer.
+    pub whole_rsa_private_key: bool,
     /// Exact published file paths relative to node_modules.
     pub public_package_files: HashSet<String>,
     /// Directories whose ordinary filename components have been reviewed as a group.
@@ -134,6 +136,7 @@ pub enum PartClass {
 
 impl Lexicon {
     pub fn merge(&mut self, o: &Lexicon) {
+        self.whole_rsa_private_key |= o.whole_rsa_private_key;
         self.reviewed_directories
             .extend(o.reviewed_directories.iter().cloned());
         self.public_package_files

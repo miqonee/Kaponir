@@ -8,6 +8,7 @@ use regex::Regex;
 use crate::word_bounded;
 
 const ID: &str = "secrets";
+const RSA_END: &str = "-----END RSA PRIVATE KEY-----";
 const PASSWORD_SPECIALS: &str = "!@#$%^&*+~?";
 
 pub struct Secrets {
@@ -230,23 +231,52 @@ impl Recognizer for Secrets {
         }
         for cap in self.pem.captures_iter(text) {
             let body = cap.get(2).expect("group 2");
-            let trimmed = body.as_str().trim();
-            if trimmed.is_empty() {
-                continue;
+            let envelope = cap.get(0).expect("whole match");
+            let mut generic_end = body.end();
+            if ctx.lexicon.whole_rsa_private_key && envelope.as_str().ends_with(RSA_END) {
+                // The baseline expression accepts mismatched labels and may start at an
+                // earlier incomplete envelope. Only upgrade the innermost matching pair.
+                let prefix = &text[envelope.start()..body.end()];
+                if let Some(offset) = prefix.rfind("-----BEGIN ")
+                    && let Some(inner) =
+                        prefix[offset..].strip_prefix(kaponir_core::kinds::RSA_PEM_HEADER)
+                    && !inner.trim().is_empty()
+                    && !inner.contains("-----END ")
+                    && !inner.contains(['"', '\''])
+                {
+                    let start = envelope.start() + offset;
+                    out.push(
+                        Candidate::new(
+                            start,
+                            envelope.end(),
+                            "RSA",
+                            Category::Credential,
+                            ID,
+                            0.99,
+                        )
+                        .hard()
+                        .with_evidence("format:rsa-pem", 1.0),
+                    );
+                    generic_end = start.max(body.start());
+                }
             }
-            let s = body.start() + (body.as_str().len() - body.as_str().trim_start().len());
-            out.push(
-                Candidate::new(
-                    s,
-                    s + trimmed.len(),
-                    "SECRET",
-                    Category::Credential,
-                    ID,
-                    0.99,
-                )
-                .hard()
-                .with_evidence("format:pem", 1.0),
-            );
+            let generic = &text[body.start()..generic_end];
+            let trimmed = generic.trim();
+            if !trimmed.is_empty() {
+                let start = body.start() + generic.len() - generic.trim_start().len();
+                out.push(
+                    Candidate::new(
+                        start,
+                        start + trimmed.len(),
+                        "SECRET",
+                        Category::Credential,
+                        ID,
+                        0.99,
+                    )
+                    .hard()
+                    .with_evidence("format:pem", 1.0),
+                );
+            }
         }
         for cap in self.auth.captures_iter(text) {
             let v = cap.get(1).expect("group 1");
