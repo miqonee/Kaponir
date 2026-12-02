@@ -564,15 +564,6 @@ def configuration(home, overrides=None):
     for key, env in [('listen','KAPONIR_WORKER_LISTEN'),('input_root','KAPONIR_INPUT_ROOT'),('model_dir','KAPONIR_MODEL_DIR'),('api_url','KAPONIR_WORKER_API_URL')]:
         if os.getenv(env): defaults[key] = os.environ[env]
     defaults.update({k:v for k,v in (overrides or {}).items() if v is not None})
-    dataset_enabled = config.get('serve', {}).get('dataset_enabled', True)
-    env_dataset = os.getenv('KAPONIR_DATASET_ENABLED')
-    if env_dataset:
-        if env_dataset not in ('true', 'false'):
-            raise ValueError('KAPONIR_DATASET_ENABLED must be true or false')
-        dataset_enabled = env_dataset == 'true'
-    if not isinstance(dataset_enabled, bool):
-        raise ValueError('serve.dataset_enabled must be a boolean')
-    defaults['dataset_enabled'] = dataset_enabled
     for key in ['input_root','data_dir','model_dir']:
         p = Path(defaults[key]).expanduser()
         defaults[key] = (p if p.is_absolute() else home / p).resolve()
@@ -671,6 +662,23 @@ class Worker:
         self.verification_thread = None
         self.ocr_base = None
         self.runtime_log = None
+
+    def dataset_enabled(self):
+        # An external worker consults its configured proxy. A local standalone
+        # worker uses the same vault-backed CLI even if the proxy is stopped.
+        if os.getenv('KAPONIR_DATASET_ENABLED') not in (None, '', 'true'):
+            return False
+        try:
+            if self.cfg['api_url']:
+                status = http_json(self.cfg['api_url'].rstrip('/') + '/api/v1/ui/admin/dataset',
+                                   token=os.getenv('KAPONIR_API_TOKEN', ''), timeout=5)
+            else:
+                result = subprocess.run([self.binary, '--home', str(self.home), 'dataset', 'status'],
+                                        capture_output=True, check=True, timeout=5)
+                status = json.loads(result.stdout)
+            return status.get('enabled') is True
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return False
 
     def model_files(self):
         with self.lock:
@@ -1880,7 +1888,7 @@ def handler(worker, token):
                 if self.headers.get('Origin') and self.headers['Origin']!='http://'+self.headers.get('Host',''):
                     raise ValueError('cross-origin worker request rejected')
                 path=urllib.parse.urlsplit(self.path).path
-                if path == '/privacy-suggest' and not worker.cfg['dataset_enabled']:
+                if path == '/privacy-suggest' and not worker.dataset_enabled():
                     self.respond(404, {'error': 'unknown route'})
                     return
                 if path.startswith('/ocr/'):

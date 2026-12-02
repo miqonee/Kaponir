@@ -45,6 +45,11 @@ enum Cmd {
         #[command(subcommand)]
         action: ConfigCmd,
     },
+    /// Manage the local Dataset module and its separate automatic collection consent.
+    Dataset {
+        #[command(subcommand)]
+        action: DatasetCmd,
+    },
     /// Подготовить vault, конфиг и файлы правил. Без внешнего ключа создаёт локальный.
     Init {
         /// Корпоративный домен (можно несколько): записывается в личные правила.
@@ -420,6 +425,38 @@ enum JournalCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum DatasetCmd {
+    Status,
+    Enable,
+    Disable,
+    /// Change automatic collection for the enabled module.
+    Capture {
+        #[arg(value_enum)]
+        mode: Consent,
+    },
+}
+
+#[derive(Clone, clap::ValueEnum)]
+enum Consent {
+    On,
+    Off,
+}
+
+fn dataset_command(home: &Home, cmd: DatasetCmd) -> Result<ExitCode> {
+    use kaponir_proxy::dataset;
+    let vault = open_vault(home)?;
+    home.initialize_dataset(&vault, false)?;
+    let status = match cmd {
+        DatasetCmd::Status => dataset::status(&vault)?,
+        DatasetCmd::Enable => dataset::set_enabled(&vault, true)?,
+        DatasetCmd::Disable => dataset::set_enabled(&vault, false)?,
+        DatasetCmd::Capture { mode } => dataset::set_capture(&vault, matches!(mode, Consent::On))?,
+    };
+    println!("{}", serde_json::to_string(&status)?);
+    Ok(ExitCode::SUCCESS)
+}
+
 fn parse_enum<T: DeserializeOwned>(s: &str) -> Result<T, String> {
     serde_json::from_value(serde_json::Value::String(s.to_ascii_lowercase()))
         .map_err(|_| format!("unknown value `{s}`"))
@@ -452,6 +489,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             kaponir_cli::ocr::setup(&home, python)?;
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Dataset { action } => dataset_command(&home, action),
         Cmd::Config { action } => {
             match action {
                 ConfigCmd::Export {
@@ -554,16 +592,14 @@ fn init(home: &Home, corp_domains: &[String], without_dataset: bool) -> Result<E
         created.push(home.key_path());
     }
     // Check the supplied key before changing an existing installation's settings or rules.
-    drop(open_vault(home)?);
+    let vault = open_vault(home)?;
     if !home.config_path().exists() {
-        let mut config = kaponir_cli::CONFIG_TEMPLATE.parse::<toml_edit::DocumentMut>()?;
-        if without_dataset {
-            config["serve"]["dataset_enabled"] = toml_edit::value(false);
-        }
-        kaponir_cli::write_secret(&home.config_path(), &config.to_string())?;
+        kaponir_cli::write_secret(&home.config_path(), kaponir_cli::CONFIG_TEMPLATE)?;
         created.push(home.config_path());
-    } else if without_dataset {
-        home.set_dataset_enabled(false)?;
+    }
+    home.initialize_dataset(&vault, false)?;
+    if without_dataset {
+        kaponir_proxy::dataset::set_enabled(&vault, false)?;
     }
     for scope in [Scope::Personal, Scope::Team, Scope::Global] {
         let p = home.rules_path(scope);
@@ -1407,13 +1443,6 @@ fn serve(home: &Home, a: ServeArgs, open: bool) -> Result<ExitCode> {
     use std::net::ToSocketAddrs;
     let (mut cfg, engine) = engine(home)?;
     let s = &mut cfg.serve;
-    if let Ok(value) = std::env::var("KAPONIR_DATASET_ENABLED")
-        && !value.is_empty()
-    {
-        s.dataset_enabled = value
-            .parse()
-            .context("KAPONIR_DATASET_ENABLED must be true or false")?;
-    }
     if let Some(l) = a.listen {
         s.listen = l;
     }
@@ -1450,6 +1479,7 @@ fn serve(home: &Home, a: ServeArgs, open: bool) -> Result<ExitCode> {
         );
     }
     let vault = open_vault(home)?;
+    home.initialize_dataset(&vault, true)?;
     let ttl = i64::from(cfg.journal_ttl_days) * 86_400;
     vault.purge_journal(ttl)?;
     vault.purge_sessions(ttl)?;
@@ -1669,15 +1699,30 @@ fn setup_wizard(home: &Home, language: &str, without_dataset: bool) -> Result<()
     if !plan.domains.is_empty() {
         add_domains(home, Scope::Personal, &plan.domains)?;
     }
-    if !without_dataset
-        && home.load_config()?.serve.dataset_enabled
-        && let Some(answer) = ask(msg(
-            "Оставить модуль «Датасет» для сбора и разметки примеров? [Y/n]",
-            "Keep the Dataset module for collecting and labeling examples? [Y/n]",
-        ))?
-        && ["n", "no", "н", "нет"].contains(&answer.to_lowercase().as_str())
-    {
-        home.set_dataset_enabled(false)?;
+    if !without_dataset {
+        let vault = open_vault(home)?;
+        let state = kaponir_proxy::dataset::status(&vault)?;
+        if !state.managed {
+            let prompt = if state.enabled {
+                msg(
+                    "Оставить модуль «Датасет» включённым? [Y/n]",
+                    "Keep the Dataset module enabled? [Y/n]",
+                )
+            } else {
+                msg(
+                    "Включить модуль «Датасет» для ручного сбора примеров? [y/N]",
+                    "Enable the Dataset module for manual collection? [y/N]",
+                )
+            };
+            if let Some(answer) = ask(prompt)? {
+                let answer = answer.to_lowercase();
+                if state.enabled && ["no", "n", "нет", "н"].contains(&answer.as_str()) {
+                    kaponir_proxy::dataset::set_enabled(&vault, false)?;
+                } else if !state.enabled && ["yes", "y", "да", "д"].contains(&answer.as_str()) {
+                    kaponir_proxy::dataset::set_enabled(&vault, true)?;
+                }
+            }
+        }
     }
     println!(
         "{}",

@@ -11,7 +11,7 @@
 pub mod anthropic;
 mod chat_commands;
 mod conversation;
-mod dataset;
+pub mod dataset;
 pub mod discovery;
 mod image_protection;
 mod inline_file;
@@ -233,7 +233,7 @@ impl Default for ProxyConfig {
         Self {
             listen: "127.0.0.1:8787".into(),
             worker_url: None,
-            dataset_enabled: true,
+            dataset_enabled: false,
             ocr: ImageProtectionSettings::default(),
             anthropic_upstream: "https://api.anthropic.com".into(),
             openai_upstream: "https://api.openai.com".into(),

@@ -31,6 +31,8 @@ impl Home {
     pub fn export_settings(&self, include_secrets: bool) -> Result<Value> {
         let vault = SqliteVault::open(&self.vault_path(), &self.master_key()?)?;
         let mut config = self.load_config()?;
+        self.initialize_dataset(&vault, false)?;
+        config.serve.dataset_enabled = kaponir_proxy::dataset::status(&vault)?.enabled;
         if !include_secrets {
             config.serve.api_token = None;
         }
@@ -86,7 +88,7 @@ impl Home {
         let vault = SqliteVault::open(&self.vault_path(), &master)?;
         let previous = self.load_config()?;
         // The destination installation owns its modules, including for older bundles.
-        bundle.config.serve.dataset_enabled = previous.serve.dataset_enabled;
+        bundle.config.serve.dataset_enabled = self.configured_dataset()?;
         // Absence means preserve, never implicitly erase a local credential.
         if bundle.config.serve.api_token.is_none() {
             bundle.config.serve.api_token = previous.serve.api_token;

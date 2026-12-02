@@ -225,15 +225,18 @@ pub(crate) fn routes() -> Router<Shared> {
         .route("/api/v1/rules/{scope}/domains", put(set_domains))
 }
 
-async fn index(State(st): State<Shared>) -> Response {
-    asset(
-        if st.cfg.dataset_enabled {
+async fn index(State(st): State<Shared>) -> ApiResult {
+    let enabled = st
+        .with_vault(|_, v| crate::dataset::enabled(v))
+        .map_err(internal)?;
+    Ok(asset(
+        if enabled {
             INDEX
         } else {
             &INDEX_WITHOUT_DATASET
         },
         "text/html; charset=utf-8",
-    )
+    ))
 }
 
 pub(crate) async fn dataset_script() -> Response {
@@ -421,7 +424,7 @@ async fn info(State(st): State<Shared>, headers: HeaderMap) -> ApiResult {
         "prefix": engine.codec().prefix(),
         "packs": packs,
         "editable": st.control.is_some(),
-        "modules": {"dataset": st.cfg.dataset_enabled},
+        "modules": {"dataset": st.with_vault(|_, v| crate::dataset::enabled(v)).map_err(internal)?},
         "s1_mode": engine.s1_mode(),
         "uncertain_policy": uncertain_policy,
         "rules_count": rules_count,

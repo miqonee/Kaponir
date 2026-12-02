@@ -164,6 +164,7 @@ def main():
         output.mkdir(parents=True,exist_ok=True)
         env = {k:v for k,v in os.environ.items() if not k.startswith('KAPONIR_')}
         subprocess.run([binary,'--home',home,'init'],env=env,check=True,capture_output=True)
+        subprocess.run([binary,'--home',home,'dataset','enable'],env=env,check=True,capture_output=True)
         base = 'http://127.0.0.1:'+str(free_port())
 
         def api(path,body=None,method=None):

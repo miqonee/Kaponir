@@ -70,6 +70,55 @@ async fn spawn(router: Router) -> String {
     format!("http://{addr}")
 }
 
+#[tokio::test]
+async fn disabled_dataset_preserves_examples_and_receipt_retention() {
+    let st = state("http://127.0.0.1", None);
+    st.with_vault(|_, vault| {
+        vault.put_app_record("feedback/old", "dataset-example", br#"{"created":0}"#)?;
+        vault.put_app_record("collection:expired", "dataset-collection", br#"{"created":0}"#)?;
+        vault.put_app_record("collection:recent", "dataset-collection", &serde_json::to_vec(&json!({
+            "created": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis()
+        }))?)?;
+        Ok(())
+    }).unwrap();
+    let _router = kaponir_proxy::router(st.clone());
+    st.with_vault(|_, vault| {
+        assert!(vault.app_record("feedback/old")?.is_some());
+        assert!(vault.app_record("collection:recent")?.is_some());
+        assert!(vault.app_record("collection:expired")?.is_none());
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[tokio::test]
+async fn dataset_admin_requires_a_token_and_editable_control() {
+    let base = spawn(kaponir_proxy::router(state(
+        "http://127.0.0.1",
+        Some("fixture-token"),
+    )))
+    .await;
+    let client = reqwest::Client::new();
+    let url = format!("{base}/api/v1/ui/admin/dataset");
+    let update = || client.put(&url).json(&json!({"enabled":true}));
+    assert_eq!(update().send().await.unwrap().status(), 401);
+    let token = "fixture-token";
+    assert_eq!(
+        update().bearer_auth(token).send().await.unwrap().status(),
+        403
+    );
+    let settings: Value = client
+        .get(url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(settings["enabled"], false);
+}
+
 async fn setup(token: Option<&str>) -> (String, Seen) {
     let seen: Seen = Seen::default();
     let up = spawn(

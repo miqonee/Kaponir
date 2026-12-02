@@ -364,8 +364,7 @@ pub(crate) fn items(st: &Shared) -> anyhow::Result<Vec<Value>> {
                 records("review-decision")?,
                 records("review-declined")?,
                 records("review-deferred")?,
-                st.cfg
-                    .dataset_enabled
+                crate::dataset::enabled(v)?
                     .then(|| crate::dataset::example_index(v))
                     .transpose()?,
             ))
@@ -608,10 +607,9 @@ fn cleanup(st: &Shared) {
             "review-recommendation",
             "review-selection",
             "review-deferred",
-        ]
-        .into_iter()
-        .chain(st.cfg.dataset_enabled.then_some("dataset-collection"))
-        {
+            // Collection receipts retain their existing TTL while collection is disabled.
+            "dataset-collection",
+        ] {
             for (id, bytes) in v.app_records(kind, 4000)? {
                 let record: Value = serde_json::from_slice(&bytes)?;
                 if now_ms().saturating_sub(record["created"].as_u64().unwrap_or(0))
@@ -1122,10 +1120,9 @@ async fn list(
                 .collect::<anyhow::Result<Vec<_>>>()
         })
         .map_err(internal)?;
-    let capture_review = st.cfg.dataset_enabled
-        && st
-            .with_vault(|_, v| crate::dataset::capture_enabled(v))
-            .map_err(internal)?;
+    let capture_review = st
+        .with_vault(|_, v| Ok(crate::dataset::status(v)?.capture_review))
+        .map_err(internal)?;
     let engine = st.engine();
     let sample_id = if engine.policy().strategy("PATH") == kaponir_core::Strategy::Hmac {
         kaponir_core::TokenId::Hash("a1b2c3".into())

@@ -1,4 +1,11 @@
 {
+  "Администрирование": "Administration",
+  "Модуль датасета": "Dataset module",
+  "Автоматически собирать примеры": "Automatically collect examples",
+  "Включите, если хотите собирать и размечать примеры секретов для обучения и проверки ИИ-детектора. В датасет могут попасть чувствительные данные. Для обычной защиты эта функция не нужна": "Enable this to collect and label examples of secrets for training and testing the AI detector. The dataset may contain sensitive data. This feature is optional for normal protection.",
+  "Значение задано переменной KAPONIR_DATASET_ENABLED.": "This setting is controlled by the KAPONIR_DATASET_ENABLED environment variable.",
+  "dataset_disabled": "The Dataset module is disabled.",
+  "dataset_managed": "The deployment controls the Dataset module.",
   "Исключения": "Exceptions",
   "Уменьшают число находок в известных файлах, доменах и списках команд.": "Reduce findings in known files, domains and command listings.",
   "Словари детекторов": "Detector dictionaries",

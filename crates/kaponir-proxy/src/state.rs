@@ -226,6 +226,7 @@ impl State {
             .connect_timeout(Duration::from_secs(30))
             .build()?;
         let traffic = Arc::new(Traffic::default());
+        crate::dataset::initialize(&vault, cfg.dataset_enabled, None, false)?;
         let learning = crate::learning::Learning::load(&vault)?;
         let images = crate::image_protection::Service::load(&vault, &cfg.ocr)?;
         let inner = Arc::new(Mutex::new(Inner {

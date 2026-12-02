@@ -19,7 +19,12 @@ use std::collections::{HashMap, HashSet};
 
 type Response = Result<Json<Value>, ApiError>;
 fn bad(e: anyhow::Error) -> ApiError {
-    error(StatusCode::BAD_REQUEST, e.to_string())
+    let status = match e.to_string().as_str() {
+        "dataset_disabled" => StatusCode::NOT_FOUND,
+        "dataset_managed" => StatusCode::CONFLICT,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    error(status, e.to_string())
 }
 fn writable(st: &Shared, headers: &HeaderMap) -> Result<(), ApiError> {
     authorized(st, headers, true)?;
@@ -199,46 +204,203 @@ pub(crate) fn example_index(v: &SqliteVault) -> anyhow::Result<ExampleIndex> {
         by_finding,
     })
 }
-pub(crate) fn capture_enabled(v: &SqliteVault) -> anyhow::Result<bool> {
-    Ok(v.private_setting("dataset:capture-review")?.as_deref() == Some(b"true"))
+const MODULE: &str = "dataset:module";
+const CAPTURE: &str = "dataset:capture-review";
+
+#[derive(Serialize, Deserialize)]
+struct Module {
+    selected: Option<bool>,
+    configured: bool,
+    deployment: Option<bool>,
 }
 
-/// Rule application succeeds independently of optional example collection.
+impl Module {
+    fn enabled(&self) -> bool {
+        self.deployment.or(self.selected).unwrap_or(self.configured)
+    }
+}
+
+#[derive(Serialize)]
+pub struct Status {
+    pub enabled: bool,
+    pub capture_review: bool,
+    pub managed: bool,
+}
+
+fn module(v: &SqliteVault) -> anyhow::Result<Module> {
+    let bytes = v
+        .private_setting(MODULE)?
+        .ok_or_else(|| anyhow::anyhow!("dataset settings unavailable"))?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn save(v: &SqliteVault, module: &Module) -> anyhow::Result<()> {
+    Ok(v.set_private_setting(MODULE, &serde_json::to_vec(module)?)?)
+}
+
+/// Reconcile deployment inputs at startup. A restart with unchanged inputs preserves
+/// the administrator's choice. CLI clients of a running proxy use the persisted choice.
+pub fn initialize(
+    v: &SqliteVault,
+    configured: bool,
+    deployment: Option<bool>,
+    startup: bool,
+) -> anyhow::Result<()> {
+    transaction(v, || {
+        let previous = v
+            .private_setting(MODULE)?
+            .map(|b| serde_json::from_slice::<Module>(&b))
+            .transpose()?;
+        if let Some(old) = &previous
+            && (!startup || (old.configured == configured && old.deployment == deployment))
+        {
+            return Ok(());
+        }
+        // An unchanged legacy template alone does not establish an explicit choice.
+        let selected = previous
+            .as_ref()
+            .filter(|old| old.configured == configured)
+            .and_then(|old| old.selected);
+        let module = Module {
+            selected,
+            configured,
+            deployment,
+        };
+        // A legacy disabled installation can still contain its old capture flag.
+        // Applying a deployment override must not resurrect that flag.
+        let previously_enabled = previous.as_ref().map_or(configured, Module::enabled);
+        if !module.enabled() || !previously_enabled {
+            v.delete_private_setting(CAPTURE)?;
+        }
+        save(v, &module)
+    })
+}
+
+pub(crate) fn enabled(v: &SqliteVault) -> anyhow::Result<bool> {
+    Ok(module(v)?.enabled())
+}
+
+pub(crate) fn capture_enabled(v: &SqliteVault) -> anyhow::Result<bool> {
+    Ok(v.private_setting(CAPTURE)?.as_deref() == Some(b"true"))
+}
+
+pub fn status(v: &SqliteVault) -> anyhow::Result<Status> {
+    let module = module(v)?;
+    Ok(Status {
+        enabled: module.enabled(),
+        capture_review: module.enabled() && capture_enabled(v)?,
+        managed: module.deployment.is_some(),
+    })
+}
+
+pub fn set_enabled(v: &SqliteVault, enabled: bool) -> anyhow::Result<Status> {
+    transaction(v, || {
+        let mut module = module(v)?;
+        anyhow::ensure!(
+            module.deployment.is_none_or(|forced| forced == enabled),
+            "dataset_managed"
+        );
+        if !enabled || !module.enabled() {
+            v.delete_private_setting(CAPTURE)?;
+        }
+        module.selected = Some(enabled);
+        save(v, &module)?;
+        status(v)
+    })
+}
+
+pub fn set_capture(v: &SqliteVault, capture: bool) -> anyhow::Result<Status> {
+    while_enabled(v, || {
+        v.set_private_setting(CAPTURE, if capture { b"true" } else { b"false" })?;
+        status(v)
+    })
+}
+
+// BEGIN IMMEDIATE orders consent changes and every example write across processes.
+fn while_enabled<T>(
+    v: &SqliteVault,
+    action: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    transaction(v, || {
+        anyhow::ensure!(enabled(v)?, "dataset_disabled");
+        action()
+    })
+}
+
 pub(crate) fn record_review(
     st: &Shared,
     result: &mut Value,
     collect: impl FnOnce(&SqliteVault) -> anyhow::Result<Value>,
 ) {
-    if st.cfg.dataset_enabled {
-        let captured = st.with_vault(|_, v| transaction(v, || collect(v)));
-        result["dataset"] = captured.unwrap_or_else(|_| json!({"error":"dataset_capture_failed"}));
+    let captured = st.with_vault(|_, v| {
+        transaction(v, || {
+            if enabled(v)? {
+                Ok(Some(collect(v)?))
+            } else {
+                Ok(None)
+            }
+        })
+    });
+    match captured {
+        Ok(Some(value)) => result["dataset"] = value,
+        Ok(None) => (),
+        Err(_) => result["dataset"] = json!({"error":"dataset_capture_failed"}),
     }
 }
+
 #[derive(Deserialize)]
 struct Preferences {
     capture_review: bool,
 }
+
 async fn preferences(
     State(st): State<Shared>,
     headers: HeaderMap,
     Json(req): Json<Preferences>,
 ) -> Response {
     writable(&st, &headers)?;
-    st.with_vault(|_, v| {
-        Ok(v.set_private_setting(
-            "dataset:capture-review",
-            if req.capture_review {
-                b"true"
-            } else {
-                b"false"
-            },
-        )?)
-    })
-    .map_err(internal)?;
-    Ok(Json(json!({"capture_review":req.capture_review})))
+    Ok(Json(json!(
+        st.with_vault(|_, v| set_capture(v, req.capture_review))
+            .map_err(bad)?
+    )))
 }
 
-pub(crate) fn routes() -> Router<Shared> {
+#[derive(Deserialize)]
+struct Toggle {
+    enabled: bool,
+}
+
+async fn settings(State(st): State<Shared>, headers: HeaderMap) -> Response {
+    authorized(&st, &headers, true)?;
+    Ok(Json(json!(
+        st.with_vault(|_, v| status(v)).map_err(internal)?
+    )))
+}
+
+async fn configure(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<Toggle>,
+) -> Response {
+    writable(&st, &headers)?;
+    Ok(Json(json!(
+        st.with_vault(|_, v| set_enabled(v, req.enabled))
+            .map_err(bad)?
+    )))
+}
+
+async fn gate(
+    State(st): State<Shared>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, ApiError> {
+    if !st.with_vault(|_, v| enabled(v)).map_err(internal)? {
+        return Err(error(StatusCode::NOT_FOUND, "dataset_disabled"));
+    }
+    Ok(next.run(req).await)
+}
+
+pub(crate) fn routes(st: &Shared) -> Router<Shared> {
     Router::new()
         .route("/ui/dataset.js", get(crate::web::dataset_script))
         .route(
@@ -253,6 +415,8 @@ pub(crate) fn routes() -> Router<Shared> {
             post(import).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
         .route("/api/v1/ui/dataset/collections/{id}/undo", post(undo))
+        .route_layer(axum::middleware::from_fn_with_state(st.clone(), gate))
+        .route("/api/v1/ui/admin/dataset", get(settings).put(configure))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -288,7 +452,10 @@ async fn collect(
             json!({"id":receipt,"added":saved["added"],"existing":saved["existing"],"new_occurrences":saved["new_occurrences"]}),
         )
     };
-    if let Some(saved) = st.with_vault(|_, v| read(v, &id)).map_err(internal)? {
+    if let Some(saved) = st
+        .with_vault(|_, v| while_enabled(v, || read(v, &id)))
+        .map_err(internal)?
+    {
         if saved["signature"] != signature {
             return Err(error(StatusCode::CONFLICT, "request_id_conflict"));
         }
@@ -310,7 +477,7 @@ async fn collect(
     };
     let result = st
         .with_vault(|_, vault| {
-            transaction(vault, || {
+            while_enabled(vault, || {
                 if let Some(saved) = read(vault, &id)? {
                     anyhow::ensure!(saved["signature"] == signature, "request_id_conflict");
                     return Ok(saved);
@@ -509,7 +676,7 @@ async fn undo(State(st): State<Shared>, headers: HeaderMap, Path(id): Path<Strin
     writable(&st, &headers)?;
     let removed = st
         .with_vault(|_, v| {
-            transaction(v, || {
+            while_enabled(v, || {
                 let key = format!("collection:{id}");
                 let mut receipt =
                     read(v, &key)?.ok_or_else(|| anyhow::anyhow!("collection_not_found"))?;
@@ -558,20 +725,22 @@ async fn list(State(st): State<Shared>, headers: HeaderMap, Query(q): Query<List
     authorized(&st, &headers, true)?;
     let result = st
         .with_vault(|_, v| {
-            let members = match &q.collection {
-                Some(id) => {
-                    let record = read(v, &format!("collection:{id}"))?
-                        .ok_or_else(|| anyhow::anyhow!("collection_not_found"))?;
-                    Some(serde_json::from_value::<HashSet<String>>(
-                        record["members"].clone(),
-                    )?)
-                }
-                None => None,
-            };
-            let mut result = Examples::load(v)?.list(&q, members.as_ref());
-            result["editable"] = json!(st.control.is_some());
-            result["capture_review"] = json!(capture_enabled(v)?);
-            Ok(result)
+            while_enabled(v, || {
+                let members = match &q.collection {
+                    Some(id) => {
+                        let record = read(v, &format!("collection:{id}"))?
+                            .ok_or_else(|| anyhow::anyhow!("collection_not_found"))?;
+                        Some(serde_json::from_value::<HashSet<String>>(
+                            record["members"].clone(),
+                        )?)
+                    }
+                    None => None,
+                };
+                let mut result = Examples::load(v)?.list(&q, members.as_ref());
+                result["editable"] = json!(st.control.is_some());
+                result["capture_review"] = json!(capture_enabled(v)?);
+                Ok(result)
+            })
         })
         .map_err(bad)?;
     Ok(Json(result))
@@ -625,7 +794,7 @@ async fn import(State(st): State<Shared>, headers: HeaderMap, Json(req): Json<Im
     writable(&st, &headers)?;
     let count = st
         .with_vault(|_, v| {
-            transaction(v, || {
+            while_enabled(v, || {
                 let mut count = 0;
                 let mut seen = HashSet::new();
                 for row in &req.items {
@@ -685,6 +854,73 @@ async fn import(State(st): State<Shared>, headers: HeaderMap, Json(req): Json<Im
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deployment_enable_clears_dormant_legacy_capture() {
+        let vault = SqliteVault::open_in_memory(&[7; 32]).unwrap();
+        vault.set_private_setting(CAPTURE, b"true").unwrap();
+        initialize(&vault, false, Some(true), true).unwrap();
+        let migrated = status(&vault).unwrap();
+        assert!(migrated.enabled);
+        assert!(!migrated.capture_review);
+    }
+
+    #[test]
+    fn pending_review_rechecks_consent_after_another_connection_disables_collection() {
+        use std::{
+            sync::{Arc, mpsc},
+            thread,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "kaponir-consent-{}",
+            crate::review::random_id().unwrap()
+        ));
+        let path = dir.join("synthetic.db");
+        let admin = SqliteVault::open(&path, &[7; 32]).unwrap();
+        initialize(&admin, false, None, true).unwrap();
+        set_enabled(&admin, true).unwrap();
+        set_capture(&admin, true).unwrap();
+        let worker = Arc::new(
+            crate::State::new(
+                kaponir_core::Engine::builder([7; 32]).build().unwrap(),
+                SqliteVault::open(&path, &[7; 32]).unwrap(),
+                "test",
+                crate::ProxyConfig::default(),
+            )
+            .unwrap(),
+        );
+        let (ready, started) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let job = thread::spawn(move || {
+            assert!(
+                worker
+                    .with_vault(|_, v| Ok(status(v)?.capture_review))
+                    .unwrap()
+            );
+            ready.send(()).unwrap();
+            resume.recv().unwrap();
+            let mut result = json!({});
+            record_review(&worker, &mut result, |v| {
+                store(
+                    v,
+                    "feedback/late",
+                    "dataset-example",
+                    &json!({"text":"synthetic"}),
+                )?;
+                Ok(json!({"drafts":1}))
+            });
+            result
+        });
+        started.recv().unwrap();
+        set_enabled(&admin, false).unwrap();
+        release.send(()).unwrap();
+        assert!(job.join().unwrap().get("dataset").is_none());
+        assert!(admin.app_record("feedback/late").unwrap().is_none());
+        assert!(!set_enabled(&admin, true).unwrap().capture_review);
+        drop(admin);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn draft(id: usize, value: usize) -> Value {
         json!({"id":format!("example/{id}"),"value":value.to_string(),"status":"draft","revision":1,"created":id,"text":format!("source {id}: {value}"),"spans":[]})

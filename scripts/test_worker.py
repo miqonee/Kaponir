@@ -614,8 +614,12 @@ class WorkerTests(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as err:
                 urllib.request.urlopen(suggest)
             self.assertEqual(err.exception.code, 404)
-            with patch.dict('os.environ', {'KAPONIR_DATASET_ENABLED':'true'}):
-                self.assertTrue(configuration(self.home)['dataset_enabled'])
+            self.worker.cfg['api_url'] = 'http://proxy.example'
+            with patch('kaponir_worker.http_json', return_value={'enabled': True}) as remote:
+                self.assertTrue(self.worker.dataset_enabled())
+                with patch.dict('os.environ', {'KAPONIR_DATASET_ENABLED':'false'}):
+                    self.assertFalse(self.worker.dataset_enabled())
+                self.assertEqual(remote.call_count, 1)
             req.add_header('Origin','https://other.example')
             with self.assertRaises(urllib.error.HTTPError) as err:urllib.request.urlopen(req)
             self.assertEqual(err.exception.code,400)

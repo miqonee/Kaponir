@@ -44,6 +44,8 @@ def exercise(page, api, base):
     project('studynorth')
     decide(findings('studynorth')[0], 'mask', kind='PROJ', scope='team')
     assert api(dataset)['total'] == 0 and not api(dataset)['capture_review']
+    manually = api(dataset + '/collect', {'keys':[findings('studynorth')[0]['key']], 'request_id':'manual-before-capture'})
+    assert manually['added'] == 1 and not api(dataset)['capture_review']
     for i in range(3):
         project('studycedar', i)
     for name in ['studyiris', 'studyquartz', 'studywillow', 'studylater', 'studymanual', 'studyorigin']:
@@ -663,7 +665,7 @@ def main():
             server_env = {**env, **(extra_env or {})}
 
             def start():
-                return subprocess.Popen(cli + ['serve', '--listen', base.split('//')[1]], env=server_env,
+                return subprocess.Popen(cli + ['ui', '--no-open', '--listen', base.split('//')[1]], env=server_env,
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
             proc = start()
@@ -691,6 +693,20 @@ def main():
             errors = []
             page.on('pageerror', lambda error: errors.append(str(error)))
             with serving() as restart:
+                page.goto(base + '/ui/#admin')
+                toggle = page.get_by_role('switch', name='Модуль датасета')
+                expect(toggle).not_to_be_checked()
+                expect(page.locator('[data-tab=dataset]')).to_have_count(0)
+                assert subprocess.run(cli + ['dataset', 'capture', 'on'], env=env, capture_output=True).returncode != 0
+                toggle.click()
+                expect(toggle).to_be_checked()
+                assert not api(dataset)['capture_review']
+                # A rejected save leaves the last confirmed switch state visible.
+                page.route('**/api/v1/ui/admin/dataset', lambda route: route.fulfill(status=503, json={}))
+                toggle.click()
+                expect(page.locator('#toast')).to_be_visible()
+                expect(toggle).to_be_checked()
+                page.unroute('**/api/v1/ui/admin/dataset')
                 exercise(page, api, base)
                 check_path_group(page, api, base)
                 check_individual_path(page, api, base)
@@ -702,16 +718,30 @@ def main():
                 api(dataset + '/preferences', {'capture_review': True}, 'PUT')
                 before = api(dataset + '?status=all&export=true')['items']
                 assert before
+                page.goto(base + '/ui/#dataset')
+                admin = browser.new_page(locale='en-US')
+                admin.goto(base + '/ui/#admin')
+                admin.get_by_role('switch', name='Dataset module').click()
+                expect(admin.get_by_role('switch', name='Dataset module')).not_to_be_checked()
+                expect(page.locator('#tab-dataset')).to_have_count(0, timeout=15000)
+                state = subprocess.run(cli + ['dataset', 'status'], env=env, capture_output=True, check=True)
+                assert json.loads(state.stdout)['enabled'] is False
+                admin.close()
+                check_disabled_installation(page, api, base)
             subprocess.run(cli + ['init', '--without-dataset'], env=env, capture_output=True, check=True)
             subprocess.run(cli + ['init'], env=env, capture_output=True, check=True)
             with serving():
-                check_disabled_installation(page, api, base)
+                assert not api('/api/v1/ui/admin/dataset')['enabled']
+                subprocess.run(cli + ['dataset', 'enable'], env=env, capture_output=True, check=True)
+                assert api(dataset + '?status=all&export=true')['items'] == before
+                assert not api(dataset)['capture_review']
+                subprocess.run(cli + ['dataset', 'capture', 'on'], env=env, capture_output=True, check=True)
+                assert api(dataset)['capture_review']
+            with serving({'KAPONIR_DATASET_ENABLED':'false'}):
+                assert not api('/api/v1/ui/admin/dataset')['enabled']
             with serving({'KAPONIR_DATASET_ENABLED':'true'}):
                 assert api(dataset + '?status=all&export=true')['items'] == before
-                assert api(dataset)['capture_review'] is True
-                page.goto('about:blank')
-                page.goto(base + '/ui/#dataset')
-                expect(page.locator('#dataset-capture')).to_be_checked()
+                assert not api(dataset)['capture_review']
             assert not errors, errors
             browser.close()
     print('Verified rule updates and removal across restarts, dataset capture and review, masking with the module disabled, and annotations after re-enabling.')

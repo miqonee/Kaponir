@@ -257,6 +257,7 @@ def main():
     env['KAPONIR_WORKER_URL'] = upstream
     with tempfile.TemporaryDirectory(prefix='kaponir-transition-') as home:
         subprocess.run([binary,'--home',home,'init'],env=env,capture_output=True,check=True)
+        subprocess.run([binary,'--home',home,'dataset','enable'],env=env,capture_output=True,check=True)
         base = f'http://127.0.0.1:{free_port()}'
         def api(path, data=None, method=None, headers=None):
             req = Request(base+path, data=None if data is None else json.dumps(data).encode(),

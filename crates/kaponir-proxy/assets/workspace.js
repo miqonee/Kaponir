@@ -689,19 +689,46 @@ function syncCapturePreference(enabled, editable) {
 }
 for (const input of document.querySelectorAll("[data-capture-review]")) input.onchange = async () => {
   const enabled = input.checked;
+  let confirmed = !enabled;
   captureVersion++;
   captureSaving = true;
   for (const control of document.querySelectorAll("[data-capture-review]")) control.disabled = true;
   try {
-    await api("/api/v1/ui/dataset/preferences", {method:"PUT",body:{capture_review:enabled}});
+    const saved = await api("/api/v1/ui/dataset/preferences", {method:"PUT",body:{capture_review:enabled}});
+    confirmed = saved.capture_review;
     toast(tr("Настройка сбора сохранена"));
   } catch (error) {
-    input.checked = !enabled;
     fail(error);
   } finally {
     captureSaving = false;
     captureVersion++;
-    syncCapturePreference(input.checked, info.editable);
+    syncCapturePreference(confirmed, info.editable);
+  }
+};
+const moduleSwitch = $("#admin-module");
+let moduleSaving = false;
+TABS.admin = async () => {
+  const version = captureVersion;
+  const [settings] = await Promise.all([api("/api/v1/ui/admin/dataset"), loadInfo()]);
+  if (moduleSaving) return;
+  moduleSwitch.setAttribute("aria-checked", String(settings.enabled));
+  moduleSwitch.hidden = false;
+  moduleSwitch.disabled = !info.editable || settings.managed;
+  $("#admin-module-managed").hidden = !settings.managed;
+  if (version === captureVersion) syncCapturePreference(settings.capture_review, info.editable);
+};
+moduleSwitch.onclick = async () => {
+  const enabled = moduleSwitch.getAttribute("aria-checked") !== "true";
+  moduleSaving = true;
+  moduleSwitch.disabled = true;
+  try {
+    const saved = await api("/api/v1/ui/admin/dataset", {method:"PUT", body:{enabled}});
+    moduleSwitch.setAttribute("aria-checked", String(saved.enabled));
+  } catch (error) {
+    fail(error);
+  } finally {
+    moduleSaving = false;
+    moduleSwitch.disabled = !info.editable;
   }
 };
 if (datasetAvailable) $("#dataset-collect-form").onsubmit = async event => {

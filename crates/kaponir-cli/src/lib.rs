@@ -150,31 +150,44 @@ impl Home {
         self.dir.join("config.toml")
     }
 
+    pub fn initialize_dataset(
+        &self,
+        vault: &kaponir_vault::SqliteVault,
+        startup: bool,
+    ) -> Result<()> {
+        let deployment = std::env::var("KAPONIR_DATASET_ENABLED")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse::<bool>())
+            .transpose()
+            .context("KAPONIR_DATASET_ENABLED must be true or false")?;
+        kaponir_proxy::dataset::initialize(vault, self.configured_dataset()?, deployment, startup)
+    }
+
+    fn configured_dataset(&self) -> Result<bool> {
+        // Older configurations without the key inherited the old default of true.
+        let config = match std::fs::read_to_string(self.config_path()) {
+            Ok(text) => text
+                .parse::<toml_edit::DocumentMut>()
+                .map_err(|_| anyhow!("invalid config.toml"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        Ok(config
+            .get("serve")
+            .and_then(|s| s.get("dataset_enabled"))
+            .map(|v| v.as_bool().context("serve.dataset_enabled must be boolean"))
+            .transpose()?
+            .unwrap_or(true))
+    }
+
     pub fn set_dataset_enabled(&self, enabled: bool) -> Result<()> {
-        let path = self.config_path();
-        let original = std::fs::read_to_string(&path)?;
-        let config: Config = toml::from_str(&original)?;
-        if config.serve.dataset_enabled == enabled {
-            return Ok(());
-        }
-        let mut doc = original.parse::<toml_edit::DocumentMut>()?;
-        doc["serve"]["dataset_enabled"] = toml_edit::value(enabled);
-        let permissions = std::fs::metadata(&path)?.permissions();
-        let tmp = path.with_extension(format!("dataset.{}.tmp", std::process::id()));
-        write_secret(&tmp, &doc.to_string())?;
-        let result = (|| -> Result<()> {
-            anyhow::ensure!(
-                std::fs::read_to_string(&path)? == original,
-                "config.toml changed during setup"
-            );
-            std::fs::set_permissions(&tmp, permissions)?;
-            std::fs::rename(&tmp, &path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(tmp);
-        }
-        result
+        let vault = kaponir_vault::SqliteVault::open(&self.vault_path(), &self.master_key()?)?;
+        self.initialize_dataset(&vault, false)?;
+        kaponir_proxy::dataset::set_enabled(&vault, enabled)?;
+        Ok(())
     }
 
     pub fn key_path(&self) -> PathBuf {
@@ -406,7 +419,7 @@ disclosure = "l0"
 [serve]
 listen = "127.0.0.1:8787"
 # Модуль обучающих примеров. KAPONIR_DATASET_ENABLED задаёт значение при развёртывании.
-dataset_enabled = true
+dataset_enabled = false
 # Провайдер или следующий прокси в цепочке (например, 9router).
 anthropic_upstream = "https://api.anthropic.com"
 openai_upstream = "https://api.openai.com"

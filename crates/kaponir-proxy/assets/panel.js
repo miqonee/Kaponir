@@ -9,6 +9,7 @@ function icon(name) {
   return svg;
 }
 const PAGE_META = {
+  admin: ["", "Администрирование", ""],
   overview: ["", "Обзор", ""],
   jobs: ["", "Задания", ""],
   events: ["", "Сессии", ""],

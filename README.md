@@ -62,8 +62,8 @@ kaponir init --corp-domain mycompany.ru
 This creates the local configuration, keys, encrypted vault, and rule files in
 `~/.config/kaponir`. Back up `vault.key`: without it, saved mappings cannot be restored.
 
-To disable the Dataset module at installation, use `kaponir init --without-dataset`.
-With Docker Compose, set `KAPONIR_DATASET_ENABLED=false` in `.env`. [Dataset guide](docs/DISCOVERY.md#датасет)
+New installations start with the Dataset module off. Enable it in **Administration → Dataset module**.
+Automatic collection requires a separate opt-in each time you re-enable the module. [Dataset guide](docs/DISCOVERY.md#датасет)
 
 ### 2. Mask and restore the actual result
 

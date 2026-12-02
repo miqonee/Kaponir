@@ -413,6 +413,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='kaponir-review-ui-') as directory:
         binary=args.binary.resolve();home=Path(directory);env={k:v for k,v in os.environ.items() if not k.startswith('KAPONIR_')};env['KAPONIR_WORKER_URL']=upstream
         subprocess.run([binary,'--home',home,'init'],check=True,capture_output=True,env=env)
+        subprocess.run([binary,'--home',home,'dataset','enable'],check=True,capture_output=True,env=env)
         base=f'http://127.0.0.1:{free_port()}';log=(args.output/'server.log').open('w');process=subprocess.Popen([binary,'--home',home,'serve','--listen',base.split('://')[1],'--openai-upstream',upstream],env=env,stdout=log,stderr=log)
         def api(path,body=None,method=None):
             request=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),headers={'Content-Type':'application/json'},method=method)

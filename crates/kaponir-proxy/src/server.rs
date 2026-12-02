@@ -40,11 +40,7 @@ pub fn router(state: Shared) -> Router {
     crate::learning::start(&state);
     crate::review::start(&state);
     crate::image_protection::start_cleanup(&state);
-    let mut routes = Router::new();
-    if state.cfg.dataset_enabled {
-        routes = routes.merge(crate::dataset::routes());
-    }
-    routes
+    crate::dataset::routes(&state)
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/messages/count_tokens", post(anthropic_messages))
         .route("/v1/chat/completions", post(openai_chat))
@@ -88,14 +84,12 @@ async fn observe_request(State(st): State<Shared>, req: Request, next: Next) -> 
             .headers_mut()
             .entry(header::CACHE_CONTROL)
             .or_insert(HeaderValue::from_static("private, no-store"));
-        response.headers_mut().insert(
-            "x-kaponir-dataset-enabled",
-            HeaderValue::from_static(if st.cfg.dataset_enabled {
-                "true"
-            } else {
-                "false"
-            }),
-        );
+        if let Ok(enabled) = st.with_vault(|_, v| crate::dataset::enabled(v)) {
+            response.headers_mut().insert(
+                "x-kaponir-dataset-enabled",
+                HeaderValue::from_static(if enabled { "true" } else { "false" }),
+            );
+        }
     }
     if observe {
         st.requests.observe(
