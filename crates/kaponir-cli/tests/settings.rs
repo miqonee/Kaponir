@@ -207,3 +207,92 @@ fn removed_provider_keeps_protocol_managed() {
         json!(["openai"])
     );
 }
+
+#[test]
+fn pack_switch_survives_restart_and_preserves_shared_rule_files() {
+    use kaponir_cli::HomeControl;
+    use kaponir_proxy::Control;
+    let tmp = Temp::new();
+    let home = &tmp.0;
+    let inherited = "public_packs = [\"developer-docs-v1\"]\n# shared selection\n";
+    for scope in [Scope::Personal, Scope::Team] {
+        std::fs::write(home.rules_path(scope), inherited).unwrap();
+    }
+    // Older installations are allowed to omit the global file.
+    let _ = std::fs::remove_file(home.rules_path(Scope::Global));
+    let control = HomeControl {
+        home: Home::new(home.dir.clone()),
+    };
+    let key = "public/developer-docs-v1";
+    let enabled =
+        |engine: &kaponir_core::Engine| engine.lexicon().public_domains.contains("zod.dev");
+    assert!(enabled(&control.build_engine().unwrap()));
+    assert!(!enabled(&control.toggle_pack(key, false).unwrap()));
+    assert!(!enabled(
+        &home.build_engine(&home.load_config().unwrap()).unwrap()
+    ));
+    assert!(enabled(&control.toggle_pack(key, true).unwrap()));
+    for scope in [Scope::Personal, Scope::Team] {
+        assert_eq!(
+            std::fs::read_to_string(home.rules_path(scope)).unwrap(),
+            inherited
+        );
+    }
+    std::fs::write(home.rules_path(Scope::Global), inherited).unwrap();
+    assert!(!enabled(&control.toggle_pack(key, false).unwrap()));
+    assert!(enabled(&control.toggle_pack(key, true).unwrap()));
+    for scope in [Scope::Team, Scope::Personal] {
+        std::fs::write(home.rules_path(scope), "").unwrap();
+    }
+    // The original global selection still applies when shared copies are later withdrawn.
+    assert!(enabled(&control.build_engine().unwrap()));
+    std::fs::remove_file(home.config_path()).unwrap();
+    control.toggle_pack("lang-en", false).unwrap();
+    assert!(
+        !home
+            .load_config()
+            .unwrap()
+            .packs
+            .iter()
+            .any(|id| id == "lang-en")
+    );
+}
+
+#[test]
+fn disabled_directory_pack_stays_installed_and_failed_enable_preserves_config() {
+    use kaponir_cli::HomeControl;
+    use kaponir_proxy::Control;
+    let tmp = Temp::new();
+    let home = &tmp.0;
+    let dir = home.dir.join("sample-pack");
+    std::fs::create_dir(&dir).unwrap();
+    let manifest = dir.join("pack.toml");
+    std::fs::write(
+        &manifest,
+        "[pack]\nid='test-dict'\nkind='domain'\nversion='1'\n",
+    )
+    .unwrap();
+    let mut cfg = home.load_config().unwrap();
+    cfg.pack_dirs.push(dir.clone());
+    std::fs::write(home.config_path(), toml::to_string(&cfg).unwrap()).unwrap();
+    let control = HomeControl {
+        home: Home::new(home.dir.clone()),
+    };
+    let custom = control
+        .data_packs()
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == "test-dict")
+        .unwrap();
+    assert!(custom.enabled);
+    let has_pack = |e: &kaponir_core::Engine| e.packs().iter().any(|p| p.info().id == "test-dict");
+    assert!(has_pack(&control.build_engine().unwrap()));
+    assert!(!has_pack(&control.toggle_pack(&custom.key, false).unwrap()));
+    assert_eq!(home.load_config().unwrap().pack_dirs, vec![dir]);
+    let before = std::fs::read(home.config_path()).unwrap();
+    std::fs::remove_file(manifest).unwrap();
+    assert!(control.toggle_pack(&custom.key, true).is_err());
+    assert_eq!(std::fs::read(home.config_path()).unwrap(), before);
+    assert!(!has_pack(&control.build_engine().unwrap()));
+}

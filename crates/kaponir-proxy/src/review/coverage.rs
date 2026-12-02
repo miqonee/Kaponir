@@ -52,7 +52,7 @@ impl ActiveRules {
         let mut scoped = Vec::with_capacity(sets.len());
         let mut public_files = std::collections::HashMap::new();
         for pack in [PublicPack::EffectTypesV1, PublicPack::EffectNestedTypesV1] {
-            if sets.iter().any(|set| set.file.public_packs.contains(&pack)) {
+            if pack.enabled(sets.iter().map(|set| (set.scope, &set.file))) {
                 public_files.extend(pack.entries().iter().map(|&file| (file, pack)));
             }
         }

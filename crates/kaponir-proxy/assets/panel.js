@@ -1118,15 +1118,20 @@ async function loadAnalysis() {
   renderLearningWidget();
   if (location.hash === "#worker" && WORKER.data) renderWorker();
 }
-let rulesView = "list";
+let rulesView = sessionStorage.getItem("kaponir-rules-view") || (sessionStorage.getItem("kaponir-rules-section") === "public-packs" ? "packs" : "list");
 function showRulesView(view) {
-  rulesView = info.editable ? view : "list";
+  rulesView = view === "packs" || (view === "audit" && info.editable) ? view : "list";
+  sessionStorage.setItem("kaponir-rules-view", rulesView);
   for (const button of $("#rules-view").querySelectorAll("[data-rules-view]")) {
     button.setAttribute("aria-pressed", String(button.dataset.rulesView === rulesView));
     button.disabled = button.dataset.rulesView === "audit" && !info.editable;
   }
   $("#rules-catalog").hidden = rulesView !== "list";
+  $("#rules-packs").hidden = rulesView !== "packs";
   $("#rules-audit").hidden = rulesView !== "audit";
+  if ($("#tab-rules").hidden) return;
+  if (rulesView === "list") return loadRules().catch(fail);
+  if (rulesView === "packs") return loadPackCatalog();
   if (rulesView === "audit") return loadAudit().catch(fail);
 }
 const auditSelection = new Map();
@@ -1588,7 +1593,7 @@ Object.assign(TABS, {
   proxy: renderSettings,
   setup: renderWizard,
   analysis: loadAnalysis,
-  rules: () => Promise.all([loadRules(), showRulesView(rulesView)]),
+  rules: () => showRulesView(rulesView),
 });
 for (const input of $("#language-switch").querySelectorAll("input"))
   input.checked = input.value === I18N.language;

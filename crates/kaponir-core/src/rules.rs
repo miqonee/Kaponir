@@ -134,6 +134,17 @@ impl PublicPack {
         Self::EffectNestedTypesV1,
         Self::LinuxCommandsV1,
     ];
+    pub fn enabled<'a>(self, sets: impl IntoIterator<Item = (Scope, &'a RuleFile)>) -> bool {
+        let mut selected = false;
+        for (scope, file) in sets {
+            if scope == Scope::Global && file.disabled_public_packs.contains(&self) {
+                return false;
+            }
+            selected |= file.public_packs.contains(&self);
+        }
+        selected
+    }
+
     pub fn entries(self) -> &'static [&'static str] {
         match self {
             Self::EffectTypesV1 => {
@@ -178,6 +189,9 @@ impl PublicPack {
 pub struct RuleFile {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub public_packs: Vec<PublicPack>,
+    /// An installation-wide switch may turn off a pack inherited from a shared rule file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_public_packs: Vec<PublicPack>,
     #[serde(default)]
     pub corp: CorpSection,
     #[serde(default, rename = "rule")]
@@ -191,8 +205,12 @@ impl RuleFile {
 
     /// Вклад файла в общий словарь: однословные «никогда не маскировать» и корпоративные домены.
     pub fn lexicon(&self) -> Lexicon {
+        self.lexicon_except(&self.disabled_public_packs)
+    }
+
+    fn lexicon_except(&self, disabled: &[PublicPack]) -> Lexicon {
         let mut lex = Lexicon::default();
-        for pack in &self.public_packs {
+        for pack in self.public_packs.iter().filter(|p| !disabled.contains(p)) {
             let target = match pack {
                 PublicPack::EffectTypesV1 | PublicPack::EffectNestedTypesV1 => {
                     &mut lex.public_package_files
@@ -228,7 +246,11 @@ pub struct ScopedRules {
 
 impl ScopedRules {
     pub fn lexicon(&self) -> Lexicon {
-        let mut lexicon = self.file.lexicon();
+        self.lexicon_except(&self.file.disabled_public_packs)
+    }
+
+    pub fn lexicon_except(&self, disabled: &[PublicPack]) -> Lexicon {
+        let mut lexicon = self.file.lexicon_except(disabled);
         lexicon.reviewed_directories.extend(
             self.file
                 .rules

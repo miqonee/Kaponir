@@ -4221,10 +4221,7 @@ fn filter_review_input(
                 .map(|c| c.start..c.end),
         );
     }
-    if sets
-        .iter()
-        .any(|s| s.file.public_packs.contains(&PublicPack::LinuxCommandsV1))
-    {
+    if PublicPack::LinuxCommandsV1.enabled(sets.iter().map(|s| (s.scope, &s.file))) {
         ranges.extend(command_listing_ranges(source));
     }
     if ranges.is_empty() {

@@ -239,7 +239,6 @@ async function loadInfo() {
   document.body.classList.toggle('readonly', !info.editable);
   $('#rules-new').disabled = !info.editable;
   $('#rules-export').disabled = !info.editable;
-  renderPacks();
   if (typeof setConnected === 'function') setConnected(true);
 }
 
@@ -433,7 +432,7 @@ async function afterRulesChanged() {
   ++M.seq; // Ignore a preview computed against the old rules.
   M.persisted = false;
   const refreshes = [loadInfo()];
-  if (!$('#tab-rules').hidden) refreshes.push(loadRules());
+  if (!$('#tab-rules').hidden && !$('#rules-catalog').hidden) refreshes.push(loadRules());
   if (!$('#tab-review').hidden) refreshes.push(loadJournal());
   if (!$('#tab-mask').hidden) void runMask();
   await Promise.all(refreshes);
@@ -1183,19 +1182,23 @@ for (const id of ['d-files','d-text','d-format']) $('#'+id).addEventListener('ch
 
 // ---------- Правила ----------
 
-const PTYPE_HINTS = {
-  value: [tr("Рога и Копыта"), tr("Точное значение по границам слова.")],
-  template: ['{env:prod|stage|dev}-{SVC}-{hash}', tr("Слоты: {KIND} — чувствительная часть (заменяется токеном), {env:a|b} — перечисление, {hash}, {word}, {num}, {any} — каркас, который остаётся.")],
-  regex: ['SEC-\\d{4,}', tr("Регулярное выражение (синтаксис Rust regex); совпадение маскируется целиком.")],
+const RULE_EXAMPLES = {
+  value: ['CedarDesk', 'project=CedarDesk / CedarDesktop',
+    'Введите имя целиком. Для CedarDesk совпадёт project=CedarDesk. Внутри CedarDesktop совпадения нет. Регистр задаётся флажком ниже.'],
+  template: ['{env:prod|stage}-{SVC}-{num}', 'prod-birch-12',
+    'В prod-birch-12 слот {SVC} выделит birch. Строчные слоты задают окружение совпадения: {env:prod|stage} перечисляет варианты, {num} ищет цифры. Есть также {word}, {hash} и {any}.'],
+  regex: ['ticket=(REQ-[0-9]{4})', 'ticket=REQ-2048',
+    'Используйте синтаксис Rust regex. В ticket=(REQ-[0-9]{4}) выделяется REQ-2048. Группы в скобках выделяются отдельно. Без захватывающих групп берётся всё совпадение. Для группировки без захвата используйте (?:…).'],
 };
 
 const rf = $('#rf');
 const F = rf.elements;
 let rulePatternEdit = null;
 function syncRuleForm() {
-  const [ph, hint] = PTYPE_HINTS[F.ptype.value];
+  const [ph, sample, hint] = RULE_EXAMPLES[F.ptype.value];
+  $("#rf-sample").placeholder = sample;
   F.pattern.placeholder = ph;
-  $('#rf-hint').textContent = hint;
+  $('#rf-hint').textContent = tr(hint);
   const global = F.scope.value === 'global';
   const editing = rulePatternEdit !== null;
   const patternOnly = Boolean(rulePatternEdit?.finding);
@@ -1221,6 +1224,8 @@ const ruleSubmit = rf.querySelector('[type=submit]');
 function openRuleEditor(scope, edit = null) {
   rulePatternEdit = edit;
   rf.reset();
+  $("#rf-test").open = false;
+  resetRulePreview();
   F.scope.value = scope;
   F.action.value = selectedRuleState().value === 'keep' ? 'keep' : 'mask';
   const excerpt = $('#rf-excerpt');
@@ -1340,9 +1345,7 @@ function chooseRuleScope(scope, remember = true) {
   if (remember) sessionStorage.setItem('kaponir-rules-scope', ruleScope);
   $('#rule-scope-title').textContent = SCOPE_TITLES[ruleScope];
   $('#rule-scope-title').title = input.parentElement.title;
-  for (const panel of [$('#rules-domains'), $('#scope-public-packs')]) {
-    for (const group of panel.children) group.hidden = group.dataset.scope !== ruleScope;
-  }
+  for (const group of $('#rules-domains').children) group.hidden = group.dataset.scope !== ruleScope;
   filterRules();
 }
 $('#rules-scope').addEventListener('change', event => chooseRuleScope(event.target.value));
@@ -1554,6 +1557,55 @@ function ruleRow(set, rule, index) {
     h('td', {class:'rule-row-actions'}, h('button', {class:'text-button rule-remove', type:'button',
       'aria-label':tr("Удалить правило «{{0}}»", [value]), onclick:() => confirmRuleDelete(set, index, value)}, tr("Удалить"))));
 }
+let previewSequence = 0;
+function resetRulePreview() {
+  ++previewSequence;
+  $('#rf-test-status').textContent = '';
+  $('#rf-test-result').replaceChildren();
+  $('#rf-test-result').hidden = true;
+}
+rf.addEventListener('input', resetRulePreview);
+rf.addEventListener('change', resetRulePreview);
+$('#rf-example').onclick = () => {
+  const [pattern, sample] = RULE_EXAMPLES[F.ptype.value];
+  F.pattern.value = pattern;
+  $('#rf-sample').value = sample;
+  F.pattern.setCustomValidity('');
+  resetRulePreview();
+};
+$('#rf-try').onclick = async () => {
+  resetRulePreview();
+  const request = previewSequence;
+  const status = $('#rf-test-status');
+  const sample = $('#rf-sample').value;
+  if (!sample || !F.pattern.value.trim()) {
+    status.textContent = tr('Введите правило и текст для проверки или подставьте пример.');
+    return;
+  }
+  status.textContent = tr('Проверяем…');
+  try {
+    const rule = {[F.ptype.value]:F.pattern.value, kind:F.kind.value.trim() || 'CUSTOM',
+      action:F.action.value, case_sensitive:F.case_sensitive.checked};
+    const {spans} = await api('/api/v1/ui/rules/preview', {method:'POST', body:{scope:F.scope.value, rule, text:sample}});
+    if (request !== previewSequence) return;
+    status.textContent = spans.length ? tr('Участков, на которые действует это правило: {{0}}', [spans.length]) : tr('Совпадений нет');
+    if (!spans.length) return;
+    const bytes = new TextEncoder().encode(sample);
+    const decoder = new TextDecoder();
+    const slice = (a,b) => decoder.decode(bytes.subarray(a,b));
+    const output = $('#rf-test-result');
+    let at = 0;
+    for (const [begin,end] of spans) {
+      if (end <= at) continue;
+      if (at < begin) output.append(slice(at,begin));
+      output.append(h('mark', {}, slice(Math.max(begin,at),end)));
+      at = end;
+    }
+    output.append(slice(at));
+    output.hidden = false;
+  } catch (error) { if (request === previewSequence) status.textContent = error.message; }
+};
+
 let rulesLoad = 0;
 async function loadRules() {
   const request = ++rulesLoad;
@@ -1591,10 +1643,6 @@ async function loadRules() {
     const panel = $(`[data-scope="${scope}"]`, domainForms);
     const body = Array.from(table.tBodies).find(group => group.dataset.scope === scope);
     if (!current(panel, set)) {
-      const packs = $('#scope-public-packs');
-      const previous = packs.querySelector('[data-scope="' + scope + '"]');
-      const selector = publicPackPanel(set);
-      if (previous) previous.replaceWith(selector); else packs.append(selector);
       const next = domainPanel(set, panel?.querySelector('input').value);
       Object.assign(next.dataset, {revision:set.revision || '', language});
       if (panel) panel.replaceWith(next); else domainForms.append(next);
@@ -1613,39 +1661,6 @@ async function loadRules() {
   chooseRuleScope(ruleScope, false);
   notice.hidden = true;
   $('#rules-workspace').hidden = false;
-}
-
-function publicPackPanel(set) {
-  const selected = new Set(set.file.public_packs || []);
-  const panel = h('fieldset', {class:'field', dataset:{scope:set.scope}},
-    h('legend', {}, tr("Публичные значения в выбранной области")));
-  for (const pack of set.public_pack_catalog || []) {
-    const paths = ['effect-types-v1','effect-nested-types-v1'].includes(pack.id);
-    const title = tr({"effect-types-v1":"Файлы типов Effect", "effect-nested-types-v1":"Вложенные модули Effect", "developer-docs-v1":"Домены документации разработчика", "linux-commands-v1":"Стандартные команды Linux"}[pack.id]);
-    const checkbox = h('input', {type:'checkbox', checked:selected.has(pack.id)});
-    const details = h('details', {}, h('summary', {}, pack.id === 'linux-commands-v1'
-      ? tr("Какие пути пропускает фоновый поиск") : tr("Что останется открытым")));
-    details.addEventListener('toggle', () => {
-      if (details.open && !details.querySelector('ul')) {
-        details.append(h('ul', {}, pack.entries.map(entry => h('li', {}, h('code', {}, paths ? 'node_modules/' + entry : entry)))));
-      }
-    });
-    panel.append(h('label', {}, checkbox, ' ', title, ' · v1'), details);
-    checkbox.addEventListener('change', async () => {
-      const next = new Set(selected);
-      if (checkbox.checked) next.add(pack.id); else next.delete(pack.id);
-      panel.disabled = true;
-      try {
-        await api('/api/v1/rules/' + set.scope + '/public-packs', {method:'PUT', body:{revision:set.revision,packs:[...next]}});
-        await afterRulesChanged();
-      } catch (err) {
-        checkbox.checked = selected.has(pack.id);
-        await loadRules().catch(fail);
-        fail(err);
-      } finally { panel.disabled = false; }
-    });
-  }
-  return panel;
 }
 
 function domainPanel(set, draft = '') {
@@ -1708,12 +1723,92 @@ function domainPanel(set, draft = '') {
   return panel;
 }
 
-function renderPacks() {
-  $('#packs').replaceChildren(info.packs.length
-    ? h('table', {}, h('tbody', {}, info.packs.map((p) => h('tr', {},
-      h('td', { class: 'mono', text: p.id }), h('td', {}, h('span', { class: 'tag', text: p.kind })),
-      h('td', { class: 'num', text: 'v' + p.version }), h('td', { class: 'hint', text: tr(p.description) })))))
-    : h('div', { class: 'empty', text: tr("Пакеты не загружены") }));
+const PUBLIC_PACKS = {
+  'effect-types-v1': ['Файлы типов Effect', 'Пропускает опубликованные файлы типов в node_modules/effect/dist/. Домашний каталог и путь проекта проверяются отдельно.'],
+  'effect-nested-types-v1': ['Вложенные модули Effect', 'Распознаёт файлы типов во вложенных каталогах Effect по точному пути. Можно включить независимо от основного пакета.'],
+  'developer-docs-v1': ['Домены документации разработчика', 'Распознаёт домены из списка как публичные. Корпоративное правило домена имеет приоритет. Путь и параметры URL проверяются отдельно.'],
+  'linux-commands-v1': ['Стандартные команды Linux', 'Фоновый анализ пропускает соседние строки списка известных команд /usr/bin. Отдельная команда или путь в аргументе остаются на проверке.'],
+};
+const DATA_PACK_NAMES = {
+  'lang-en':'Английский язык', 'lang-ru':'Русский язык', 'domain-tech':'Техническая лексика',
+  'domain-web':'Доменные зоны и адреса', 'region-ru':'Российские реквизиты',
+};
+let packsRequest = 0;
+let packSaving = false;
+
+function packCard(pack, isPublic, expanded, editable) {
+  const key = isPublic ? 'public/' + pack.id : pack.key;
+  const title = isPublic ? PUBLIC_PACKS[pack.id]?.[0] : DATA_PACK_NAMES[pack.key];
+  const description = isPublic ? PUBLIC_PACKS[pack.id]?.[1] : pack.description;
+  const name = tr(title || pack.id);
+  const button = h('button', {type:'button', class:'pack-switch', role:'switch',
+    'aria-checked':String(pack.enabled), 'aria-label':name, disabled:!editable || packSaving,
+    onclick:() => savePack(key, !pack.enabled)},
+    h('span', {class:'pack-switch-track', 'aria-hidden':'true'}),
+    h('span', {class:'pack-switch-state'}, tr(pack.enabled ? 'Включён' : 'Выключен')));
+  const card = h('article', {class:'pack-card', dataset:{key}},
+    h('div', {class:'pack-card-heading'}, h('h3', {}, name), button),
+    h('p', {}, tr(description || 'Пользовательский словарь из каталога пакета.')));
+  if (isPublic) {
+    const details = h('details', {}, h('summary', {}, tr('Состав пакета · {{0}}', [pack.entries.length])));
+    const render = () => {
+      if (details.open && !details.querySelector('ul')) {
+        const prefix = pack.id.startsWith('effect-') ? 'node_modules/' : '';
+        details.append(h('ul', {class:'pack-entries'}, pack.entries.map(entry => h('li', {}, h('code', {}, prefix + entry)))));
+      }
+    };
+    details.addEventListener('toggle', render);
+    details.open = expanded;
+    render();
+    card.append(details);
+  } else if (pack.version) card.append(h('small', {class:'pack-meta'}, pack.id + ' · v' + pack.version));
+  return card;
+}
+
+async function loadPackCatalog() {
+  const request = ++packsRequest;
+  const status = $('#packs-status');
+  if (!$('#data-pack-list').childElementCount) status.textContent = tr('Загрузка…');
+  try {
+    const data = await api('/api/v1/ui/rule-packs');
+    if (request !== packsRequest) return;
+    for (const [list, packs, section, isPublic] of [
+      [$('#public-pack-list'), data.public, $('#public-pack-section'), true],
+      [$('#data-pack-list'), data.data, $('#data-pack-section'), false],
+    ]) {
+      const expanded = new Set([...list.querySelectorAll('details[open]')].map(el => el.closest('article').dataset.key));
+      const focused = document.activeElement;
+      const focusKey = focused.closest('.pack-card')?.dataset.key;
+      const focusPart = focused.matches('summary') ? 'summary' : '[role=switch]';
+      list.replaceChildren(...packs.map(p => packCard(p, isPublic, expanded.has('public/' + p.id), data.editable)));
+      section.hidden = !packs.length;
+      if (focusKey && document.activeElement === document.body)
+        [...list.children].find(el => el.dataset.key === focusKey)?.querySelector(focusPart)?.focus({preventScroll:true});
+    }
+    status.textContent = data.editable ? '' : tr('Этот сервер показывает загруженные пакеты в режиме просмотра.');
+  } catch (error) {
+    if (request !== packsRequest) return;
+    status.textContent = error.message;
+    for (const b of $('#rules-packs').querySelectorAll('[role=switch]')) b.disabled = true;
+    status.append(' ', h('button', {type:'button', class:'text-button', onclick:loadPackCatalog}, tr('Повторить')));
+  }
+}
+
+async function savePack(key, enabled) {
+  if (packSaving) return;
+  packSaving = true;
+  const root = $('#rules-packs');
+  for (const b of root.querySelectorAll('[role=switch]')) b.disabled = true;
+  try {
+    await api('/api/v1/ui/rule-packs', {method:'PUT', body:{key,enabled}});
+    await afterRulesChanged();
+  } catch (error) { fail(error); }
+  finally {
+    packSaving = false;
+    await loadPackCatalog();
+    if (!root.hidden && !$('#tab-rules').hidden && document.activeElement === document.body)
+      [...root.querySelectorAll('.pack-card')].find(c => c.dataset.key === key)?.querySelector('[role=switch]')?.focus({preventScroll:true});
+  }
 }
 
 // ---------- старт ----------
@@ -1788,9 +1883,5 @@ function relocalizeConstants() {
   Object.assign(SCOPE_NAMES, { global: tr("корпоративный"), team: tr("команда"), personal: tr("личный") });
   Object.assign(SCOPE_TITLES, { global: tr("Корпоративные правила"), team: tr("Правила команды"), personal: tr("Личные правила") });
   Object.assign(VERDICTS, { mask: tr("маскировать"), keep: tr("оставить"), uncertain: tr("спорно") });
-  Object.assign(PTYPE_HINTS, {
-  value: [tr("Рога и Копыта"), tr("Точное значение по границам слова.")],
-  template: ['{env:prod|stage|dev}-{SVC}-{hash}', tr("Слоты: {KIND} — чувствительная часть (заменяется токеном), {env:a|b} — перечисление, {hash}, {word}, {num}, {any} — каркас, который остаётся.")],
-  regex: ['SEC-\\d{4,}', tr("Регулярное выражение (синтаксис Rust regex); совпадение маскируется целиком.")],
-});
+
 }

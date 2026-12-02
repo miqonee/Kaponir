@@ -99,9 +99,24 @@ pub struct RuleEditFields {
     pub note: String,
 }
 
+#[derive(Serialize)]
+pub struct DataPackSetting {
+    pub key: String,
+    pub id: String,
+    pub version: String,
+    pub description: String,
+    pub enabled: bool,
+}
+
 /// Хранилище правил контуров и сборка движка из них. Реализуется приложением (файлы в `KAPONIR_HOME`),
 /// прокси о раскладке файлов не знает. После каждого изменения UI пересобирает движок.
 pub trait Control: Send + Sync {
+    fn data_packs(&self) -> anyhow::Result<Option<Vec<DataPackSetting>>> {
+        Ok(None)
+    }
+    fn toggle_pack(&self, _key: &str, _enabled: bool) -> anyhow::Result<Engine> {
+        anyhow::bail!("pack management unavailable")
+    }
     fn export_settings(&self, _include_secrets: bool) -> anyhow::Result<serde_json::Value> {
         anyhow::bail!("settings transfer is unavailable")
     }

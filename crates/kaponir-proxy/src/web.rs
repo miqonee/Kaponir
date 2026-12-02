@@ -214,6 +214,8 @@ pub(crate) fn routes() -> Router<Shared> {
         .route("/api/v1/journal/auto-review", post(auto_review))
         .route("/api/v1/ui/journal/auto-review", post(auto_review))
         .route("/api/v1/journal/template", post(template))
+        .route("/api/v1/ui/rule-packs", get(pack_catalog).put(toggle_pack))
+        .route("/api/v1/ui/rules/preview", post(preview_rule))
         .route("/api/v1/rules", get(rules).post(add_rule))
         .route(
             "/api/v1/rules/{scope}/{index}",
@@ -1659,6 +1661,114 @@ async fn rules(State(st): State<Shared>, headers: HeaderMap) -> ApiResult {
         );
     }
     Ok(Json(result).into_response())
+}
+
+async fn pack_catalog(State(st): State<Shared>, headers: HeaderMap) -> ApiResult {
+    authorized(&st, &headers, true)?;
+    let _guard = st.rule_changes.lock().await;
+    let ctl = st.control.as_deref();
+    let sets = ctl
+        .map(|c| c.rules())
+        .transpose()
+        .map_err(internal)?
+        .unwrap_or_default();
+    let public: Vec<_> = kaponir_core::rules::PublicPack::ALL
+        .into_iter()
+        .filter(|_| ctl.is_some())
+        .map(|pack| {
+            json!({
+                "id": pack, "entries": pack.entries(),
+                "enabled": pack.enabled(sets.iter().map(|s| (s.scope, &s.file))),
+            })
+        })
+        .collect();
+    let catalog = ctl
+        .map(|c| c.data_packs())
+        .transpose()
+        .map_err(internal)?
+        .flatten();
+    let editable = catalog.is_some();
+    let data = catalog.unwrap_or_else(|| {
+        st.engine()
+            .packs()
+            .iter()
+            .map(|p| {
+                let i = p.info();
+                crate::DataPackSetting {
+                    key: i.id.clone(),
+                    id: i.id.clone(),
+                    version: i.version.clone(),
+                    description: i.description.clone(),
+                    enabled: true,
+                }
+            })
+            .collect()
+    });
+    Ok(Json(json!({"public":public, "data":data, "editable":editable})).into_response())
+}
+
+#[derive(Deserialize)]
+struct PackSwitch {
+    key: String,
+    enabled: bool,
+}
+
+async fn toggle_pack(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<PackSwitch>,
+) -> ApiResult {
+    authorized(&st, &headers, true)?;
+    let ctl = control(&st)?;
+    let _guard = st.rule_changes.lock().await;
+    let engine = ctl
+        .toggle_pack(&req.key, req.enabled)
+        .map_err(|e| rule_edit_error(RuleEditError::from_edit(e)))?;
+    st.replace_engine(engine);
+    Ok(Json(json!({"ok":true})).into_response())
+}
+
+#[derive(Deserialize)]
+struct RulePreview {
+    text: String,
+    rule: Rule,
+    scope: Scope,
+}
+
+async fn preview_rule(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<RulePreview>,
+) -> ApiResult {
+    use kaponir_core::{
+        AnalyzeCtx, Recognizer,
+        rules::{RuleFile, ScopedRules},
+    };
+    authorized(&st, &headers, true)?;
+    if req.text.len() > 32768 {
+        return Err(bad("sample text exceeds 32 KiB"));
+    }
+    let matcher = kaponir_recognizers::RulesRecognizer::new(&[ScopedRules {
+        scope: req.scope,
+        file: RuleFile {
+            rules: vec![req.rule],
+            ..Default::default()
+        },
+    }])
+    .map_err(bad)?;
+    let mut hits = Vec::new();
+    matcher.analyze(
+        &Input::text(&req.text),
+        &AnalyzeCtx::new(st.engine().lexicon()),
+        &mut hits,
+    );
+    let mut spans = hits
+        .iter()
+        .map(|hit| [hit.start, hit.end])
+        .collect::<Vec<_>>();
+    spans.sort_unstable();
+    spans.dedup();
+    Ok(Json(json!({"spans":spans})).into_response())
 }
 
 #[derive(Deserialize)]

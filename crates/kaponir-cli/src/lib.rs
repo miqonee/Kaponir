@@ -20,6 +20,7 @@ pub const DEFAULT_PACKS: &[&str] = &[
 ];
 
 pub mod ocr;
+mod rule_packs;
 pub mod s1;
 pub mod settings;
 pub mod worker;
@@ -36,6 +37,8 @@ pub struct Config {
     pub packs: Vec<String>,
     /// Каталоги пакетов-данных.
     pub pack_dirs: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_pack_dirs: Vec<PathBuf>,
     /// TTL журнала спорных решений (он содержит секреты).
     pub journal_ttl_days: u32,
     pub policy: PolicyConfig,
@@ -52,6 +55,7 @@ impl Default for Config {
             token_prefix: "ANON".into(),
             packs: DEFAULT_PACKS.iter().map(|s| (*s).to_string()).collect(),
             pack_dirs: Vec::new(),
+            disabled_pack_dirs: Vec::new(),
             journal_ttl_days: 30,
             policy: PolicyConfig::default(),
             s1: kaponir_s1::Settings::default(),
@@ -684,6 +688,12 @@ fn replace_rule_file(path: &Path, original: &str, updated: &str) -> Result<()> {
 }
 
 impl kaponir_proxy::Control for HomeControl {
+    fn data_packs(&self) -> Result<Option<Vec<kaponir_proxy::DataPackSetting>>> {
+        self.home.data_pack_settings().map(Some)
+    }
+    fn toggle_pack(&self, key: &str, enabled: bool) -> Result<Engine> {
+        self.home.toggle_pack(key, enabled)
+    }
     fn export_settings(&self, include_secrets: bool) -> Result<serde_json::Value> {
         self.home.export_settings(include_secrets)
     }
@@ -987,7 +997,11 @@ pub fn load_packs(cfg: &Config) -> Result<Vec<Arc<dyn Pack>>> {
     for id in &cfg.packs {
         packs.push(builtin_pack(id)?);
     }
-    for dir in &cfg.pack_dirs {
+    for dir in cfg
+        .pack_dirs
+        .iter()
+        .filter(|dir| !cfg.disabled_pack_dirs.contains(dir))
+    {
         packs.push(pack_from_dir(dir)?);
     }
     Ok(packs)
@@ -1012,8 +1026,12 @@ pub fn build_engine(
     }
     b = b.recognizer(Box::new(kaponir_recognizers::BuiltinDetectors::default()));
     if !rules.is_empty() {
+        let disabled = rules
+            .iter()
+            .find(|s| s.scope == Scope::Global)
+            .map_or(&[][..], |s| s.file.disabled_public_packs.as_slice());
         for set in rules {
-            b = b.lexicon(&set.lexicon());
+            b = b.lexicon(&set.lexicon_except(disabled));
         }
         b = b.recognizer(Box::new(kaponir_recognizers::RulesRecognizer::new(rules)?));
     }

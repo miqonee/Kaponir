@@ -185,6 +185,7 @@ function domainForFinding(item) {
 }
 
 async function openDomainFinding(domain, scope) {
+  showRulesView("list");
   showRuleSection("domains");
   chooseRuleScope(scope);
   await showTab("rules");

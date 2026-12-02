@@ -375,6 +375,7 @@
 <div class="section-tabs" id="rules-view">
   <button type="button" aria-pressed="true" data-rules-view="list" data-i18n="Группы правил">Группы правил</button>
   <button type="button" aria-pressed="false" data-rules-view="audit" data-i18n="Аудит правил">Аудит правил</button>
+  <button type="button" aria-pressed="false" data-rules-view="packs" aria-controls="rules-packs" data-i18n="Пакеты правил">Пакеты правил</button>
   <span class="grow"></span><a href="#setup" data-go="setup" data-i18n="Мастер настройки правил">Мастер настройки правил</a>
   <button type="button" class="secondary" id="rules-export" data-i18n="Скачать все правила">Скачать все правила</button>
 </div>
@@ -395,9 +396,7 @@
       <div class="scope-tabs" id="rule-sections" role="tablist" focusgroup="tablist nomemory" aria-labelledby="rule-scope-title">
         <button type="button" id="scope-rules-tab" role="tab" aria-selected="true" focusgroupstart data-section="rules" data-i18n="Правила">Правила</button>
         <button type="button" id="scope-domains-tab" role="tab" aria-selected="false" tabindex="-1" data-section="domains" data-i18n="Правила доменов">Правила доменов</button>
-        <button type="button" id="scope-public-packs-tab" role="tab" aria-selected="false" tabindex="-1" data-section="public-packs" data-i18n="Пакеты исключений">Пакеты исключений</button>
       </div>
-      <section id="scope-public-packs" role="tabpanel" aria-labelledby="scope-public-packs-tab" hidden></section>
       <section id="scope-rules" role="tabpanel" aria-labelledby="scope-rules-tab">
         <search class="rules-controls" id="rule-filters" aria-label="Поиск правил" data-i18n-aria-label="Поиск правил">
           <label class="field" for="rules-query"><span data-i18n="Поиск по всем группам">Поиск по всем группам</span><input type="search" id="rules-query" name="query" placeholder="Значение, тип или заметка" data-i18n-placeholder="Значение, тип или заметка" spellcheck="false"></label>
@@ -430,8 +429,20 @@
       </section>
     </article>
   </div>
-  <details class="card rules-secondary"><summary data-i18n="Пакеты правил">Пакеты правил</summary><div id="packs"></div></details>
 </div>
+<section hidden id="rules-packs" aria-label="Пакеты правил" data-i18n-aria-label="Пакеты правил">
+  <p class="hint" id="packs-status" role="status"></p>
+  <div class="pack-section" id="public-pack-section" hidden>
+    <h2 data-i18n="Исключения">Исключения</h2>
+    <p class="hint" data-i18n="Уменьшают число находок в известных файлах, доменах и списках команд.">Уменьшают число находок в известных файлах, доменах и списках команд.</p>
+    <div class="pack-grid" id="public-pack-list"></div>
+  </div>
+  <div class="pack-section" id="data-pack-section" hidden>
+    <h2 data-i18n="Словари детекторов">Словари детекторов</h2>
+    <p class="hint" data-i18n="Определяют, какие имена, термины и реквизиты распознаёт прокси. Изменения действуют сразу.">Определяют, какие имена, термины и реквизиты распознаёт прокси. Изменения действуют сразу.</p>
+    <div class="pack-grid" id="data-pack-list"></div>
+  </div>
+</section>
 <article class="panel" hidden id="rules-audit">
   <div class="panel-heading"><div><h2 data-i18n="Записи для проверки">Записи для проверки</h2>
     <p data-i18n="В списке правил собраны настройки трёх областей. Здесь показаны правила и значения из памяти сессий, которым нужна проверка.">В списке правил собраны настройки трёх областей. Здесь показаны правила и значения из памяти сессий, которым нужна проверка.</p>
@@ -458,6 +469,12 @@
       <label class="field" for="rf-strategy"><span data-i18n="Подстановка">Подстановка</span><select id="rf-strategy" name="strategy"><option data-i18n="По умолчанию" value="">По умолчанию</option><option data-i18n="Переменная" value="variable">Переменная</option><option value="hmac">HMAC</option><option value="surrogate" data-i18n="С сохранением формата">С сохранением формата</option></select></label>
       <label class="field rule-full" for="rf-note"><span data-i18n="Заметка">Заметка</span><input id="rf-note" name="note"></label>
     </div>
+    <details id="rf-test" class="rule-sample"><summary data-i18n="Проверить правило на примере">Проверить правило на примере</summary>
+      <label class="field" for="rf-sample"><span data-i18n="Текст для проверки">Текст для проверки</span><textarea id="rf-sample" rows="2" maxlength="8000" spellcheck="false"></textarea></label>
+      <div class="rule-sample-actions"><button type="button" class="secondary" id="rf-try" data-i18n="Найти совпадения">Найти совпадения</button>
+        <button type="button" class="text-button" id="rf-example" data-i18n="Подставить пример">Подставить пример</button></div>
+      <p class="hint" role="status" id="rf-test-status"></p><pre id="rf-test-result" hidden></pre>
+    </details>
     <div class="rule-checks"><label for="rf-case"><input id="rf-case" name="case_sensitive" type="checkbox"><span data-i18n="Учитывать регистр">Учитывать регистр</span></label><label for="rf-enforced"><input id="rf-enforced" name="enforced" type="checkbox"><span data-i18n="Запретить переопределение в других областях">Запретить переопределение в других областях</span></label></div>
     <p class="rule-error" id="rf-error" role="alert"></p>
     <div class="rule-dialog-actions"><button class="secondary" type="button" id="rf-cancel" data-i18n="Отмена">Отмена</button><button class="primary" type="submit" data-i18n="Создать правило">Создать правило</button></div>
