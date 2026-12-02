@@ -1591,7 +1591,7 @@ async fn retry(
             let key = target["key"].as_str()?;
             (!matches!(
                 job["results"][key].as_str(),
-                Some("succeeded" | "needs_review")
+                Some("succeeded" | "needs_review" | "skipped")
             ))
             .then(|| key.to_owned())
         })
@@ -1873,7 +1873,11 @@ async fn run(st: Shared, submitted: Value, targets: Vec<Target>) {
             job["source"]["scenario"] = json!(learning::Scenario::D);
         }
         let remaining;
-        let work = if processed > 0 {
+        let work = if processed > 0
+            || job["total"]
+                .as_u64()
+                .is_some_and(|n| n < targets.len() as u64)
+        {
             let Ok(Some(saved)) = full_job(&st, id) else {
                 return;
             };
@@ -1966,20 +1970,6 @@ async fn run_packets(
     } else {
         items_by_keys(st, targets.iter().map(|target| target.key.as_str()))?
     };
-    let pending_targets;
-    let targets = if is_automatic {
-        pending_targets = targets
-            .iter()
-            .filter(|target| map.contains_key(&target.key))
-            .cloned()
-            .collect::<Vec<_>>();
-        let skipped = (targets.len() - pending_targets.len()) as u64;
-        job["skipped"] = json!(job["skipped"].as_u64().unwrap_or(0) + skipped);
-        job["total"] = json!(job["total"].as_u64().unwrap_or(0).saturating_sub(skipped));
-        pending_targets.as_slice()
-    } else {
-        targets
-    };
     let source = job["source"].clone();
     let id = job["id"].as_str().unwrap().to_owned();
     let batches = review_batches(targets, &map, inference, &source);
@@ -1998,13 +1988,12 @@ async fn run_packets(
                 if recheck {
                     effective["scenario"] = json!("standard");
                 }
-                let (mut records, identified) = infer_bounded(st, &effective, id, map, batch).await;
+                let mut result = infer_bounded(st, &effective, id, batch).await;
                 if recheck {
-                    for (_, row) in &mut records {
+                    for (_, row) in &mut result.records {
                         row["type_recheck"] = json!(true);
                     }
                 }
-                let result = (records, identified);
                 (index, batch, result, start.elapsed().as_secs_f64())
             }
         })
@@ -2030,8 +2019,17 @@ async fn run_packets(
     let mut first_error = None;
     while let Some((index, batch, result, seconds)) = packets.next().await {
         job["last_packet_seconds"] = json!(seconds);
-        let (records, identified) = result;
-        let mut outcomes = HashMap::new();
+        let PacketResult {
+            records,
+            identified,
+            skipped,
+        } = result;
+        let skipped_count = skipped.len() as u64;
+        let skipped_value = json!("skipped");
+        let mut outcomes: HashMap<_, _> = skipped
+            .iter()
+            .map(|key| (key.as_str(), &skipped_value))
+            .collect();
         for (key, rec) in &records {
             if rec["state"] == "failed" {
                 first_error.get_or_insert_with(|| {
@@ -2041,10 +2039,20 @@ async fn run_packets(
             } else if rec["state"] == "needs_review" {
                 job["manual"] = json!(job["manual"].as_u64().unwrap_or(0) + 1);
             }
-            outcomes.insert(key, rec);
+            outcomes.insert(key.as_str(), rec);
         }
-        let completed = job["processed"].as_u64().unwrap_or(0) + batch.len() as u64;
+        let completed =
+            job["processed"].as_u64().unwrap_or(0) + (batch.len() as u64 - skipped_count);
         job["processed"] = json!(completed);
+        if skipped_count > 0 {
+            job["skipped"] = json!(job["skipped"].as_u64().unwrap_or(0) + skipped_count);
+            job["total"] = json!(
+                job["total"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .saturating_sub(skipped_count)
+            );
+        }
         job["completed"] = json!(job["completed"].as_u64().unwrap_or(0) + identified as u64);
         active -= batch.len();
         if let Some(next) = batches.get(scheduled) {
@@ -2194,21 +2202,54 @@ fn review_batches<'a>(
     }
     batches
 }
-async fn infer_bounded(
-    st: &Shared,
-    source: &Value,
-    id: &str,
-    map: &HashMap<String, Value>,
-    batch: &[Target],
-) -> (Vec<(String, Value)>, usize) {
-    let mut pending = vec![batch];
-    let mut records = Vec::new();
-    let mut identified = 0;
-    while let Some(part) = pending.pop() {
-        match infer_packet(st, source, id, map, part).await {
+#[derive(Default)]
+struct PacketResult {
+    records: Vec<(String, Value)>,
+    identified: usize,
+    skipped: Vec<String>,
+}
+async fn infer_bounded(st: &Shared, source: &Value, id: &str, batch: &[Target]) -> PacketResult {
+    let mut pending = vec![batch.iter().collect::<Vec<_>>()];
+    let mut result = PacketResult::default();
+    while let Some(mut part) = pending.pop() {
+        // Check policy only after the actual shared slot is acquired. The prepared
+        // packet can then use the usual transport without queueing for a second slot.
+        let turn = learning::AnalysisTurn::for_review(st, source).await;
+        let prepared = {
+            let _rules = st.rule_changes.lock().await;
+            active_rules(st).and_then(|rules| {
+                let (current, skipped) = st.with_vault(|_, v| {
+                    let mut current = HashMap::new();
+                    let mut skipped = Vec::new();
+                    for &target in &part {
+                        if let Some(mut row) = automatic::finding(v, &target.key)? {
+                            rules.project(&mut row);
+                            if needs_decision(&row) && row["protected"] != true {
+                                current.insert(target.key.as_str(), row);
+                                continue;
+                            }
+                        }
+                        skipped.push(target.key.clone());
+                    }
+                    Ok((current, skipped))
+                })?;
+                part.retain(|target| current.contains_key(target.key.as_str()));
+                result.skipped.extend(skipped);
+                review_input(st, current, &part)
+            })
+        };
+        // By construction the rule edit lock has been released before network I/O.
+        if part.is_empty() {
+            continue;
+        }
+        let reply = match prepared {
+            Ok(packet) => infer_packet(st, source, id, &part, packet, turn).await,
+            Err(e) => Err(e),
+        };
+        match reply {
             Ok(rows) => {
-                identified += rows.len();
-                records.extend(rows);
+                result.identified += rows.len();
+                result.records.extend(rows);
             }
             Err(e) => {
                 let code = learning::safe_error(&e);
@@ -2221,8 +2262,8 @@ async fn infer_bounded(
                     "model_context_budget_exceeded" | "model_response_truncated"
                 );
                 if part.len() > 1 && (preflight || source["provider"] != "local" && too_large) {
-                    let (left, right) = part.split_at(part.len() / 2);
-                    pending.extend([right, left]);
+                    let right = part.split_off(part.len() / 2);
+                    pending.extend([right, part]);
                     continue;
                 }
                 for target in part {
@@ -2240,12 +2281,12 @@ async fn infer_bounded(
                             rec["error"] = json!(code);
                         }
                     }
-                    records.push((target.key.clone(), rec));
+                    result.records.push((target.key.clone(), rec));
                 }
             }
         }
     }
-    (records, identified)
+    result
 }
 // A truncated file URL can look like a password in isolation. Review only its
 // structure when the exact occurrence is grounded, and keep the digest local.
@@ -2293,22 +2334,21 @@ fn git_revision_in_url<'a>(
     .then_some(digest)
 }
 
-async fn infer_packet(
+struct PreparedReview<'a> {
+    current: HashMap<&'a str, Value>,
+    input: Vec<Value>,
+    redacted_revisions: HashSet<String>,
+}
+fn review_input<'a>(
     st: &Shared,
-    source: &Value,
-    job_id: &str,
-    current: &HashMap<String, Value>,
-    batch: &[Target],
-) -> anyhow::Result<Vec<(String, Value)>> {
-    anyhow::ensure!(
-        source["revision"] == st.learning.snapshot().revision,
-        "configuration_changed"
-    );
+    current: HashMap<&'a str, Value>,
+    batch: &[&Target],
+) -> anyhow::Result<PreparedReview<'a>> {
     let mut input = Vec::new();
     let mut redacted_revisions = HashSet::new();
     for target in batch {
         let item = current
-            .get(&target.key)
+            .get(target.key.as_str())
             .ok_or_else(|| anyhow::anyhow!("entry_not_found"))?;
         anyhow::ensure!(fingerprint(item) == target.fingerprint, "review_stale");
         anyhow::ensure!(item["protected"] != true, "protected_credential");
@@ -2340,11 +2380,31 @@ async fn infer_packet(
         }
         input.push(packet);
     }
+    Ok(PreparedReview {
+        current,
+        input,
+        redacted_revisions,
+    })
+}
+async fn infer_packet(
+    st: &Shared,
+    source: &Value,
+    job_id: &str,
+    batch: &[&Target],
+    packet: PreparedReview<'_>,
+    turn: Option<learning::AnalysisTurn<'_>>,
+) -> anyhow::Result<Vec<(String, Value)>> {
+    let PreparedReview {
+        current,
+        input,
+        redacted_revisions,
+    } = packet;
     let reply = learning::review_infer(
         st,
         source,
         json!(input),
-        schema(&batch.iter().map(model_id).collect::<Vec<_>>()),
+        schema(&batch.iter().map(|t| model_id(t)).collect::<Vec<_>>()),
+        turn,
     )
     .await?;
     anyhow::ensure!(
@@ -2368,7 +2428,7 @@ async fn infer_packet(
     for target in batch {
         let id = model_id(target);
         let d = decisions.iter().find(|d| d["id"] == id).unwrap();
-        let item = &current[&target.key];
+        let item = &current[target.key.as_str()];
         let mut rec = match validate_decision(
             d,
             item["value"].as_str().unwrap_or_default(),
