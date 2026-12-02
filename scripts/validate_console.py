@@ -231,7 +231,7 @@ def check_session_conversation(page, api, session_id, output):
     expect(steps.get_by_text('Результат инструмента', exact=True)).to_have_count(5)
     expect(steps.get_by_role('columnheader')).to_have_text(['Запрос','Начало','Состояние','Замены'])
     steps.locator('tbody').last.get_by_role('button', name=f'Запрос {latest["id"]}', exact=True).click()
-    wire = page.locator('#inspector-dialog .inspector-pane').last.locator('pre')
+    wire = page.locator('#inspector-dialog .inspector-pane').last.locator('.inspector-pane-content')
     expect(wire.locator('mark').filter(has_text='ANON_SECRET_').first).to_be_visible()
     expect(wire).not_to_contain_text("test''fixture")
     page.keyboard.press('Escape')
@@ -349,7 +349,7 @@ def check_session_inspector(page, api, base):
     dialog.get_by_role('button', name='Подробности запроса').click()
     viewer = page.locator('#inspector-dialog')
     viewer.locator('[data-key=response]').click()
-    panes = viewer.locator('.inspector-pane pre')
+    panes = viewer.locator('.inspector-pane-content')
     expect(panes.last.locator('mark')).to_have_text('InspectorProject')
     expect(panes.first.locator('mark')).to_have_text(detail['usage']['restore_marks'][0]['token'])
     page.keyboard.press('Escape')
@@ -396,6 +396,46 @@ def check_session_inspector(page, api, base):
     expect(sync).to_be_enabled()
     page.keyboard.press('Escape')
     page.keyboard.press('Escape')
+
+
+def check_repeated_system_prompt(page, api):
+    from playwright.sync_api import expect
+    prompts = 'Synthetic system\n\n[user]\nThis is still system text.'
+    headers = {'X-Kaponir-Session':'inspector-repeated-system'}
+
+    def send(system, user, session=headers):
+        api('/v1/chat/completions', {'model':'fixture-model','messages':[
+            {'role':'system','content':system}, {'role':'user','content':user},
+        ]}, session)
+        return max(api('/api/v1/metrics')['traffic']['events'], key=lambda row:row['id'])
+
+    first = send(prompts, 'First question')
+    send(prompts, 'Unrelated chat', {'X-Kaponir-Session':'unrelated-system'})
+    repeated = send(prompts, 'Second question')
+    changed = send(prompts + ' Changed.', 'Third question')
+    page.locator('#sidebar [data-tab=events]').click()
+    page.locator('#events-refresh').click()
+    page.locator(f'#events-table [data-session-open="{repeated["session_id"]}"]').wait_for()
+    viewer = page.locator('#inspector-dialog')
+    accordions = viewer.locator('.inspector-system-prompt')
+
+    page.evaluate('(id)=>window.openInspector(id,"request")', repeated['id'])
+    expect(accordions).to_have_count(2)
+    summary = accordions.first.locator('summary')
+    expect(summary).to_have_text('Системный промпт не изменился')
+    expect(accordions.first.locator('div')).not_to_be_visible()
+    expect(viewer.locator('.inspector-pane-content').first).to_contain_text('Second question')
+    summary.press('Enter')
+    expect(accordions.first.locator('div')).to_be_visible()
+    assert accordions.first.locator('div').text_content().endswith(prompts)
+    page.keyboard.press('Escape')
+
+    for event in (first, changed):
+        page.evaluate('(id)=>window.openInspector(id,"request")', event['id'])
+        expect(viewer).to_be_visible()
+        expect(accordions).to_have_count(0)
+        expect(viewer.locator('.inspector-pane-content').first).to_contain_text('This is still system text.')
+        page.keyboard.press('Escape')
 
 
 def check_inline_decisions(page, api, output):
@@ -579,6 +619,8 @@ def main():
         home = Path(directory)
         env = {key:value for key,value in os.environ.items() if not key.startswith('KAPONIR_')}
         env['KAPONIR_WORKER_PYTHON'] = sys.executable
+        # This fixture also checks navigation through the opt-in Dataset panel.
+        env['KAPONIR_DATASET_ENABLED'] = 'true'
         subprocess.run([binary, '--home', home, 'init'], check=True, capture_output=True, env=env)
         port, worker_port = free_port(), free_port()
         base = f'http://127.0.0.1:{port}'
@@ -731,6 +773,7 @@ def main():
                 replayed_session = check_replayed_question(page, api, args.output)
                 check_second_message_masks(page, api)
                 check_session_inspector(page, api, base)
+                check_repeated_system_prompt(page, api)
                 check_inline_decisions(page, api, args.output)
                 opencode_session = check_opencode_title(page, api, args.output)
                 from validate_navigation import check_navigation
@@ -742,7 +785,7 @@ def main():
             start()
             wait_for(lambda: api('/api/v1/ui/worker').get('enabled'))
             traffic = api('/api/v1/metrics')['traffic']
-            assert traffic['total']['requests'] == 23
+            assert traffic['total']['requests'] == 27
             assert traffic['session_titles'][opencode_session] == 'Высота замерзания при полёте'
             assert all(not row.get('turn') for row in traffic['events'] if row['request_kind'] == 'session_title')
             restored_rows = sorted((row for row in api('/api/v1/ui/events')['events'] if row['session_id']==replayed_session),key=lambda row:row['id'])

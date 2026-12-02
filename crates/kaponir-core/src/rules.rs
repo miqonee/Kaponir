@@ -193,6 +193,39 @@ fn resolve_domain<'a>(
     full_host(&context[start..end + length])
 }
 
+/// One opt-in dependency-tree file path pattern. It is not a global literal KEEP rule.
+pub const EFFECT_DIST_PATTERN: &str = "node_modules/effect/dist/**";
+
+/// Offset of the public part of a concrete file path in Effect’s dist tree. The project
+/// prefix is deliberately excluded. Ambiguous paths are not public evidence.
+pub fn effect_dist_offset(path: &str, sep: char) -> Option<usize> {
+    let (marker, other) = match sep {
+        '/' => ("node_modules/effect/dist/", '\\'),
+        '\\' => (r"node_modules\effect\dist\", '/'),
+        _ => return None,
+    };
+    let normalized = path
+        .strip_prefix(if sep == '/' { "./" } else { r".\" })
+        .unwrap_or(path);
+    if normalized.contains(other) || !unambiguous_path(normalized, sep) {
+        return None;
+    }
+    path.match_indices(marker).find_map(|(at, _)| {
+        let prefix = &path[..at];
+        let rest = &path[at + marker.len()..];
+        if (!prefix.is_empty() && !prefix.ends_with(sep))
+            || rest.is_empty()
+            || rest.ends_with(sep)
+            || !rest
+                .chars()
+                .all(|c| c.is_alphanumeric() || "._-@%+~".contains(c) || c == sep)
+        {
+            return None;
+        }
+        Some(at + "node_modules".len() + sep.len_utf8())
+    })
+}
+
 /// Versioned, context-limited public entries. These never create a KEEP candidate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -200,16 +233,23 @@ pub enum PublicPack {
     EffectTypesV1,
     DeveloperDocsV1,
     EffectNestedTypesV1,
+    EffectDistPathsV2,
     LinuxCommandsV1,
 }
 
 impl PublicPack {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
+        Self::EffectDistPathsV2,
         Self::EffectTypesV1,
         Self::DeveloperDocsV1,
         Self::EffectNestedTypesV1,
         Self::LinuxCommandsV1,
     ];
+    /// Legacy lists stay effective for upgrades, but are not offered for new activation.
+    pub fn legacy_effect(self) -> bool {
+        matches!(self, Self::EffectTypesV1 | Self::EffectNestedTypesV1)
+    }
+
     pub fn enabled<'a>(self, sets: impl IntoIterator<Item = (Scope, &'a RuleFile)>) -> bool {
         let mut selected = false;
         for (scope, file) in sets {
@@ -223,6 +263,7 @@ impl PublicPack {
 
     pub fn entries(self) -> &'static [&'static str] {
         match self {
+            Self::EffectDistPathsV2 => &[EFFECT_DIST_PATTERN],
             Self::EffectTypesV1 => {
                 static FILES: std::sync::LazyLock<Vec<&str>> = std::sync::LazyLock::new(|| {
                     include_str!("../../../packs/public-effect-v1/files.txt")
@@ -288,6 +329,10 @@ impl RuleFile {
         let mut lex = Lexicon::default();
         for pack in self.public_packs.iter().filter(|p| !disabled.contains(p)) {
             let target = match pack {
+                PublicPack::EffectDistPathsV2 => {
+                    lex.effect_dist_paths = true;
+                    continue;
+                }
                 PublicPack::EffectTypesV1 | PublicPack::EffectNestedTypesV1 => {
                     &mut lex.public_package_files
                 }

@@ -715,18 +715,105 @@ function renderEventViews(buckets = periodBuckets(), groups = chartGroups(bucket
     (target || (origin.id === "recent-events" ? $("#recent-events-title") : $("#events-refresh"))).focus({ preventScroll: true });
   }
 }
-function inspectorComparison(insp,usage,response) {
+// Use the saved provider JSON to locate the leading system role. A line
+// resembling a transcript role header is legal message content, not a boundary.
+function inspectorSystemPrefix(insp) {
+  const wire=insp.masked_request;
+  if (!wire || wire.endsWith("… [truncated]")) return null;
+  let payload;
+  try { payload=JSON.parse(insp.masked_payload_json); } catch { return null; }
+  if (!Array.isArray(payload?.messages)) return null;
+  function blocks(value) {
+    if (typeof value==="string") return [value];
+    if (Array.isArray(value) && value.every(b=>b?.type==="text" && typeof b.text==="string")) return value.map(b=>b.text);
+    return null;
+  }
+  const system=[];
+  if (payload.system!=null) {
+    const parts=blocks(payload.system);
+    if (!parts) return null;
+    system.push(...parts.filter(Boolean));
+  }
+  let sawOther=false;
+  for (const message of payload.messages) {
+    if (message?.role!=="system") { sawOther=true; continue; }
+    if (sawOther) return null;
+    const parts=blocks(message.content);
+    if (!parts || message.tool_calls?.length) return null;
+    if (parts.length) system.push(parts.join("\n"));
+  }
+  if (!system.some(Boolean)) return null;
+  const leading=system.map(text=>"[system]\n"+text).join("\n\n");
+  return wire===leading || wire.startsWith(leading+"\n\n[") ? {end:leading.length,blocks:system} : null;
+}
+
+// Project the verified wire boundary onto the original only if every
+// difference in the complete transcripts is a recorded masking pair.
+function inspectorOriginalSystemEnd(insp, wireEnd, items) {
+  const text=insp.original_request, wire=insp.masked_request;
+  if (!wireEnd || !text?.startsWith("[system]\n") || text.endsWith("… [truncated]")) return 0;
+  const pairs=sessionMaskRanges(text,wire,items?.filter(item=>item.original));
+  let source=0, target=0, delta=0;
+  for (const pair of pairs) {
+    if (text.slice(source,pair.start)!==wire.slice(target,pair.otherStart)) return 0;
+    if (pair.otherStart < wireEnd && pair.otherEnd > wireEnd) return 0;
+    if (pair.otherEnd <= wireEnd) delta+=(pair.end-pair.start)-(pair.otherEnd-pair.otherStart);
+    source=pair.end;
+    target=pair.otherEnd;
+  }
+  return text.slice(source)===wire.slice(target) ? wireEnd+delta : 0;
+}
+
+function inspectorPreviousRequest(event, traffic) {
+  const linked=e=>["explicit","opencode"].includes(e.session_source);
+  if (!event.session_id || !linked(event) || event.request_kind!=="completion") return;
+  const present=new Map([...(traffic?.events || []),...(traffic?.active || [])].map(e=>[e.id,e]));
+  // Start-order IDs are consecutive. When there is a gap the retained
+  // snapshots do not prove that this was the immediate predecessor.
+  for (let id=event.id-1; present.has(id); id--) {
+    const entry=present.get(id);
+    if (!entry.session_id && entry.outcome==="in_progress") return;
+    if (entry.session_id!==event.session_id) continue;
+    if (!linked(entry) || entry.session_source!==event.session_source) return;
+    if (entry.request_kind==="count_tokens" || entry.request_kind==="session_title") continue;
+    if (entry.request_kind==="completion" && entry.outcome!=="in_progress") return entry;
+    return;
+  }
+}
+
+function inspectorRepeatedSystem(current, previous) {
+  const a=current.inspector || {}, b=previous.inspector || {};
+  const prefixA=inspectorSystemPrefix(a), prefixB=inspectorSystemPrefix(b);
+  if (!prefixA || !prefixB || prefixA.blocks.length!==prefixB.blocks.length) return {};
+  const wireA=prefixA.end, wireB=prefixB.end;
+  const originalA=inspectorOriginalSystemEnd(a,wireA,current.usage?.masked_items),
+    originalB=inspectorOriginalSystemEnd(b,wireB,previous.usage?.masked_items);
+  return {
+    wire: prefixA.blocks.every((block,i)=>block===prefixB.blocks[i]) ? wireA : 0,
+    original: originalA && originalB && a.original_request.slice(0,originalA)===b.original_request.slice(0,originalB) ? originalA : 0,
+  };
+}
+
+function inspectorComparison(insp,usage,response,repeated={}) {
   const pairs=response ? sessionReplyRanges(insp,usage) : sessionRequestRanges(insp,usage.masked_items);
   const original=pairs.map(r=>({...r,label:response ? "Восстановлено для клиента" : "Скрыто при передаче"}));
   const tokens=pairs.map(r=>({start:r.otherStart,end:r.otherEnd,masked:true,label:"Токен поставщика"}));
   function pane(title,value,ranges) {
-    const pre=h("pre",{tabindex:0,"aria-label":tr(title)});
+    const pre=h("div",{class:"inspector-pane-content",tabindex:0,"aria-label":tr(title)});
+    let currentText;
     const tools=h("div",{class:"inspector-pane-tools"});
-    const copyButton=workButton("Копировать",async()=>{await copy(pre.textContent);toast(tr("Скопировано"));},"small ghost");
+    const copyButton=workButton("Копировать",async()=>{await copy(currentText);toast(tr("Скопировано"));},"small ghost");
     tools.append(copyButton);
-    function render(text,marks) {
+    function render(text,marks,end=0) {
+      currentText=text;
       copyButton.disabled=!text;
-      pre.replaceChildren(text ? markedDialogue(text,marks) : tr("Нет данных"));
+      // Keep all highlights intact if a saved span crosses the fold boundary.
+      if (end && !marks.some(r=>r.start<end && r.end>end)) {
+        pre.replaceChildren(h("details",{class:"inspector-system-prompt"},
+          h("summary",{},tr("Системный промпт не изменился")),
+          h("div",{},markedDialogue(text.slice(0,end),marks))),
+          markedDialogue(text.slice(end),marks,end));
+      } else pre.replaceChildren(text ? markedDialogue(text,marks) : tr("Нет данных"));
     }
     render(value,ranges);
     return {pre,tools,render,section:h("section",{class:"inspector-pane"},
@@ -734,6 +821,10 @@ function inspectorComparison(insp,usage,response) {
   }
   const left=response ? pane("Ответ поставщика",insp.raw_response,tokens) : pane("Исходный запрос",insp.original_request,original);
   const right=response ? pane("Возвращено клиенту",insp.restored_response,original) : pane("Отправлено поставщику",insp.masked_request,tokens);
+  if (!response) {
+    if (repeated.original) left.render(insp.original_request,original,repeated.original);
+    if (repeated.wire) right.render(insp.masked_request,tokens,repeated.wire);
+  }
   const sync=h("input",{type:"checkbox",checked:localStorage.getItem("inspector-sync-scroll")!=="off"});
   const expected=new WeakMap();
   function align(from,to) {
@@ -764,7 +855,7 @@ function inspectorComparison(insp,usage,response) {
     const toggle=h("button",{type:"button",class:"small secondary","aria-pressed":"false",onclick:()=>{
       raw=!raw;
       toggle.setAttribute("aria-pressed",String(raw)); toggle.textContent=tr(raw?"Текст":"JSON");
-      right.render(raw ? insp.masked_payload_json : insp.masked_request,raw ? [] : tokens);
+      right.render(raw ? insp.masked_payload_json : insp.masked_request,raw ? [] : tokens,raw ? 0 : repeated.wire);
       sync.disabled=missing || raw;
       explanation.hidden=raw || missing;
       if (!raw) align(left.pre,right.pre);
@@ -782,6 +873,7 @@ async function openInspector(id, initialTab = null, target = null) {
       dlg = $("#inspector-dialog");
     const nav = h("div", { class: "section-tabs inspector-tabs" }),
       body = h("div", { class: "inspector-body" });
+    let previousSystem;
     const tabs = {
       review: () => {
         const reasons = ev.review_reasons || [], nodes = [];
@@ -803,7 +895,23 @@ async function openInspector(id, initialTab = null, target = null) {
         if (ev.error) nodes.push(h("div", { class: "event-error-banner" }, h("strong", {}, ev.error.kind), h("p", {}, ev.error.message)));
         body.replaceChildren(...(nodes.length ? nodes : [h("p", { class: "hint" }, tr("Причин для проверки не зарегистрировано"))]));
       },
-      request: () => body.replaceChildren(inspectorComparison(insp,ev.usage || {},false)),
+      request: () => {
+        const previous=inspectorPreviousRequest(ev,dashboard?.traffic), usage=ev.usage || {};
+        const view=inspectorComparison(insp,usage,false);
+        body.replaceChildren(view);
+        if (!previous || !inspectorSystemPrefix(insp)) return;
+        previousSystem ??= api("/api/v1/ui/events/" + previous.id).then(detail=>
+          detail.id===previous.id && detail.session_id===ev.session_id &&
+          detail.session_source===ev.session_source && detail.request_kind==="completion" &&
+          detail.outcome===previous.outcome ? inspectorRepeatedSystem(ev,detail) : {}).catch(()=>({}));
+        previousSystem.then(repeated=>{
+          if (dlg.open && view.isConnected && (repeated.original || repeated.wire) &&
+              !view.contains(document.activeElement) &&
+              ![...view.querySelectorAll(".inspector-pane-content")].some(p=>p.scrollTop)) {
+            view.replaceWith(inspectorComparison(insp,usage,false,repeated));
+          }
+        });
+      },
       images: () => body.replaceChildren(ocrAttachmentCards(insp.images,ev) ||
         h("p",{class:"hint"},tr("Данные об обработке изображения отсутствуют"))),
       response: () => body.replaceChildren(inspectorComparison(insp,ev.usage || {},true)),

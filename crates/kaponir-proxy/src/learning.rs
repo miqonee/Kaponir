@@ -3842,6 +3842,7 @@ fn apply_entry(st: &State, e: &mut Entry, automatic: bool) -> anyhow::Result<()>
             .copied();
         let rule = Rule {
             id: e.rule_id.clone(),
+            action: RuleAction::Mask,
             kind: e.kind.clone(),
             value: Some(e.value.clone()),
             category,
@@ -5102,6 +5103,13 @@ mod tests {
         );
         apply_entry(&state, &mut e, true).unwrap();
         assert_eq!(e.state, "active");
+        assert_eq!(
+            state.control.as_ref().unwrap().rules().unwrap()[0]
+                .file
+                .rules[0]
+                .action,
+            RuleAction::Mask
+        );
         // Simulate a crash after the rule file was committed, before the journal transaction.
         e.state = "applying".into();
         state

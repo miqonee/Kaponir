@@ -11,6 +11,8 @@ pub struct Lexicon {
     pub whole_rsa_private_key: bool,
     /// Exact published file paths relative to node_modules.
     pub public_package_files: HashSet<String>,
+    /// Opt-in component-bounded pattern for filenames in Effect’s dist tree.
+    pub effect_dist_paths: bool,
     /// Directories whose ordinary filename components have been reviewed as a group.
     pub reviewed_directories: HashSet<String>,
     /// Безопасные слова в нижнем регистре (allowlist для структурных слотов).
@@ -139,6 +141,7 @@ impl Lexicon {
         self.whole_rsa_private_key |= o.whole_rsa_private_key;
         self.reviewed_directories
             .extend(o.reviewed_directories.iter().cloned());
+        self.effect_dist_paths |= o.effect_dist_paths;
         self.public_package_files
             .extend(o.public_package_files.iter().cloned());
         self.words.extend(o.words.iter().cloned());

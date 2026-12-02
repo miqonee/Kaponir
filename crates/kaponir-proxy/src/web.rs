@@ -1715,11 +1715,13 @@ async fn pack_catalog(State(st): State<Shared>, headers: HeaderMap) -> ApiResult
         .unwrap_or_default();
     let public: Vec<_> = kaponir_core::rules::PublicPack::ALL
         .into_iter()
-        .filter(|_| ctl.is_some())
-        .map(|pack| {
-            json!({
-                "id": pack, "entries": pack.entries(),
-                "enabled": pack.enabled(sets.iter().map(|s| (s.scope, &s.file))),
+        .filter_map(|pack| {
+            let enabled = pack.enabled(sets.iter().map(|s| (s.scope, &s.file)));
+            (ctl.is_some() && (!pack.legacy_effect() || enabled)).then(|| {
+                json!({
+                    "id": pack, "entries": pack.entries(), "enabled": enabled,
+                    "legacy": pack.legacy_effect(),
+                })
             })
         })
         .collect();

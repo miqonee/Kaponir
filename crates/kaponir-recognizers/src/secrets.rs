@@ -11,9 +11,56 @@ const ID: &str = "secrets";
 const RSA_END: &str = "-----END RSA PRIVATE KEY-----";
 const PASSWORD_SPECIALS: &str = "!@#$%^&*+~?";
 
+static PEM: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+    Regex::new(r"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY|[A-Z0-9 ]*CERTIFICATE REQUEST)-----([\s\S]*?)-----END [A-Z0-9 ]+-----")
+                .expect("valid regex")
+});
+
+fn rsa_range(text: &str, cap: &regex::Captures<'_>) -> Option<std::ops::Range<usize>> {
+    let envelope = cap.get(0)?;
+    let body = cap.get(2)?;
+    if envelope.as_str().ends_with(RSA_END) {
+        let prefix = &text[envelope.start()..body.end()];
+        if let Some(offset) = prefix.rfind("-----BEGIN ")
+            && let Some(inner) = prefix[offset..].strip_prefix(kaponir_core::kinds::RSA_PEM_HEADER)
+            && !inner.trim().is_empty()
+            && !inner.contains("-----END ")
+            && !inner.contains(['"', '\''])
+        {
+            return Some(envelope.start() + offset..envelope.end());
+        }
+    }
+    None
+}
+
+/// Complete private-key boundaries shared by the detector and text-part adapter.
+pub fn rsa_line_envelopes(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    PEM.captures_iter(text).filter_map(|cap| {
+        let range = rsa_range(text, &cap)?;
+        let body = &text
+            [range.start + kaponir_core::kinds::RSA_PEM_HEADER.len()..range.end - RSA_END.len()];
+        // A permissive single-field match must not join unrelated prose parts.
+        let body = body.trim();
+        let body = if let Some(headers) = body.strip_prefix("Proc-Type: 4,ENCRYPTED") {
+            let (dek, data) = headers.trim_start().split_once('\n')?;
+            dek.strip_prefix("DEK-Info: ")?;
+            data.trim()
+        } else {
+            body
+        };
+        (!body.is_empty()
+            && body.lines().all(|line| {
+                !line.is_empty()
+                    && line
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+            }))
+        .then_some(range)
+    })
+}
+
 pub struct Secrets {
     known: Vec<(&'static str, Regex)>,
-    pem: Regex,
     auth: Regex,
     entropy: Regex,
     password_token: Regex,
@@ -109,8 +156,6 @@ impl Secrets {
         .collect();
         Self {
             known,
-            pem: Regex::new(r"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY|[A-Z0-9 ]*CERTIFICATE REQUEST)-----([\s\S]*?)-----END [A-Z0-9 ]+-----")
-                .expect("valid regex"),
             auth: Regex::new(r"(?i)\b(?:bearer|basic|token|apikey|api-key)[ \t]+([A-Za-z0-9._~+/\-]{16,}=*)")
                 .expect("valid regex"),
             entropy: Regex::new(r"[A-Za-z0-9+/_\-]{20,}={0,2}").expect("valid regex"),
@@ -229,36 +274,19 @@ impl Recognizer for Secrets {
                 );
             }
         }
-        for cap in self.pem.captures_iter(text) {
+        for cap in PEM.captures_iter(text) {
             let body = cap.get(2).expect("group 2");
-            let envelope = cap.get(0).expect("whole match");
             let mut generic_end = body.end();
-            if ctx.lexicon.whole_rsa_private_key && envelope.as_str().ends_with(RSA_END) {
-                // The baseline expression accepts mismatched labels and may start at an
-                // earlier incomplete envelope. Only upgrade the innermost matching pair.
-                let prefix = &text[envelope.start()..body.end()];
-                if let Some(offset) = prefix.rfind("-----BEGIN ")
-                    && let Some(inner) =
-                        prefix[offset..].strip_prefix(kaponir_core::kinds::RSA_PEM_HEADER)
-                    && !inner.trim().is_empty()
-                    && !inner.contains("-----END ")
-                    && !inner.contains(['"', '\''])
-                {
-                    let start = envelope.start() + offset;
-                    out.push(
-                        Candidate::new(
-                            start,
-                            envelope.end(),
-                            "RSA",
-                            Category::Credential,
-                            ID,
-                            0.99,
-                        )
+            if ctx.lexicon.whole_rsa_private_key
+                && let Some(range) = rsa_range(text, &cap)
+            {
+                let start = range.start;
+                out.push(
+                    Candidate::new(start, range.end, "RSA", Category::Credential, ID, 0.99)
                         .hard()
                         .with_evidence("format:rsa-pem", 1.0),
-                    );
-                    generic_end = start.max(body.start());
-                }
+                );
+                generic_end = start.max(body.start());
             }
             let generic = &text[body.start()..generic_end];
             let trimmed = generic.trim();

@@ -8,6 +8,7 @@ use kaponir_recognizers::RulesRecognizer;
 use serde_json::{Value, json};
 
 pub(crate) struct ActiveRules {
+    effect_dist_paths: bool,
     public_files: std::collections::HashMap<&'static str, PublicPack>,
     domains: std::collections::HashMap<String, Value>,
     matcher: RulesRecognizer,
@@ -51,6 +52,8 @@ impl ActiveRules {
     pub(crate) fn new(sets: Vec<RuleSet>) -> anyhow::Result<Self> {
         let mut rules = Vec::new();
         let mut scoped = Vec::with_capacity(sets.len());
+        let effect_dist_paths =
+            PublicPack::EffectDistPathsV2.enabled(sets.iter().map(|set| (set.scope, &set.file)));
         let mut public_files = std::collections::HashMap::new();
         for pack in [PublicPack::EffectTypesV1, PublicPack::EffectNestedTypesV1] {
             if pack.enabled(sets.iter().map(|set| (set.scope, &set.file))) {
@@ -85,6 +88,7 @@ impl ActiveRules {
             });
         }
         Ok(Self {
+            effect_dist_paths,
             public_files,
             domains,
             matcher: RulesRecognizer::with_rule_indices(&scoped)?,
@@ -269,11 +273,42 @@ impl ActiveRules {
         span: Option<[usize; 2]>,
         protected: bool,
     ) -> Option<PublicPack> {
-        if self.public_files.is_empty() || protected || !matches!(kind, "PROJ" | "PATH") {
+        if protected || !matches!(kind, "PROJ" | "PATH") {
             return None;
         }
         let [a, b] = span?;
         if value.is_empty() || value.contains(['/', '\\']) || text.get(a..b)? != value {
+            return None;
+        }
+        if self.effect_dist_paths {
+            // Do not infer an exception from a truncated path or from
+            // the same spelling at a different occurrence in the excerpt.
+            let delimiter = |c: char| c.is_whitespace() || "\"'`([{)]}<>".contains(c);
+            let left = text[..a]
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| delimiter(c))
+                .map(|(i, c)| i + c.len_utf8())
+                .unwrap_or(0);
+            if let Some(right) = text[b..].find(delimiter) {
+                let right = b + right;
+                let path = &text[left..right];
+                for sep in ['/', '\\'] {
+                    let component_start = a == left || text[..a].ends_with(sep);
+                    let component_end = b == right
+                        || text[b..right].starts_with(sep)
+                        || text[b..right].starts_with('.') && !text[b..right].contains(sep);
+                    if component_start
+                        && component_end
+                        && kaponir_core::rules::effect_dist_offset(path, sep)
+                            .is_some_and(|start| left + start <= a)
+                    {
+                        return Some(PublicPack::EffectDistPathsV2);
+                    }
+                }
+            }
+        }
+        if self.public_files.is_empty() {
             return None;
         }
         let after = text[b..].strip_prefix(".d.ts")?.chars().next()?;
@@ -366,7 +401,7 @@ mod tests {
     #[test]
     fn published_type_covers_only_the_anchored_detector_finding() {
         let mut scope = set(Scope::Team, Vec::new());
-        scope.file.public_packs.push(PublicPack::EffectTypesV1);
+        scope.file.public_packs.push(PublicPack::EffectDistPathsV2);
         let active = ActiveRules::new(vec![scope]).unwrap();
         let text = "путь /node_modules/effect/dist/Deferred.d.ts and Deferred";
         let row = |start: usize| json!({"value":"Deferred","context":text,"context_span":[start,start+8],"kind":"PROJ","origin":"detector","state":"open","count":1});
@@ -377,7 +412,7 @@ mod tests {
         active.project(&mut published);
         active.project(&mut private);
         active.project(&mut protected);
-        assert_eq!(published["public_pack"], "effect-types-v1");
+        assert_eq!(published["public_pack"], "effect-dist-paths-v2");
         assert_eq!(private["state"], "open");
         assert_eq!(protected["state"], "open");
     }
@@ -385,10 +420,7 @@ mod tests {
     #[test]
     fn a_public_last_example_cannot_clear_a_journal_aggregate() {
         let mut scope = set(Scope::Team, Vec::new());
-        scope
-            .file
-            .public_packs
-            .push(PublicPack::EffectNestedTypesV1);
+        scope.file.public_packs.push(PublicPack::EffectDistPathsV2);
         let active = ActiveRules::new(vec![scope]).unwrap();
         let text = "путь /node_modules/effect/dist/internal/core.d.ts next";
         let a = text.find("core.d.ts").unwrap();
@@ -404,7 +436,7 @@ mod tests {
     fn private_and_public_deferred_keep_the_real_journal_row_open() {
         use kaponir_core::{Category, Vault, Verdict, journal::JournalEntry};
         let mut scope = set(Scope::Team, Vec::new());
-        scope.file.public_packs.push(PublicPack::EffectTypesV1);
+        scope.file.public_packs.push(PublicPack::EffectDistPathsV2);
         let rules = ActiveRules::new(vec![scope]).unwrap();
         let private = "/home/team/Deferred/config";
         let public = "/repo/node_modules/effect/dist/Deferred.d.ts next";

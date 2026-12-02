@@ -2683,6 +2683,9 @@ fn apply_effect(
     use_recommendation: bool,
     automatic: bool,
 ) -> ResultJson {
+    if automatic && action != "mask" {
+        return Err(bad("automatic_mask_only"));
+    }
     let origin = item["origin"].as_str().unwrap_or_default();
     let id = item["id"].as_str().unwrap_or_default();
     let key = item["key"].as_str().unwrap_or_default();

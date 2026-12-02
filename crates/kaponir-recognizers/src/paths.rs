@@ -66,26 +66,38 @@ fn segments(
         recognizer: ID,
     };
     let path = &text[start..end];
-    // Only omit slots within a listed file's package suffix. Keep inspecting
+    // Only omit slots within an opted-in public package's suffix. Keep inspecting
     // its parent directories and every other occurrence in the document.
-    let published_from = if lex.public_package_files.is_empty() {
-        None
+    let effect_public_from = if lex.effect_dist_paths
+        && text[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || "\"'`)]}>".contains(c))
+    {
+        kaponir_core::rules::effect_dist_offset(path, sep).map(|offset| start + offset)
     } else {
-        let marker = "node_modules";
-        path.rmatch_indices(marker).find_map(|(at, _)| {
-            let prefix = &path[..at];
-            let suffix = path[at + marker.len()..].strip_prefix(sep)?;
-            if (!prefix.is_empty() && !prefix.ends_with(sep)) || suffix.is_empty() {
-                return None;
-            }
-            let known = if sep == '/' {
-                lex.public_package_files.contains(suffix)
-            } else {
-                lex.public_package_files.contains(&suffix.replace(sep, "/"))
-            };
-            known.then_some(start + at + marker.len() + 1)
-        })
+        None
     };
+    let published_from = effect_public_from.or_else(|| {
+        if lex.public_package_files.is_empty() {
+            None
+        } else {
+            let marker = "node_modules";
+            path.rmatch_indices(marker).find_map(|(at, _)| {
+                let prefix = &path[..at];
+                let suffix = path[at + marker.len()..].strip_prefix(sep)?;
+                if (!prefix.is_empty() && !prefix.ends_with(sep)) || suffix.is_empty() {
+                    return None;
+                }
+                let known = if sep == '/' {
+                    lex.public_package_files.contains(suffix)
+                } else {
+                    lex.public_package_files.contains(&suffix.replace(sep, "/"))
+                };
+                known.then_some(start + at + marker.len() + 1)
+            })
+        }
+    });
     let private_root = path
         .get(..5)
         .is_some_and(|s| s.eq_ignore_ascii_case("/srv/") || s.eq_ignore_ascii_case("/opt/"))
@@ -471,6 +483,77 @@ mod tests {
             out.iter()
                 .any(|c| c.kind == "USER" && &text[c.start..c.end] == "velvetkite")
         );
+    }
+
+    #[test]
+    fn effect_dist_paths_are_per_occurrence_and_opt_in() {
+        let target = "QxPrivateLabel";
+        for public in [
+            "node_modules/effect/dist/QxPrivateLabel.js",
+            "node_modules/effect/dist/QxPrivateLabel",
+            "node_modules/effect/dist/.QxPrivateLabel",
+            "node_modules/effect/dist/assets/QxPrivateLabel.json",
+            "./node_modules/effect/dist/internal/core/QxPrivateLabel.d.ts",
+            "/home/velvetkite/workspace/node_modules/effect/dist/internal/QxPrivateLabel.d.ts",
+            r"C:\Users\velvetkite\workspace\node_modules\effect\dist\inner\QxPrivateLabel.d.ts",
+        ] {
+            let private = "/srv/tenant/QxPrivateLabel.d.ts";
+            for first_public in [false, true] {
+                let (left, right) = if first_public {
+                    (public, private)
+                } else {
+                    (private, public)
+                };
+                let text = format!("{left} {right}");
+                for enabled in [false, true] {
+                    let mut lex = lex();
+                    lex.effect_dist_paths = enabled;
+                    let mut found = Vec::new();
+                    Paths::new().analyze(&Input::text(&text), &AnalyzeCtx::new(&lex), &mut found);
+                    let actual = text
+                        .match_indices(target)
+                        .map(|(i, _)| {
+                            found.iter().any(|c| {
+                                c.kind == "PATH" && c.start <= i && c.end >= i + target.len()
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    let expected = [!(enabled && first_public), !(enabled && !first_public)];
+                    assert_eq!(actual, expected, "{text}, enabled={enabled}");
+                    if text.contains("velvetkite") {
+                        assert!(
+                            found
+                                .iter()
+                                .any(|c| c.kind == "USER" && &text[c.start..c.end] == "velvetkite")
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn effect_pack_does_not_exempt_paths_outside_dist() {
+        let mut lex = lex();
+        lex.effect_dist_paths = true;
+        for text in [
+            "node_modules/effect/dist-extra/QxPrivateLabel.d.ts",
+            "notnode_modules/effect/dist/QxPrivateLabel.d.ts",
+            "node_modules/effect-other/dist/QxPrivateLabel.d.ts",
+            "node_modules/effect/dist/../QxPrivateLabel.d.ts",
+            "node_modules/effect/dist/../../QxPrivateLabel.js",
+            "node_modules/effect/dist-extra/QxPrivateLabel",
+        ] {
+            let mut found = Vec::new();
+            Paths::new().analyze(&Input::text(text), &AnalyzeCtx::new(&lex), &mut found);
+            let i = text.find("QxPrivateLabel").unwrap();
+            assert!(
+                found
+                    .iter()
+                    .any(|c| c.kind == "PATH" && c.start <= i && c.end > i),
+                "{text}"
+            );
+        }
     }
 
     #[test]

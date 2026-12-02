@@ -21,6 +21,9 @@ pub fn mask_request(body: &mut Value, cx: &mut Cx<'_>, hint: Option<&str>) -> an
     if let Some(Value::Array(messages)) = body.get_mut("messages") {
         for m in messages {
             if let Some(c) = m.get_mut("content") {
+                if let Some(blocks) = c.as_array_mut() {
+                    crate::walk::join_rsa_parts(blocks, cx);
+                }
                 mask_content(c, cx)?;
             }
         }

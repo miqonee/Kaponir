@@ -32,6 +32,7 @@ pub fn mask_request(body: &mut Value, cx: &mut Cx<'_>, hint: Option<&str>) -> an
         match m.get_mut("content") {
             Some(Value::String(s)) => *s = cx.mask(s)?,
             Some(Value::Array(parts)) => {
+                crate::walk::join_rsa_parts(parts, cx);
                 for p in parts {
                     if ty(p) == "text" {
                         mask_field(p, "text", cx)?;

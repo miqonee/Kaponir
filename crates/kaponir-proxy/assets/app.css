@@ -737,7 +737,7 @@ button.btn-reject:hover:not(:disabled) { background: var(--danger); color: #2b08
 .inspector-panes { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 .inspector-pane { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 12px; background: var(--panel-subtle); overflow: hidden; }
 .inspector-pane-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line); background: var(--soft); font-size: 12px; font-weight: 700; }
-.inspector-pane pre { margin: 0; padding: 14px; max-height: 280px; overflow: auto; white-space: pre-wrap; word-break: break-word; font: 12px/1.6 var(--mono); color: var(--text); }
+.inspector-pane-content { margin: 0; padding: 14px; max-height: 280px; overflow: auto; white-space: pre-wrap; word-break: break-word; font: 12px/1.6 var(--mono); color: var(--text); }
 
 @media (max-width: 900px) {
   .inspector-panes { grid-template-columns: 1fr; }
@@ -901,7 +901,7 @@ td small { display: block; }
 .inspector-body { padding: 20px; min-height: 240px; }
 .inspector-pane { background: var(--panel); border-radius: 8px; min-width: 0; }
 .inspector-pane-head { background: var(--panel-subtle); }
-.inspector-pane pre { max-height: 58vh; min-height: 180px; padding: 16px; }
+.inspector-pane-content { max-height: 58vh; min-height: 180px; padding: 16px; }
 .diagnostic-grid { display: grid; grid-template-columns: auto 1fr; gap: 12px 24px; margin: 0; font-size: 13px; }
 .diagnostic-grid dt { color: var(--dim); }
 .diagnostic-grid dd { margin: 0; overflow-wrap: anywhere; }
@@ -1799,7 +1799,7 @@ body:has(#tab-review:not([hidden]) #review-selection:not([hidden])) .toast {top:
 .comparison-options { margin-block-end:12px; }
 .comparison-options .check { white-space:nowrap; }
 .comparison-options input[type=checkbox] { inline-size:16px; block-size:16px; min-height:0; margin:0; flex:none; accent-color:var(--accent); }
-.inspector-pane pre { overscroll-behavior:contain; }
+.inspector-pane-content { overscroll-behavior:contain; }
 .conversation-entry { clear: both; }
 .conversation-entry .request-issue { margin: 0 8px 6px 32px; min-height: 28px; padding: 2px 4px; color: var(--warning); font-size: 12px; text-align: start; }
 .session-messages { min-width: 0; container-type: inline-size; }
@@ -2069,3 +2069,7 @@ button.inline-decision { display:inline; border:0; border-radius:0; min-height:0
   .ocr-settings-grid, .ocr-image-panes { grid-template-columns: 1fr; grid-auto-flow: row; }
   .ocr-settings-actions button { margin-inline-start: 0; }
 }
+
+.inspector-system-prompt { margin: 0 0 4px; border: 1px solid var(--line); border-radius: 6px; }
+.inspector-system-prompt summary { cursor: pointer; padding: 6px 10px; font: 12px/1.5 var(--mono); color: var(--text); }
+.inspector-system-prompt > div { padding: 4px 10px 8px; }

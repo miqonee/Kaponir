@@ -672,6 +672,10 @@ pub struct Cx<'a> {
 }
 
 impl Cx<'_> {
+    pub(crate) fn whole_rsa_enabled(&self) -> bool {
+        self.engine.lexicon().whole_rsa_private_key
+    }
+
     /// Check the whole outgoing request before releasing any named value. A
     /// credential may first occur in prose and only later in a tool's password field.
     fn screen(&mut self, text: &str, field: Option<&str>) -> bool {

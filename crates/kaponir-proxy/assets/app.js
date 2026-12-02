@@ -1873,8 +1873,9 @@ function domainPanel(set, previous) {
 }
 
 const PUBLIC_PACKS = {
-  'effect-types-v1': ['Файлы типов Effect', 'Пропускает опубликованные файлы типов в node_modules/effect/dist/. Домашний каталог и путь проекта проверяются отдельно.'],
-  'effect-nested-types-v1': ['Вложенные модули Effect', 'Распознаёт файлы типов во вложенных каталогах Effect по точному пути. Можно включить независимо от основного пакета.'],
+  'effect-dist-paths-v2': ['Файлы Effect', 'Одно исключение для всех путей к файлам внутри node_modules/effect/dist/. Каталоги выше node_modules и секреты проверяются как раньше.'],
+  'effect-types-v1': ['Файлы типов Effect (старый список)', 'Пропускает опубликованные файлы типов в node_modules/effect/dist/. Домашний каталог и путь проекта проверяются отдельно.'],
+  'effect-nested-types-v1': ['Вложенные модули Effect (старый список)', 'Распознаёт файлы типов во вложенных каталогах Effect по точному пути. Можно включить независимо от основного пакета.'],
   'developer-docs-v1': ['Домены документации разработчика', 'Распознаёт домены из списка как публичные. Корпоративное правило домена имеет приоритет. Путь и параметры URL проверяются отдельно.'],
   'linux-commands-v1': ['Стандартные команды Linux', 'Фоновый анализ пропускает соседние строки списка известных команд /usr/bin. Отдельная команда или путь в аргументе остаются на проверке.'],
 };
@@ -1902,7 +1903,7 @@ function packCard(pack, isPublic, expanded, editable) {
     const details = h('details', {}, h('summary', {}, tr('Состав пакета · {{0}}', [pack.entries.length])));
     const render = () => {
       if (details.open && !details.querySelector('ul')) {
-        const prefix = pack.id.startsWith('effect-') ? 'node_modules/' : '';
+        const prefix = pack.legacy ? 'node_modules/' : '';
         details.append(h('ul', {class:'pack-entries'}, pack.entries.map(entry => h('li', {}, h('code', {}, prefix + entry)))));
       }
     };
