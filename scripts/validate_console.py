@@ -437,6 +437,33 @@ def check_repeated_system_prompt(page, api):
         expect(viewer.locator('.inspector-pane-content').first).to_contain_text('This is still system text.')
         page.keyboard.press('Escape')
 
+    # Same leading system prompt with a tool result that clips both stored
+    # transcripts and the pretty-printed provider payload.
+    long_prompt = 'Русский системный промпт 😀. ' + 'Fixed instruction. ' * 1250
+    send(long_prompt, 'Inspect an example', {})
+    for index, label in enumerate(['First retained tool result', 'Second retained tool result'], 1):
+        call_id = f'inspector-long-tool-{index}'
+        api('/v1/chat/completions', {'model':'fixture-model','messages':[
+            {'role':'system','content':long_prompt},
+            {'role':'user','content':'Inspect an example'},
+            {'role':'assistant','content':'Checking','tool_calls':[
+                {'id':call_id,'type':'function','function':{'name':'lookup','arguments':'{}'}}]},
+            {'role':'tool','tool_call_id':call_id,'content':label + ' ' + 'clip ' * 2400},
+        ]})
+        latest = max(api('/api/v1/metrics')['traffic']['events'], key=lambda row:row['id'])
+        assert latest['session_source'] == 'inferred' and latest['turn']['step'] == 'tool'
+        saved = api(f"/api/v1/ui/events/{latest['id']}")['inspector']
+        for key in ['original_request', 'masked_request', 'masked_payload_json']:
+            assert saved[key].endswith('… [truncated]'), key
+        page.locator('#events-refresh').click()
+        page.locator(f'#events-table [data-session-open="{latest["session_id"]}"]').wait_for()
+        page.evaluate('(id)=>window.openInspector(id,"request")', latest['id'])
+        expect(accordions).to_have_count(2)
+        for pane in viewer.locator('.inspector-pane-content').all():
+            expect(pane.locator('details')).not_to_contain_text(label)
+            expect(pane).to_contain_text(label)
+        page.keyboard.press('Escape')
+
 
 def check_inline_decisions(page, api, output):
     from playwright.sync_api import expect
@@ -580,6 +607,11 @@ def main():
             assert not self.headers.get('X-Kaponir-Turn')
             text = payload['messages'][-1]['content']
             extra = {}
+            if text == 'Inspect an example' or text.startswith('First retained tool result'):
+                step = 1 if text == 'Inspect an example' else 2
+                extra = {'tool_calls':[{'id':f'inspector-long-tool-{step}', 'type':'function',
+                         'function':{'name':'lookup','arguments':'{}'}}]}
+                text = 'Checking'
             if text.startswith('Here is the first message of the conversation:') and text.endswith('Reply with only the title.'):
                 text = 'Высота замерзания при полёте'
             elif text == 'Если бы я умел летать на какой высоте я бы замерзал':
@@ -785,7 +817,7 @@ def main():
             start()
             wait_for(lambda: api('/api/v1/ui/worker').get('enabled'))
             traffic = api('/api/v1/metrics')['traffic']
-            assert traffic['total']['requests'] == 27
+            assert traffic['total']['requests'] == 30
             assert traffic['session_titles'][opencode_session] == 'Высота замерзания при полёте'
             assert all(not row.get('turn') for row in traffic['events'] if row['request_kind'] == 'session_title')
             restored_rows = sorted((row for row in api('/api/v1/ui/events')['events'] if row['session_id']==replayed_session),key=lambda row:row['id'])

@@ -253,7 +253,7 @@ def check_manual_mask(page, base, api):
     review.get_by_role('button', name='250 USD', exact=True).click()
     rules_before = api('/api/v1/rules')
     with page.expect_response(lambda r: r.url.endswith('/reject') and r.request.method == 'POST') as skipped:
-        detail.get_by_role('button', name='Пропустить', exact=True).click()
+        detail.get_by_role('button', name='Отклонить находку', exact=True).click()
     assert skipped.value.ok
     expect(confirm).to_be_hidden()
     expect(review.locator('#review-result')).to_contain_text('Находка отклонена')
@@ -273,9 +273,9 @@ def check_manual_mask(page, base, api):
     for value in (detector_value, '450 USD'):
         review.get_by_role('checkbox', name='Выбрать значение: ' + value, exact=True).check()
     toolbar = review.locator('#review-selection')
-    toolbar.get_by_role('button', name='Пропустить', exact=True).click()
+    toolbar.get_by_role('button', name='Закрыть без правила', exact=True).click()
     expect(confirm).to_be_hidden()
-    expect(review.locator('#review-result')).to_contain_text('Пропущено находок · 3')
+    expect(review.locator('#review-result')).to_contain_text('Закрыто находок · 3')
     pending = api('/api/v1/ui/review?q=zorgbulkskip')['items']
     assert [item['value'] for item in pending] == [unselected_value]
     history = api('/api/v1/ui/review?status=history&q=zorgbulkskip')['items']
@@ -309,8 +309,8 @@ def check_manual_mask(page, base, api):
     excluded.uncheck()
     late_value = 'zorgmanualpagelate'
     api('/api/v1/ui/mask', {'text': f'/srv/{late_value}/config.toml', 'commit': True})
-    toolbar.get_by_role('button', name='Пропустить', exact=True).click()
-    expect(review.locator('#review-result')).to_contain_text('Пропущено находок · 250')
+    toolbar.get_by_role('button', name='Закрыть без правила', exact=True).click()
+    expect(review.locator('#review-result')).to_contain_text('Закрыто находок · 250')
     pending = api('/api/v1/ui/review?q=zorgmanualpage')['items']
     assert {item['value'] for item in pending} == {excluded_value, late_value}
     assert api('/api/v1/rules') == rules_before
@@ -525,7 +525,7 @@ def main():
                     expect(page.locator('#finding-detail')).to_have_js_property('inert', False)
                     before=json.dumps(api('/api/v1/rules'))
                     with page.expect_response(lambda r: r.url.endswith('/dismiss') and r.request.method == 'POST') as skipped:
-                        hidden_card.get_by_role('button', name='Пропустить', exact=True).click()
+                        hidden_card.get_by_role('button', name='Закрыть без правила', exact=True).click()
                     assert skipped.value.ok
                     expect(page.locator('#review-confirm')).to_be_hidden()
                     expect(page.locator('#review-result')).to_contain_text('Закрыто без правила')

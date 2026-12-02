@@ -5,11 +5,12 @@ import vm from "node:vm";
 
 const path = "../crates/kaponir-proxy/assets/";
 const asset = name => readFile(new URL(path + name, import.meta.url), "utf8");
-const [panel, sessions] = await Promise.all([asset("panel.js"), asset("sessions.js")]);
+const [panel, sessions, app] = await Promise.all([asset("panel.js"), asset("sessions.js"), asset("app.js")]);
 const extract = (source, start, end) => source.slice(source.indexOf("function " + start), source.indexOf("function " + end));
 const f = vm.runInNewContext(extract(sessions, "sessionMaskRanges", "sessionReplyRanges") +
-  extract(panel, "inspectorSystemPrefix", "inspectorComparison") +
-  "\n({inspectorSystemPrefix,inspectorPreviousRequest,inspectorRepeatedSystem})");
+  extract(app, "byteMap", "candidateMark") +
+  extract(panel, "inspectorStoredSystemEnd", "inspectorComparison") +
+  "\n({inspectorStoredSystemEnd,inspectorSystemPrefix,inspectorPreviousRequest,inspectorRepeatedSystem})",{TextEncoder});
 
 function event(id, system, {user="Question", transmitted=system, anthropic=false, source="explicit", session="a", items=[]}={}) {
   const payload=anthropic ? {system:[{type:"text",text:transmitted}],messages:[{role:"user",content:user}]} :
@@ -48,15 +49,15 @@ test("protected equality does not hide different originals; mapping uses recorde
 test("missing, mismatched or truncated structure stays expanded", () => {
   const a=event(1,"Same prompt"), b=event(2,"Same prompt");
   b.inspector.masked_payload_json="";
-  assert.equal(f.inspectorRepeatedSystem(b,a).wire,undefined);
+  assert.equal(f.inspectorRepeatedSystem(b,a).wire,0);
   b.inspector.masked_payload_json=a.inspector.masked_payload_json;
-  b.inspector.masked_request+="… [truncated]";
-  assert.equal(f.inspectorRepeatedSystem(b,a).wire,undefined);
+  b.inspector.masked_request=b.inspector.masked_request.slice(0,12)+"… [truncated]";
+  assert.equal(f.inspectorRepeatedSystem(b,a).wire,0);
   b.inspector.masked_request=a.inspector.masked_request;
   b.inspector.masked_payload_json=JSON.stringify({messages:[
     {role:"system",content:"Same prompt"},{role:"user",content:"Question"},{role:"system",content:"Another system prompt"},
   ]});
-  assert.equal(f.inspectorRepeatedSystem(b,a).wire,undefined);
+  assert.equal(f.inspectorRepeatedSystem(b,a).wire,0);
 });
 
 test("predecessor is previous completion in the same proven session and never crosses an unknown gap", () => {
@@ -67,4 +68,55 @@ test("predecessor is previous completion in the same proven session and never cr
   assert.equal(f.inspectorPreviousRequest({...current,session_source:"inferred"},{events:[a,cross,service]}),undefined);
   assert.equal(f.inspectorPreviousRequest(current,{events:[a,service],active:[{...cross,session_id:null,outcome:"in_progress"}]}),undefined);
   assert.equal(f.inspectorPreviousRequest(current,{events:[a,cross],active:[{...service,request_kind:"completion",outcome:"in_progress"}]}),undefined);
+});
+
+function clippedToolTail(row, {offsets=true}={}) {
+  for (const [key,span] of [["original_request","user_span"],["masked_request","masked_user_span"]]) {
+    const display=row.inspector[key];
+    const body=display.indexOf("\n\n[user]\n")+9;
+    if (offsets) row.inspector[span]=[Buffer.byteLength(display.slice(0,body)),Buffer.byteLength(display)];
+    row.inspector[key]=display+"\n\n[assistant]\nLookup\n\n[tool]\n"+"x".repeat(8000)+"… [truncated]";
+  }
+  row.inspector.masked_payload_json='{"messages": ["… [truncated]';
+  return row;
+}
+
+test("a clipped tool tail does not hide an independently proven complete prefix", () => {
+  const sys="Кириллица + 😀 "+ "instruction ".repeat(2100);
+  const a=clippedToolTail(event(1,sys)), b=clippedToolTail(event(2,sys));
+  const fold=f.inspectorRepeatedSystem(b,a);
+  assert.equal(fold.original, "[system]\n".length+sys.length);
+  assert.equal(fold.wire, fold.original);
+  assert.match(b.inspector.original_request.slice(fold.original), /\[tool\]\n/);
+  const changed=clippedToolTail(event(3,sys,{transmitted:sys+" Provider hint."}));
+  assert.equal(f.inspectorRepeatedSystem(changed,b).original, fold.original);
+  assert.equal(f.inspectorRepeatedSystem(changed,b).wire, 0);
+  const unknown=clippedToolTail(event(3,sys),{offsets:false});
+  assert.equal(f.inspectorRepeatedSystem(unknown,b).original, 0);
+  assert.equal(f.inspectorRepeatedSystem(unknown,b).wire, 0);
+});
+
+test("a clipped record with a potential intervening role or incomplete system stays open", () => {
+  const a=event(1,"System"), b=clippedToolTail(event(2,"System"));
+  b.inspector.original_request=b.inspector.original_request.replace("[system]\nSystem","[system]\nSystem\n\n[assistant]\nNever fold me");
+  b.inspector.user_span=b.inspector.user_span.map(n=>n+Buffer.byteLength("\n\n[assistant]\nNever fold me"));
+  const fold=f.inspectorRepeatedSystem(b,a);
+  assert.equal(fold.original,0);
+  assert.ok(fold.wire>0);
+  b.inspector.masked_request="[system]\nSys… [truncated]";
+  assert.equal(f.inspectorRepeatedSystem(b,a).wire,0);
+});
+
+test("inferred sessions need a matched tool call, not just the same first prompt", () => {
+  const a=event(1,"Same",{source:"inferred"}), b=clippedToolTail(event(2,"Same",{source:"inferred"}));
+  a.turn={id:"same",step:"user"};
+  b.turn={id:"same",step:"tool"};
+  a.inspector.reply={parts:[{kind:"call",id:"call-fixture"}]};
+  b.inspector.tool_results=[{id:"call-fixture"}];
+  assert.equal(f.inspectorPreviousRequest(b,{events:[a]}),a);
+  assert.ok(f.inspectorRepeatedSystem(b,a).original>0);
+  b.inspector.tool_results=[{id:"different-call"}];
+  assert.equal(f.inspectorRepeatedSystem(b,a).original,undefined);
+  b.turn.step="user";
+  assert.equal(f.inspectorPreviousRequest(b,{events:[a]}),undefined);
 });

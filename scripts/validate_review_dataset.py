@@ -15,7 +15,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from playwright.sync_api import expect, sync_playwright
-from validate_console import free_port, open_review_actions, wait_for
+from validate_console import choose_preference, free_port, open_review_actions, wait_for
 
 
 def exercise(page, api, base):
@@ -61,10 +61,25 @@ def exercise(page, api, base):
     expect(page.locator('#review-navigation [data-review-view]')).to_have_count(2)
     page.locator('#review-query').fill('study')
     open_value('studylater')
-    page.locator('#finding-detail').get_by_role('button', name='Отложить', exact=True).click()
+    rules_before = api('/api/v1/rules')
+    dataset_before = api(dataset)['total']
+    later = page.locator('#finding-detail').get_by_role('button', name='Разобрать позже', exact=True)
+    later.press('Enter')
     expect(page.locator('#finding-detail h2')).not_to_have_text('studylater')
     expect(page.locator('#review-list .finding-value').last).to_have_text('studylater')
-    assert not findings('studylater')[0]['in_dataset']
+    assert not findings('studylater', 'pending')[0]['in_dataset']
+    assert api('/api/v1/rules') == rules_before and api(dataset)['total'] == dataset_before
+    page.locator('#review-query').fill('studylater')
+    open_value('studylater')
+    later.click()
+    expect(page.locator('#finding-detail')).to_be_hidden()
+    expect(page.locator('#review-list .finding-value').first).to_be_focused()
+    expect(page.locator('#review-result')).to_contain_text('Находка осталась открытой')
+    open_value('studylater')
+    choose_preference(page, 'language', 'en')
+    expect(page.locator('#finding-detail').get_by_role('button', name='Review later', exact=True)).to_be_visible()
+    choose_preference(page, 'language', 'ru')
+    page.locator('#review-query').fill('study')
 
     open_value('studycedar')
     expect(page.locator('#finding-detail mark')).to_have_text('studycedar')

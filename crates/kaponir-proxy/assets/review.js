@@ -157,6 +157,15 @@ function decisionEffect(item, action, prefix) {
   if (action === "dismiss") return tr("Находка перейдёт в «Разобранные». Её можно вернуть на проверку.");
   return tr("Созданное правило отключится. Сохранённые токены останутся доступны.");
 }
+const reviewActionLabels = Object.freeze({
+  later: ["Разобрать позже", "Review later"],
+  laterHint: ["Находка останется открытой. Правила не изменятся.", "The finding stays open. Rules will not change."],
+  laterDone: ["Находка осталась открытой и перенесена в конец очереди.", "The finding stays open and moves to the end of the queue."],
+  closedCount: ["Закрыто находок", "Findings closed"],
+});
+function reviewActionLabel(key) {
+  return reviewActionLabels[key][I18N.language === "en" ? 1 : 0];
+}
 function closeFindingAction(item) {
   return item.origin === "detector" ? "dismiss" : "reject";
 }
@@ -297,10 +306,12 @@ function reviewCard(item, selectedPane) {
   }
   if (pending) {
     const action = closeFindingAction(item);
-    const skip = workButton("Пропустить", () => applyReview([{item, action}], true), "secondary", ro);
-    skip.title = decisionEffect(item, action);
-    primary.append(workButton("Исправить", () => manualDecision(item), "secondary", ro), skip,
-      workButton("Отложить", () => applyReview([{item,action:"defer"}], true), "text-button", ro));
+    const close = workButton(action === "dismiss" ? "Закрыть без правила" : "Отклонить находку",
+      () => applyReview([{item, action}], true), "text-button", ro);
+    close.title = decisionEffect(item, action);
+    const later = workButton(reviewActionLabel("later"), () => applyReview([{item, action:"defer"}], true), "secondary", ro);
+    later.title = reviewActionLabel("laterHint");
+    primary.append(workButton("Исправить", () => manualDecision(item), "secondary", ro), later, close);
   }
   if (rec?.state === "failed" && ["invalid_classification_response","invalid_model_json","model_response_truncated"].includes(rec.error))
     verdict.append(h("p", {class:"hint"}, tr("При повторной проверке Kaponir отправит эту находку отдельно.")));
@@ -780,9 +791,7 @@ function renderReviewSelection() {
       tr("Проверить"), () => requestReview(), manualCount ? "secondary" : "primary", busy));
   }
   if (selected && manualCount && ReviewUI.view !== "history") {
-    const skip = workButton("Пропустить", skipSelectedFindings, "secondary", busy);
-    skip.title = tr("Закрыть без правила");
-    controls.append(skip);
+    controls.append(workButton("Закрыть без правила", closeSelectedFindings, "secondary", busy));
   }
   if (datasetAvailable) controls.append(batchButton(modelCount!==count ? tr("Добавить примеры в датасет") : tr(selected?"В датасет · {{0}}":"В датасет все {{0}}",[count]), tr("В датасет"),async()=>collectFindings(await selectedPayload(null, true)),"secondary",busy));
   quick.replaceChildren();
@@ -873,7 +882,7 @@ function renderReviewSelection() {
 function pendingFinding(item) {
   return item.state === "open" || item.state === "pending";
 }
-async function skipSelectedFindings() {
+async function closeSelectedFindings() {
   if (ReviewUI.busy || !pickedCount()) return;
   const version = ReviewUI.selectionVersion;
   const selection = await selectedPayload(null, true);
@@ -891,7 +900,7 @@ async function skipSelectedFindings() {
     }
     const failures = result.failures.map(({value, error}) => reviewFailure({value}, {messageKey:error}));
     const summary = [
-      result.skipped || failures.length ? tr("Пропущено находок · {{0}}", [number(result.skipped)])
+      result.skipped || failures.length ? reviewActionLabel("closedCount") + " · " + number(result.skipped)
         : tr("В выборке больше нет находок на проверку."),
       result.dataset?.drafts ? tr("В датасет · проверено {{0}}, черновиков {{1}}", [0, result.dataset.drafts]) : "",
       result.dataset?.error ? tr("Решение сохранено. Добавьте пример из разобранных находок в датасете.") : "",
@@ -990,7 +999,7 @@ async function applyReview(entries, fromCard = false, seen = fromCard ? displaye
   setReviewBusy(false);
   const single = entries.length === 1 && applied === 1 ? entries[0] : null;
   const actionMessage = {
-    defer: "Отложено до конца очереди.",
+    defer: reviewActionLabel("laterDone"),
     "decline-proposal": "Предложение отклонено. Находка осталась на проверке.",
     "accept-proposal": "Предложение принято.",
     dismiss: "Закрыто без правила",
@@ -1008,6 +1017,13 @@ async function applyReview(entries, fromCard = false, seen = fromCard ? displaye
   let updated = await loadReview();
   if (!sameCard || !updated || navigation !== findingNavigation || location.hash !== "#review" || (ReviewUI.detailKey && ReviewUI.detailKey !== first.item.key)) return;
   const key = first.item.key;
+  if (first.action === "defer" && index >= 0 && page.offset + index + 1 >= page.total) {
+    showFinding(null);
+    const focus = document.getElementById("finding-" + key) || $("#review-result");
+    if (focus.id === "review-result") focus.tabIndex = -1;
+    focus.focus({preventScroll:true});
+    return;
+  }
   let next = following.map(id=>updated.items.find(i=>i.key===id)).find(Boolean);
   if (!next && updated.total) {
     const retained = updated.items.findIndex(i=>i.key===key);
