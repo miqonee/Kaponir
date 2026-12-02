@@ -5,6 +5,7 @@ pub(crate) mod coverage;
 pub(crate) mod domains;
 mod path_prefixes;
 pub(crate) mod paths;
+mod read_page;
 use crate::{
     Shared, learning,
     server::{ApiError, authorized, error, internal},
@@ -355,6 +356,47 @@ fn projection(st: &Shared, candidates_only: bool) -> anyhow::Result<Vec<Value>> 
         enrich(st, &mut all, candidates_only, &active_rules(st)?)?;
     }
     Ok(all)
+}
+fn items_by_keys<'a>(
+    st: &Shared,
+    keys: impl IntoIterator<Item = &'a str>,
+) -> anyhow::Result<HashMap<String, Value>> {
+    let keys: HashSet<_> = keys.into_iter().collect();
+    if keys.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids: Vec<i64> = keys
+        .iter()
+        .filter_map(|key| key.strip_prefix("detector:")?.parse().ok())
+        .collect();
+    let mut rows = st.with_vault(|_, v| {
+        let mut rows = v
+            .journal_rows_by_id(&ids)?
+            .iter()
+            .map(detector_item)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        for key in keys {
+            if let Some(id) = key
+                .strip_prefix("learning:")
+                .filter(|id| id.starts_with("learning:entry:"))
+                && let Some(data) = v.app_record(id)?
+            {
+                let item = learning_item(serde_json::to_value(serde_json::from_slice::<
+                    learning::Entry,
+                >(&data)?)?);
+                if item["key"] == key {
+                    rows.push(item);
+                }
+            }
+        }
+        Ok(rows)
+    })?;
+    enrich(st, &mut rows, true, &active_rules(st)?)?;
+    page_details(st, &mut rows)?;
+    Ok(rows
+        .into_iter()
+        .map(|item| (item["key"].as_str().unwrap().to_owned(), item))
+        .collect())
 }
 fn enrich(st: &Shared, all: &mut [Value], subset: bool, rules: &ActiveRules) -> anyhow::Result<()> {
     if all.is_empty() {
@@ -1102,37 +1144,44 @@ async fn list(
 ) -> ResultJson {
     authorized(&st, &headers, true)?;
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
-    let (pending, selected) = filtered(&st, &q).map_err(internal)?;
-    let total = selected.len();
-    let model_count = total
-        + selected
-            .iter()
-            .filter_map(|row| row["path_group"]["paths"].as_array())
-            .map(|paths| paths.len() - 1)
-            .sum::<usize>();
-    let snapshot = if q.stable == Some(true) && q.snapshot.is_none() && total > limit {
-        let saved = SavedSelection::from_items(&selected);
-        // Include the full membership so a snapshot cannot acquire new duplicates later.
-        let id = blake3::hash(&serde_json::to_vec(&saved).map_err(|e| internal(e.into()))?)
-            .to_hex()
-            .to_string();
-        write(
-            &st,
-            &format!("selection:{id}"),
-            "review-selection",
-            &selection_record(&saved),
-        )
-        .map_err(internal)?;
-        Some(id)
+    let read_page::Page {
+        pending,
+        total,
+        model_count,
+        snapshot,
+        offset,
+        mut page,
+    } = if read_page::recent_history(&q) {
+        read_page::history(&st, &q, limit).map_err(internal)?
     } else {
-        q.snapshot.clone()
+        let (pending, selected) = filtered(&st, &q).map_err(internal)?;
+        let total = selected.len();
+        let model_count = total
+            + selected
+                .iter()
+                .filter_map(|row| row["path_group"]["paths"].as_array())
+                .map(|paths| paths.len() - 1)
+                .sum::<usize>();
+        let snapshot = read_page::pin(&st, &q, total, limit, || {
+            SavedSelection::from_items(&selected)
+        })
+        .map_err(internal)?;
+        let offset = q.offset.unwrap_or(0).min(total);
+        let page = selected
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect::<Vec<_>>();
+
+        read_page::Page {
+            pending,
+            total,
+            model_count,
+            snapshot,
+            offset,
+            page,
+        }
     };
-    let offset = q.offset.unwrap_or(0).min(total);
-    let mut page = selected
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .collect::<Vec<_>>();
     page_details(&st, &mut page).map_err(internal)?;
     let sources = ["categorization", "analysis"].map(|role| {
         learning::review_configuration(&st, role, None)
@@ -1299,10 +1348,12 @@ impl Selection {
             }
             None => self.keys.clone(),
         };
-        let mut all: HashMap<_, _> = items(st)?
-            .into_iter()
-            .map(|i| (i["key"].as_str().unwrap().to_owned(), i))
-            .collect();
+        let mut all = items_by_keys(
+            st,
+            keys.iter()
+                .filter(|key| !excluded.contains(key))
+                .map(String::as_str),
+        )?;
         let mut seen = HashSet::new();
         keys.into_iter()
             .filter(|key| !excluded.contains(key) && seen.insert(key.clone()))
@@ -1913,10 +1964,7 @@ async fn run_packets(
             Ok(selected)
         })?
     } else {
-        items(st)?
-            .into_iter()
-            .map(|i| (i["key"].as_str().unwrap().to_owned(), i))
-            .collect()
+        items_by_keys(st, targets.iter().map(|target| target.key.as_str()))?
     };
     let pending_targets;
     let targets = if is_automatic {
