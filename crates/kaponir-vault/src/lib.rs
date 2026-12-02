@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS journal (
     nonce BLOB NOT NULL,
     ct BLOB NOT NULL
 );
+CREATE INDEX IF NOT EXISTS journal_status ON journal(status);
 CREATE TABLE IF NOT EXISTS sessions (
     blind BLOB PRIMARY KEY,
     updated INTEGER NOT NULL,
@@ -551,10 +552,43 @@ impl SqliteVault {
         status: Option<&str>,
         limit: usize,
     ) -> Result<Vec<JournalRow>, VaultError> {
-        self.journal_rows(
-            "WHERE (?1 IS NULL OR status = ?1) ORDER BY count DESC, last_seen DESC LIMIT ?2",
-            params![status, limit as i64],
-        )
+        match status {
+            Some(status) => self.journal_rows(
+                "WHERE status = ?1 ORDER BY count DESC, last_seen DESC LIMIT ?2",
+                params![status, limit as i64],
+            ),
+            None => self.journal_rows(
+                "ORDER BY count DESC, last_seen DESC LIMIT ?1",
+                [limit as i64],
+            ),
+        }
+    }
+
+    /// Sort the history catalog without reading any decided detector excerpt.
+    pub fn decided_journal_clocks(&self) -> Result<Vec<(i64, i64)>, VaultError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT id, last_seen FROM journal WHERE status != 'open'")
+            .map_err(db)?;
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(db)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db)
+    }
+
+    /// Fetch selected IDs only, and keep below SQLite's historical parameter limit.
+    pub fn journal_rows_by_id(&self, ids: &[i64]) -> Result<Vec<JournalRow>, VaultError> {
+        let mut rows = Vec::new();
+        for chunk in ids.chunks(256) {
+            let params = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            rows.extend(self.journal_rows(
+                &format!("WHERE id IN ({params})"),
+                rusqlite::params_from_iter(chunk),
+            )?);
+        }
+        Ok(rows)
     }
 
     /// Fetch one finding for review without decrypting the entire journal.

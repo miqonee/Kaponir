@@ -329,7 +329,37 @@ fn action_item(st: &Shared, origin: &str, id: &str) -> anyhow::Result<Option<Val
 }
 
 pub(crate) fn items(st: &Shared) -> anyhow::Result<Vec<Value>> {
-    let rows = st.with_vault(|_, v| Ok(v.journal(None, i64::MAX as usize)?))?;
+    let mut rows = projection(st, false)?;
+    page_details(st, &mut rows)?;
+    Ok(rows)
+}
+
+/// Don't prune by projected status or LIMIT: open rows may become covered (and return if a rule is edited).
+/// Raw terminal detector decisions cannot return automatically. Only learning conflicts for an existing
+/// rule and raw pending entries can enter the queue; read every candidate needed for exact grouping.
+fn projection(st: &Shared, candidates_only: bool) -> anyhow::Result<Vec<Value>> {
+    let mut all = st.with_vault(|_, v| {
+        let mut rows = v
+            .journal(candidates_only.then_some("open"), i64::MAX as usize)?
+            .iter()
+            .map(detector_item)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        rows.extend(
+            learning::review_entries(v, candidates_only)?
+                .into_iter()
+                .map(learning_item),
+        );
+        Ok(rows)
+    })?;
+    if !all.is_empty() {
+        enrich(st, &mut all, candidates_only, &active_rules(st)?)?;
+    }
+    Ok(all)
+}
+fn enrich(st: &Shared, all: &mut [Value], subset: bool, rules: &ActiveRules) -> anyhow::Result<()> {
+    if all.is_empty() {
+        return Ok(());
+    }
     let mut events = HashMap::new();
     for event in st.traffic.summary_snapshot().events {
         for id in event.usage.review_ids {
@@ -338,38 +368,51 @@ pub(crate) fn items(st: &Shared) -> anyhow::Result<Vec<Value>> {
                 .or_insert((event.id, event.session_id.clone()));
         }
     }
-    let mut all = Vec::new();
-    for row in rows {
-        let mut item = detector_item(&row)?;
-        if let Some((event, session)) = events.get(&row.id) {
+    for item in &mut *all {
+        if item["origin"] == "detector"
+            && let Some((event, session)) = item["id"]
+                .as_str()
+                .and_then(|id| id.parse::<i64>().ok())
+                .and_then(|id| events.get(&id))
+        {
             item["event_id"] = json!(event);
             item["session"] = json!(session);
             item["source_type"] = json!("session");
         }
-        all.push(item);
     }
-    all.extend(learning::review_entries(st)?.into_iter().map(learning_item));
-    let rules = active_rules(st)?;
     let revision = st.learning.snapshot().revision;
-    let (mut recommendations, mut decisions, mut declined, mut deferred, dataset) =
+    let (mut recommendations, mut decisions, mut declined, mut deferred) =
         st.with_vault(|_, v| {
-            let records = |kind: &str| -> anyhow::Result<HashMap<String, Value>> {
+            let records = |kind: &str, prefix: &str| -> anyhow::Result<HashMap<String, Value>> {
+                if subset {
+                    let n = v.app_record_count(kind)?;
+                    if n == 0 {
+                        return Ok(HashMap::new());
+                    }
+                    if n > all.len() {
+                        let mut rows = HashMap::new();
+                        for row in &*all {
+                            let id = format!("{prefix}:{}", row["key"].as_str().unwrap());
+                            if let Some(bytes) = v.app_record(&id)? {
+                                rows.insert(id, serde_json::from_slice(&bytes)?);
+                            }
+                        }
+                        return Ok(rows);
+                    }
+                }
                 v.app_records(kind, i64::MAX as usize)?
                     .into_iter()
-                    .map(|(id, data)| Ok((id, serde_json::from_slice(&data)?)))
+                    .map(|(id, bytes)| Ok((id, serde_json::from_slice(&bytes)?)))
                     .collect()
             };
             Ok((
-                records("review-recommendation")?,
-                records("review-decision")?,
-                records("review-declined")?,
-                records("review-deferred")?,
-                crate::dataset::enabled(v)?
-                    .then(|| crate::dataset::example_index(v))
-                    .transpose()?,
+                records("review-recommendation", "review-rec")?,
+                records("review-decision", "review-decision")?,
+                records("review-declined", "review-declined")?,
+                records("review-deferred", "review-deferred")?,
             ))
         })?;
-    for item in &mut all {
+    for item in &mut *all {
         rules.project(item);
         let key = item["key"].as_str().unwrap().to_owned();
         attach_proposal(
@@ -386,18 +429,37 @@ pub(crate) fn items(st: &Shared) -> anyhow::Result<Vec<Value>> {
         {
             item["deferred_at"] = record["created"].clone();
         }
-        item["excerpt_id"] = json!(excerpt_signature(item));
-        if let Some(index) = &dataset {
-            let id = crate::dataset::finding_id(item);
-            let status = index.status(&id);
-            item["in_dataset"] = json!(status.is_some());
-            if let Some(status) = status {
-                item["dataset_id"] = json!(id);
-                item["dataset_status"] = json!(status);
+    }
+    Ok(())
+}
+
+fn page_details(st: &Shared, rows: &mut [Value]) -> anyhow::Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    st.with_vault(|_, v| {
+        let enabled = crate::dataset::enabled(v)?;
+        for item in rows {
+            // Display-only path groups already carry the original representative signature.
+            if item["path_group"].is_object() {
+                continue;
+            }
+            item["excerpt_id"] = json!(excerpt_signature(item));
+            if enabled {
+                let id = crate::dataset::finding_id(item);
+                let example = v
+                    .app_record(&id)?
+                    .map(|bytes| serde_json::from_slice::<Value>(&bytes))
+                    .transpose()?;
+                item["in_dataset"] = json!(example.is_some());
+                if let Some(row) = example {
+                    item["dataset_id"] = json!(id);
+                    item["dataset_status"] = row["status"].clone();
+                }
             }
         }
-    }
-    Ok(all)
+        Ok(())
+    })
 }
 pub(crate) fn routes() -> Router<Shared> {
     Router::new()
@@ -684,7 +746,10 @@ pub(crate) struct Filters {
     limit: Option<usize>,
 }
 fn filtered(st: &Shared, q: &Filters) -> anyhow::Result<(usize, Vec<Value>)> {
-    let all = items(st)?;
+    let all = projection(
+        st,
+        !matches!(q.status.as_deref(), Some("all" | "history" | "selection")),
+    )?;
     let saved = q
         .snapshot
         .as_deref()
@@ -1036,6 +1101,7 @@ async fn list(
     Query(q): Query<Filters>,
 ) -> ResultJson {
     authorized(&st, &headers, true)?;
+    let limit = q.limit.unwrap_or(100).clamp(1, 1000);
     let (pending, selected) = filtered(&st, &q).map_err(internal)?;
     let total = selected.len();
     let model_count = total
@@ -1044,31 +1110,30 @@ async fn list(
             .filter_map(|row| row["path_group"]["paths"].as_array())
             .map(|paths| paths.len() - 1)
             .sum::<usize>();
-    let snapshot =
-        if q.stable == Some(true) && q.snapshot.is_none() && total > q.limit.unwrap_or(100) {
-            let saved = SavedSelection::from_items(&selected);
-            // Include the full membership so a snapshot cannot acquire new duplicates later.
-            let id = blake3::hash(&serde_json::to_vec(&saved).map_err(|e| internal(e.into()))?)
-                .to_hex()
-                .to_string();
-            write(
-                &st,
-                &format!("selection:{id}"),
-                "review-selection",
-                &selection_record(&saved),
-            )
-            .map_err(internal)?;
-            Some(id)
-        } else {
-            q.snapshot.clone()
-        };
+    let snapshot = if q.stable == Some(true) && q.snapshot.is_none() && total > limit {
+        let saved = SavedSelection::from_items(&selected);
+        // Include the full membership so a snapshot cannot acquire new duplicates later.
+        let id = blake3::hash(&serde_json::to_vec(&saved).map_err(|e| internal(e.into()))?)
+            .to_hex()
+            .to_string();
+        write(
+            &st,
+            &format!("selection:{id}"),
+            "review-selection",
+            &selection_record(&saved),
+        )
+        .map_err(internal)?;
+        Some(id)
+    } else {
+        q.snapshot.clone()
+    };
     let offset = q.offset.unwrap_or(0).min(total);
-    let limit = q.limit.unwrap_or(100).clamp(1, 250);
-    let page = selected
+    let mut page = selected
         .into_iter()
         .skip(offset)
         .take(limit)
         .collect::<Vec<_>>();
+    page_details(&st, &mut page).map_err(internal)?;
     let sources = ["categorization", "analysis"].map(|role| {
         learning::review_configuration(&st, role, None)
             .unwrap_or(json!({"role":role,"provider":"none","model":""}))

@@ -2922,15 +2922,23 @@ pub(crate) fn pending_values(
     Ok(values)
 }
 
-pub(crate) fn review_entries(st: &State) -> anyhow::Result<Vec<Value>> {
-    st.with_vault(|_, v| {
+pub(crate) fn review_entries(v: &SqliteVault, candidates_only: bool) -> anyhow::Result<Vec<Value>> {
+    let entries = if candidates_only {
+        let mut entries = list::<Entry>(v, "learning-entry-pending", i64::MAX as usize)?;
+        entries.extend(
+            list::<Entry>(v, "learning-entry-conflict", i64::MAX as usize)?
+                .into_iter()
+                .filter(|e| e.reason == "existing_rule"),
+        );
+        entries
+    } else {
         learning_entries(v, i64::MAX as usize, true)?
-            .into_iter()
-            .map(|entry| Ok(serde_json::to_value(entry)?))
-            .collect()
-    })
+    };
+    entries
+        .into_iter()
+        .map(|e| Ok(serde_json::to_value(e)?))
+        .collect()
 }
-
 pub(crate) fn review_source(st: &State, source: &str) -> anyhow::Result<Value> {
     source_for(&st.learning.snapshot(), source)
 }

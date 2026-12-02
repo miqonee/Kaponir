@@ -108,6 +108,7 @@ pub(super) fn group(rows: Vec<Value>) -> Vec<Value> {
             continue;
         };
         let item = rows[first].as_mut().unwrap();
+        item["excerpt_id"] = json!(super::excerpt_signature(item));
         item["value"] = json!(prefix);
         item["scope"] = json!(scope);
         item["path_group"] =
