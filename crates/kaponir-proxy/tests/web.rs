@@ -106,8 +106,23 @@ impl Control for MemControl {
     }
 
     fn set_corp_domains(&self, scope: Scope, domains: &[String]) -> anyhow::Result<()> {
-        self.file(scope, |f| f.corp.domains = domains.to_vec());
+        self.file(scope, |f| {
+            f.corp
+                .domain_rule_ids
+                .retain(|name, _| domains.contains(name));
+            f.corp.domains = domains.to_vec();
+        });
         Ok(())
+    }
+
+    fn set_managed_domains(
+        &self,
+        scope: Scope,
+        corp: &kaponir_core::rules::CorpSection,
+        _: &str,
+    ) -> anyhow::Result<Engine> {
+        self.file(scope, |f| f.corp = corp.clone());
+        self.build_engine()
     }
 
     fn build_engine(&self) -> anyhow::Result<Engine> {
@@ -1114,6 +1129,17 @@ async fn journal_decisions_become_rules() {
             .unwrap()
     };
 
+    let (status, error) = call(
+        "POST",
+        format!("{base}/api/v1/journal/decide"),
+        Some(
+            json!({"action": "mask", "ids": [id("zorgbilling"), id("quuxledger")], "kind": "dom"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(error["error"]["message"], "use_domain_rules");
+
     // «Никогда не маскировать» → keep-правило, значение остаётся как есть.
     let (s, v) = call(
         "POST",
@@ -1176,6 +1202,60 @@ async fn journal_decisions_become_rules() {
         .0,
         400
     );
+}
+
+#[tokio::test]
+async fn mixed_discovery_approval_installs_domains_in_the_selected_scope() {
+    let base = spawn(None).await;
+    for saved in [false, true] {
+        let name = if saved {
+            "savedzone.example"
+        } else {
+            "manualzone.example"
+        };
+        let quote = format!("Internal DNS zone {name}");
+        let documents = json!([{"name":"hosts","text":format!("{quote}. Budget: 250 USD"),"model_candidates":[
+            {"value":name,"kind":"DOM","quote":quote}
+        ]}]);
+        let (status, preview) = call(
+            "POST",
+            format!("{base}/api/v1/ui/discover"),
+            Some(json!({"documents":documents,"remember":saved})),
+        )
+        .await;
+        assert_eq!(status, 200, "{preview}");
+        let suggestions = preview["suggestions"].as_array().unwrap();
+        let mut ids = vec![
+            suggestions
+                .iter()
+                .find(|s| s["kind"] == "DOM" && s["value"] == name)
+                .unwrap()["id"]
+                .clone(),
+        ];
+        if !saved {
+            ids.push(suggestions.iter().find(|s| s["kind"] == "AMOUNT").unwrap()["id"].clone());
+        }
+        let (status, result) = call("POST", format!("{base}/api/v1/ui/discover/apply"),
+            Some(json!({"saved":saved,"documents":if saved { json!([]) } else { documents },"ids":ids,"scope":"personal"}))).await;
+        assert_eq!(status, 200, "{result}");
+        assert_eq!(result["applied"], ids.len());
+        let (_, sets) = call("GET", format!("{base}/api/v1/rules"), None).await;
+        let personal = &sets
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["scope"] == "personal")
+            .unwrap()["file"];
+        assert!(
+            personal["corp"]["domains"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(name))
+        );
+        let rules = personal["rule"].as_array().unwrap();
+        assert_eq!(rules.len(), 1, "{personal}");
+        assert_eq!(rules[0]["kind"], "AMOUNT");
+    }
 }
 
 #[tokio::test]

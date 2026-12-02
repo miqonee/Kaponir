@@ -375,7 +375,9 @@ def check_directory_rule_conflict(page, api, base):
     expect(errors.locator('.rule-conflict')).to_contain_text('Корпоративные')
     expect(errors.locator('.rule-conflict code')).to_have_text(account)
     errors.get_by_role('button', name='Открыть правило', exact=True).click()
-    expect(page.locator('#rule-global-fixture-account-mask')).to_be_focused()
+    expect(page.locator('#rf-pattern')).to_have_value(account)
+    page.keyboard.press('Escape')
+    expect(page.locator('#rule-global-fixture-account-mask .rule-edit')).to_be_focused()
     assert api('/api/v1/rules') == before
     preview = api('/api/v1/ui/mask', {'text': root+'report.txt', 'commit': False})
     matched_rules = {m['origin'].get('id') for m in preview['replacements']}

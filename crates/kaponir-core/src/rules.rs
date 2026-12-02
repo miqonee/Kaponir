@@ -115,6 +115,82 @@ pub struct CorpSection {
     /// Корпоративные домены: метка регистрируемого домена маскируется всегда.
     #[serde(default)]
     pub domains: Vec<String>,
+    /// Identity of an automatically installed domain, used to guard finding rollback.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub domain_rule_ids: std::collections::BTreeMap<String, String>,
+}
+
+pub(crate) fn valid_domain_name(domain: &str) -> bool {
+    domain.len() <= 253
+        && domain.contains('.')
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
+}
+
+fn full_host(value: &str) -> Option<&str> {
+    let host = value.strip_suffix('.').unwrap_or(value);
+    (valid_domain_name(host) && !host.rsplit('.').next()?.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(host)
+}
+
+/// Resolve a DOM finding to a full host in its original excerpt.
+pub fn domain_target<'a>(
+    value: &'a str,
+    context: &'a str,
+    span: Option<[usize; 2]>,
+) -> Option<&'a str> {
+    resolve_domain(value, context, span, false)
+}
+
+pub(crate) fn document_domain(text: &str, start: usize, end: usize) -> Option<&str> {
+    resolve_domain(text.get(start..end)?, text, Some([start, end]), true)
+}
+
+fn resolve_domain<'a>(
+    value: &'a str,
+    context: &'a str,
+    span: Option<[usize; 2]>,
+    complete_document: bool,
+) -> Option<&'a str> {
+    let full = full_host(value);
+    let Some([start, end]) = span else {
+        return full;
+    };
+    if !context.get(start..end)?.eq_ignore_ascii_case(value)
+        || context[..start].ends_with(|c: char| c.is_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    let tail = &context[end..];
+    if tail.starts_with(|c: char| c.is_alphanumeric() || c == '-' || c == '_') {
+        return None;
+    }
+    // Web recognizers can report just the sensitive label of a host. Only extend the
+    // recorded occurrence if the end of the suffix is visible (excerpts can be truncated).
+    if !tail
+        .strip_prefix('.')
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
+    {
+        return full;
+    }
+    if value.is_empty()
+        || !value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'.')
+    {
+        return None;
+    }
+    let length = tail
+        .find(|c: char| c.is_whitespace() || "/:?#,;)\"'<>]".contains(c))
+        .or_else(|| complete_document.then_some(tail.len()))?;
+    full_host(&context[start..end + length])
 }
 
 /// Versioned, context-limited public entries. These never create a KEEP candidate.
@@ -260,5 +336,36 @@ impl ScopedRules {
                 .map(str::to_owned),
         );
         lexicon
+    }
+}
+
+#[cfg(test)]
+mod domain_tests {
+    use super::domain_target;
+
+    #[test]
+    fn accepts_only_complete_dns_names_without_a_span() {
+        assert_eq!(
+            domain_target("NorthBridge.Example.", "", None),
+            Some("NorthBridge.Example")
+        );
+        for invalid in ["https://corp.example", "127.0.0.1", "-a.example", "corp"] {
+            assert_eq!(domain_target(invalid, "", None), None);
+        }
+    }
+
+    #[test]
+    fn completes_labels_only_at_a_verified_occurrence_with_a_visible_suffix() {
+        let context = "Сервис /Corp.Example/log";
+        let start = context.find("Corp").unwrap();
+        let span = Some([start, start + 4]);
+        assert_eq!(domain_target("corp", context, span), Some("Corp.Example"));
+        assert_eq!(domain_target("else", context, span), None);
+        assert_eq!(domain_target("corp", "ecorp.example/", Some([1, 5])), None);
+        assert_eq!(
+            domain_target("corp", "corporate.example/", Some([0, 4])),
+            None
+        );
+        assert_eq!(domain_target("corp", "corp.examp", Some([0, 4])), None);
     }
 }

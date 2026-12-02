@@ -15,7 +15,7 @@ const reviewReasons = {
   type_format_conflict: "Предложенный тип противоречит формату значения. Автоматическое применение запрещено.",
   type_rechecked: "Исходный тип противоречил формату значения и был перепроверен категоризатором.",
   protected_credential: "Защищённые учётные данные не передаются модели для пересмотра.",
-  use_domain_rules: "Домен добавляется в «Правила доменов», отдельно от обычных правил.",
+  use_domain_rules: "Не удалось определить полный домен по фрагменту. Укажите его в разделе «Правила доменов».",
   review_inconclusive: "Модели недостаточно данных. Выберите решение вручную или повторите пересмотр.",
   review_partial_failure: "Часть ответов модели некорректна. Остальные рекомендации сохранены; записи с ошибками можно пересмотреть отдельно.",
   review_stale: "Рекомендация устарела. Пересмотрите запись заново.",
@@ -160,38 +160,27 @@ function decisionEffect(item, action, prefix) {
 function closeFindingAction(item) {
   return item.origin === "detector" ? "dismiss" : "reject";
 }
-function usesDomainRules(action, kind) {
-  return action === "mask" && kind === "DOM";
+function domainEffect(item) {
+  return item.domain_target
+    ? tr("«{{0}}» будет добавлен в правила доменов.", [item.domain_target])
+    : reviewError("use_domain_rules");
 }
 
-function bareReviewDomain(value) {
-  const host = value.trim().replace(/\.$/, "").toLowerCase();
-  const labels = host.split(".");
-  if (host.length > 253 || labels.length < 2 || /^\d+$/.test(labels.at(-1)) ||
-      !labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return null;
-  return host;
-}
-
-function domainForFinding(item) {
-  const full = bareReviewDomain(item.value);
-  if (full || item.occurrence_keys?.length > 1 || !item.context || !/^[a-z0-9-]+$/i.test(item.value)) return full;
-  const span = item.context_span;
-  if (!Array.isArray(span) || span.length !== 2 || !span.every(Number.isSafeInteger)) return null;
-  const index = byteMap(item.context), start = index(span[0]), end = index(span[1]);
-  if (item.context.slice(start,end).toLowerCase() !== item.value.toLowerCase()) return null;
-  // A stored excerpt may end halfway through the host. Require a visible delimiter.
-  const suffix = item.context.slice(end).match(/^(?:\.[a-z0-9-]+)+(?=\.?(?:[\s/:?#,;)"'<>]|\]))/i);
-  return suffix ? bareReviewDomain(item.value + suffix[0]) : null;
-}
-
-async function openDomainFinding(domain, scope) {
-  showRulesView("list");
+async function openDomainFinding(domain, scope, edit = false) {
+  showRulesView("list", false);
   showRuleSection("domains");
   chooseRuleScope(scope);
   await showTab("rules");
   if (location.hash !== "#rules" || ruleSection !== "domains" || ruleScope !== scope) return;
   const input = document.getElementById("domain-" + scope);
   if (!input) return;
+  if (edit) {
+    const button = [...input.closest(".domain-editor").querySelectorAll(".domain-name")]
+      .find(button => normalizeDomain(button.textContent) === normalizeDomain(domain));
+    if (!button) throw new Error(tr("rule_list_changed"));
+    button.click();
+    return;
+  }
   // Do not overwrite an unsubmitted draft; focus it and let the user replace it.
   if (domain && !input.value.trim()) {
     input.value = domain;
@@ -266,15 +255,14 @@ function reviewCard(item, selectedPane) {
   } else if (hasProposal) {
     const why = proposal.reason;
     const domain = usesDomainRules(proposal.action, proposal.kind);
-    verdict.append(h("p", {}, domain
-      ? tr("Домен добавляется в «Правила доменов», отдельно от обычных правил.")
-      : decisionEffect(item, proposal.action, target)));
+    verdict.append(h("p", {}, domain ? domainEffect(item) : decisionEffect(item, proposal.action, target)));
     if (why && why !== "configured_categorizer") verdict.append(h("p", {class:"decision-reason"}, learningError(why)));
     verdict.append(h("p", {class:"hint"}, [modelName(proposal.model), kindLabel(proposal.kind), scopeLabel(proposal.scope)].filter(Boolean).join(" · ")));
-    if (domain) {
-      primary.append(workButton("Добавить домен", () => openDomainFinding(domainForFinding(item), proposal.scope), "primary", ro));
+    if (domain && !item.domain_target) {
+      primary.append(workButton("Указать домен", () => openDomainFinding(null, proposal.scope), "primary", ro));
     } else {
-      const accept = workButton(effectLabel(item, proposal.action, proposal.scope, target), () => decideProposal(item, true), "primary", ro);
+      const label = domain ? "Добавить домен" : effectLabel(item, proposal.action, proposal.scope, target);
+      const accept = workButton(label, () => decideProposal(item, true), "primary", ro);
       accept.dataset.acceptProposal = "";
       primary.append(accept);
     }
@@ -298,9 +286,10 @@ function reviewCard(item, selectedPane) {
       primary.append(workButton("Уточнить тип моделью", () => requestReview(item, "standard"), "primary", ro));
     } else if (!item.proposal_conflict && reviewIssue(item) !== "type_format_conflict") {
       const draft = reviewDraft(item);
-      primary.prepend(usesDomainRules("mask", draft.kind)
-        ? workButton("Добавить домен", () => openDomainFinding(domainForFinding(item), draft.scope), "primary", ro)
-        : workButton(effectLabel(item, "mask", draft.scope, target), () =>
+      const domain = usesDomainRules("mask", draft.kind);
+      primary.prepend(domain && !item.domain_target
+        ? workButton("Указать домен", () => openDomainFinding(null, draft.scope), "primary", ro)
+        : workButton(domain ? "Добавить домен" : effectLabel(item, "mask", draft.scope, target), () =>
           item.validation_reason ? confirmReview([item], "mask", true) : applyReview([{item, action:"mask", kind:draft.kind, scope:draft.scope}], true), "primary", ro));
     }
   } else if (item.document_rule || item.state === "active" || item.state === "masked" || item.state === "kept") {
@@ -436,8 +425,8 @@ function manualDecision(item) {
     targetField.hidden = !directory;
     const prefix = directory && target.value === "directory" ? directory : null;
     const domain = usesDomainRules(action.value, kind.value);
-    effect.textContent = domain ? tr("Домен добавляется в «Правила доменов», отдельно от обычных правил.") : decisionEffect(item, action.value, prefix);
-    submit.textContent = tr(domain ? "Добавить домен" : "Применить решение");
+    effect.textContent = domain ? domainEffect(item) : decisionEffect(item, action.value, prefix);
+    submit.textContent = tr(domain ? (item.domain_target ? "Добавить домен" : "Указать домен") : "Применить решение");
     preview.replaceChildren(...(prefix ? [directoryPreview(item, prefix)] : []));
   }
   kind.onchange = () => { draft.kind = kind.value; if (!draft.scopeChanged) scope.value = draft.scope = defaultScopeForKind(kind.value); update(); };
@@ -445,7 +434,7 @@ function manualDecision(item) {
   if (!item.proposal?.declined && item.proposal?.action === "keep") action.value = "keep";
   const submit = h("button", {id:"review-confirm-apply",class:"primary",type:"button",onclick:()=>{
     dialog.close();
-    if (usesDomainRules(action.value, kind.value)) return openDomainFinding(domainForFinding(item), scope.value).catch(fail);
+    if (usesDomainRules(action.value, kind.value) && !item.domain_target) return openDomainFinding(null, scope.value).catch(fail);
     applyReview([{item, action:action.value, kind:kind.value, scope:scope.value, whole_path:!targetField.hidden && target.value === "whole"}], true, seen);
   }});
   target.onchange = action.onchange = update; update();
@@ -515,21 +504,26 @@ function findingSource(item) {
 }
 async function openFindingRule(item) {
   const rule=item.document_rule || item.unmatched_rule;
+  const domain = rule?.domain || (!rule && (item.decision?.domain || item.domain));
+  if (domain) return openDomainFinding(domain, rule?.scope || item.decision?.scope || item.scope, true);
   const id=rule ? (rule.id || "index-"+rule.index) : item.decision?.rule_id || item.rule_id;
   const scope=rule?.scope || item.decision?.scope || item.scope;
   $("#rules-query").value = "";
   selectRuleState("all");
   chooseRuleScope(scope);
   showRuleSection("rules");
-  showRulesView("list");
+  showRulesView("list", false);
   await showTab("rules");
   const rowId = "rule-" + scope + "-" + id;
   const row = rule?.index == null ? document.getElementById(rowId) :
     [...$("#rules-list").querySelectorAll("[data-rule-index]")].find(row =>
       row.id === rowId && row.dataset.ruleIndex === String(rule.index));
   if (!row && rule) throw new Error(tr("rule_list_changed"));
-  row?.focus();
-  row?.scrollIntoView({block:"center"});
+  if (row && location.hash === "#rules" && ruleScope === scope && ruleSection === "rules" && rulesView === "list") {
+    const edit = row.querySelector(".rule-edit");
+    edit.focus();
+    edit.click();
+  }
 }
 
 function reviewRuleInfo(rule) {
@@ -942,18 +936,15 @@ function confirmReview(items, operation, fromCard = false) {
   });
   if (!entries.length) return;
   const domainEntry = entry => entry.action !== "decline-proposal" && usesDomainRules(entry.effect, entry.kind);
-  const ordinary = entries.filter(entry => !domainEntry(entry));
   const origin = document.activeElement;
   dialog.replaceChildren(h("div", { class: "review-confirm-body" }, h("h2", { id: "review-confirm-title" }, tr("Проверить изменения")),
     h("p", { class: "hint" }, tr("Записей: {{0}}", [entries.length])),
     operation === "mask" ? h("p", {}, tr("Выбранные значения будут скрываться в будущих запросах.")) : null,
     h("div", { class: "review-confirm-list" }, ...entries.map((entry) => h("div", {}, h("code", {}, operation !== "decline-proposal" && directoryTarget(entry.item, entry.effect, entry.kind) || entry.item.value),
       h("p", {}, `${kindLabel(entry.kind)} · ${scopeLabel(entry.scope)}`),
-      domainEntry(entry) ? workButton("Добавить домен", () => {
-        dialog.close();
-        openDomainFinding(domainForFinding(entry.item), entry.scope).catch(fail);
-      }) : null, operation === "mask" ? null : h("p", { class: "hint" }, operation === "decline-proposal" ? tr("Находка останется на ручной проверке.") : decisionEffect(entry.item,entry.effect,directoryTarget(entry.item,entry.effect,entry.kind))), entry.item.validation_reason ? h("p",{class:"hint"},reviewError(entry.item.validation_reason)) : null))),
-    h("div", { class: "form-actions" }, h("button", { class: "primary", id: "review-confirm-apply", disabled: !ordinary.length, onclick: () => { dialog.close(); origin?.focus(); applyReview(ordinary, fromCard, seen); } }, ordinary.length === entries.length ? tr("Применить изменения") : tr("Применить остальные · {{0}}", [number(ordinary.length)])),
+      domainEntry(entry) ? h("p", {class:"hint"}, domainEffect(entry.item))
+        : operation === "mask" ? null : h("p", { class: "hint" }, operation === "decline-proposal" ? tr("Находка останется на ручной проверке.") : decisionEffect(entry.item,entry.effect,directoryTarget(entry.item,entry.effect,entry.kind))), entry.item.validation_reason ? h("p",{class:"hint"},reviewError(entry.item.validation_reason)) : null))),
+    h("div", { class: "form-actions" }, h("button", { class: "primary", id: "review-confirm-apply", onclick: () => { dialog.close(); origin?.focus(); applyReview(entries, fromCard, seen); } }, tr("Применить изменения")),
       h("button", { class: "secondary", autofocus:true, onclick: () => { dialog.close(); origin?.focus(); } }, tr("Отмена")))));
   dialog.showModal();
 }

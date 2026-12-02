@@ -228,8 +228,12 @@ async function copy(text) {
 
 let info = { editable: false, packs: [], stats: {} };
 
+let infoRequest = 0;
 async function loadInfo() {
-  info = await api('/api/v1/ui/info');
+  const request = ++infoRequest;
+  const updated = await api('/api/v1/ui/info');
+  if (request !== infoRequest) return;
+  info = updated;
   const s = info.stats || {};
   $('#who').textContent = tr("{{0}} · vault: {{1}} · префикс {{2}}", [info.owner, s.entries ?? 0, info.prefix]);
   const badge = $('#review-badge');
@@ -388,6 +392,18 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape') hidePop();
 const lastKind = () => localStorage.getItem('kaponir-kind') || 'CUSTOM';
 const normKind = (k) => (k || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
 
+function usesDomainRules(action, kind) {
+  return action === "mask" && kind === "DOM";
+}
+
+function bareReviewDomain(value) {
+  const host = value.trim().replace(/\.$/, "").toLowerCase();
+  const labels = host.split(".");
+  if (host.length > 253 || labels.length < 2 || /^\d+$/.test(labels.at(-1)) ||
+      !labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return null;
+  return host;
+}
+
 function kindInput(value) {
   return h('input', { value: value || lastKind(), list: 'kinds', spellcheck: 'false', 'aria-label': tr("Тип токена") });
 }
@@ -398,7 +414,7 @@ function maskMenu(value, x, y, suggestedKind) {
   if (!value) return;
   if (value.includes('\n')) return toast(tr("Выделите значение в пределах одной строки"), true);
   if ([...value].length < MIN_VALUE) return toast(tr("Слишком короткое значение: нужно хотя бы {{0}} символа", [MIN_VALUE]), true);
-  const kind = kindInput(suggestedKind);
+  const kind = kindInput(suggestedKind || (bareReviewDomain(value) ? 'DOM' : null));
   const go = (fn) => async () => {
     const k = normKind(kind.value);
     if (!k) return toast(tr("Укажите тип токена латиницей, например SVC"), true);
@@ -412,12 +428,27 @@ function maskMenu(value, x, y, suggestedKind) {
     h('div', { class: 'row' }, h('label', { text: tr("Тип") }), kind),
     h('div', { class: 'btns' },
       h('button', { class: 'primary', onclick: go(async (k) => { addAdhoc(value, k); }) }, tr("Только в этом тексте")),
-      h('button', { disabled: ro, onclick: go((k) => addRule('personal', { kind: k, value })) }, tr("Всегда маскировать — личные правила")),
-      h('button', { disabled: ro, onclick: go((k) => addRule('team', { kind: k, value })) }, tr("Всегда маскировать — правила команды")),
+      persistentMaskButton('personal', value, kind, go),
+      persistentMaskButton('team', value, kind, go),
       h('div', { class: 'sep' }),
       h('button', { disabled: ro, onclick: go(() => addRule('personal', { kind: 'KEEP', action: 'keep', value })) }, tr("Никогда не маскировать — личные правила")),
     ),
   );
+}
+
+function persistentMaskButton(scope, value, kind, run) {
+  const button = h('button', {disabled:!info.editable,
+    onclick:run(k => usesDomainRules('mask', k)
+      ? openDomainFinding(bareReviewDomain(value), scope)
+      : addRule(scope, {kind:k, value}))});
+  function updateLabel() {
+    button.textContent = usesDomainRules('mask', normKind(kind.value))
+      ? tr("Добавить домен · {{0}}", [SCOPE_TITLES[scope]])
+      : tr(scope === 'team' ? "Всегда маскировать — правила команды" : "Всегда маскировать — личные правила");
+  }
+  kind.addEventListener('input', updateLabel);
+  updateLabel();
+  return button;
 }
 
 async function addRule(scope, rule, quiet = false) {
@@ -431,10 +462,12 @@ async function afterRulesChanged() {
   maskRulesDirty = true;
   ++M.seq; // Ignore a preview computed against the old rules.
   M.persisted = false;
-  const refreshes = [loadInfo()];
-  if (!$('#tab-rules').hidden && !$('#rules-catalog').hidden) refreshes.push(loadRules());
+  void loadInfo().catch(fail);
+  const refreshes = [];
+  if (!$('#tab-rules').hidden && rulesView === 'list') refreshes.push(loadRules());
+  if (!$('#tab-rules').hidden && rulesView === 'audit') refreshes.push(loadAudit());
   if (!$('#tab-review').hidden) refreshes.push(loadJournal());
-  if (!$('#tab-mask').hidden) void runMask();
+  if (!$('#tab-mask').hidden) refreshes.push(runMask());
   await Promise.all(refreshes);
 }
 
@@ -738,8 +771,8 @@ function uncertainMenu(x, cx, cy) {
     h('div', { class: 'row' }, h('label', { text: tr("Тип") }), kind),
     h('div', { class: 'btns' },
       h('button', { class: 'primary', onclick: act(async (k) => addAdhoc(x.surface, k)) }, tr("Замаскировать только здесь")),
-      h('button', { disabled: ro, onclick: act((k) => addRule('personal', { kind: k, value: x.surface })) }, tr("Всегда маскировать — личные правила")),
-      h('button', { disabled: ro, onclick: act((k) => addRule('team', { kind: k, value: x.surface })) }, tr("Всегда маскировать — правила команды")),
+      persistentMaskButton('personal', x.surface, kind, act),
+      persistentMaskButton('team', x.surface, kind, act),
       h('div', { class: 'sep' }),
       h('button', { disabled: ro, onclick: act(() => addRule('personal', { kind: 'KEEP', action: 'keep', value: x.surface })) }, tr("Это не секрет — личные правила")),
     ),
@@ -969,16 +1002,24 @@ function renderDiscover() {
         if (checkbox.checked) D.selected.add(s.id); else D.selected.delete(s.id);
         updateDiscoverStatus();
         $('#d-apply').disabled = D.busy || !info.editable || !D.selected.size;
-  $('#d-reject').disabled = D.busy || !info.editable || !D.selected.size;
+        $('#d-reject').disabled = D.busy || !info.editable || !D.selected.size;
         $('#d-none').disabled = !D.selected.size;
       });
       const scores=(s.examples||[]).map(e=>e.s1_score).filter(v=>v!=null);
       const scoreLabel=scores.length ? ' · S1: '+Math.min(...scores).toFixed(2)+'–'+Math.max(...scores).toFixed(2) : '';
+      const examples = h('details', {class:'document-examples'},
+        h('summary', {}, tr('Фрагменты · {{0}}', [(s.examples || []).length]) + scoreLabel));
+      examples.addEventListener('toggle', () => {
+        if (examples.open && examples.childElementCount === 1 && s.examples?.length) {
+          examples.append(...s.examples.map(e => h('div', {},
+            h('p', {class:'hint'}, e.document + ' · ' + e.start + '–' + e.end + ' · S1: ' + (e.s1_score == null ? '—' : e.s1_score.toFixed(2))),
+            h('pre', {class:'mono candidate-fragment'}, candidateExcerpt(e.context, s.value, e.context_span)))));
+        }
+      });
       return h('tr', {},
         h('td', {}, checkbox), h('td', {}, kindBadge(s.kind)), h('td', { class: 'mono', text: s.value }),
         h('td', { class: 'num', text: s.count }), h('td', { class: 'num', text: s.documents }),
-        h('td', { text: s.reason.split('; ').map(reason => reason.startsWith('кандидат детектора ') ? tr('Кандидат детектора {{0}}', [reason.slice('кандидат детектора '.length)]) : tr(reason)).join('; ') }), h('td', {}, h('details', {class:'document-examples'}, h('summary', {}, tr('Фрагменты · {{0}}', [(s.examples||[]).length])+scoreLabel),
-          ...(s.examples||[]).map(e => h('div', {}, h('p', {class:'hint'}, e.document + ' · ' + e.start + '–' + e.end + ' · S1: ' + (e.s1_score == null ? '—' : e.s1_score.toFixed(2))), h('pre', {class:'mono candidate-fragment'}, candidateExcerpt(e.context, s.value, e.context_span)))))));
+        h('td', { text: s.reason.split('; ').map(reason => reason.startsWith('кандидат детектора ') ? tr('Кандидат детектора {{0}}', [reason.slice('кандидат детектора '.length)]) : tr(reason)).join('; ') }), h('td', {}, examples));
     })))));
 }
 
@@ -1123,22 +1164,17 @@ async function decideDiscover(action, ids = new Set(D.selected)) {
     for (const id of ids) D.selected.delete(id);
     toast(tr(action === 'mask' ? 'Сохранено MASK-правил: {{0}}' : 'Сохранено отрицательных меток: {{0}}', [result.applied]));
     if (action === 'mask') await afterRulesChanged();
-  } catch(e) { fail(e); }
+  } catch(e) { fail(e.messageKey === 'use_domain_rules' ? new Error(reviewError(e.messageKey)) : e); }
   finally { D.busy=false; renderDiscover(); }
 }
 $('#d-apply').addEventListener('click', () => {
   const dialog=h('dialog',{class:'review-confirm'});
   const selected=D.report.suggestions.filter(s=>D.selected.has(s.id));
-  const ordinary = new Set(selected.filter(s => s.kind !== 'DOM').map(s => s.id));
+  const ids = new Set(selected.map(s => s.id));
   dialog.append(h('div',{class:'review-confirm-body'},h('h2',{},tr('Проверить изменения')),
-    h('p',{},tr('Будут созданы правила маскирования · {{0}}',[ordinary.size]),' · ',scopeLabel($('#d-scope').value)),
-    h('ul',{class:'review-confirm-list'},selected.map(s=>h('li',{},s.value,' · ',kindLabel(s.kind),
-      s.kind === 'DOM' ? workButton('Добавить домен', () => {
-        dialog.close();
-        const example = s.examples?.length === 1 ? s.examples[0] : {};
-        return openDomainFinding(domainForFinding({...example, value:s.value}), $('#d-scope').value);
-      }) : null))),
-    workButton('Применить изменения',()=>{dialog.close();return decideDiscover('mask', ordinary);},'primary',!ordinary.size),
+    h('p',{},tr('Будут созданы правила маскирования · {{0}}',[ids.size]),' · ',scopeLabel($('#d-scope').value)),
+    h('ul',{class:'review-confirm-list'},selected.map(s=>h('li',{},s.value,' · ',s.kind === 'DOM' ? tr('Правила доменов') : kindLabel(s.kind)))),
+    workButton('Применить изменения',()=>{dialog.close();return decideDiscover('mask', ids);},'primary',!ids.size),
     workButton('Отмена',()=>dialog.close())));
   dialog.onclose=()=>dialog.remove();document.body.append(dialog);dialog.showModal();
 });
@@ -1194,34 +1230,47 @@ const RULE_EXAMPLES = {
 const rf = $('#rf');
 const F = rf.elements;
 let rulePatternEdit = null;
+let ruleEditorVersion = 0;
+const ruleEditor = $('#rule-editor');
+const ruleSubmit = rf.querySelector('[type=submit]');
+function creatingDomain() {
+  return !rulePatternEdit && F.ptype.value === 'value' && usesDomainRules(F.action.value, normKind(F.kind.value));
+}
 function syncRuleForm() {
   const [ph, sample, hint] = RULE_EXAMPLES[F.ptype.value];
-  $("#rf-sample").placeholder = sample;
-  F.pattern.placeholder = ph;
-  $('#rf-hint').textContent = tr(hint);
+  $('#rf-sample').placeholder = sample;
+  const domain = creatingDomain();
+  $('#rf-test').hidden = domain;
+  F.pattern.placeholder = domain ? 'company.example' : ph;
+  $('#rf-hint').textContent = domain ? tr("Маскирование действует и для поддоменов.") : tr(hint);
+  const label = rulePatternEdit ? "Сохранить изменения" : domain ? "Добавить домен" : "Создать правило";
+  ruleSubmit.dataset.i18n = label;
+  ruleSubmit.textContent = tr(label);
   const global = F.scope.value === 'global';
   const editing = rulePatternEdit !== null;
   const patternOnly = Boolean(rulePatternEdit?.finding);
   F.scope.disabled = editing;
   for (const field of [F.action, F.note, F.case_sensitive]) field.disabled = patternOnly;
-  F.enforced.closest("label").hidden = !global;
+  F.note.closest('label').hidden = domain;
+  F.case_sensitive.closest('label').hidden = domain;
+  F.enforced.closest("label").hidden = !global || domain;
   F.enforced.disabled = patternOnly || !global;
   if (!global) F.enforced.checked = false;
   const keep = F.action.value === 'keep';
   // У шаблона тип задают слоты {SVC}.
   const showKind = !keep && F.ptype.value !== 'template';
   F.kind.disabled = patternOnly || !showKind;
-  F.strategy.disabled = patternOnly || keep;
+  F.strategy.disabled = patternOnly || keep || domain;
   F.kind.closest('label').hidden = !showKind;
-  F.strategy.closest('label').hidden = keep;
+  F.strategy.closest('label').hidden = keep || domain;
   F.pattern.setCustomValidity('');
 }
 for (const n of ['ptype', 'scope', 'action']) rf[n].addEventListener('change', syncRuleForm);
+F.kind.addEventListener('input', syncRuleForm);
 syncRuleForm();
 
-const ruleEditor = $('#rule-editor');
-const ruleSubmit = rf.querySelector('[type=submit]');
 function openRuleEditor(scope, edit = null) {
+  ++ruleEditorVersion;
   rulePatternEdit = edit;
   rf.reset();
   $("#rf-test").open = false;
@@ -1243,13 +1292,9 @@ function openRuleEditor(scope, edit = null) {
     F.strategy.value = rule.strategy || '';
     if (finding) excerpt.querySelector('blockquote').replaceChildren(candidateExcerpt(finding.context, finding.value, finding.context_span));
   }
-  for (const [element, label] of [
-    [$('#rule-editor-title'), edit ? "Изменить правило" : "Новое правило"],
-    [ruleSubmit, edit ? "Сохранить изменения" : "Создать правило"],
-  ]) {
-    element.dataset.i18n = label;
-    element.textContent = tr(label);
-  }
+  const title = $('#rule-editor-title');
+  title.dataset.i18n = edit ? "Изменить правило" : "Новое правило";
+  title.textContent = tr(title.dataset.i18n);
   $('#rf-error').textContent = '';
   F.kind.setCustomValidity('');
   syncRuleForm();
@@ -1262,6 +1307,8 @@ F.pattern.addEventListener('input', () => F.pattern.setCustomValidity(''));
 rf.addEventListener('submit', async (event) => {
   event.preventDefault();
   const edit = rulePatternEdit;
+  const version = ruleEditorVersion;
+  const editorIsCurrent = () => ruleEditor.open && version === ruleEditorVersion;
   const keep = F.action.value === 'keep';
   const scope = F.scope.value;
   const rule = {
@@ -1276,6 +1323,13 @@ rf.addEventListener('submit', async (event) => {
   if (!rule.kind && F.kind.disabled) rule.kind = 'CUSTOM';
   F.kind.setCustomValidity(rule.kind ? '' : tr("Укажите тип токена латиницей, например SVC"));
   F.pattern.setCustomValidity(rule[F.ptype.value].trim() ? '' : tr("Введите значение для поиска"));
+  const domain = creatingDomain() ? normalizeDomain(F.pattern.value) : null;
+  const domainSet = domain === null ? null : catalogSets.find(set => set.scope === scope);
+  if (domain !== null && !domainSet) {
+    $('#rf-error').textContent = tr("rule_list_changed");
+    return;
+  }
+  if (domainSet) validateDomain(F.pattern, domain, domainSet.file.corp.domains);
   if (!rf.reportValidity()) return;
   if (ruleSubmit.disabled) return;
   ruleSubmit.disabled = true;
@@ -1292,34 +1346,49 @@ rf.addEventListener('submit', async (event) => {
           }}),
         },
       });
-      if (rulePatternEdit === edit) ruleEditor.close();
-      edit.onSaved?.();
-      if (!edit.finding && selectedRuleState().value !== 'all') {
-        selectRuleState(edit.rule.disabled ? 'disabled' : rule.action);
+      if (editorIsCurrent()) {
+        ruleEditor.close();
+        if (!edit.finding && !edit.fromAudit && selectedRuleState().value !== 'all') {
+          selectRuleState(edit.rule.disabled ? 'disabled' : rule.action);
+        }
       }
+      edit.onSaved?.();
       toast(tr("Правило обновлено."));
+    } else if (domainSet) {
+      await writeDomains(domainSet, [...domainSet.file.corp.domains, domain]);
+      if (editorIsCurrent()) {
+        ruleEditor.close();
+        showRuleSection('domains');
+        chooseRuleScope(scope);
+      }
+      toast(tr("Домен добавлен в группу «{{0}}»", [SCOPE_TITLES[scope]]));
     } else {
       await api('/api/v1/rules', {method:'POST', body:{scope, rule}});
-      chooseRuleScope(scope);
-      if (selectedRuleState().value !== 'all') selectRuleState(rule.action);
-      if (!ruleSearchText(rule).includes($('#rules-query').value.trim().toLocaleLowerCase())) $('#rules-query').value = '';
-      if (rulePatternEdit === edit) ruleEditor.close();
+      if (editorIsCurrent()) {
+        ruleEditor.close();
+        chooseRuleScope(scope);
+        if (selectedRuleState().value !== 'all') selectRuleState(rule.action);
+        if (!ruleSearchText(rule).includes($('#rules-query').value.trim().toLocaleLowerCase())) $('#rules-query').value = '';
+      }
       toast(tr("Правило добавлено: {{0}}", [SCOPE_TITLES[scope].toLowerCase()]));
     }
     await afterRulesChanged();
-    if (edit && !edit.finding && !$('#tab-rules').hidden && ruleSection === 'rules' && ruleScope === scope) {
+    if (edit && !edit.finding && !edit.fromAudit && !$('#tab-rules').hidden && ruleSection === 'rules' && ruleScope === scope) {
       const updated = document.getElementById('rule-' + scope + '-' + (edit.rule.id || 'index-' + edit.index));
       if (document.activeElement === document.body) {
         (updated && !updated.hidden ? $('.rule-edit', updated) : $('#rules-query')).focus({preventScroll:true});
       }
     }
   } catch (error) {
-    if (edit && !edit.finding && error.messageKey === 'rule_list_changed') {
-      if (ruleEditor.open && rulePatternEdit === edit) ruleEditor.close();
+    if (domainSet && error.messageKey === 'rule_list_changed') {
       await loadRules().catch(fail);
-      if (!$('#tab-rules').hidden && document.activeElement === document.body) $('#rules-query').focus();
+      if (editorIsCurrent()) $('#rf-error').textContent = tr("Список доменов обновлён. Проверьте его и повторите действие.");
+    } else if (edit && !edit.finding && error.messageKey === 'rule_list_changed') {
+      if (editorIsCurrent()) ruleEditor.close();
+      await (edit.fromAudit ? loadAudit() : loadRules()).catch(fail);
+      if (!$('#tab-rules').hidden && document.activeElement === document.body) $(edit.fromAudit ? '#audit-refresh' : '#rules-query').focus();
       fail(error);
-    } else if (ruleEditor.open && rulePatternEdit === edit) $('#rf-error').textContent = error.message;
+    } else if (editorIsCurrent()) $('#rf-error').textContent = error.message;
     else fail(error);
   } finally {
     ruleSubmit.disabled = false;
@@ -1336,6 +1405,7 @@ const selectedRuleState = () => $('#rules-state input:checked');
 const scopeInputs = [...$('#rules-scope').querySelectorAll('input')];
 let ruleScope = sessionStorage.getItem('kaponir-rules-scope');
 let ruleSection = 'rules';
+let catalogSets = [];
 
 function chooseRuleScope(scope, remember = true) {
   const input = scopeInputs.find(input => input.value === scope);
@@ -1345,7 +1415,7 @@ function chooseRuleScope(scope, remember = true) {
   if (remember) sessionStorage.setItem('kaponir-rules-scope', ruleScope);
   $('#rule-scope-title').textContent = SCOPE_TITLES[ruleScope];
   $('#rule-scope-title').title = input.parentElement.title;
-  for (const group of $('#rules-domains').children) group.hidden = group.dataset.scope !== ruleScope;
+  renderScopePanel();
   filterRules();
 }
 $('#rules-scope').addEventListener('change', event => chooseRuleScope(event.target.value));
@@ -1365,7 +1435,8 @@ function showRuleSection(section) {
     $('#scope-' + tab.dataset.section).hidden = !active;
   }
   $('#rules-new').hidden = section !== 'rules';
-  if ($('#rules-list table').tBodies.length) filterRules();
+  renderScopePanel();
+  if (catalogSets.length) filterRules();
 }
 for (const tab of sectionTabs) {
   tab.addEventListener('focus', () => showRuleSection(tab.dataset.section));
@@ -1395,26 +1466,43 @@ function filterRules() {
   const state = selectedRuleState().value;
   let count = 0, total = 0;
   const otherMatches = [];
-  for (const group of $('#rules-list table').tBodies) {
-    const scope = group.dataset.scope;
-    group.hidden = scope !== ruleScope;
+  const table = $('#rules-list table');
+  const showingRules = ruleSection === 'rules';
+  const bodies = Array.from(table.tBodies);
+  for (const body of bodies) body.hidden = body.dataset.scope !== ruleScope;
+  for (const set of catalogSets) {
+    const scope = set.scope;
+    const rules = set.file.rule || [];
     let matches = 0;
-    for (const row of group.rows) {
-      const hidden = (state !== 'all' && state !== row.dataset.state) || !row.dataset.ruleSearch.includes(query);
-      if (row.hidden !== hidden) row.hidden = hidden;
-      if (!hidden) matches++;
+    if (showingRules && scope === ruleScope) {
+      let body = bodies.find(body => body.dataset.scope === scope);
+      if (!body || !set.revision ||
+          body.dataset.revision !== set.revision || body.dataset.language !== I18N.language) {
+        const rows = rules.map((rule, index) => ruleRow(set, rule, index));
+        const next = h('tbody', {dataset:{scope, revision:set.revision || '', language:I18N.language}}, ...sortRuleRows(rows));
+        if (body) body.replaceWith(next); else table.append(next);
+        body = next;
+      }
+      for (const row of body.rows) {
+        const hidden = (state !== 'all' && state !== row.dataset.state) || !row.dataset.ruleSearch.includes(query);
+        if (row.hidden !== hidden) row.hidden = hidden;
+        if (!hidden) matches++;
+      }
+      count = matches;
+      total = rules.length;
+    } else if (showingRules && query) {
+      set.searchIndex ??= rules.map(rule => ({state:ruleState(rule), text:ruleSearchText(rule)}));
+      for (const entry of set.searchIndex) {
+        if ((state === 'all' || state === entry.state) && entry.text.includes(query)) matches++;
+      }
+      if (matches) otherMatches.push([scope, matches]);
     }
     const stats = $('#rules-scope input[value="' + scope + '"]').parentElement.querySelector('small');
-    stats.textContent = query && ruleSection === 'rules'
-      ? tr("Совпадений · {{0}} из {{1}}", [number(matches), number(group.rows.length)])
-      : tr("Правил {{0}} · доменов {{1}}", [number(group.rows.length), number(group.dataset.domains)]);
-    if (scope === ruleScope) {
-      count = matches;
-      total = group.rows.length;
-    } else if (query && matches) {
-      otherMatches.push([scope, matches]);
-    }
+    stats.textContent = query && showingRules
+      ? tr("Совпадений · {{0}} из {{1}}", [number(matches), number(rules.length)])
+      : tr("Правил {{0}} · доменов {{1}}", [number(rules.length), number(set.file.corp.domains.length)]);
   }
+  if (ruleSection !== 'rules') return;
   $('#rules-match-count').textContent = tr("Показано {{0}} из {{1}}", [number(count), number(total)]);
   $('#rules-clear').hidden = !query && state === 'mask';
   $('#rules-list .table-wrap').hidden = count === 0;
@@ -1512,7 +1600,7 @@ ruleDelete.querySelector('form').addEventListener('submit', async (event) => {
     }
     ruleDelete.close();
     if (!memory) await afterRulesChanged();
-    if (fromAudit) await loadAudit();
+    else if (fromAudit) await loadAudit();
     focusList();
     toast(tr(memory ? "Значение удалено из памяти сессий" : "Правило удалено"));
   } catch (error) {
@@ -1529,10 +1617,26 @@ ruleDelete.querySelector('form').addEventListener('submit', async (event) => {
   } finally { button.disabled = false; }
 });
 
+function ruleState(rule) {
+  return rule.disabled ? 'disabled' : rule.action || 'mask';
+}
+
+function editRuleOnRowClick(event) {
+  if (event.target.closest('button, a, input, select, textarea, label') || !window.getSelection()?.isCollapsed) return;
+  const button = $('.rule-edit', event.currentTarget);
+  button.focus({preventScroll:true});
+  button.click();
+}
+
+function ruleEditButton(value, open, content) {
+  return h('button', {class:'rule-edit text-button', type:'button', 'aria-label':tr("Изменить правило «{{0}}»", [value]),
+    'aria-haspopup':'dialog', 'aria-controls':'rule-editor', onclick:open}, content);
+}
+
 function ruleRow(set, rule, index) {
   const [type, value] = rulePattern(rule);
   const action = rule.action || 'mask';
-  const state = rule.disabled ? 'disabled' : action;
+  const state = ruleState(rule);
   const flags = [type];
   if (rule.enforced) flags.push(tr("Запрет переопределения"));
   if (rule.case_sensitive) flags.push(tr("Учитывать регистр"));
@@ -1541,14 +1645,8 @@ function ruleRow(set, rule, index) {
   const edit = () => openRuleEditor(set.scope, {rule, index, revision:set.revision});
   return h('tr', {id:'rule-'+set.scope+'-'+(rule.id || 'index-'+index), tabindex:-1,
       dataset:{ruleSearch:ruleSearchText(rule), value, scope:set.scope, state, ruleIndex:index},
-      onclick:event => {
-        if (event.target.closest('button, a, input, select, textarea') || !window.getSelection()?.isCollapsed) return;
-        $('.rule-edit', event.currentTarget).focus({preventScroll:true});
-        edit();
-      }},
-    h('td', {class:'rule-subject'}, h('button', {class:'rule-edit text-button', type:'button',
-      'aria-label':tr("Изменить правило «{{0}}»", [value]), 'aria-haspopup':'dialog',
-      'aria-controls':'rule-editor', onclick:edit}, h('strong', {class:'mono', title:rule.id || ''}, value)),
+      onclick:editRuleOnRowClick},
+    h('td', {class:'rule-subject'}, ruleEditButton(value, edit, h('strong', {class:'mono', title:rule.id || ''}, value)),
       h('small', {}, flags.join(' · ')), rule.note ? h('span', {class:'rule-note'}, rule.note) : null,
       source ? workButton('Исходные находки', () => openRuleFindings(rule.id, set.scope), 'text-button') : null),
     h('td', {}, h('span', {class:'rule-action '+state}, tr(action === 'keep' ? 'Оставлять открытым' : 'Маскировать')),
@@ -1612,6 +1710,7 @@ async function loadRules() {
   const table = $('#rules-list table');
   const notice = $('#rules-notice');
   if (!info.editable) {
+    catalogSets = [];
     table.replaceChildren(table.tHead);
     $('#rules-domains').replaceChildren();
     $('#rules-workspace').hidden = true;
@@ -1635,24 +1734,7 @@ async function loadRules() {
     input.parentElement.title = set.location || '';
     return set;
   });
-  const domainForms = $('#rules-domains');
-  const language = I18N.language;
-  const current = (node, set) => set.revision && node?.dataset.revision === set.revision && node.dataset.language === language;
-  for (const set of groups) {
-    const scope = set.scope;
-    const panel = $(`[data-scope="${scope}"]`, domainForms);
-    const body = Array.from(table.tBodies).find(group => group.dataset.scope === scope);
-    if (!current(panel, set)) {
-      const next = domainPanel(set, panel?.querySelector('input').value);
-      Object.assign(next.dataset, {revision:set.revision || '', language});
-      if (panel) panel.replaceWith(next); else domainForms.append(next);
-    }
-    if (!current(body, set)) {
-      const rows = (set.file.rule || []).map((rule, index) => ruleRow(set, rule, index));
-      const next = h('tbody', {dataset:{scope, domains:set.file.corp.domains.length, revision:set.revision || '', language}}, ...sortRuleRows(rows));
-      if (body) body.replaceWith(next); else table.append(next);
-    }
-  }
+  catalogSets = groups;
   if (!groups.some(set => set.scope === ruleScope)) {
     const initial = groups.find(set => set.file.rule?.some(r => !r.disabled && r.action !== 'keep')) ||
       groups.find(set => set.file.rule?.length || set.file.corp.domains.length);
@@ -1663,16 +1745,48 @@ async function loadRules() {
   $('#rules-workspace').hidden = false;
 }
 
-function domainPanel(set, draft = '') {
+function renderScopePanel() {
+  if (ruleSection !== 'domains') return;
+  const set = catalogSets.find(set => set.scope === ruleScope);
+  if (!set) return;
+  const container = $('#rules-domains');
+  const panel = container.querySelector('[data-scope="' + ruleScope + '"]');
+  if (!panel || !set.revision || panel.dataset.revision !== set.revision || panel.dataset.language !== I18N.language) {
+    const next = domainPanel(set, panel);
+    Object.assign(next.dataset, {revision:set.revision || '', language:I18N.language});
+    if (panel) panel.replaceWith(next); else container.append(next);
+  }
+  for (const group of container.children) group.hidden = group.dataset.scope !== ruleScope;
+}
+
+function normalizeDomain(value) {
+  return value.trim().replace(/^\.+|\.+$/g, '').toLowerCase();
+}
+
+function validateDomain(input, domain, domains, original = null) {
+  let error = '';
+  if (!domain.includes('.') || /[\s/:@"']/.test(domain)) {
+    error = tr("Введите домен без протокола и пути, например company.example");
+  } else if (domains.some(saved => saved !== original && normalizeDomain(saved) === domain)) {
+    error = tr("Этот домен уже есть в выбранной группе");
+  }
+  input.setCustomValidity(error);
+}
+
+function writeDomains(set, domains) {
+  const query = set.revision ? '?revision=' + encodeURIComponent(set.revision) : '';
+  return api('/api/v1/rules/' + set.scope + '/domains' + query, {method:'PUT', body:{domains}});
+}
+
+function domainPanel(set, previous) {
   const domains = set.file.corp.domains;
   const id = 'domain-' + set.scope;
-  const input = h('input', {id, name:'domain', required:true, spellcheck:'false',
-    placeholder:'company.example', value:draft});
+  const inputAttrs = {name:'domain', required:true, spellcheck:'false', autocapitalize:'none', autocorrect:'off'};
+  const input = h('input', {...inputAttrs, id, placeholder:'company.example', value:previous?.querySelector('.domain-add input').value || ''});
   const preview = h('div', {class:'domain-preview'});
-  const normalize = domain => domain.trim().replace(/^\.+|\.+$/g, '').toLowerCase();
   function updatePreview() {
     input.setCustomValidity('');
-    const sample = normalize(input.value.trim() || domains[0] || 'company.example');
+    const sample = normalizeDomain(input.value.trim() || domains[0] || 'company.example');
     const suffix = sample.split('.').slice(1).join('.');
     preview.hidden = !suffix || /[\s/:@]/.test(sample);
     preview.replaceChildren(h('span', {}, tr("Пример маскирования")), h('code', {}, 'git.' + sample),
@@ -1682,42 +1796,77 @@ function domainPanel(set, draft = '') {
   updatePreview();
   const form = h('form', {class:'domain-add', onsubmit:event => {
     event.preventDefault();
-    const domain = normalize(input.value);
-    if (!domain.includes('.') || /[\s/:@"']/.test(domain)) {
-      input.setCustomValidity(tr("Введите домен без протокола и пути, например company.example"));
-    } else if (domains.some(saved => normalize(saved) === domain)) {
-      input.setCustomValidity(tr("Этот домен уже есть в выбранной группе"));
-    }
-    if (input.reportValidity()) save([...domains, domain], true);
+    const domain = normalizeDomain(input.value);
+    validateDomain(input, domain, domains);
+    if (input.reportValidity()) save([...domains, domain], "Домен добавлен в группу «{{0}}»", () => {
+      input.value = '';
+      updatePreview();
+    });
   }}, h('label', {class:'field', for:id}, h('span', {}, tr("Домен")), input),
     h('button', {class:'primary', type:'submit'}, tr("Добавить домен")));
-  const list = domains.length ? h('ul', {class:'scope-domain-list'}, ...domains.map(domain =>
-    h('li', {}, h('code', {}, domain), h('button', {type:'button', class:'text-button',
-      'aria-label':tr("Удалить ") + domain, onclick:() => save(domains.filter(d => d !== domain), false)}, tr("Удалить")))))
-    : h('p', {class:'hint'}, tr("В этой группе пока нет доменов"));
-  const panel = h('div', {class:'domain-editor', dataset:{scope:set.scope}}, form, list, preview);
-  let saving = false;
-  async function save(next, adding) {
-    if (saving) return;
-    saving = true;
-    const controls = panel.querySelectorAll('input, button');
-    for (const control of controls) control.disabled = true;
+
+  let editing;
+  const previousEdit = previous?.querySelector('.domain-rename');
+  const list = h('ul', {class:'scope-domain-list'});
+  for (const domain of domains) {
+    const row = h('li', {});
+    const edit = h('button', {type:'button', class:'domain-name text-button',
+      'aria-label':tr("Изменить домен «{{0}}»", [domain]), onclick:() => startEdit(domain, true)}, h('code', {}, domain));
+    const remove = h('button', {type:'button', class:'text-button', 'aria-label':tr("Удалить ") + domain,
+      onclick:() => save(domains.filter(d => d !== domain), "Домен удалён из группы «{{0}}»")}, tr("Удалить"));
+    function closeEdit(focus) {
+      editing = null;
+      row.replaceChildren(edit, remove);
+      if (focus) edit.focus();
+    }
+    function startEdit(draft, focus) {
+      editing?.(false);
+      editing = closeEdit;
+      const field = h('input', {...inputAttrs, value:draft, 'aria-label':tr("Изменить домен «{{0}}»", [domain])});
+      field.addEventListener('input', () => field.setCustomValidity(''));
+      const rename = h('form', {class:'domain-rename', dataset:{original:domain}, onsubmit:event => {
+        event.preventDefault();
+        const next = normalizeDomain(field.value);
+        validateDomain(field, next, domains, domain);
+        if (!field.reportValidity()) return;
+        if (next === domain) return closeEdit(true);
+        save(domains.map(d => d === domain ? next : d), "Домен обновлён в группе «{{0}}»", () => closeEdit(false), next);
+      }, onkeydown:event => {
+        if (event.key === 'Escape') { event.preventDefault(); closeEdit(true); }
+      }}, field, h('button', {class:'primary', type:'submit'}, tr("Сохранить изменения")),
+        h('button', {type:'button', class:'secondary', onclick:() => closeEdit(true)}, tr("Отмена")));
+      row.replaceChildren(rename);
+      if (focus) { field.focus(); field.select(); }
+    }
+    row.append(edit, remove);
+    list.append(row);
+    if (previousEdit?.dataset.original === domain) startEdit(previousEdit.elements.domain.value, false);
+  }
+  const panel = h('fieldset', {class:'domain-editor', dataset:{scope:set.scope}},
+    h('legend', {class:'sr-only'}, tr("Правила доменов")), form,
+    domains.length ? list : h('p', {class:'hint'}, tr("В этой группе пока нет доменов")), preview);
+  async function save(next, message, onSaved, renamed) {
+    if (panel.disabled) return;
+    panel.disabled = true;
     try {
-      const query = set.revision ? '?revision=' + encodeURIComponent(set.revision) : '';
-      await api('/api/v1/rules/' + set.scope + '/domains' + query, {method:'PUT', body:{domains:next}});
-      if (adding) input.value = '';
+      await writeDomains(set, next);
+      onSaved?.();
       await afterRulesChanged();
-      toast(tr(adding ? "Домен добавлен в группу «{{0}}»" : "Домен удалён из группы «{{0}}»", [SCOPE_TITLES[set.scope]]));
+      toast(tr(message, [SCOPE_TITLES[set.scope]]));
     } catch (error) {
       if (error.messageKey === 'rule_list_changed') {
         await loadRules().catch(fail);
         toast(tr("Список доменов обновлён. Проверьте его и повторите действие."), true);
       } else fail(error);
     } finally {
-      saving = false;
-      for (const control of controls) control.disabled = false;
+      panel.disabled = false;
       if (document.activeElement === document.body && ruleScope === set.scope && ruleSection === 'domains' &&
-          !$('#tab-rules').hidden && !$('#rules-catalog').hidden) document.getElementById(id)?.focus({preventScroll:true});
+          !$('#tab-rules').hidden && !$('#rules-catalog').hidden) {
+        const currentInput = document.getElementById(id);
+        const current = currentInput?.closest('.domain-editor');
+        const target = renamed && [...(current?.querySelectorAll('.domain-name') || [])].find(button => button.textContent === renamed);
+        (current?.querySelector('.domain-rename input') || target || currentInput)?.focus({preventScroll:true});
+      }
     }
   }
   return panel;

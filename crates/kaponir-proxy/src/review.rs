@@ -2,6 +2,7 @@
 mod automatic;
 pub(crate) use automatic::review_question;
 pub(crate) mod coverage;
+pub(crate) mod domains;
 mod path_prefixes;
 pub(crate) mod paths;
 use crate::{
@@ -235,6 +236,9 @@ fn attach_proposal(
     recommendation: Option<Value>,
     declined: Option<Value>,
 ) {
+    if let Some(domain) = finding_domain(item) {
+        item["domain_target"] = json!(domain.to_ascii_lowercase());
+    }
     if let Some(mut rec) = recommendation {
         if recommendation_revision(&rec) != Some(revision)
             || rec["fingerprint"] != fingerprint(item)
@@ -843,9 +847,19 @@ fn filtered(st: &Shared, q: &Filters) -> anyhow::Result<(usize, Vec<Value>)> {
     Ok((pending, selected))
 }
 
-// A group can be closed together only when each record has the same kind,
-// recommended scope and closing action (dismiss detector vs reject learning).
-fn finding_group_key(item: &Value) -> (&str, &str, &str, Scope) {
+fn finding_domain(item: &Value) -> Option<&str> {
+    let context = item["context"].as_str().unwrap_or_default();
+    let span = serde_json::from_value(item["context_span"].clone()).ok();
+    let (context, span) = if item["origin"] == "detector" {
+        coverage::detector_context(item["count"].as_i64(), context, span)
+    } else {
+        (context, span)
+    };
+    kaponir_core::rules::domain_target(item["value"].as_str()?, context, span)
+}
+
+// A group shares the same target, scope and closing action (dismiss vs reject).
+fn finding_group_key(item: &Value) -> (&str, &str, &str, Scope, Option<&str>) {
     let kind = item["kind"].as_str().unwrap_or_default();
     let scope = item["scope"]
         .as_str()
@@ -857,6 +871,7 @@ fn finding_group_key(item: &Value) -> (&str, &str, &str, Scope) {
         item["origin"].as_str().unwrap_or_default(),
         kind,
         scope,
+        finding_domain(item),
     )
 }
 
@@ -869,8 +884,14 @@ fn group_values(rows: Vec<Value>) -> Vec<Value> {
             groups.push(row);
             continue;
         }
-        let (value, origin, kind, scope) = finding_group_key(&row);
-        let group_key = (value.to_owned(), origin.to_owned(), kind.to_owned(), scope);
+        let (value, origin, kind, scope, domain) = finding_group_key(&row);
+        let group_key = (
+            value.to_owned(),
+            origin.to_owned(),
+            kind.to_owned(),
+            scope,
+            domain.map(str::to_ascii_lowercase),
+        );
         if let Some(index) = positions.get(&group_key) {
             let first = &mut groups[*index];
             let mut keys = match first["occurrence_keys"].take() {
@@ -2430,9 +2451,6 @@ async fn apply(
         scope = serde_json::from_value(rec["scope"].clone()).map_err(|_| bad("invalid_scope"))?;
         action = rec["action"].as_str().unwrap().into();
     }
-    if action == "mask" && kind.eq_ignore_ascii_case("DOM") {
-        return Err(bad("use_domain_rules"));
-    }
     if matches!(action.as_str(), "mask" | "keep") && !item["unmatched_rule"].is_null() {
         return Err(unmatched_rule_error(&item));
     }
@@ -2644,6 +2662,21 @@ async fn skip_selected(
     Ok(Json(result))
 }
 
+pub(crate) fn apply_journal_domain(
+    st: &Shared,
+    row_id: i64,
+    scope: Scope,
+    automatic: bool,
+) -> ResultJson {
+    let item = action_item(st, "detector", &row_id.to_string())
+        .map_err(internal)?
+        .ok_or_else(|| bad("entry_not_found"))?;
+    if !item["unmatched_rule"].is_null() {
+        return Err(unmatched_rule_error(&item));
+    }
+    apply_effect(st, &item, "mask", "DOM", scope, false, automatic)
+}
+
 fn apply_effect(
     st: &Shared,
     item: &Value,
@@ -2713,6 +2746,7 @@ fn apply_effect(
         return Err(bad("review_stale"));
     }
     let mut decision = None;
+    let mut already_covered = false;
     let status = match action {
         "dismiss" if row.status == "open" => "dismissed",
         "reopen" if row.status == "dismissed" => "open",
@@ -2728,52 +2762,77 @@ fn apply_effect(
             {
                 return Err(bad("type_format_conflict"));
             }
-            let mut rule = if action == "mask" {
-                row.mask_rule(Some(kind))
+            if action == "mask" && kind == "DOM" {
+                let domain = row
+                    .domain_target()
+                    .ok_or_else(|| bad("use_domain_rules"))?
+                    .to_ascii_lowercase();
+                let id = format!("review-{row_id}-{}", random_id().map_err(internal)?);
+                let added = domains::change(st, scope, &domain, &id, true).map_err(internal)?;
+                already_covered = !added;
+                decision = Some(
+                    json!({"action":action, "kind":kind, "scope":scope, "domain":domain,
+                    "rule_id":added.then_some(id), "created":now_ms()}),
+                );
             } else {
-                row.keep_rule()
-            };
-            if ctl
-                .rules()
-                .map_err(internal)?
-                .iter()
-                .any(|s| s.file.rules.iter().any(|r| r.id == rule.id))
-            {
-                rule.id = format!("review-{row_id}-{}", random_id().map_err(internal)?);
+                let mut rule = if action == "mask" {
+                    row.mask_rule(Some(kind))
+                } else {
+                    row.keep_rule()
+                };
+                if ctl
+                    .rules()
+                    .map_err(internal)?
+                    .iter()
+                    .any(|s| s.file.rules.iter().any(|r| r.id == rule.id))
+                {
+                    rule.id = format!("review-{row_id}-{}", random_id().map_err(internal)?);
+                }
+                ctl.add_rule(scope, rule.clone()).map_err(internal)?;
+                st.reload_rules(ctl.as_ref()).map_err(internal)?;
+                decision = Some(
+                    json!({"action":action,"kind":kind,"scope":scope,"rule_id":rule.id,"rule":rule,"created":now_ms()}),
+                );
             }
-            ctl.add_rule(scope, rule.clone()).map_err(internal)?;
-            decision = Some(
-                json!({"action":action,"kind":kind,"scope":scope,"rule_id":rule.id,"rule":rule,"created":now_ms()}),
-            );
             if action == "mask" { "masked" } else { "kept" }
         }
         "rollback" => {
             let saved = read(st, &format!("review-decision:{key}"))
                 .map_err(internal)?
                 .ok_or_else(|| bad("rule_was_edited"))?;
-            let sets = ctl.rules().map_err(internal)?;
-            let mut found = false;
-            for set in sets {
-                for (index, rule) in set.file.rules.iter().enumerate() {
-                    if json!(set.scope) == saved["scope"] && rule.id == saved["rule_id"] {
-                        if serde_json::to_value(rule).map_err(|e| internal(e.into()))?
-                            != saved["rule"]
-                        {
-                            return Err(bad("rule_was_edited"));
+            if let Some(domain) = saved["domain"].as_str() {
+                let id = saved["rule_id"]
+                    .as_str()
+                    .ok_or_else(|| bad("rule_was_edited"))?;
+                let scope = serde_json::from_value(saved["scope"].clone())
+                    .map_err(|e| internal(e.into()))?;
+                domains::change(st, scope, domain, id, false).map_err(|e| bad(&e.to_string()))?;
+            } else {
+                let sets = ctl.rules().map_err(internal)?;
+                let mut found = false;
+                for set in sets {
+                    for (index, rule) in set.file.rules.iter().enumerate() {
+                        if json!(set.scope) == saved["scope"] && rule.id == saved["rule_id"] {
+                            if serde_json::to_value(rule).map_err(|e| internal(e.into()))?
+                                != saved["rule"]
+                            {
+                                return Err(bad("rule_was_edited"));
+                            }
+                            let revision = blake3::hash(
+                                &serde_json::to_vec(&set.file).map_err(|e| internal(e.into()))?,
+                            )
+                            .to_hex()
+                            .to_string();
+                            ctl.set_rule_disabled(set.scope, index, &revision, true)
+                                .map_err(internal)?;
+                            found = true;
                         }
-                        let revision = blake3::hash(
-                            &serde_json::to_vec(&set.file).map_err(|e| internal(e.into()))?,
-                        )
-                        .to_hex()
-                        .to_string();
-                        ctl.set_rule_disabled(set.scope, index, &revision, true)
-                            .map_err(internal)?;
-                        found = true;
                     }
                 }
-            }
-            if !found {
-                return Err(bad("rule_was_edited"));
+                if !found {
+                    return Err(bad("rule_was_edited"));
+                }
+                st.reload_rules(ctl.as_ref()).map_err(internal)?;
             }
             "open"
         }
@@ -2788,7 +2847,7 @@ fn apply_effect(
                     "review-decision",
                     &serde_json::to_vec(&decision)?,
                 )?;
-                if automatic {
+                if automatic && decision["rule_id"].is_string() {
                     learning::count_applied_rule(v)?;
                 }
             }
@@ -2797,10 +2856,9 @@ fn apply_effect(
         })
     })
     .map_err(internal)?;
-    if matches!(action, "mask" | "keep" | "rollback") {
-        st.replace_engine(ctl.build_engine().map_err(internal)?);
-    }
-    Ok(Json(json!({"ok":true,"state":status})))
+    Ok(Json(
+        json!({"ok":true,"state":status,"already_covered":already_covered}),
+    ))
 }
 
 #[cfg(test)]

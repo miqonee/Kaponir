@@ -172,6 +172,16 @@ pub struct JournalRow {
 
 /// Решения по журналу: каждое становится правилом (CLI `kaponir review` и Web UI).
 impl JournalRow {
+    /// Aggregated rows keep only the latest excerpt. Expand a label only for a single occurrence.
+    pub fn domain_target(&self) -> Option<&str> {
+        let span = if self.count == 1 {
+            self.context_span
+        } else {
+            None
+        };
+        kaponir_core::rules::domain_target(&self.value, &self.context, span)
+    }
+
     /// «Всегда маскировать» с типом `kind` (по умолчанию — найденный детектором).
     pub fn mask_rule(&self, kind: Option<&str>) -> kaponir_core::rules::Rule {
         kaponir_core::rules::Rule {

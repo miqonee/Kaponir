@@ -650,9 +650,19 @@ fn discover(home: &Home, args: &DiscoverArgs) -> Result<ExitCode> {
     if args.select.iter().any(|id| args.reject.contains(id)) {
         bail!("same id cannot be selected and rejected");
     }
-    let rules = discover::selected_rules(&report, &args.select).map_err(anyhow::Error::msg)?;
-    if rules.iter().any(|r| r.kind == "DOM") {
-        bail!("Добавьте полный домен в список корпоративных доменов.");
+    let mut domains = Vec::new();
+    let mut rules = Vec::new();
+    for suggestion in
+        discover::selected_suggestions(&report, &args.select).map_err(anyhow::Error::msg)?
+    {
+        if let Some(domain) = suggestion
+            .mask_domain()
+            .map_err(|_| anyhow!("Укажите полный домен для «{}».", suggestion.value))?
+        {
+            domains.push(domain);
+        } else {
+            rules.push(suggestion.mask_rule());
+        }
     }
     profile
         .decide(&report, &args.select, true)
@@ -690,6 +700,9 @@ fn discover(home: &Home, args: &DiscoverArgs) -> Result<ExitCode> {
     }
     for rule in rules {
         home.add_rule(args.scope, rule)?;
+    }
+    if !domains.is_empty() {
+        add_domains(home, args.scope, &domains)?;
     }
     if args.remember || !args.select.is_empty() || !args.reject.is_empty() {
         kaponir_proxy::discovery::save(&vault, &profile)?;
@@ -915,8 +928,26 @@ fn review(home: &Home, action: Option<ReviewCmd>, list: ReviewList) -> Result<Ex
         }
         ReviewCmd::Mask { sel, kind, scope } => {
             let rows = select(&vault, &sel)?;
-            for r in &rows {
-                let p = home.append_rule(scope, r.mask_rule(kind.as_deref()))?;
+            let mut masks = Vec::new();
+            for row in &rows {
+                let rule = row.mask_rule(kind.as_deref());
+                let domain =
+                    if rule.kind == "DOM" {
+                        Some(row.domain_target().ok_or_else(|| {
+                            anyhow!("Укажите полный домен для записи #{}", row.id)
+                        })?)
+                    } else {
+                        None
+                    };
+                masks.push((row, rule, domain));
+            }
+            for (r, rule, domain) in masks {
+                let p = if let Some(host) = domain {
+                    add_domains(home, scope, &[host.to_ascii_lowercase()])?;
+                    home.rules_path(scope)
+                } else {
+                    home.append_rule(scope, rule)?
+                };
                 vault.set_journal_status(r.id, "masked")?;
                 eprintln!("#{}: always mask `{}` → {}", r.id, r.value, p.display());
             }
@@ -1036,7 +1067,13 @@ fn review_auto(
             && cls.confidence.is_finite()
             && cls.confidence >= threshold
         {
-            if seen.insert((cls.scope, r.value.clone())) {
+            if cls.action == kaponir_core::rules::RuleAction::Mask
+                && cls.kind.eq_ignore_ascii_case("DOM")
+            {
+                saved_this = r.domain_target().is_some_and(|host| {
+                    add_domains(home, cls.scope, &[host.to_ascii_lowercase()]).is_ok()
+                });
+            } else if seen.insert((cls.scope, r.value.clone())) {
                 let rule = if cls.action == kaponir_core::rules::RuleAction::Mask {
                     r.mask_rule(Some(&cls.kind))
                 } else {

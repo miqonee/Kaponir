@@ -126,8 +126,11 @@ function categoryColors() {
     .split(",")
     .map((c) => c.trim());
 }
+const numberFormats = new Map();
 function number(v) {
-  return new Intl.NumberFormat(I18N.language).format(v || 0);
+  const lang = I18N.language;
+  if (!numberFormats.has(lang)) numberFormats.set(lang, new Intl.NumberFormat(lang));
+  return numberFormats.get(lang).format(v || 0);
 }
 function time(v, options) {
   return new Date(v).toLocaleString(
@@ -697,11 +700,13 @@ function renderEventViews(buckets = periodBuckets(), groups = chartGroups(bucket
     .find(attr => focused?.hasAttribute(attr));
   const value = attribute && focused.getAttribute(attribute);
   $("#events-filter-note").hidden = eventFilter !== "issues";
-  renderOverviewEvents(events, groups);
-  const query = $("#events-search").value.toLowerCase();
-  $("#events-table").replaceChildren(
-    sessionsTable(query ? events.filter((event) => matchesEventSearch(event, query)) : events),
-  );
+  if (!$("#tab-overview").hidden) renderOverviewEvents(events, groups);
+  if (!$("#tab-events").hidden) {
+    const query = $("#events-search").value.toLowerCase();
+    $("#events-table").replaceChildren(
+      sessionsTable(query ? events.filter((event) => matchesEventSearch(event, query)) : events),
+    );
+  }
   if (origin && value) {
     const target = [
       ...origin.querySelectorAll("[" + attribute + "]"),
@@ -983,6 +988,10 @@ function renderDashboard() {
   const buckets = periodBuckets();
   const groups = chartGroups(buckets);
   const events = periodEvents(buckets[0].hour);
+  if ($("#tab-overview").hidden) {
+    if (!$("#tab-events").hidden) renderEventViews(buckets, groups, events);
+    return;
+  }
   const focused = document.activeElement;
   const control = focused?.matches("#overview-error-filter, #traffic-chart button, #traffic-table button") ? focused.id : null;
   if (overviewFilter.interval && !groups.some((group) => group.key === overviewFilter.interval)) {
@@ -1119,7 +1128,7 @@ async function loadAnalysis() {
   if (location.hash === "#worker" && WORKER.data) renderWorker();
 }
 let rulesView = sessionStorage.getItem("kaponir-rules-view") || (sessionStorage.getItem("kaponir-rules-section") === "public-packs" ? "packs" : "list");
-function showRulesView(view) {
+function showRulesView(view, refresh = true) {
   rulesView = view === "packs" || (view === "audit" && info.editable) ? view : "list";
   sessionStorage.setItem("kaponir-rules-view", rulesView);
   for (const button of $("#rules-view").querySelectorAll("[data-rules-view]")) {
@@ -1129,7 +1138,7 @@ function showRulesView(view) {
   $("#rules-catalog").hidden = rulesView !== "list";
   $("#rules-packs").hidden = rulesView !== "packs";
   $("#rules-audit").hidden = rulesView !== "audit";
-  if ($("#tab-rules").hidden) return;
+  if (!refresh || $("#tab-rules").hidden) return;
   if (rulesView === "list") return loadRules().catch(fail);
   if (rulesView === "packs") return loadPackCatalog();
   if (rulesView === "audit") return loadAudit().catch(fail);
@@ -1181,7 +1190,6 @@ async function changeAudit(items, disabled) {
         },
       );
     await afterRulesChanged();
-    await loadAudit();
     toast(tr(disabled ? "Выбранные записи отключены" : "Выбранные записи снова включены"));
   } catch (e) {
     fail(e);
@@ -1198,7 +1206,7 @@ async function loadAudit() {
   if (request !== auditLoad) return;
   const focusedRow = document.activeElement.closest("#audit-list tr");
   const focusedKey = focusedRow?.dataset.auditEntry;
-  const focusedControl = document.activeElement.matches("input") ? "input" : "button";
+  const focusedControl = document.activeElement.matches("input") ? "input" : document.activeElement.matches(".rule-edit") ? ".rule-edit" : ".audit-buttons button";
   const wasBulkAction = $("#audit-selection").contains(document.activeElement);
   auditSelection.clear();
   updateAuditSelection();
@@ -1242,14 +1250,16 @@ async function loadAudit() {
         updateAuditSelection();
       },
     });
+    const value = rulePattern(item.rule)[1];
+    const editableRule = item.scope !== "memory" && info.editable;
     return h(
       "tr",
-      {dataset:{auditEntry:item.scope + ":" + item.index}},
+      {dataset:{auditEntry:item.scope + ":" + item.index}, onclick:editableRule ? editRuleOnRowClick : null},
       h("td", {}, checkbox),
       h(
         "td",
         { class: "mono" },
-        item.rule.value || item.rule.regex || item.rule.template,
+        editableRule ? ruleEditButton(value, () => openRuleEditor(item.scope, {...item, fromAudit:true}), value) : value,
       ),
       h("td", {}, kindBadge(item.rule.kind)),
       h("td", {}, tr(reasons[item.detail_reason || item.reason] || item.reason)),

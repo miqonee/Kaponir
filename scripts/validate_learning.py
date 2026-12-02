@@ -139,7 +139,8 @@ def main():
                         value=item['value']
                         review_calls.append(value)
                         decisions.append({
-                            'id':item['id'],'kind':'AMOUNT' if value=='250 USD' else 'PROJ','scope':'team',
+                            'id':item['id'],'kind':('DOM' if value.endswith('.example') else 'AMOUNT' if value=='250 USD' else 'PROJ'),
+                            'scope':'personal' if value=='batchmanual.example' else 'team',
                             'action':'keep' if value=='CedarAutoPublic' else 'mask',
                             'confidence':.85 if value=='CedarAutoReviewEdge' else .99,
                             'reason':'Fixture decision based on the excerpt',
@@ -160,6 +161,9 @@ def main():
                 for value in dict.fromkeys(re.findall(r'Cedar[A-Za-z0-9]+',source)):
                     confidence=.84 if 'Low84' in value else .85 if 'Edge85' in value else .99 if 'Cat85' in value else .96
                     candidates.append({'value':value,'kind':'PROJ','confidence':confidence})
+                for value in ['northbridge.example', 'advicezone.example', 'reviewzone.example']:
+                    if value in source:
+                        candidates.append({'value':value, 'kind':'DOM', 'confidence':.98})
                 for value in ['questions','gemini-3.8-flash','...']:
                     if value in source:candidates.append({'value':value,'kind':'PROJ','confidence':.99})
                 candidates.append({'value':'InventedWithoutEvidence','kind':'PROJ','confidence':1.0})
@@ -174,7 +178,7 @@ def main():
                 classify_allowed.wait(timeout=15)
                 candidates = json.loads(body['state'])['candidates']
                 answers = {
-                    f'candidate_{i}': {'type': 'choice', 'choice': 'mask:team:PROJ',
+                    f'candidate_{i}': {'type': 'choice', 'choice': 'mask:team:DOM' if candidate['surface'].endswith('.example') else 'mask:team:PROJ',
                                        'confidence': .85 if 'Cat85' in candidate['surface'] else .99}
                     for i, candidate in enumerate(candidates)
                 }
@@ -272,6 +276,33 @@ def main():
             api('/api/v1/ui/learning/'+first_entry['id']+'/rollback',{})
             assert api('/api/v1/anonymize',{'text':'CedarFirst86','session':'learned'})['text']=='CedarFirst86'
             assert api('/api/v1/deanonymize',{'text':masked['text'],'session':'learned'})['text']=='CedarFirst86'
+            # A confident background classification installs the scoped domain mask immediately.
+            def scoped_file(scope):
+                return next(row['file'] for row in api('/api/v1/rules') if row['scope']==scope)
+            def inspect_domain(value, scope='team'):
+                file=scoped_file(scope)
+                assert file['corp']['domains'].count(value)==1, file['corp']
+                assert not any(r.get('value','').lower()==value for r in file['rule'])
+                masked=api('/api/v1/ui/mask', {'text':'https://git.'+value+'/page', 'commit':False})
+                assert {(r['original'], r['kind']) for r in masked['replacements']} >= {(value.split('.')[0],'DOM'),('git','SUB')}
+            domain='northbridge.example'
+            api('/api/v1/ui/analysis/documents',{'documents':[{'name':'infra.txt','text':'Internal DNS zone '+domain}]})
+            result=wait_for(completed)
+            entry=next(e for e in result['entries'] if e['value']==domain)
+            assert entry['state']=='active' and entry['automatic'] and entry['scope']=='team',entry
+            inspect_domain(domain)
+            stop();start()
+            inspect_domain(domain)
+            api('/api/v1/ui/analysis/documents',{'documents':[{'name':'infra-again.txt','text':'Internal DNS zone '+domain+' in another report'}]})
+            wait_for(completed)
+            inspect_domain(domain)
+            assert scoped_file('team')['corp']['domain_rule_ids'][domain] == entry['rule_id']
+            # The user may add another domain while the automatic rule is active.
+            domains=scoped_file('team')['corp']['domains']
+            api('/api/v1/rules/team/domains',{'domains':domains+['manual.example']},'PUT')
+            api('/api/v1/ui/learning/'+entry['id']+'/rollback',{})
+            remaining=scoped_file('team')['corp']['domains']
+            assert domain not in remaining and 'manual.example' in remaining
             # Three independent jobs actually call the model in parallel.
             configure('analysis',parallelism=3)
             for i in range(3):api('/api/v1/ui/analysis/documents',{'documents':[{'name':f'parallel-{i}','text':f'New internal label CedarParallel{i}'}]})
@@ -381,12 +412,13 @@ def main():
             stop();start()
             assert api('/api/v1/ui/analysis')['settings']['auto_review']
             api('/api/v1/ui/mask',{'text':'cd /srv/quuxledger/bin','commit':True})
+            api('/api/v1/ui/mask',{'text':'deploy to /srv/fastzone.example/log','commit':True})
             fast_scan=api('/api/v1/ui/discover',{'documents':[
                 {'name':'detectors.txt','text':'Цена: 250 USD'}],'remember':True})
             assert fast_scan['finding_keys'],fast_scan
             api('/api/v1/ui/analysis/documents',{'documents':[{'name':'automatic-review.txt','text':
                 'Internal project CedarAutoHigh. Internal project CedarAutoReviewEdge. '
-                'Internal project CedarAutoLow84. Public project CedarAutoPublic.'}]})
+                'Internal project CedarAutoLow84. Public project CedarAutoPublic. Internal DNS zone reviewzone.example.'}]})
             for value in ['quuxledger','250 USD','CedarAutoHigh','CedarAutoReviewEdge','CedarAutoLow84','CedarAutoPublic']:
                 try:
                     wait_for(lambda: finding(value).get('recommendation'))
@@ -397,6 +429,13 @@ def main():
                 assert finding(value,'history')['state'] in ('active','masked')
                 assert not finding(value,'pending')
                 assert value not in api('/api/v1/anonymize',{'text':value,'session':'automatic'})['text']
+            reviewed_domain=wait_for(lambda: finding('reviewzone.example','history'))
+            assert reviewed_domain['recommendation']['action']=='mask', reviewed_domain
+            inspect_domain('reviewzone.example')
+            assert not finding('reviewzone.example','pending')
+            detector_domain=wait_for(lambda: finding('fastzone.example','history'))
+            assert detector_domain['origin']=='detector' and detector_domain['decision']['domain']=='fastzone.example'
+            inspect_domain('fastzone.example')
             for value in ['CedarAutoReviewEdge','CedarAutoLow84','CedarAutoPublic']:
                 assert finding(value,'pending')['state']=='pending'
             assert finding('CedarApiReview','pending') and finding('zorgbilling','pending')
@@ -407,14 +446,41 @@ def main():
 
             automatic_jobs=wait_for(completed_automatic_jobs)
             assert all(job['state']=='succeeded' for job in automatic_jobs),automatic_jobs
-            assert sum(job['applied'] for job in automatic_jobs)==3,automatic_jobs
+            assert sum(job['applied'] for job in automatic_jobs)==5,automatic_jobs
             check_automatic_review_browser(base,next(job for job in automatic_jobs if job['applied']))
+
+            api('/api/v1/ui/review/detector/'+detector_domain['id']+'/rollback',{})
+            assert 'fastzone.example' not in scoped_file('team')['corp']['domains']
+
+            # Removing and re-adding this name in the editor transfers it to the user.
+            corp=scoped_file('team')['corp']
+            api('/api/v1/rules/team/domains',{'domains':[d for d in corp['domains'] if d!='reviewzone.example']},'PUT')
+            api('/api/v1/rules/team/domains',{'domains':corp['domains']},'PUT')
+            try:
+                api('/api/v1/ui/learning/'+reviewed_domain['id']+'/rollback',{})
+            except urllib.error.HTTPError as error:
+                assert json.load(error)['error']['message']=='rule_was_edited'
+            else:
+                raise AssertionError('rollback claimed a manually re-added domain')
+            inspect_domain('reviewzone.example')
 
             configure('analysis',auto_apply=False)
             api('/api/v1/ui/analysis/documents',{'documents':[
-                {'name':'advice-only.txt','text':'Internal project CedarAutoAdviceOnly.'}]})
+                {'name':'advice-only.txt','text':'Internal project CedarAutoAdviceOnly. Internal DNS zone advicezone.example.'}]})
             advice=wait_for(lambda: finding('CedarAutoAdviceOnly','pending').get('recommendation'))
             assert advice['action']=='mask' and advice['confidence']>.85
+            wait_for(lambda: finding('advicezone.example','pending').get('recommendation'))
+            assert 'advicezone.example' not in scoped_file('team')['corp']['domains']
+            api('/api/v1/ui/mask',{'text':'deploy to /srv/batchmanual.example/log','commit':True})
+            batch_domain=wait_for(lambda: finding('batchmanual.example','proposals'))
+            project=finding('CedarAutoAdviceOnly','proposals')
+            check_manual_domain_proposals(base, finding('advicezone.example','proposals'), batch_domain, project)
+            inspect_domain('advicezone.example')
+            inspect_domain('batchmanual.example','personal')
+            assert 'batchmanual.example' not in scoped_file('team')['corp']['domains']
+            assert any(rule.get('value')=='CedarAutoAdviceOnly' for rule in scoped_file('team')['rule'])
+            assert finding('batchmanual.example','history')['decision']['domain']=='batchmanual.example'
+            assert finding('advicezone.example','history')['automatic'] is False
             configure('analysis',auto_review=False)
             check_question_jobs(base, api, model_calls, completed, args.output)
             report={'passed':True,'nonblocking_request_seconds':round(elapsed,3),'model_peak_concurrency':peak,'summary':result['summary'],'checks':['SSE completion','no LLM wait','history deduplication','strict 85%','grounding','manual approval','rollback','revocation','parallelism','pause','encrypted queue','restart','source deletion','automatic finding review','agent tool chain in one question job','open the original question from Jobs']}
@@ -484,6 +550,33 @@ def check_question_jobs(base, api, model_calls, completed, output):
         browser.close()
 
 
+def check_manual_domain_proposals(base, single, batch_domain, project):
+    import shutil
+    from playwright.sync_api import expect, sync_playwright
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=shutil.which('chromium') or shutil.which('google-chrome'),
+                                             headless=True, args=['--no-sandbox'])
+        page = browser.new_page(locale='ru-RU')
+        def open_proposals(rows):
+            query = urllib.parse.urlencode({'review_keys': ','.join(row['key'] for row in rows)})
+            page.goto(base + '/ui/?' + query + '#review')
+            return page.locator('#review-list')
+
+        rows = open_proposals([single])
+        rows.get_by_role('button', name=single['value'], exact=True).click()
+        page.locator('#finding-detail').get_by_role('button', name='Добавить домен', exact=True).click()
+        expect(page.locator('#review-result')).to_contain_text('Предложение принято')
+        rows = open_proposals([batch_domain, project])
+        for item in [batch_domain, project]:
+            rows.get_by_role('row').filter(has=page.get_by_role('button', name=item['value'], exact=True)).get_by_role('checkbox').check()
+        page.get_by_role('button', name='Принять предложения', exact=True).click()
+        expect(page.locator('#review-confirm')).to_contain_text(batch_domain['value'])
+        page.locator('#review-confirm-apply').click()
+        expect(page.locator('#review-result')).to_contain_text('Применено: 2')
+        browser.close()
+
+
 def check_automatic_review_browser(base, job):
     import shutil
     from playwright.sync_api import expect, sync_playwright
@@ -498,6 +591,13 @@ def check_automatic_review_browser(base, job):
         expect(page.locator('#jobs-content')).to_contain_text(f"Создано правил · {job['applied']}")
         page.goto(base + '/ui/#analysis')
         expect(page.locator('#analysis-auto-review')).to_be_checked()
+        page.goto(base+'/ui/#review')
+        page.locator('[data-review-view=history]').click()
+        page.locator('#review-query').fill('reviewzone.example')
+        page.locator('#review-list').get_by_role('button',name='reviewzone.example',exact=True).click()
+        page.locator('#finding-detail').get_by_role('button',name='Открыть правило').click()
+        expect(page.locator('#scope-domains-tab')).to_have_attribute('aria-selected','true')
+        expect(page.locator('.domain-rename:visible input')).to_have_value('reviewzone.example')
         browser.close()
 
 

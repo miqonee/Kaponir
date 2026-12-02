@@ -30,8 +30,13 @@
   "Стандартные команды Linux": "Standard Linux commands",
   "В журнале показан последний пример. Всего наблюдений · {{0}}.": "The journal shows the latest example. Total observations · {{0}}.",
   "Вложенные модули Effect": "Nested Effect modules",
+  "Маскирование действует и для поддоменов.": "Masking also applies to subdomains.",
+  "Изменить домен «{{0}}»": "Edit domain “{{0}}”",
+  "Домен обновлён в группе «{{0}}»": "Domain updated in “{{0}}”",
+  "Добавить домен · {{0}}": "Add domain · {{0}}",
   "Учтено пакетом Effect": "Covered by the Effect pack",
-  "Применить остальные · {{0}}": "Apply remaining · {{0}}",
+  "Указать домен": "Enter full domain",
+  "«{{0}}» будет добавлен в правила доменов.": "“{{0}}” will be added to Domain rules.",
   "Пакеты исключений": "Exception packs",
   "Публичные значения в выбранной области": "Public values in this scope",
   "Файлы типов Effect": "Effect type declarations",
@@ -2335,5 +2340,5 @@
   "Добавляйте домены отдельно от обычных правил. Маскирование действует и для поддоменов.": "Add domains separately from general rules. Masking also applies to their subdomains.",
   "Изменить правило «{{0}}»": "Edit rule “{{0}}”",
   "С сохранением формата": "Format-preserving",
-  "Домен добавляется в «Правила доменов», отдельно от обычных правил.": "Add the domain under Domain rules, separately from general rules."
+  "Не удалось определить полный домен по фрагменту. Укажите его в разделе «Правила доменов».": "The excerpt does not identify a full domain. Enter it under Domain rules."
 }

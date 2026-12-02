@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 pub(crate) struct ActiveRules {
     public_files: std::collections::HashMap<&'static str, PublicPack>,
+    domains: std::collections::HashMap<String, Value>,
     matcher: RulesRecognizer,
     rules: Vec<Value>,
 }
@@ -56,7 +57,15 @@ impl ActiveRules {
                 public_files.extend(pack.entries().iter().map(|&file| (file, pack)));
             }
         }
+        let mut domains = std::collections::HashMap::new();
         for set in sets {
+            for name in &set.file.corp.domains {
+                let domain = name.trim_matches('.').to_ascii_lowercase();
+                domains.entry(domain.clone()).or_insert_with(|| json!({
+                    "domain":name, "value":name, "kind":"DOM", "action":"mask", "scope":set.scope,
+                    "id":set.file.corp.domain_rule_ids.get(&domain)
+                }));
+            }
             for (index, rule) in set
                 .file
                 .rules
@@ -77,6 +86,7 @@ impl ActiveRules {
         }
         Ok(Self {
             public_files,
+            domains,
             matcher: RulesRecognizer::with_rule_indices(&scoped)?,
             rules,
         })
@@ -123,6 +133,31 @@ impl ActiveRules {
     }
 
     pub(crate) fn covering_finding(
+        &self,
+        value: &str,
+        context: &str,
+        span: Option<[usize; 2]>,
+        protected: bool,
+        kind: &str,
+    ) -> Option<&Value> {
+        self.covering_pattern(value, context, span, protected, kind)
+            .or_else(|| {
+                if kind != "DOM" || protected || self.domains.is_empty() {
+                    return None;
+                }
+                let host =
+                    kaponir_core::rules::domain_target(value, context, span)?.to_ascii_lowercase();
+                let mut suffix = host.as_str();
+                loop {
+                    if let Some(rule) = self.domains.get(suffix) {
+                        return Some(rule);
+                    }
+                    suffix = suffix.split_once('.')?.1;
+                }
+            })
+    }
+
+    fn covering_pattern(
         &self,
         value: &str,
         context: &str,

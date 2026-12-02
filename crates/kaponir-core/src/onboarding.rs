@@ -1,5 +1,5 @@
 //! Shared, additive setup plan for CLI and Web. No automatic KEEP rules or external S1.
-use crate::rules::Rule;
+use crate::rules::{Rule, valid_domain_name};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -26,18 +26,7 @@ pub fn plan(answers: &Answers) -> Result<Plan, String> {
         if domain.is_empty() {
             continue;
         }
-        if domain.len() > 253
-            || !domain.contains('.')
-            || domain.split('.').any(|label| {
-                label.is_empty()
-                    || label.len() > 63
-                    || label.starts_with('-')
-                    || label.ends_with('-')
-                    || !label
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-            })
-        {
+        if !valid_domain_name(&domain) {
             return Err("setup.invalid_domain".into());
         }
         domains.insert(domain);

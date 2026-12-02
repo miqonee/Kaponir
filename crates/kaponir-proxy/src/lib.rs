@@ -177,6 +177,15 @@ pub trait Control: Send + Sync {
     }
     /// Заменяет список корпоративных доменов контура.
     fn set_corp_domains(&self, scope: Scope, domains: &[String]) -> anyhow::Result<()>;
+    /// Commit a finding's domain and its rollback identity in the same rule-file revision.
+    fn set_managed_domains(
+        &self,
+        _scope: Scope,
+        _corp: &kaponir_core::rules::CorpSection,
+        _revision: &str,
+    ) -> anyhow::Result<Engine> {
+        anyhow::bail!("managed domain storage unavailable")
+    }
     fn set_public_packs(
         &self,
         _scope: Scope,

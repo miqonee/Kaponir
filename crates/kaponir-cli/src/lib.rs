@@ -464,9 +464,9 @@ pub fn add_corp_domains(existing: &str, domains: &[String]) -> Result<String> {
 }
 
 /// Заменяет список корпоративных доменов в `[corp]`. Если секции нет — дописывает её в конец;
-/// если есть — заменяет однострочный массив `domains`, остальное не трогает.
+/// если есть — обновляет домены и сохраняет идентификаторы оставшихся записей.
 pub fn set_corp_domains(existing: &str, domains: &[String]) -> Result<String> {
-    RuleFile::parse(existing).map_err(|e| anyhow!("{e}"))?;
+    let mut corp = RuleFile::parse(existing).map_err(|e| anyhow!("{e}"))?.corp;
     let mut list: Vec<String> = Vec::new();
     for d in domains {
         let d = d
@@ -484,33 +484,34 @@ pub fn set_corp_domains(existing: &str, domains: &[String]) -> Result<String> {
             list.push(d);
         }
     }
-    let line = format!(
-        "domains = {}",
-        toml::Value::Array(list.iter().cloned().map(toml::Value::String).collect())
+    corp.domain_rule_ids
+        .retain(|domain, _| list.contains(domain));
+    corp.domains = list;
+    write_corp_section(existing, &corp)
+}
+
+fn write_corp_section(existing: &str, corp: &kaponir_core::rules::CorpSection) -> Result<String> {
+    use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
+    let mut doc = existing.parse::<DocumentMut>()?;
+    let table = doc
+        .entry("corp")
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_like_mut()
+        .ok_or_else(|| anyhow!("invalid corp section"))?;
+    table.insert(
+        "domains",
+        toml_edit::value(corp.domains.iter().collect::<Array>()),
     );
-    let lines: Vec<&str> = existing.lines().collect();
-    let out = match lines.iter().position(|l| l.trim() == "[corp]") {
-        None => format!("{existing}\n[corp]\n{line}\n"),
-        Some(at) => {
-            let section_end = lines[at + 1..]
-                .iter()
-                .position(|l| l.trim_start().starts_with('['))
-                .map_or(lines.len(), |p| at + 1 + p);
-            let mut out: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
-            match (at + 1..section_end).find(|&i| lines[i].trim_start().starts_with("domains")) {
-                Some(i) if lines[i].contains(']') => out[i] = line,
-                Some(_) => bail!("multi-line `domains` array in [corp] — edit the file manually"),
-                None => out.insert(at + 1, line),
-            }
-            let mut s = out.join("\n");
-            if existing.ends_with('\n') {
-                s.push('\n');
-            }
-            s
+    if corp.domain_rule_ids.is_empty() {
+        table.remove("domain_rule_ids");
+    } else {
+        let mut ids = InlineTable::new();
+        for (domain, id) in &corp.domain_rule_ids {
+            ids.insert(domain, Value::from(id.as_str()));
         }
-    };
-    RuleFile::parse(&out).map_err(|e| anyhow!("internal: produced invalid rules file: {e}"))?;
-    Ok(out)
+        table.insert("domain_rule_ids", toml_edit::value(ids));
+    }
+    Ok(doc.to_string())
 }
 
 /// Вырезает `index`-й блок `[[rule]]` из текста файла правил. Комментарии и остальные правила
@@ -936,6 +937,33 @@ impl kaponir_proxy::Control for HomeControl {
             let _ = std::fs::remove_file(tmp);
         }
         result
+    }
+
+    fn set_managed_domains(
+        &self,
+        scope: Scope,
+        corp: &kaponir_core::rules::CorpSection,
+        revision: &str,
+    ) -> Result<Engine> {
+        let path = self.home.rules_path(scope);
+        // An empty scope can have no file yet.
+        if !path.exists() {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            match std::fs::File::create_new(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                result => {
+                    result?;
+                }
+            }
+        }
+        let original = read_rule_file(&path, Some(revision))?;
+        let updated = write_corp_section(&original, corp)?;
+        let engine = self.engine_for_rule_edit(scope, &updated)?;
+        check_removal_access(&path)?;
+        replace_rule_file(&path, &original, &updated)?;
+        Ok(engine)
     }
 
     fn set_corp_domains(&self, scope: Scope, domains: &[String]) -> Result<()> {

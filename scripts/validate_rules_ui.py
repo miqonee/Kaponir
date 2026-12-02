@@ -89,7 +89,9 @@ def check_domains(page, api, output):
     expect(page.locator('#rule-scope-title')).to_have_text('Корпоративные правила')
     expect(page.locator('#scope-domains')).to_contain_text('В этой группе пока нет доменов')
     page.evaluate('openFindingRule({document_rule:{scope:"personal", id:"public-sample"}})')
-    expect(page.locator('#rule-personal-public-sample')).to_be_focused()
+    expect(page.locator('#rf-pattern')).to_have_value('open-example')
+    page.keyboard.press('Escape')
+    expect(page.locator('#rule-personal-public-sample .rule-edit')).to_be_focused()
     expect(rules_tab).to_have_attribute('aria-selected', 'true')
     expect(page.locator('#rule-scope-title')).to_have_text('Личные правила')
     page.reload()
@@ -108,6 +110,55 @@ def check_domains(page, api, output):
     assert rule_files() == before
     page.evaluate("openDomainFinding(bareReviewDomain('support'), 'team')")
     expect(field).to_have_value('')
+    rules_tab.click()
+    # Creating a literal DOM from the ordinary editor uses the same scoped domain list.
+    page.locator('#rules-new').click()
+    page.locator('#rf-pattern').fill('Docs.Company.Example.')
+    page.locator('#rf-kind').fill('dom')
+    page.locator('#rf-scope').select_option('personal')
+    expect(page.locator('#rf-note')).to_be_hidden()
+    page.locator('#rule-editor').get_by_role('button', name='Добавить домен').click()
+    expect(domains_tab).to_have_attribute('aria-selected', 'true')
+    docs = list_entries.get_by_role('button', name='Изменить домен «docs.company.example»')
+    docs.click()
+    rename = page.locator('.domain-rename:visible input')
+    expect(rename).to_be_focused()
+    rename.fill('extra.example')
+    rename.press('Enter')
+    expect(rename).to_have_js_property('validationMessage', 'Этот домен уже есть в выбранной группе')
+    rename.press('Escape')
+    expect(docs).to_be_focused()
+    field.fill('unsaved.example')
+    docs.click()
+    rename.fill('portal.company.example')
+    personal = next(s for s in api('/api/v1/rules') if s['scope'] == 'personal')['file']['corp']['domains']
+    api('/api/v1/rules/personal/domains', {'domains': personal + ['concurrent.example']}, 'PUT')
+    rename.press('Enter')
+    expect(list_entries).to_contain_text(['extra.example', 'private.example.co.uk', 'Сохранить изменения', 'concurrent.example'])
+    expect(rename).to_have_value('portal.company.example')
+    rename.press('Enter')
+    expect(list_entries.get_by_role('button', name='Изменить домен «portal.company.example»')).to_be_focused()
+    expect(field).to_have_value('unsaved.example')
+    field.fill('')
+    saved = {s['scope']: s['file']['corp']['domains'] for s in api('/api/v1/rules')}
+    assert saved['personal'] == ['extra.example','private.example.co.uk','portal.company.example','concurrent.example']
+    assert 'portal.company.example' not in saved['team']
+    assert rule_files() == before
+
+    # The lab handoff also works if the operator last used the audit view.
+    page.locator('[data-rules-view=audit]').click()
+    page.evaluate("showTab('mask')")
+    source = page.locator('#m-input')
+    source.fill('lab.example')
+    source.evaluate("(el) => {el.select(); el.dispatchEvent(new MouseEvent('mouseup', {bubbles:true}));}")
+    page.locator('#pop').get_by_role('button', name='Добавить домен · Правила команды').click()
+    expect(field).to_be_focused()
+    expect(field).to_have_value('lab.example')
+    add.click()
+    expect(list_entries.get_by_role('button', name='Изменить домен «lab.example»')).to_be_visible()
+    assert rule_files() == before
+    preview = api('/api/v1/ui/mask', {'text':'https://git.lab.example/docs', 'commit': False})
+    assert {(r['original'], r['kind']) for r in preview['replacements']} >= {('lab', 'DOM'), ('git', 'SUB')}
     rules_tab.click()
 
 
@@ -273,7 +324,7 @@ def check(page, api, output):
     updated = next(rule for rule in edited['rule'] if rule.get('value') == 'CedarDesk-Updated')
     assert updated['kind'] == 'SVC' and updated['strategy'] == 'hmac'
     assert updated['note'] == 'Отредактированный проект' and updated['case_sensitive']
-    assert edited['corp']['domains'] == ['company.example', 'support.example']
+    assert edited['corp']['domains'] == ['company.example', 'support.example', 'lab.example']
     expect(created.get_by_role('button', name='Изменить правило «CedarDesk-Updated»')).to_be_focused()
     assert not hidden_masks
     with page.expect_request(lambda request: request.url.endswith('/api/v1/ui/mask')):
@@ -315,6 +366,11 @@ def check(page, api, output):
     audit = page.locator('#audit-list tbody tr')
     rule = audit.filter(has_text='questions').filter(has_text='kaponir discover')
     expect(rule.locator('.audit-state')).to_have_text('Включено')
+    rule.locator('td').nth(3).click()
+    expect(form.locator('[name=pattern]')).to_have_value('questions')
+    form.locator('[name=note]').fill('kaponir discover · проверено')
+    form.get_by_role('button', name='Сохранить изменения').click()
+    expect(rule).to_contain_text('kaponir discover · проверено')
     rule.get_by_role('button', name='Отключить').click()
     expect(rule.locator('.audit-state')).to_have_text('Отключено')
     expect(rule.get_by_role('button', name='Включить снова')).to_be_focused()

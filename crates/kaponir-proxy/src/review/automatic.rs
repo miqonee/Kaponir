@@ -181,10 +181,18 @@ pub(super) fn apply_mask(
     let kind = rec["kind"].as_str().unwrap_or_default();
     let value = item["value"].as_str().unwrap_or_default();
     let context = item["context"].as_str().unwrap_or_default();
-    if !learning::verified_mask_candidate(context, value, kind) {
+    let span: Option<[usize; 2]> = serde_json::from_value(item["context_span"].clone())?;
+    let candidate = if kind == "DOM" {
+        let Some(host) = super::finding_domain(&item) else {
+            return Ok(false);
+        };
+        host
+    } else {
+        value
+    };
+    if !learning::verified_mask_candidate(context, candidate, kind) {
         return Ok(false);
     }
-    let span: Option<[usize; 2]> = serde_json::from_value(item["context_span"].clone())?;
     let matches_source = match span {
         Some([start, end]) => context.get(start..end) == Some(value),
         None => context.match_indices(value).take(2).count() == 1,
@@ -203,8 +211,6 @@ pub(super) fn apply_mask(
     let scope = serde_json::from_value(rec["scope"].clone())?;
     let Json(result) = apply_effect(st, &item, "mask", kind, scope, false, true)
         .map_err(|_| anyhow::anyhow!("automatic_rule_failed"))?;
-    Ok(matches!(
-        result["state"].as_str(),
-        Some("active" | "masked")
-    ))
+    Ok(result["already_covered"] != true
+        && matches!(result["state"].as_str(), Some("active" | "masked")))
 }

@@ -1315,13 +1315,17 @@ body:has(#tab-review:not([hidden]) #review-selection:not([hidden])) .toast {top:
 
 #scope-domains { padding:16px 20px 20px; }
 .domain-description { margin:0 0 14px; }
-.domain-editor { display:grid; gap:16px; }
+.domain-editor { display:grid; gap:16px; min-width:0; margin:0; padding:0; border:0; }
 .domain-editor > p, .domain-editor .domain-preview { margin:0; }
 .domain-add { display:flex; align-items:end; gap:8px; }
 .domain-add label { flex:1; }
 .domain-add button { min-height:40px; }
 .scope-domain-list { list-style:none; margin:0; padding:0; }
 .scope-domain-list li { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 0; border-bottom:1px solid var(--line); }
+.scope-domain-list .domain-name { flex:1; min-width:0; text-align:start; }
+.scope-domain-list .domain-name:hover { text-decoration:underline; }
+.domain-rename { display:flex; align-items:center; gap:8px; flex-wrap:wrap; width:100%; }
+.domain-rename input { flex:1 1 12rem; min-width:0; }
 .scope-domain-list code { overflow-wrap:anywhere; }
 .domain-preview code { overflow-wrap:anywhere; }
 #rules-audit .panel-heading { align-items:start; padding:20px; }

@@ -464,6 +464,8 @@ pub(crate) struct Entry {
     state: String,
     reason: String,
     rule_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    domain: Option<String>,
     automatic: bool,
     #[serde(default)]
     categorization_state: String,
@@ -2474,6 +2476,7 @@ fn new_entry(
         state: "pending".into(),
         reason: String::new(),
         rule_id: format!("learn-{}", &digest(&id)[..24]),
+        domain: None,
         automatic: false,
         categorization_state: "not_run".into(),
         proposed_kind: kind.into(),
@@ -3391,7 +3394,21 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
                 }
             }
         }
-        for (c, at) in selected.candidates {
+        for (mut c, at) in selected.candidates {
+            if c.kind == "DOM" && !c.value.contains('.') {
+                let (text, start) = match at {
+                    Some(start) => (filtered.as_str(), Some(start)),
+                    None => {
+                        let mut hits = source.match_indices(&c.value);
+                        let first = hits.next().map(|(start, _)| start);
+                        (source.as_ref(), first.filter(|_| hits.next().is_none()))
+                    }
+                };
+                let span = start.map(|start| [start, start + c.value.len()]);
+                if let Some(host) = kaponir_core::rules::domain_target(&c.value, text, span) {
+                    c.value = host.to_owned();
+                }
+            }
             if !grounded(&source, &c) || weak(&c) || !seen.insert(c.value.to_lowercase()) {
                 continue;
             }
@@ -3667,9 +3684,14 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
             e.state = "rejected".into();
             e.reason = "previously_rejected".into();
         }
+        let target = if e.kind == "DOM" {
+            kaponir_core::rules::domain_target(&e.value, &e.quote, e.context_span)
+        } else {
+            Some(e.value.as_str())
+        };
         let c = Candidate {
             path: None,
-            value: e.value.clone(),
+            value: target.unwrap_or_default().to_owned(),
             kind: e.kind.clone(),
             confidence: e.confidence,
         };
@@ -3679,6 +3701,7 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
             e.reason = "analysis_partial".into();
         }
         let eligible = !blocked
+            && target.is_some()
             && e.reason.is_empty()
             && !matches!(
                 e.validation_reason.as_str(),
@@ -3783,6 +3806,11 @@ fn apply_entry(st: &State, e: &mut Entry, automatic: bool) -> anyhow::Result<()>
         st.with_vault(|_, v| store_entry(v, e))?;
         return Ok(());
     }
+    if !own && e.kind == "DOM" {
+        let domain = kaponir_core::rules::domain_target(&e.value, &e.quote, e.context_span)
+            .ok_or_else(|| anyhow::anyhow!("use_domain_rules"))?;
+        e.domain = Some(domain.to_ascii_lowercase());
+    }
     if !own && id_taken {
         e.rule_id = format!("learn-{}", crate::review::random_id()?);
     }
@@ -3791,7 +3819,14 @@ fn apply_entry(st: &State, e: &mut Entry, automatic: bool) -> anyhow::Result<()>
     e.state = "applying".into();
     e.updated = now_ms();
     st.with_vault(|_, v| store_entry(v, e))?;
-    if !own {
+    if let Some(domain) = &e.domain {
+        if !crate::review::domains::change(st, e.scope, domain, &e.rule_id, true)? {
+            e.state = "pending".into();
+            e.domain = None;
+            st.with_vault(|_, v| store_entry(v, e))?;
+            return Ok(());
+        }
+    } else if !own {
         let category = kaponir_core::discover::profile_categories()
             .get(e.kind.as_str())
             .copied();
@@ -3805,7 +3840,9 @@ fn apply_entry(st: &State, e: &mut Entry, automatic: bool) -> anyhow::Result<()>
         };
         ctl.add_rule(e.scope, rule)?;
     }
-    st.replace_engine(ctl.build_engine()?);
+    if e.domain.is_none() {
+        st.reload_rules(ctl.as_ref())?;
+    }
     e.state = "active".into();
     e.reason.clear();
     e.updated = now_ms();
@@ -3824,6 +3861,10 @@ fn disable_owned(st: &State, e: &Entry) -> anyhow::Result<()> {
         .control
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("read_only"))?;
+    if let Some(domain) = &e.domain {
+        crate::review::domains::change(st, e.scope, domain, &e.rule_id, false)?;
+        return Ok(());
+    }
     for set in ctl.rules()? {
         if let Some(index) = set
             .file
@@ -3869,7 +3910,22 @@ fn reconcile_entry(st: &State, e: &mut Entry) -> anyhow::Result<()> {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("read_only"))?
             .rules()?;
-        if let Some(rule) = rules
+        if let Some(domain) = &e.domain {
+            let set = rules.iter().find(|s| s.scope == e.scope);
+            if set.is_some_and(|s| s.file.corp.domains.contains(domain)) {
+                e.state = if set.and_then(|s| s.file.corp.domain_rule_ids.get(domain))
+                    == Some(&e.rule_id)
+                {
+                    "active"
+                } else {
+                    "pending"
+                }
+                .into();
+            } else {
+                e.state = "pending".into();
+                e.reason = "interrupted_application".into();
+            }
+        } else if let Some(rule) = rules
             .iter()
             .flat_map(|s| s.file.rules.iter())
             .find(|r| r.id == e.rule_id)

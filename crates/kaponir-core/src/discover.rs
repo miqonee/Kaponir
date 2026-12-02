@@ -97,6 +97,29 @@ pub struct Report {
 }
 
 impl Suggestion {
+    /// A detector can report just the private label. Only expand it when all
+    /// represented occurrences identify the same full host.
+    pub fn mask_domain(&self) -> Result<Option<String>, &'static str> {
+        if self.kind != "DOM" {
+            return Ok(None);
+        }
+        let mut domain = None;
+        if self.examples.is_empty() || self.count > self.examples.len() {
+            domain =
+                Some(crate::rules::domain_target(&self.value, "", None).ok_or("use_domain_rules")?);
+        }
+        for example in &self.examples {
+            let host =
+                crate::rules::domain_target(&self.value, &example.context, example.context_span)
+                    .ok_or("use_domain_rules")?;
+            if domain.is_some_and(|d| !d.eq_ignore_ascii_case(host)) {
+                return Err("use_domain_rules");
+            }
+            domain = Some(host);
+        }
+        Ok(domain.map(str::to_ascii_lowercase))
+    }
+
     pub fn mask_rule(&self) -> Rule {
         Rule {
             kind: self.kind.clone(),
@@ -243,6 +266,14 @@ pub fn analyze_with_options(engine: &Engine, documents: &[Document], options: &O
                         recognizer: "model".into(),
                     });
                 }
+            }
+        }
+        // Group recommendations by the actual host before limiting stored examples.
+        for span in &mut spans {
+            if span.kind == "DOM"
+                && let Some(host) = crate::rules::document_domain(&doc.text, span.start, span.end)
+            {
+                span.end = span.start + host.len();
             }
         }
         spans.sort_by_key(|s| (s.start, s.end, s.kind.clone()));
@@ -601,6 +632,7 @@ pub fn profile_categories() -> HashMap<&'static str, Category> {
         ("ID", Category::Custom),
         ("PROJ", Category::Infra),
         ("PATH", Category::Infra),
+        ("DOM", Category::Infra),
         ("AMOUNT", Category::Financial),
         ("SECRET", Category::Credential),
         ("PERSON", Category::Identity),
