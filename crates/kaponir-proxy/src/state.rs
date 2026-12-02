@@ -556,16 +556,17 @@ impl State {
         tx: bool,
         f: impl FnOnce(&mut Cx<'_>) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        self.with_usage(session, tx, f).map(|(value, _)| value)
+        self.with_capture(session, tx, None, None, f)
+            .map(|(value, _)| value)
     }
 
-    pub(crate) fn with_usage<T>(
+    pub(crate) fn with_mask_usage<T>(
         &self,
         session: &str,
-        tx: bool,
+        span: &crate::traffic::Span,
         f: impl FnOnce(&mut Cx<'_>) -> anyhow::Result<T>,
     ) -> anyhow::Result<(T, Usage)> {
-        self.with_capture(session, tx, None, f)
+        self.with_capture(session, true, None, Some(span), f)
     }
 
     pub(crate) fn with_reply_usage<T>(
@@ -578,7 +579,13 @@ impl State {
             .learning_input
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.with_capture(session, false, input.as_mut().map(|i| &mut i.answer), f)
+        self.with_capture(
+            session,
+            false,
+            input.as_mut().map(|i| &mut i.answer),
+            None,
+            f,
+        )
     }
 
     fn with_capture<T>(
@@ -586,6 +593,7 @@ impl State {
         session: &str,
         tx: bool,
         answer: Option<&mut crate::learning::question::Answer>,
+        failed_mask: Option<&crate::traffic::Span>,
         f: impl FnOnce(&mut Cx<'_>) -> anyhow::Result<T>,
     ) -> anyhow::Result<(T, Usage)> {
         let mut usage = Usage::default();
@@ -654,6 +662,11 @@ impl State {
                     sess.known.truncate(known_before);
                     sess.seen = sess.known.iter().cloned().collect();
                     sess.dirty = dirty_before;
+                }
+                // A rolled-back mask still used the cache. Store counts only.
+                drop(guard);
+                if let Some(span) = failed_mask {
+                    span.add_mask_cache(usage.mask_cache);
                 }
                 Err(e)
             }
@@ -783,19 +796,26 @@ impl Cx<'_> {
 
     /// Маскирует блок текста с кэшем сессии.
     pub fn mask(&mut self, text: &str) -> anyhow::Result<String> {
-        if self.screen(text, None) || text.trim().is_empty() {
+        if self.screen(text, None) {
+            return Ok(text.to_string()); // Preflight does not look up the cache.
+        }
+        if text.trim().is_empty() {
+            self.usage.mask_cache.bypassed += 1;
             return Ok(text.to_string());
         }
         // Permissions can expire within a chat. Never reuse a mask decision
         // for a matched document from an earlier request.
         if self.commands.may_match(text) || self.occurrences.may_have_grants(text) {
+            self.usage.mask_cache.bypassed += 1;
             return Ok(self.mask_full(&Input::text(text))?.text);
         }
         let key = *blake3::hash(text.as_bytes()).as_bytes();
         if let Some(m) = self.session.cache.get(&key) {
+            self.usage.mask_cache.hits += 1;
             self.usage.add_cached(&m.usage);
             return Ok(m.text.clone());
         }
+        self.usage.mask_cache.misses += 1;
         let m = self.mask_full(&Input::text(text))?;
         if self.session.cache.len() >= CACHE_LIMIT {
             self.session.cache.clear();
@@ -827,6 +847,7 @@ impl Cx<'_> {
             return self.mask(text);
         };
         let mut edits = self.occurrences.edits(text).unwrap_or_default();
+        self.usage.mask_cache.bypassed += 1;
         edits.additional_masks.push(credential);
         Ok(self.mask_with_edits(&Input::text(text), Some(edits))?.text)
     }
@@ -934,5 +955,92 @@ impl Cx<'_> {
 
     pub(crate) fn streams(&mut self) -> &mut HashMap<String, StreamRestorer> {
         &mut self.session.streams
+    }
+}
+
+#[cfg(test)]
+mod mask_cache_metrics_tests {
+    use super::*;
+    use crate::traffic::{MaskCache, Span};
+
+    fn fixture() -> State {
+        State::new(
+            Engine::builder([9; 32]).build().unwrap(),
+            SqliteVault::open_in_memory(&[1; 32]).unwrap(),
+            "test",
+            ProxyConfig::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn mask_cache_records_plain_text_hits_and_respects_session_and_rule_resets() {
+        let st = fixture();
+        let request = |session, screening| {
+            let span = Span::new(st.traffic.clone(), "openai");
+            let (_, usage) = st
+                .with_mask_usage(session, &span, |cx| {
+                    if screening {
+                        cx.screening = true;
+                        cx.mask("example")?;
+                        cx.screening = false;
+                    }
+                    cx.mask("  ")?;
+                    cx.mask("example")
+                })
+                .unwrap();
+            assert_eq!(usage.replacements, 0);
+            assert_eq!(usage.cached_replacements, 0);
+            span.add(&usage);
+            span.finish();
+            usage.mask_cache
+        };
+        let miss = MaskCache {
+            misses: 1,
+            bypassed: 1,
+            ..Default::default()
+        };
+        let hit = MaskCache {
+            hits: 1,
+            bypassed: 1,
+            ..Default::default()
+        };
+        assert_eq!(request("first", true), miss);
+        assert_eq!(request("first", false), hit);
+        assert_eq!(request("second", false), miss);
+        st.replace_engine(Engine::builder([9; 32]).build().unwrap());
+        assert_eq!(request("first", false), miss);
+        let t = st.traffic.snapshot().total.usage.mask_cache;
+        assert_eq!(
+            t,
+            MaskCache {
+                hits: 1,
+                misses: 3,
+                bypassed: 4,
+                measured_requests: 4
+            }
+        );
+    }
+
+    #[test]
+    fn rolled_back_attempts_count_once_and_do_not_prime_the_cache() {
+        let st = fixture();
+        let span = Span::new(st.traffic.clone(), "openai");
+        let failed: anyhow::Result<((), Usage)> = st.with_mask_usage("s", &span, |cx| {
+            cx.mask("example")?;
+            anyhow::bail!("fixture rollback")
+        });
+        assert!(failed.is_err());
+        drop(span);
+        let span = Span::new(st.traffic.clone(), "openai");
+        let (_, usage) = st
+            .with_mask_usage("s", &span, |cx| cx.mask("example"))
+            .unwrap();
+        assert_eq!(usage.mask_cache.misses, 1);
+        span.add(&usage);
+        span.finish();
+        drop(span);
+        let t = st.traffic.snapshot().total.usage.mask_cache;
+        assert_eq!((t.hits, t.misses, t.measured_requests), (0, 2, 2));
     }
 }

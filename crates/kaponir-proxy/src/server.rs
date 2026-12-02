@@ -554,7 +554,7 @@ async fn proxy_request(
         .flatten();
     let mask_started = std::time::Instant::now();
     let (disclosed, usage) = st
-        .with_usage(&session, true, |cx| {
+        .with_mask_usage(&session, &span, |cx| {
             cx.configure_commands(
                 &commands,
                 &chat,

@@ -160,8 +160,34 @@ pub struct EventError {
     pub message: String,
 }
 
+/// Local mask-cache lookups, not substitutions or provider token-cache usage.
+/// Coverage distinguishes an archive without instrumentation from a measured
+/// request with no eligible blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaskCache {
+    pub hits: u64,
+    pub misses: u64,
+    pub bypassed: u64,
+    pub measured_requests: u64,
+}
+
+impl MaskCache {
+    fn empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn add(&mut self, other: Self) {
+        self.hits += other.hits;
+        self.misses += other.misses;
+        self.bypassed += other.bypassed;
+        self.measured_requests += other.measured_requests;
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Usage {
+    #[serde(default, skip_serializing_if = "MaskCache::empty")]
+    pub mask_cache: MaskCache,
     /// Новые замены в текущем сообщении (не раздуваются кэшем истории).
     pub replacements: u64,
     /// Повторные подстановки из кэша истории диалога.
@@ -217,6 +243,7 @@ impl Usage {
     }
 
     pub fn add(&mut self, other: &Self) {
+        self.mask_cache.add(other.mask_cache);
         self.contains_rsa |= other.contains_rsa;
         self.primary_tool_call |= other.primary_tool_call;
         for item in &other.review_items {
@@ -736,7 +763,13 @@ impl Span {
             id,
             start: Instant::now(),
             started_at_ms: now_ms(),
-            usage: Default::default(),
+            usage: Mutex::new(Usage {
+                mask_cache: MaskCache {
+                    measured_requests: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
             connection_id: Default::default(),
             model: Default::default(),
             upstream_url: Default::default(),
@@ -781,6 +814,14 @@ impl Span {
             .reply
             .as_ref()?
             .plain_wire(openai)
+    }
+
+    pub(crate) fn add_mask_cache(&self, cache: MaskCache) {
+        self.usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mask_cache
+            .add(cache);
     }
 
     pub fn add(&self, usage: &Usage) {
@@ -1002,6 +1043,29 @@ impl Drop for Span {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absent_legacy_coverage_is_not_the_same_as_measured_zero() {
+        let mut old = serde_json::to_value(Bucket::default()).unwrap();
+        old["requests"] = 3.into();
+        assert!(old["usage"].get("mask_cache").is_none());
+        let mut bucket: Bucket = serde_json::from_value(old).unwrap();
+        assert!(bucket.usage.mask_cache.empty());
+        let span = Span::new(Arc::new(Traffic::default()), "openai");
+        span.finish();
+        add_to_bucket(&mut bucket, &span.event(true));
+        let wire = serde_json::to_value(&bucket).unwrap();
+        assert_eq!(wire["requests"], 4);
+        assert_eq!(
+            wire["usage"]["mask_cache"],
+            serde_json::json!({
+                "hits":0, "misses":0, "bypassed":0, "measured_requests":1,
+            })
+        );
+        let bucket: Bucket = serde_json::from_value(wire).unwrap();
+        assert_eq!(bucket.requests, 4);
+        assert_eq!(bucket.usage.mask_cache.measured_requests, 1);
+    }
 
     #[test]
     fn legacy_turns_require_a_retained_structural_boundary() {
