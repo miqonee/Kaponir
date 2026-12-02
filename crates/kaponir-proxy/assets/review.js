@@ -10,6 +10,7 @@ const reviewReasons = {
   review_response_ids: "Не удалось сопоставить ответы модели с находками по идентификаторам.",
   invalid_classification_response: "Ответ модели не соответствует формату проверки.",
   human_keep: "Пользователь оставил значение открытым.",
+  git_id_corrected: "Значение совпало с идентификатором в выводе Git. Публичность требует подтверждения.",
   numeric_type_corrected: "Числовой формат исправлен на финансовое значение. Исходный тип модели сохранён в подробностях. Требуется подтверждение.",
   type_format_conflict: "Предложенный тип противоречит формату значения. Автоматическое применение запрещено.",
   type_rechecked: "Исходный тип противоречил формату значения и был перепроверен категоризатором.",
@@ -455,7 +456,7 @@ function manualDecision(item) {
   dialog.showModal();
 }
 function decideProposal(item, accept) {
-  if (accept && ["type_format_conflict","numeric_type_corrected","type_rechecked"].includes(item.validation_reason))
+  if (accept && ["type_format_conflict","numeric_type_corrected","type_rechecked","git_id_corrected"].includes(item.validation_reason))
     return confirmReview([item], "proposal", true);
   return applyReview([{item,action:accept ? "accept-proposal" : "decline-proposal",proposal_id:item.proposal.id}], true);
 }

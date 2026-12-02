@@ -124,13 +124,15 @@ pub enum PublicPack {
     EffectTypesV1,
     DeveloperDocsV1,
     EffectNestedTypesV1,
+    LinuxCommandsV1,
 }
 
 impl PublicPack {
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
         Self::EffectTypesV1,
         Self::DeveloperDocsV1,
         Self::EffectNestedTypesV1,
+        Self::LinuxCommandsV1,
     ];
     pub fn entries(self) -> &'static [&'static str] {
         match self {
@@ -150,6 +152,16 @@ impl PublicPack {
                 });
                 &FILES
             }
+            Self::LinuxCommandsV1 => &[
+                "/usr/bin/aws",
+                "/usr/bin/docker",
+                "/usr/bin/jq",
+                "/usr/bin/patch",
+                "/usr/bin/pdftotext",
+                "/usr/bin/podman",
+                "/usr/bin/skopeo",
+                "/usr/bin/yq",
+            ],
             Self::DeveloperDocsV1 => &[
                 "zod.dev",
                 "vite.dev",
@@ -185,6 +197,7 @@ impl RuleFile {
                 PublicPack::EffectTypesV1 | PublicPack::EffectNestedTypesV1 => {
                     &mut lex.public_package_files
                 }
+                PublicPack::LinuxCommandsV1 => continue, // Background discovery input only.
                 PublicPack::DeveloperDocsV1 => &mut lex.public_domains,
             };
             target.extend(pack.entries().iter().map(|s| (*s).to_owned()));

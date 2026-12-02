@@ -106,6 +106,9 @@ pub(crate) fn retain_completed(
 
 // A detected value or a type prediction alone does not imply a masking decision.
 fn model_proposal(item: &Value) -> Option<Value> {
+    if item["validation_reason"] == "git_id_corrected" {
+        return None;
+    }
     let rec = &item["recommendation"];
     let mut proposal = if !rec.is_null() {
         if rec["state"] != "succeeded" {

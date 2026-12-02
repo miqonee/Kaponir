@@ -1620,10 +1620,11 @@ function publicPackPanel(set) {
   const panel = h('fieldset', {class:'field', dataset:{scope:set.scope}},
     h('legend', {}, tr("Публичные значения в выбранной области")));
   for (const pack of set.public_pack_catalog || []) {
-    const paths = pack.id !== 'developer-docs-v1';
-    const title = tr({"effect-types-v1":"Файлы типов Effect", "effect-nested-types-v1":"Вложенные модули Effect", "developer-docs-v1":"Домены документации разработчика"}[pack.id]);
+    const paths = ['effect-types-v1','effect-nested-types-v1'].includes(pack.id);
+    const title = tr({"effect-types-v1":"Файлы типов Effect", "effect-nested-types-v1":"Вложенные модули Effect", "developer-docs-v1":"Домены документации разработчика", "linux-commands-v1":"Стандартные команды Linux"}[pack.id]);
     const checkbox = h('input', {type:'checkbox', checked:selected.has(pack.id)});
-    const details = h('details', {}, h('summary', {}, tr("Что останется открытым")));
+    const details = h('details', {}, h('summary', {}, pack.id === 'linux-commands-v1'
+      ? tr("Какие пути пропускает фоновый поиск") : tr("Что останется открытым")));
     details.addEventListener('toggle', () => {
       if (details.open && !details.querySelector('ul')) {
         details.append(h('ul', {}, pack.entries.map(entry => h('li', {}, h('code', {}, paths ? 'node_modules/' + entry : entry)))));

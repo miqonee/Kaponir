@@ -2460,7 +2460,7 @@ fn new_entry(
         context_span: occurrence
             .filter(|at| {
                 !value.is_empty()
-                    && (exact.is_some() || !source[at + value.len()..hi].contains(value))
+                    && (exact.is_some() || !source[at + value.len()..].contains(value))
             })
             .map(|at| [at - lo, at - lo + value.len()]),
         kind: kind.into(),
@@ -3398,7 +3398,7 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
             let mut entry = new_entry(
                 &job.id,
                 &job.name,
-                at.map_or((source.as_ref(), None), |p| (filtered.as_str(), Some(p))),
+                at.map_or((chunk, None), |p| (filtered.as_str(), Some(p))),
                 &c.value,
                 &c.kind,
                 c.confidence,
@@ -3650,6 +3650,18 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
                 continue;
             }
         }
+        if matches!(e.kind.as_str(), "PROJ" | "CUSTOM" | "MODULE")
+            && e.proposed_kind != "SECRET"
+            && e.classification_proposed_kind != "SECRET"
+            && e.validation_reason.is_empty()
+            && e.context_span.is_some_and(|[a, b]| {
+                e.quote.get(a..b) == Some(e.value.as_str()) && git_record_at(&e.quote, &e.value, a)
+            })
+            && is_git_identifier(&job.source, &e.value)
+        {
+            e.kind = "ID".into();
+            e.validation_reason = "git_id_corrected".into();
+        }
         let blocked = st.with_vault(|_, v| rejected_value(v, &e.value))?;
         if blocked {
             e.state = "rejected".into();
@@ -3670,7 +3682,10 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
             && e.reason.is_empty()
             && !matches!(
                 e.validation_reason.as_str(),
-                "numeric_type_corrected" | "type_format_conflict" | "type_rechecked"
+                "numeric_type_corrected"
+                    | "type_format_conflict"
+                    | "type_rechecked"
+                    | "git_id_corrected"
             )
             && !weak(&c)
             && e.confidence.is_some_and(|p| p > policy.threshold)
@@ -4170,54 +4185,169 @@ fn cleanup(v: &SqliteVault) -> anyhow::Result<()> {
     Ok(())
 }
 fn filter_known(st: &State, source: &str) -> anyhow::Result<String> {
-    let mut filtered = source.to_owned();
-    let mut changed = false;
-    if let Some(ctl) = &st.control {
-        for set in ctl.rules()? {
-            for rule in set.file.rules {
-                if rule.disabled || rule.action != RuleAction::Mask {
-                    continue;
-                }
-                let Some(value) = rule.value.filter(|v| !v.is_empty()) else {
-                    continue;
-                };
-                let regex = regex::RegexBuilder::new(&regex::escape(&value))
-                    .case_insensitive(!rule.case_sensitive)
-                    .build()?;
-                let before = filtered.clone();
-                filtered = regex
-                    .replace_all(&filtered, |m: &regex::Captures<'_>| {
-                        let m = m.get(0).unwrap();
-                        let left = filtered[..m.start()].chars().next_back();
-                        let right = filtered[m.end()..].chars().next();
-                        let word = |c: char| c.is_alphanumeric() || c == '_';
-                        if value.chars().next().is_some_and(word) && left.is_some_and(word)
-                            || value.chars().last().is_some_and(word) && right.is_some_and(word)
-                        {
-                            m.as_str().to_owned()
-                        } else {
-                            String::from(" [KNOWN] ")
-                        }
-                    })
-                    .into_owned();
-                changed |= before != filtered;
-            }
-        }
+    let Some(control) = &st.control else {
+        return Ok(source.to_owned());
+    };
+    let sets: Vec<_> = control
+        .rules()?
+        .into_iter()
+        .map(|set| kaponir_core::rules::ScopedRules {
+            scope: set.scope,
+            file: set.file,
+        })
+        .collect();
+    filter_review_input(&sets, st.engine().lexicon(), source)
+}
+
+fn filter_review_input(
+    sets: &[kaponir_core::rules::ScopedRules],
+    lexicon: &kaponir_core::Lexicon,
+    source: &str,
+) -> anyhow::Result<String> {
+    use kaponir_core::{AnalyzeCtx, Engine, Input, Polarity, Recognizer, rules::PublicPack};
+    let mut ranges = Vec::new();
+    if sets.iter().any(|s| !s.file.rules.is_empty()) {
+        let matcher = kaponir_recognizers::RulesRecognizer::new(sets)?;
+        let mut candidates = Vec::new();
+        matcher.analyze(
+            &Input::text(source),
+            &AnalyzeCtx::new(lexicon),
+            &mut candidates,
+        );
+        ranges.extend(
+            Engine::resolve_rule_matches(candidates)
+                .into_iter()
+                .filter(|c| c.polarity == Polarity::Mask)
+                .map(|c| c.start..c.end),
+        );
     }
-    if changed {
-        let labels = regex::Regex::new(
-            r"(?iu)\b(KNOWN|password|secret|token|api[_ -]?key|project|service|host|domain|пароль|секрет|токен|проект|сервис|сервер|домен)\b",
-        )?;
-        if !labels
-            .replace_all(&filtered, "")
-            .chars()
-            .any(char::is_alphanumeric)
-        {
-            return Ok(String::new());
+    if sets
+        .iter()
+        .any(|s| s.file.public_packs.contains(&PublicPack::LinuxCommandsV1))
+    {
+        ranges.extend(command_listing_ranges(source));
+    }
+    if ranges.is_empty() {
+        return Ok(source.to_owned());
+    }
+    ranges.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut filtered = String::with_capacity(source.len());
+    let mut end = 0;
+    for r in ranges {
+        if r.start >= end {
+            filtered.push_str(&source[end..r.start]);
+            filtered.push_str(" [KNOWN] ");
         }
+        end = end.max(r.end);
+    }
+    filtered.push_str(&source[end..]);
+    let labels = regex::Regex::new(
+        r"(?iu)\b(KNOWN|password|secret|token|api[_ -]?key|project|service|host|domain|пароль|секрет|токен|проект|сервис|сервер|домен)\b",
+    )?;
+    if !labels
+        .replace_all(&filtered, "")
+        .chars()
+        .any(char::is_alphanumeric)
+    {
+        return Ok(String::new());
     }
     Ok(filtered)
 }
+// A hex string alone is also a plausible credential. Require Git's record
+// syntax for every standalone copy before correcting a model-proposed type.
+fn git_object_id(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn git_record_at(source: &str, value: &str, at: usize) -> bool {
+    let Some(before) = source.get(..at) else {
+        return false;
+    };
+    let Some(after) = source[at..].strip_prefix(value) else {
+        return false;
+    };
+    let left = before.rsplit('\n').next().unwrap_or_default();
+    let right = after
+        .split('\n')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('\r');
+    let prefixes = ["refs/tags/", "refs/heads/", "refs/remotes/"];
+    if left == "commit " {
+        return git_object_id(value) && right.is_empty();
+    }
+    if left.is_empty() {
+        return git_object_id(value)
+            && right.strip_prefix('\t').is_some_and(|r| {
+                prefixes.iter().any(|p| {
+                    r.strip_prefix(p)
+                        .is_some_and(|n| !n.is_empty() && !n.contains(char::is_whitespace))
+                })
+            });
+    }
+    left.split_once('\t')
+        .is_some_and(|(oid, prefix)| git_object_id(oid) && prefixes.contains(&prefix))
+        && matches!(right, "" | "^{}")
+        && !value.is_empty()
+        && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_git_identifier(source: &str, value: &str) -> bool {
+    if value.is_empty() || !(git_object_id(value) || value.bytes().all(|b| b.is_ascii_digit())) {
+        return false;
+    }
+    let mut found = false;
+    for (at, _) in source.match_indices(value) {
+        if source[..at]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+            || source[at + value.len()..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric)
+        {
+            continue;
+        }
+        if !git_record_at(source, value, at) {
+            return false;
+        }
+        found = true;
+    }
+    found
+}
+
+// Command inventories contain consecutive absolute executable paths. A single
+// path in prose or in a command argument is insufficient evidence.
+fn command_listing_ranges(source: &str) -> Vec<std::ops::Range<usize>> {
+    use kaponir_core::rules::PublicPack;
+    let commands = PublicPack::LinuxCommandsV1.entries();
+    let mut previous = None;
+    let mut inventory = std::collections::BTreeSet::new();
+    let mut offset = 0;
+    for line in source.split_inclusive('\n') {
+        let path = line.trim_end_matches(['\n', '\r']);
+        let current = commands.contains(&path).then_some(offset);
+        if let (Some(a), Some(b)) = (previous, current) {
+            inventory.insert(a);
+            inventory.insert(b);
+        }
+        previous = current;
+        offset += line.len();
+    }
+    let mut spans = Vec::new();
+    for path in commands {
+        let hits: Vec<_> = source
+            .match_indices(path)
+            .map(|(at, _)| at..at + path.len())
+            .collect();
+        if hits.iter().all(|hit| inventory.contains(&hit.start)) {
+            spans.extend(hits);
+        }
+    }
+    spans
+}
+
 /// The loop owns only a weak State between iterations; closing the server stops it.
 pub(crate) fn start(st: &Shared) {
     let weak = Arc::downgrade(st);
@@ -4407,6 +4537,106 @@ async fn run_job(st: Shared, mut job: Job, settings: Settings) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeated_value_outside_preview_requires_an_explicit_occurrence() {
+        let source = format!("project Birch {} library Birch", "x".repeat(150));
+        let entry = |position| {
+            new_entry(
+                "job",
+                "fixture",
+                (&source, position),
+                "Birch",
+                "PROJ",
+                None,
+                "test",
+            )
+        };
+        assert!(entry(None).context_span.is_none());
+        let exact = entry(source.rfind("Birch"));
+        let [start, end] = exact.context_span.unwrap();
+        assert_eq!(&exact.quote[start..end], "Birch");
+        assert!(exact.quote[..start].ends_with("library "));
+    }
+
+    #[test]
+    fn command_pack_preserves_arguments_private_copies_and_non_listings() {
+        use kaponir_core::rules::{PublicPack, RuleFile, ScopedRules};
+        let rules = [ScopedRules {
+            scope: Scope::Team,
+            file: RuleFile {
+                public_packs: vec![PublicPack::LinuxCommandsV1],
+                ..Default::default()
+            },
+        }];
+        let source = "/usr/bin/docker\r\n/usr/bin/jq\r\nsecret = /usr/bin/docker\n/usr/bin/jq-private /home/tenant\n";
+        let filter = |sets: &[ScopedRules], input| {
+            filter_review_input(sets, &Default::default(), input).unwrap()
+        };
+        assert_eq!(filter(&[], source), source);
+        // jq also occurs within a private executable name.
+        assert_eq!(filter(&rules, source), source);
+        let source = "/usr/bin/docker\r\n/usr/bin/jq\r\n/usr/bin/docker /home/tenant";
+        assert_eq!(
+            filter(&rules, source),
+            "/usr/bin/docker\r\n [KNOWN] \r\n/usr/bin/docker /home/tenant"
+        );
+        assert_eq!(
+            filter(&rules, "password = /usr/bin/jq"),
+            "password = /usr/bin/jq"
+        );
+    }
+
+    #[test]
+    fn preparation_honors_rule_precedence_and_regex_capture_boundaries() {
+        use kaponir_core::rules::{RuleFile, ScopedRules};
+        let literal = Rule {
+            value: Some("cedar".into()),
+            kind: "PROJ".into(),
+            ..Default::default()
+        };
+        let pattern = Rule {
+            regex: Some(r"ticket=(?P<ID>AC-[0-9]+)".into()),
+            kind: "CUSTOM".into(),
+            ..Default::default()
+        };
+        let sets = [
+            ScopedRules {
+                scope: Scope::Personal,
+                file: RuleFile {
+                    rules: vec![literal.clone(), pattern],
+                    ..Default::default()
+                },
+            },
+            ScopedRules {
+                scope: Scope::Global,
+                file: RuleFile {
+                    rules: vec![Rule {
+                        action: RuleAction::Keep,
+                        ..literal
+                    }],
+                    ..Default::default()
+                },
+            },
+        ];
+        let actual = filter_review_input(
+            &sets,
+            &Default::default(),
+            "project cedar ticket=AC-123 other=AC-123",
+        )
+        .unwrap();
+        assert_eq!(actual, "project cedar ticket= [KNOWN]  other=AC-123");
+    }
+
+    #[test]
+    fn git_identifiers_require_consistent_roles() {
+        let oid = "ab".repeat(20);
+        let tag = format!("{oid}\trefs/tags/42^{{}}\n");
+        assert!(is_git_identifier(&tag, "42"));
+        assert!(is_git_identifier(&tag, &oid));
+        assert!(!is_git_identifier(&format!("{tag}project_id=42"), "42"));
+        assert!(!is_git_identifier(&format!("token={oid}"), &oid));
+    }
+
     fn vault() -> SqliteVault {
         SqliteVault::open_in_memory(&[41; 32]).unwrap()
     }

@@ -1,4 +1,7 @@
 {
+  "Какие пути пропускает фоновый поиск": "Paths skipped during background analysis",
+  "Значение совпало с идентификатором в выводе Git. Публичность требует подтверждения.": "This value matches an identifier in Git output. Confirm whether it is public.",
+  "Стандартные команды Linux": "Standard Linux commands",
   "В журнале показан последний пример. Всего наблюдений · {{0}}.": "The journal shows the latest example. Total observations · {{0}}.",
   "Вложенные модули Effect": "Nested Effect modules",
   "Учтено пакетом Effect": "Covered by the Effect pack",
