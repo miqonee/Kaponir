@@ -123,15 +123,28 @@ pub struct CorpSection {
 pub enum PublicPack {
     EffectTypesV1,
     DeveloperDocsV1,
+    EffectNestedTypesV1,
 }
 
 impl PublicPack {
-    pub const ALL: [Self; 2] = [Self::EffectTypesV1, Self::DeveloperDocsV1];
+    pub const ALL: [Self; 3] = [
+        Self::EffectTypesV1,
+        Self::DeveloperDocsV1,
+        Self::EffectNestedTypesV1,
+    ];
     pub fn entries(self) -> &'static [&'static str] {
         match self {
             Self::EffectTypesV1 => {
                 static FILES: std::sync::LazyLock<Vec<&str>> = std::sync::LazyLock::new(|| {
                     include_str!("../../../packs/public-effect-v1/files.txt")
+                        .lines()
+                        .collect()
+                });
+                &FILES
+            }
+            Self::EffectNestedTypesV1 => {
+                static FILES: std::sync::LazyLock<Vec<&str>> = std::sync::LazyLock::new(|| {
+                    include_str!("../../../packs/public-effect-nested-v1/files.txt")
                         .lines()
                         .collect()
                 });
@@ -169,7 +182,9 @@ impl RuleFile {
         let mut lex = Lexicon::default();
         for pack in &self.public_packs {
             let target = match pack {
-                PublicPack::EffectTypesV1 => &mut lex.public_package_files,
+                PublicPack::EffectTypesV1 | PublicPack::EffectNestedTypesV1 => {
+                    &mut lex.public_package_files
+                }
                 PublicPack::DeveloperDocsV1 => &mut lex.public_domains,
             };
             target.extend(pack.entries().iter().map(|s| (*s).to_owned()));

@@ -40,7 +40,7 @@ function reviewError(code) { return tr(reviewReasons[code] || learningErrors[cod
 function reviewState(item) {
   if (item.document_rule?.path_prefix && item.value.startsWith(item.document_rule.path_prefix)) return tr("Скрывается начало пути");
   if (item.state === "rejected" && item.reason === "human_keep") return tr("Оставлено открытым");
-  if (item.public_pack === "effect-types-v1") return tr("Учтено пакетом Effect");
+  if (["effect-types-v1","effect-nested-types-v1"].includes(item.public_pack)) return tr("Учтено пакетом Effect");
   if (item.state === "covered") return tr(item.document_rule?.action === "keep" ? "Оставляется по правилу" : "Скрывается по правилу");
   return tr(({ open: "На проверку", pending: "На проверку", masked: "Создано правило маскирования", kept: "Создано исключение",
     dismissed: "Закрыто без правила", rejected: "Находка отклонена", rolled_back: "Правило отменено", active: "Правило действует", covered: "Правило действует" })[item.state] || learningStates[item.state] || item.state);
@@ -333,7 +333,9 @@ function reviewCard(item, selectedPane) {
   const excerpt = item.path_suffix
     ? h("figure", {class:"finding-fragment"},
         h("figcaption", {}, tr("Начало пути уже скрыто. Решение касается только «{{0}}».", [item.value])), quote)
-    : quote;
+    : item.journal_count > 1
+      ? h("figure", {class:"finding-fragment"}, h("figcaption", {}, tr("В журнале показан последний пример. Всего наблюдений · {{0}}.", [number(item.journal_count)])), quote)
+      : quote;
   const origin = h("div", {class:"origin-reading"});
   const fields = h("dl", {class:"origin-fields"});
   function field(label, value) { if (value) fields.append(h("dt", {}, tr(label)), h("dd", {}, value)); }

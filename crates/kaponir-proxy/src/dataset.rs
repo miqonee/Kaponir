@@ -156,10 +156,14 @@ impl Examples {
                 let mut occurrences = Vec::with_capacity(sources.len());
                 for i in sources {
                     let source = &self.rows[*i];
-                    occurrences.push(json!({
+                    let mut occurrence = json!({
                         "id": source["id"], "finding": source["finding"], "source": source["source"],
                         "kind": source["kind"], "text": source["text"], "spans": source["spans"]
-                    }));
+                    });
+                    if let Some(count) = source["journal_count"].as_u64() {
+                        occurrence["journal_count"] = json!(count);
+                    }
+                    occurrences.push(occurrence);
                 }
                 row["occurrences"] = Value::Array(occurrences);
             }
@@ -434,11 +438,15 @@ fn draft_example(id: &str, collection: &str, item: &Value) -> Value {
         "en"
     };
     let now = now_ms();
-    json!({
+    let mut row = json!({
         "id": id, "collection": collection, "source": source, "finding": item["key"], "value": value,
         "kind": kind, "text": text, "status": "draft", "revision": 1, "created": now, "updated": now,
         "group": "field-feedback", "language": language, "format": "text", "spans": spans
-    })
+    });
+    if let Some(count) = item["journal_count"].as_u64() {
+        row["journal_count"] = json!(count);
+    }
+    row
 }
 
 pub(crate) enum Capture {

@@ -1620,8 +1620,8 @@ function publicPackPanel(set) {
   const panel = h('fieldset', {class:'field', dataset:{scope:set.scope}},
     h('legend', {}, tr("Публичные значения в выбранной области")));
   for (const pack of set.public_pack_catalog || []) {
-    const paths = pack.id === 'effect-types-v1';
-    const title = tr(paths ? "Файлы типов Effect" : "Домены документации разработчика");
+    const paths = pack.id !== 'developer-docs-v1';
+    const title = tr({"effect-types-v1":"Файлы типов Effect", "effect-nested-types-v1":"Вложенные модули Effect", "developer-docs-v1":"Домены документации разработчика"}[pack.id]);
     const checkbox = h('input', {type:'checkbox', checked:selected.has(pack.id)});
     const details = h('details', {}, h('summary', {}, tr("Что останется открытым")));
     details.addEventListener('toggle', () => {

@@ -2508,7 +2508,7 @@ fn weak(c: &Candidate) -> bool {
             && !kaponir_core::kinds::financial_value(&c.value)
             && c.value.chars().any(char::is_alphabetic))
         || (matches!(c.kind.as_str(), "PERSON" | "FNAME" | "LNAME" | "MNAME")
-            && kaponir_core::kinds::type_conflict(&c.kind, &c.value)
+            && c.value.chars().any(|ch| ch.is_ascii_digit())
             && !kaponir_core::kinds::financial_value(&c.value)
             && !identifier)
         || c.value.chars().all(|c| !c.is_alphanumeric())

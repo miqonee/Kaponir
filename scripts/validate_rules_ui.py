@@ -136,6 +136,11 @@ def check(page, api, output):
     def selected_packs():
         return next(s for s in api('/api/v1/rules') if s['scope'] == 'team')['file'].get('public_packs', [])
     wait_for(lambda: selected_packs() == ['effect-types-v1'])
+    nested = active_panel.get_by_label('Вложенные модули Effect')
+    nested.check()
+    wait_for(lambda: set(selected_packs()) == {'effect-types-v1', 'effect-nested-types-v1'})
+    nested.uncheck()
+    wait_for(lambda: selected_packs() == ['effect-types-v1'])
     package.uncheck()
     wait_for(lambda: not selected_packs())
     page.locator('#scope-rules-tab').click()

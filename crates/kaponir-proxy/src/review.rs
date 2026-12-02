@@ -154,22 +154,26 @@ pub(crate) fn pending_count(st: &Shared, rules: &ActiveRules) -> anyhow::Result<
     st.with_vault(|_, v| {
         let mut values = learning::pending_values(v, rules)?;
         for row in v.journal(Some("open"), i64::MAX as usize)? {
+            let (context, span) =
+                coverage::detector_context(Some(row.count), &row.context, row.context_span);
             if rules
                 .covering_finding(
                     &row.value,
-                    &row.context,
-                    row.context_span,
+                    context,
+                    span,
                     row.category == "credential",
                     &row.kind,
                 )
                 .is_none()
-                && !rules.published_detector_type(
-                    &row.kind,
-                    &row.value,
-                    &row.context,
-                    row.context_span,
-                    row.category == "credential",
-                )
+                && rules
+                    .published_detector_type(
+                        &row.kind,
+                        &row.value,
+                        context,
+                        span,
+                        row.category == "credential",
+                    )
+                    .is_none()
             {
                 values.insert(paths::pending_id(
                     &row.kind,
@@ -187,6 +191,7 @@ fn detector_item(row: &kaponir_vault::JournalRow) -> anyhow::Result<Value> {
     let mut item = serde_json::to_value(row)?;
     item["key"] = json!(format!("detector:{}", row.id));
     item["origin"] = json!("detector");
+    item["journal_count"] = json!(row.count);
     item["id"] = json!(row.id.to_string());
     item["state"] = json!(row.status);
     item["updated"] = json!(row.last_seen.saturating_mul(1000));

@@ -29,15 +29,37 @@ pub fn financial_value(value: &str) -> bool {
         })
         .is_match(value.trim())
 }
+fn technical_filename(value: &str) -> bool {
+    let Some((stem, ext)) = value.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext,
+        "json" | "yaml" | "yml" | "toml" | "md" | "rs" | "js" | "ts" | "py"
+    ) && stem.chars().any(char::is_alphanumeric)
+        && stem
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\'))
+}
+
 pub fn type_conflict(kind: &str, value: &str) -> bool {
     (financial_value(value) && !matches!(kind, "AMOUNT" | "CUSTOM"))
         || matches!(kind, "PERSON" | "FNAME" | "LNAME" | "MNAME")
-            && value.chars().any(|c| c.is_ascii_digit())
+            && (value.chars().any(|c| c.is_ascii_digit()) || technical_filename(value))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejects_person_labels_on_configuration_filenames() {
+        for name in ["fixture.yaml", "src/Иванов.py", "sample-config.json"] {
+            assert!(type_conflict("FNAME", name));
+            assert!(!type_conflict("PATH", name));
+        }
+        assert!(!type_conflict("PERSON", "И. Иванов"));
+    }
+
     #[test]
     fn amounts_and_percentages_cannot_be_people_or_services() {
         for value in ["40%", "1 320,00 ₽", "3\u{a0}292\u{a0}699,92 ₽"] {

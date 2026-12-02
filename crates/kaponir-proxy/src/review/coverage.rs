@@ -8,7 +8,7 @@ use kaponir_recognizers::RulesRecognizer;
 use serde_json::{Value, json};
 
 pub(crate) struct ActiveRules {
-    effect_types: bool,
+    public_files: std::collections::HashMap<&'static str, PublicPack>,
     matcher: RulesRecognizer,
     rules: Vec<Value>,
 }
@@ -33,13 +33,29 @@ fn matching_text<'a>(
     )
 }
 
+/// A journal row aggregates by kind and value and keeps only its latest excerpt.
+pub(super) fn detector_context(
+    count: Option<i64>,
+    text: &str,
+    span: Option<[usize; 2]>,
+) -> (&str, Option<[usize; 2]>) {
+    if count == Some(1) {
+        (text, span)
+    } else {
+        ("", None)
+    }
+}
+
 impl ActiveRules {
     pub(crate) fn new(sets: Vec<RuleSet>) -> anyhow::Result<Self> {
         let mut rules = Vec::new();
         let mut scoped = Vec::with_capacity(sets.len());
-        let effect_types = sets
-            .iter()
-            .any(|set| set.file.public_packs.contains(&PublicPack::EffectTypesV1));
+        let mut public_files = std::collections::HashMap::new();
+        for pack in [PublicPack::EffectTypesV1, PublicPack::EffectNestedTypesV1] {
+            if sets.iter().any(|set| set.file.public_packs.contains(&pack)) {
+                public_files.extend(pack.entries().iter().map(|&file| (file, pack)));
+            }
+        }
         for set in sets {
             for (index, rule) in set
                 .file
@@ -60,7 +76,7 @@ impl ActiveRules {
             });
         }
         Ok(Self {
-            effect_types,
+            public_files,
             matcher: RulesRecognizer::with_rule_indices(&scoped)?,
             rules,
         })
@@ -217,51 +233,52 @@ impl ActiveRules {
         text: &str,
         span: Option<[usize; 2]>,
         protected: bool,
-    ) -> bool {
-        if !self.effect_types || protected || !matches!(kind, "PROJ" | "PATH") {
-            return false;
+    ) -> Option<PublicPack> {
+        if self.public_files.is_empty() || protected || !matches!(kind, "PROJ" | "PATH") {
+            return None;
         }
-        let Some([a, b]) = span else {
-            return false;
-        };
-        if value.is_empty() || text.get(a..b) != Some(value) {
-            return false;
+        let [a, b] = span?;
+        if value.is_empty() || value.contains(['/', '\\']) || text.get(a..b)? != value {
+            return None;
         }
-        let prefix = &text[..a];
-        let has_root = [
-            ("node_modules/effect/dist/", '/'),
-            (r"node_modules\effect\dist\", '\\'),
-        ]
-        .into_iter()
-        .any(|(path, sep)| {
-            prefix.strip_suffix(path).is_some_and(|before| {
-                before.is_empty() || before.ends_with(sep) || before.ends_with(char::is_whitespace)
-            })
-        });
-        has_root
-            && text[b..]
-                .strip_prefix(".d.ts")
-                .and_then(|tail| tail.chars().next())
-                .is_some_and(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '`'))
-            && PublicPack::EffectTypesV1
-                .entries()
-                .binary_search(&format!("effect/dist/{value}.d.ts").as_str())
-                .is_ok()
+        let after = text[b..].strip_prefix(".d.ts")?.chars().next()?;
+        if !(after.is_whitespace() || matches!(after, '"' | '\'' | '`')) {
+            return None;
+        }
+        for (marker, sep) in [("node_modules/", '/'), (r"node_modules\", '\\')] {
+            let Some((before, parent)) = text[..a].rsplit_once(marker) else {
+                continue;
+            };
+            if !(before.is_empty()
+                || before.ends_with(sep)
+                || before.ends_with(char::is_whitespace))
+                || !parent.ends_with(sep)
+                || parent.contains(if sep == '/' { '\\' } else { '/' })
+            {
+                continue;
+            }
+            let file = format!("{}{value}.d.ts", parent.replace(sep, "/"));
+            if let Some(pack) = self.public_files.get(file.as_str()) {
+                return Some(*pack);
+            }
+        }
+        None
     }
 
     pub(crate) fn project(&self, item: &mut Value) {
         let previous_conflict = item["state"] == "conflict" && item["reason"] == "existing_rule";
         let protected = item["protected"] == true || item["kind"] == "SECRET";
-        let rule = self.covering_finding(
-            item["value"].as_str().unwrap_or_default(),
-            item["context"]
-                .as_str()
-                .or(item["quote"].as_str())
-                .unwrap_or_default(),
-            serde_json::from_value(item["context_span"].clone()).ok(),
-            protected,
-            item["kind"].as_str().unwrap_or_default(),
-        );
+        let value = item["value"].as_str().unwrap_or_default();
+        let kind = item["kind"].as_str().unwrap_or_default();
+        let mut text = item["context"]
+            .as_str()
+            .or(item["quote"].as_str())
+            .unwrap_or_default();
+        let mut span = serde_json::from_value(item["context_span"].clone()).ok();
+        if item["origin"] == "detector" {
+            (text, span) = detector_context(item["count"].as_i64(), text, span);
+        }
+        let rule = self.covering_finding(value, text, span, protected, kind);
         if let Some(rule) = rule {
             item["document_rule"] = rule.clone();
             if previous_conflict || matches!(item["state"].as_str(), Some("open" | "pending")) {
@@ -269,15 +286,9 @@ impl ActiveRules {
             }
         } else if matches!(item["state"].as_str(), Some("open" | "pending"))
             && item["origin"] == "detector"
-            && self.published_detector_type(
-                item["kind"].as_str().unwrap_or_default(),
-                item["value"].as_str().unwrap_or_default(),
-                item["context"].as_str().unwrap_or_default(),
-                serde_json::from_value(item["context_span"].clone()).ok(),
-                protected,
-            )
+            && let Some(pack) = self.published_detector_type(kind, value, text, span, protected)
         {
-            item["public_pack"] = json!(PublicPack::EffectTypesV1);
+            item["public_pack"] = json!(pack);
             item["state"] = json!("covered");
         } else {
             if previous_conflict {
@@ -323,7 +334,7 @@ mod tests {
         scope.file.public_packs.push(PublicPack::EffectTypesV1);
         let active = ActiveRules::new(vec![scope]).unwrap();
         let text = "путь /node_modules/effect/dist/Deferred.d.ts and Deferred";
-        let row = |start: usize| json!({"value":"Deferred","context":text,"context_span":[start,start+8],"kind":"PROJ","origin":"detector","state":"open"});
+        let row = |start: usize| json!({"value":"Deferred","context":text,"context_span":[start,start+8],"kind":"PROJ","origin":"detector","state":"open","count":1});
         let mut published = row(text.find("Deferred").unwrap());
         let mut private = row(text.rfind("Deferred").unwrap());
         let mut protected = published.clone();
@@ -334,6 +345,61 @@ mod tests {
         assert_eq!(published["public_pack"], "effect-types-v1");
         assert_eq!(private["state"], "open");
         assert_eq!(protected["state"], "open");
+    }
+
+    #[test]
+    fn a_public_last_example_cannot_clear_a_journal_aggregate() {
+        let mut scope = set(Scope::Team, Vec::new());
+        scope
+            .file
+            .public_packs
+            .push(PublicPack::EffectNestedTypesV1);
+        let active = ActiveRules::new(vec![scope]).unwrap();
+        let text = "путь /node_modules/effect/dist/internal/core.d.ts next";
+        let a = text.find("core.d.ts").unwrap();
+        for (count, expected) in [(Some(1), "covered"), (Some(2), "open"), (None, "open")] {
+            let mut item = json!({"value":"core", "context":text, "context_span":[a,a+4],
+                "origin":"detector","kind":"PROJ","state":"open","count":count});
+            active.project(&mut item);
+            assert_eq!(item["state"], expected);
+        }
+    }
+
+    #[test]
+    fn private_and_public_deferred_keep_the_real_journal_row_open() {
+        use kaponir_core::{Category, Vault, Verdict, journal::JournalEntry};
+        let mut scope = set(Scope::Team, Vec::new());
+        scope.file.public_packs.push(PublicPack::EffectTypesV1);
+        let rules = ActiveRules::new(vec![scope]).unwrap();
+        let private = "/home/team/Deferred/config";
+        let public = "/repo/node_modules/effect/dist/Deferred.d.ts next";
+        for contexts in [[private, public], [public, private]] {
+            let mut vault = kaponir_vault::SqliteVault::open_in_memory(&[17; 32]).unwrap();
+            for text in contexts {
+                let start = text.find("Deferred").unwrap();
+                vault
+                    .record(&JournalEntry {
+                        kind: "PROJ".into(),
+                        category: Category::Infra,
+                        recognizer: "paths".into(),
+                        value: "Deferred".into(),
+                        shape: "x".into(),
+                        context: text.into(),
+                        context_span: Some([start, start + 8]),
+                        probability: 0.6,
+                        applied: Verdict::Keep,
+                        evidence: vec![],
+                    })
+                    .unwrap();
+            }
+            let rows = vault.journal(Some("open"), 10).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].count, 2);
+            let mut item = super::super::detector_item(&rows[0]).unwrap();
+            rules.project(&mut item);
+            assert_eq!(item["state"], "open");
+            assert!(item["public_pack"].is_null());
+        }
     }
 
     fn literal(value: &str) -> Rule {

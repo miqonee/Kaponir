@@ -1,4 +1,6 @@
 {
+  "В журнале показан последний пример. Всего наблюдений · {{0}}.": "The journal shows the latest example. Total observations · {{0}}.",
+  "Вложенные модули Effect": "Nested Effect modules",
   "Учтено пакетом Effect": "Covered by the Effect pack",
   "Применить остальные · {{0}}": "Apply remaining · {{0}}",
   "Пакеты исключений": "Exception packs",
