@@ -101,25 +101,49 @@ function dialogueLegend(ranges) {
     ranges.some(r=>r.masked) ? h("span",{class:"dialogue-key masked"},tr("Скрыто при передаче")) : null,
     ranges.some(r=>r.review) ? h("span",{class:"dialogue-key uncertain"},tr("Спорное решение")) : null);
 }
+function sessionMessageMasks(text, wire, ranges) {
+  const masks = ranges.filter(r => r.masked);
+  if (!masks.length) return null;
+  return h("details", {class:"session-masks", "data-activity":"question-masks"},
+    h("summary", {}, tr("Что было скрыто · {{0}}", [number(masks.length)])),
+    h("ol", {}, masks.map(r => h("li", {}, h("dl", {},
+      h("dt", {}, tr("Исходный фрагмент")), h("dd", {}, h("code", {}, text.slice(r.start,r.end))),
+      h("dt", {}, tr("Отправлено поставщику")), h("dd", {}, h("code", {}, wire.slice(r.otherStart,r.otherEnd))))))));
+}
 function sessionQuestion(event, openReview=null) {
   const question=event.inspector || {}, questionUsage=event.usage || {};
   const excerpt=question.turn_excerpt;
   const text=excerpt?.original ?? question.original_request ?? "";
-  const masks=excerpt ? sessionMaskRanges(text,excerpt.masked,questionUsage.masked_items) : sessionRequestRanges(question,questionUsage.masked_items);
-  const requestRanges=[...masks,...sessionReviewRanges(text,questionUsage.review_items)];
+  const wire=excerpt?.masked ?? question.masked_request ?? "";
+  const reviews=sessionReviewRanges(text,questionUsage.review_items);
   let history;
   const map=byteMap(text);
   const offset=Number.isInteger(question.last_user_offset) ? map(question.last_user_offset) : null;
   const header="[user]\n";
   const span=excerpt ? [0,text.length] : question.user_span?.map(map) || (offset!=null && text.startsWith(header,offset) &&
     (!event.turn || event.turn.step==="user") ? [offset+header.length,text.length] : null);
-  let visibleRanges=requestRanges, request;
+  let visibleRanges=[], request, replacements;
   if (span) {
     const [start,end]=span, before=start-header.length;
-    visibleRanges=requestRanges.filter(r=>r.start>=start && r.end<=end);
-    request=sessionMessage("Сообщение клиента",text.slice(start,end),visibleRanges,start,false,openReview);
-    if (before>0 || end<text.length) {
-      const other=requestRanges.filter(r=>r.end<=before || r.start>=end);
+    const message=text.slice(start,end);
+    const wireMap=byteMap(wire);
+    const wireOffset=Number.isInteger(question.masked_last_user_offset) ? wireMap(question.masked_last_user_offset) : null;
+    const wireSpan=excerpt ? [0,wire.length] : question.masked_user_span?.map(wireMap) ||
+      (wireOffset!=null && wire.startsWith(header,wireOffset) && (!event.turn || event.turn.step==="user")
+        ? [wireOffset+header.length,wire.length] : null);
+    // The two histories can differ (e.g. a system instruction or reformatted tool arguments).
+    // Compare the saved bodies independently so a difference in history cannot hide a mask here.
+    const transmitted=wireSpan ? wire.slice(...wireSpan) : wire;
+    const masks=wireSpan ? sessionMaskRanges(message,transmitted,questionUsage.masked_items) :
+      sessionRequestRanges(question,questionUsage.masked_items).filter(r=>r.start>=start && r.end<=end)
+        .map(r=>({...r,start:r.start-start,end:r.end-start}));
+    visibleRanges=[...reviews.filter(r=>r.start>=start && r.end<=end),
+      ...masks.map(r=>({...r,start:r.start+start,end:r.end+start}))];
+    request=sessionMessage("Сообщение клиента",message,visibleRanges,start,false,openReview);
+    replacements=sessionMessageMasks(message,transmitted,masks);
+    if (!excerpt && (before>0 || end<text.length)) {
+      const other=[...sessionRequestRanges(question,questionUsage.masked_items),...reviews]
+        .filter(r=>r.end<=before || r.start>=end);
       const count=new Set(other.map(r=>r.start+"-"+r.end)).size;
       history=h("details",{class:"session-history"},
         h("summary",{},tr(end===text.length ? "Предыдущие сообщения в запросе" : "Контекст этого запроса"),
@@ -129,7 +153,9 @@ function sessionQuestion(event, openReview=null) {
           markedDialogue(text.slice(end),other,end,openReview)));
     }
   } else {
-    visibleRanges=event.turn ? [] : requestRanges;
+    const masks=event.turn ? [] : sessionRequestRanges(question,questionUsage.masked_items);
+    visibleRanges=event.turn ? [] : [...masks,...reviews];
+    replacements=sessionMessageMasks(text,wire,masks);
     request=event.turn ? sessionMessage("Сообщение клиента","",[]) :
       sessionMessage("Исходный запрос клиента",text,visibleRanges,0,false,openReview);
   }
@@ -137,7 +163,7 @@ function sessionQuestion(event, openReview=null) {
     attachment.role === "user" && attachment.latest);
   if (attachments) request.append(attachments);
   const legend=dialogueLegend(visibleRanges);
-  return [request,legend,history].filter(Boolean);
+  return [request,legend,replacements,history].filter(Boolean);
 }
 
 function conversationTurns(rows) {
@@ -195,6 +221,18 @@ function conversationActivity(rows, details) {
 function activityTimeline(rows, details) {
   if (rows.every(r=>r.request_kind==="count_tokens")) return h("p",{class:"hint"},tr("Модель получила только запрос на подсчёт токенов."));
   const timeline=h("ol",{class:"conversation-timeline","aria-label":tr("Ход переписки"),role:"list"});
+  let tools=[];
+  function appendTools() {
+    if (!tools.length) return;
+    const results=tools.filter(({item})=>item.kind==="result" || item.result).length;
+    const label=results ? tr("Результаты инструментов · {{0}}", [number(results)]) :
+      tr("Вызовы инструментов · {{0}}", [number(tools.length)]);
+    const list=h("ol", {class:"conversation-tool-list", role:"list"}, tools.map(({node})=>h("li", {}, node)));
+    timeline.append(h("li", {"data-kind":"tools"},
+      h("details", {class:"conversation-tool-group", "data-activity":"tools-"+tools[0].item.key},
+        h("summary", {}, label), list)));
+    tools=[];
+  }
   for (const item of conversationActivity(rows,details)) {
     const {kind,part,row,key}=item;
     let node;
@@ -220,7 +258,9 @@ function activityTimeline(rows, details) {
         h("div",{class:"tool-sources"},h("button",{type:"button",class:"text-button",onclick:()=>openInspector(row.id,kind==="call" ? "response" : "request")},
           tr(kind==="call" ? "Вызов · запрос {{0}}" : "Результат · запрос {{0}}",[row.id])),
           item.resultRow ? h("button",{type:"button",class:"text-button",onclick:()=>openInspector(item.resultRow.id,"request")},
-            tr("Результат · запрос {{0}}",[item.resultRow.id])) : null));
+             tr("Результат · запрос {{0}}",[item.resultRow.id])) : null));
+      tools.push({item,node});
+      continue;
     } else {
       const state=kind==="truncated" ? tr("Показана сохранённая часть ответа.") :
         row.outcome==="in_progress" ? tr("Ожидаем ответ поставщика…") :
@@ -228,8 +268,10 @@ function activityTimeline(rows, details) {
       node=h("div",{class:"conversation-outcome"},state,h("button",{type:"button",class:"text-button",
         onclick:()=>openInspector(row.id,"response")},tr("Запрос {{0}}",[row.id])));
     }
+    appendTools();
     timeline.append(h("li",{"data-kind":kind},node));
   }
+  appendTools();
   return timeline;
 }
 
@@ -499,7 +541,7 @@ function openSession(event) {
       const active=document.activeElement;
       const focusKey=changed ? null : active.dataset.sessionFocus;
       const focusedTool=changed ? null : active.closest("[data-activity]")?.dataset.activity;
-      const openTools=changed ? [] : [...content.querySelectorAll(".conversation-tool[open]")].map(d=>d.dataset.activity);
+      const openActivity=new Set(changed ? [] : [...content.querySelectorAll("details[data-activity][open]")].map(d=>d.dataset.activity));
       const historyOpen=!changed && !!content.querySelector(".session-history[open]");
       let decision, readingRow;
       const logDecisions=stepList(group,details,question,(id,index)=>{
@@ -524,8 +566,8 @@ function openSession(event) {
       if (decision) for (const mark of questionBox.querySelectorAll(".inline-decision")) mark.setAttribute("aria-details",decision.panel.id);
       content.replaceChildren(h("div",{class:"question-reading"},questionBox,decision?.panel,activityTimeline(group.rows,details)));
       if (historyOpen && questionBox.querySelector(".session-history")) questionBox.querySelector(".session-history").open=true;
-      for (const view of content.querySelectorAll(".conversation-tool")) {
-        view.open=openTools.includes(view.dataset.activity);
+      for (const view of content.querySelectorAll("details[data-activity]")) {
+        view.open=openActivity.has(view.dataset.activity);
         if (focusedTool===view.dataset.activity) view.querySelector("summary").focus({preventScroll:true});
       }
       if (focusKey) dialog.querySelector('[data-session-focus="'+focusKey+'"]')?.focus({preventScroll:true});

@@ -262,6 +262,10 @@ def check_replayed_question(page, api, output):
     expect(timeline).not_to_contain_text('private reasoning fixture')
     tool = timeline.locator('.conversation-tool')
     expect(tool).to_have_count(1)
+    tool_group = timeline.locator('.conversation-tool-group')
+    expect(tool_group.locator(':scope > summary')).to_have_text('Результаты инструментов · 1')
+    expect(tool.locator('summary')).not_to_be_visible()
+    tool_group.locator(':scope > summary').press('Enter')
     expect(tool.locator('summary')).to_contain_text('read_file')
     tool.locator('summary').focus()
     page.keyboard.press('Enter')
@@ -294,6 +298,34 @@ def check_replayed_question(page, api, output):
     }''')
     assert activity == [[1,'result'],[2,'result'],[2,'text'],[1,'text'],[3,'status']], activity
     return latest['session_id']
+
+
+def check_second_message_masks(page, api):
+    from playwright.sync_api import expect
+    first_value, second_value = 'FirstTurnFixture', 'SecondTurnFixture'
+    for value in (first_value, second_value):
+        api('/api/v1/rules', {'scope':'team','rule':{'kind':'PROJ','value':value}})
+    session = {'X-Kaponir-Session':'two-masked-turns'}
+    messages = [{'role':'system','content':'Ответь кратко.'},
+                {'role':'user','content':f'Проверь {first_value}.'}]
+    api('/v1/chat/completions', {'model':'fixture-model','messages':messages}, session)
+    messages.extend([{'role':'assistant','content':'Первый проект проверен.'},
+                     {'role':'user','content':f'Теперь проверь {second_value}.'}])
+    api('/v1/chat/completions', {'model':'fixture-model','messages':messages}, session)
+    latest = max(api('/api/v1/ui/events')['events'], key=lambda r:r['id'])
+    detail = api(f'/api/v1/ui/events/{latest["id"]}')
+    token = next(m['token'] for m in detail['usage']['masked_items'] if m['original'] == second_value)
+    page.locator('#events-refresh').click()
+    page.locator(f'#events-table [data-session-open="{latest["session_id"]}"]').click()
+    dialog = page.locator('#session-dialog')
+    expect(dialog.locator('input[name="conversation-turn"]')).to_have_count(2)
+    dialog.locator('.conversation-requests label').nth(1).click()
+    expect(dialog.locator('.conversation-question .session-message mark.masked')).to_have_text(second_value)
+    masks = dialog.locator('.session-masks')
+    expect(masks.locator('summary')).to_have_text('Что было скрыто · 1')
+    masks.locator('summary').press('Enter')
+    expect(masks.locator('dd')).to_have_text([second_value, token])
+    page.keyboard.press('Escape')
 
 
 def check_session_inspector(page, api, base):
@@ -697,6 +729,7 @@ def main():
                 page.wait_for_function("() => location.hash==='#analysis' && !document.querySelector('#tab-analysis').hidden")
                 check_session_conversation(page, api, traffic['events'][0]['session_id'], args.output)
                 replayed_session = check_replayed_question(page, api, args.output)
+                check_second_message_masks(page, api)
                 check_session_inspector(page, api, base)
                 check_inline_decisions(page, api, args.output)
                 opencode_session = check_opencode_title(page, api, args.output)
@@ -709,7 +742,7 @@ def main():
             start()
             wait_for(lambda: api('/api/v1/ui/worker').get('enabled'))
             traffic = api('/api/v1/metrics')['traffic']
-            assert traffic['total']['requests'] == 21
+            assert traffic['total']['requests'] == 23
             assert traffic['session_titles'][opencode_session] == 'Высота замерзания при полёте'
             assert all(not row.get('turn') for row in traffic['events'] if row['request_kind'] == 'session_title')
             restored_rows = sorted((row for row in api('/api/v1/ui/events')['events'] if row['session_id']==replayed_session),key=lambda row:row['id'])

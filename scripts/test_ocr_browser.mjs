@@ -176,7 +176,8 @@ try {
   assert.equal(areaReads.length,0);
   await inspector.getByRole("button",{name:"Закрыть"}).click();
   assert.equal(await card.evaluate(node=>node===document.activeElement),true);
-  await dialogue.getByText("Результат инструмента",{exact:true}).first().click();
+  await dialogue.locator(".conversation-tool-group > summary").first().click();
+  await dialogue.locator(".conversation-tool > summary").first().click();
   await dialogue.locator(".conversation-tool .ocr-attachment").first().waitFor();
   await dialogue.getByText("Журнал запросов",{exact:false}).first().click();
   await dialogue.getByRole("button",{name:"Изображения",exact:true}).last().click();
