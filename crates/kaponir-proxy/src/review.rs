@@ -776,6 +776,7 @@ pub(crate) struct Filters {
     sort: Option<String>,
     keys: Option<String>,
     snapshot: Option<String>,
+    selection_snapshot: Option<String>,
     job_id: Option<String>,
     learning_job: Option<String>,
     rule_id: Option<String>,
@@ -1085,6 +1086,43 @@ impl SavedSelection {
         saved
     }
 
+    // Expose only the displayed occurrences' snapshot metadata. The client must
+    // use the original group key regardless of the latest representative.
+    fn mark_page_membership(&self, page: &mut [Value]) {
+        let mut owners = HashMap::new();
+        for key in &self.keys {
+            let size = self.occurrences.get(key).map_or(1, Vec::len);
+            owners.insert(key.as_str(), (key.as_str(), size));
+            if let Some(keys) = self.occurrences.get(key) {
+                owners.extend(keys.iter().map(|id| (id.as_str(), (key.as_str(), size))));
+            }
+        }
+        for row in page {
+            let mut groups = BTreeMap::<&str, (usize, Vec<String>)>::new();
+            let mut attach = |id: &str| {
+                if let Some(&(key, size)) = owners.get(id) {
+                    groups
+                        .entry(key)
+                        .or_insert_with(|| (size, Vec::new()))
+                        .1
+                        .push(id.to_owned());
+                }
+            };
+            if let Some(members) = row["occurrence_keys"].as_array() {
+                for id in members.iter().filter_map(Value::as_str) {
+                    attach(id);
+                }
+            } else if let Some(key) = row["key"].as_str() {
+                attach(key);
+            }
+            let info: BTreeMap<_, _> = groups
+                .into_iter()
+                .map(|(key, (size, ids))| (key, json!({"size":size,"ids":ids})))
+                .collect();
+            row["selection_groups"] = json!(info);
+        }
+    }
+
     // A snapshot fixes both the selected rows and what each proposed rule would mask.
     fn for_masking(&self, rows: Vec<Value>) -> Vec<Value> {
         let mut by_key: HashMap<_, _> = rows
@@ -1100,6 +1138,10 @@ impl SavedSelection {
             if let Some(others) = self.occurrences.get(key) {
                 members.extend(others.iter().filter_map(|k| by_key.remove(k)));
             }
+            let mark = |mut row: Value| {
+                row["snapshot_key"] = json!(key);
+                row
+            };
             if let Some(prefix) = self
                 .prefixes
                 .get(key)
@@ -1109,11 +1151,12 @@ impl SavedSelection {
                     selected.extend(
                         paths::group(members)
                             .into_iter()
-                            .filter(|r| r["path_group"]["prefix"] == *prefix),
+                            .filter(|r| r["path_group"]["prefix"] == *prefix)
+                            .map(mark),
                     );
                 }
             } else {
-                selected.extend(group_values(members));
+                selected.extend(group_values(members).into_iter().map(mark));
             }
         }
         selected
@@ -1183,6 +1226,15 @@ async fn list(
         }
     };
     page_details(&st, &mut page).map_err(internal)?;
+    if let Some(id) = q.selection_snapshot.as_ref().or_else(|| {
+        q.snapshot
+            .as_ref()
+            .filter(|_| q.status.as_deref() == Some("selection"))
+    }) {
+        saved_selection(&st, id)
+            .map_err(|e| bad(&learning::safe_error(&e)))?
+            .mark_page_membership(&mut page);
+    }
     let sources = ["categorization", "analysis"].map(|role| {
         learning::review_configuration(&st, role, None)
             .unwrap_or(json!({"role":role,"provider":"none","model":""}))
@@ -2500,6 +2552,7 @@ struct Apply {
     expected_job: Option<String>,
     proposal_id: Option<String>,
     seen_excerpt: Option<String>,
+    expected_excerpt: Option<String>,
     #[serde(default)]
     occurrences: Vec<String>,
 }
@@ -2521,8 +2574,9 @@ async fn apply(
     let seen = req.seen_excerpt.is_some();
     if req
         .seen_excerpt
-        .as_ref()
-        .is_some_and(|id| *id != excerpt_signature(&item))
+        .iter()
+        .chain(req.expected_excerpt.iter())
+        .any(|id| *id != excerpt_signature(&item))
     {
         return Err(bad("review_stale"));
     }
@@ -2747,7 +2801,11 @@ fn close_group(st: &Shared, item: &Value, keys: &[String]) -> ResultJson {
     } else {
         "rejected"
     };
-    let mut result = json!({"ok":true,"state":state,"updated":closed.len()});
+    let resolved: Vec<_> = closed
+        .iter()
+        .filter_map(|row| row["key"].as_str())
+        .collect();
+    let mut result = json!({"ok":true,"state":state,"updated":closed.len(),"closed_keys":resolved});
     crate::dataset::record_review(st, &mut result, |v| {
         if !crate::dataset::capture_enabled(v)? {
             return Ok(Value::Null);

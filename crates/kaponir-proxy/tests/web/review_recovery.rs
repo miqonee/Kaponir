@@ -203,3 +203,73 @@ async fn a_rule_published_during_normal_api_slot_wait_excludes_only_covered_targ
     assert_eq!(done["results"][&covered], "skipped", "{done}");
     assert_eq!(*reviewed.lock().unwrap(), ["UsefulReviewFixture"]);
 }
+
+#[tokio::test]
+async fn selection_membership_and_close_receipt_use_the_right_ids_after_refresh() {
+    // Distinct learning sources can contain the same exact value.
+    let seed = |v: &SqliteVault, name: &str, offset: u64| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let id = format!("learning:entry:{name}");
+        let row = json!({"id":id,"job_id":format!("document/{name}"),"source":name,"created":now,"updated":now+offset,
+            "value":"GroupedFixture","quote":"Example: GroupedFixture","kind":"PROJ","scope":"team",
+            "model":"","classifier":"","state":"pending","reason":"","rule_id":"","automatic":false});
+        v.put_app_record(
+            &id,
+            "learning-entry-pending",
+            &serde_json::to_vec(&row).unwrap(),
+        )
+        .unwrap();
+    };
+    let v = SqliteVault::open_in_memory(&[8; 32]).unwrap();
+    seed(&v, "first", 500);
+    seed(&v, "second", 300);
+    let old = "learning:learning:entry:first";
+    let (st, base) = serve_vault(v).await;
+    let api = format!("{base}/api/v1/ui/review");
+    let (code, snapshot) = call(
+        "POST",
+        format!("{api}/selection"),
+        Some(json!({"status":"pending"})),
+    )
+    .await;
+    assert_eq!(code, 200, "{snapshot}");
+    let snap = snapshot["snapshot"].as_str().unwrap();
+    st.with_vault(|_, v| {
+        seed(v, "later", 5000);
+        seed(v, "backdated", 0);
+        Ok(())
+    })
+    .unwrap();
+    let (code, page) = call(
+        "GET",
+        format!("{api}?status=pending&selection_snapshot={snap}"),
+        None,
+    )
+    .await;
+    assert_eq!(code, 200, "{page}");
+    let group = &page["items"][0];
+    assert_ne!(group["key"], old, "{group}");
+    assert_eq!(group["occurrence_keys"].as_array().unwrap().len(), 4);
+    assert_eq!(group["selection_groups"][old]["size"], 2);
+    assert_eq!(
+        group["selection_groups"][old]["ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let (code, r) = call(
+        "POST",
+        format!("{api}/learning/{}/reject", group["id"].as_str().unwrap()),
+        Some(
+            json!({"occurrences":group["occurrence_keys"],"expected_excerpt":group["excerpt_id"]}),
+        ),
+    )
+    .await;
+    assert_eq!(code, 200, "{r}");
+    assert_eq!(r["closed_keys"].as_array().unwrap().len(), 4);
+    assert!(r["closed_keys"].as_array().unwrap().contains(&json!(old)));
+}
