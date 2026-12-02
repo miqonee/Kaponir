@@ -81,7 +81,7 @@ def main():
                 page.get_by_label("Название правила").fill("Локальная проверка")
                 page.get_by_label("Текст фразы").fill("тихий\nсад")
                 page.get_by_label("Область проверки").select_option("system")
-                expect(page.get_by_label("Действие", exact=True)).to_have_value("deny")
+                expect(page.get_by_role("combobox", name="Действие", exact=True)).to_have_value("deny")
                 page.locator("#stop-phrases-save").click()
                 expect(page.locator("#stop-phrases-status")).to_have_text("Настройки сохранены")
                 settings = api(base, "/api/v1/ui/stop-phrases")[2]
@@ -127,8 +127,8 @@ def main():
                 page = browser.new_page(locale="en", viewport={"width":390,"height":844})
                 page.goto(base + "/ui/#proxy")
                 expect(page.get_by_label("Phrase text")).to_have_value("тихий\nсад")
-                page.get_by_label("Action", exact=True).select_option("log")
-                page.get_by_label("Scope", exact=True).select_option("all")
+                page.get_by_role("combobox", name="Action", exact=True).select_option("log")
+                page.get_by_role("combobox", name="Scope", exact=True).select_option("all")
                 page.locator("#stop-phrases-save").click()
                 expect(page.locator("#stop-phrases-status")).to_have_text("Settings saved")
                 updated = api(base, "/api/v1/ui/stop-phrases")[2]
