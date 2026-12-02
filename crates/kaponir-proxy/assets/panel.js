@@ -1046,6 +1046,10 @@ async function openInspector(id, initialTab = null, target = null) {
                 `${((ev.timings?.upstream_us || 0) / 1000).toFixed(0)} ${tr("мс")}`,
               ],
               ["Токены LLM", number(ev.usage?.total_tokens)],
+              ...(ev.stop_phrase ? [
+                ["Стоп-фразы", tr(ev.stop_phrase.action === "deny" ? "Блокировать запрос" : "Только записать")],
+                ["ID правила", ev.stop_phrase.rule_id], ["Версия политики", ev.stop_phrase.revision],
+              ] : []),
               ["Попытки", (ev.attempts || []).join(" → ") || "—"],
             ].flatMap(([k, v]) => [h("dt", {}, tr(k)), h("dd", {}, v)]),
           ),
@@ -1260,7 +1264,7 @@ function renderSettings() {
       ),
     ),
   );
-  return loadSystemPrompt();
+  return Promise.all([loadSystemPrompt(), loadStopPhrases()]);
 }
 async function loadAnalysis() {
   await Promise.all([loadLearningSettings(), loadWorkerSummary(), loadLearningHistory()]);
@@ -1768,18 +1772,24 @@ $("#language-switch").addEventListener("change", async (e) => {
   showTab(location.hash.slice(1) || "overview", false);
 });
 // The same versioned JSON is accepted by `kaponir config import`.
+function exportedStopPhraseNotice(count) {
+  return Number.isSafeInteger(count) && count > 0
+    ? " · " + tr("Стоп-фразы не перенесены: {{0}}", [count])
+    : "";
+}
 $("#config-export").addEventListener("click", async () => {
   const button = $("#config-export");
   button.disabled = true;
   try {
-    const bundle = await api("/api/v1/ui/config/export", {
-      method: "POST",
+    const { data: bundle, headers } = await api("/api/v1/ui/config/export", {
+      method: "POST", withHeaders: true,
       body: { include_secrets: $("#config-secrets").checked },
     });
+    const omitted = Number(headers.get("x-kaponir-stop-phrases-omitted") ?? bundle.stop_phrase_rules_omitted);
     const text = JSON.stringify(bundle, null, 2);
     $("#config-json").value = text;
     downloadJson(text, "kaponir-settings.json");
-    $("#config-status").textContent = tr("Настройки экспортированы");
+    $("#config-status").textContent = tr("Настройки экспортированы") + exportedStopPhraseNotice(omitted);
   } catch (e) {
     $("#config-status").textContent = e.message;
     fail(e);
@@ -1794,7 +1804,7 @@ function previewSettingsImport() {
     if(bundle.format!=="kaponir-settings" || !bundle.config || !bundle.rules || !bundle.providers){status.textContent="";return;}
     const collections=Object.entries(bundle.rules).map(([scope,rules])=>scopeLabel(scope)+" · "+(rules.rule||[]).length);
     const connections=bundle.providers.connections || [];
-    status.textContent=tr("Импорт заменит настройки установки, правила и подключения")+" · "+collections.join(" / ")+" · "+tr("Подключения · {{0}}",[connections.length]);
+    status.textContent=tr("Импорт заменит настройки установки, правила и подключения")+" · "+collections.join(" / ")+" · "+tr("Подключения · {{0}}",[connections.length]) + exportedStopPhraseNotice(bundle.stop_phrase_rules_omitted);
   }catch{status.textContent="";}
 }
 $("#config-json").addEventListener("input",previewSettingsImport);
@@ -1830,7 +1840,7 @@ $("#config-import").addEventListener("click", async () => {
     refreshFilePickers();
     $("#config-status").textContent = tr(
       "Настройки применены. Перезапустите сервер для обновления всех параметров, включая адрес и доступ.",
-    );
+    ) + " " + tr("Стоп-фразы не входят в файл настроек. Импорт не изменяет локальные стоп-фразы.") + exportedStopPhraseNotice(bundle.stop_phrase_rules_omitted);
   } catch (e) {
     $("#config-status").textContent = e.message;
     fail(e);

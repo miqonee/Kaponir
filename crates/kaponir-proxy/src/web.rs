@@ -116,6 +116,15 @@ pub(crate) fn routes() -> Router<Shared> {
             }),
         )
         .route(
+            "/ui/stop-phrases.js",
+            get(|| async {
+                asset(
+                    include_str!("../assets/stop-phrases.js"),
+                    "text/javascript; charset=utf-8",
+                )
+            }),
+        )
+        .route(
             "/ui/sessions.js",
             get(|| async {
                 asset(
