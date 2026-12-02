@@ -26,6 +26,7 @@ mod review;
 mod server;
 pub mod sse;
 mod state;
+mod stop_phrases;
 pub mod system_prompt;
 mod traffic;
 mod walk;
@@ -44,6 +45,7 @@ pub use image_protection::Settings as ImageProtectionSettings;
 pub use image_protection::UrlMask as ImageProtectionUrlMask;
 pub use server::router;
 pub use state::{Cx, RuleEditError, State};
+pub use stop_phrases::omitted_rule_count as omitted_stop_phrase_count;
 
 pub type Shared = Arc<State>;
 

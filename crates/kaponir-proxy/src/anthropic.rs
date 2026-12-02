@@ -127,6 +127,10 @@ pub fn restore_response(body: &mut Value, cx: &mut Cx<'_>) -> anyhow::Result<()>
 }
 
 fn record_tool(block: &Value, slot: [u64; 2], cx: &mut Cx<'_>) {
+    // A server tool is executed by Anthropic within this turn.
+    if block["type"] == "tool_use" {
+        cx.note_client_tool_call(slot[0]);
+    }
     let args = block
         .get("input")
         .filter(|v| !v.as_object().is_some_and(|o| o.is_empty()));

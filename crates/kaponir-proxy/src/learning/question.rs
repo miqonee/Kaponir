@@ -4,7 +4,7 @@ use super::{
     Job, MAX_SOURCE, Settings, bounded_message_text, digest, put, queue_has_room, record,
     store_job, transaction,
 };
-use crate::conversation::{PartKind, Turn, human_block, tool_result};
+use crate::conversation::{Turn, human_block, tool_result};
 use crate::traffic::Event;
 use kaponir_vault::SqliteVault;
 use serde::{Deserialize, Serialize};
@@ -243,11 +243,7 @@ impl Question {
 fn answer<'a>(event: &Event, input: &'a Value) -> Option<&'a str> {
     if event.usage.answer_finished == Some(false)
         || ((event.streaming || event.outcome != "ok") && event.usage.answer_finished != Some(true))
-        || event.inspector.as_ref()?.reply.as_ref().is_some_and(|r| {
-            r.parts
-                .iter()
-                .any(|p| p.slot[0] == 0 && p.kind == PartKind::Call)
-        })
+        || event.usage.primary_tool_call
     {
         return None;
     }
@@ -332,6 +328,7 @@ pub(super) fn collect(
                 .usage
                 .review_ids
                 .iter()
+                .chain(&event.usage.learning_review_ids)
                 .copied()
                 .filter(|id| !q.reviewed.contains(id) && !q.current_review.contains(id)),
         );
@@ -511,7 +508,6 @@ mod tests {
         let mut event:Event=serde_json::from_value(json!({"id":call,"time_ms":time,"provider":"openai","status":200,
             "outcome":"ok","duration_ms":1,"sent":true,"usage":Usage::default(),"session_id":"session"})).unwrap();
         event.streaming = true;
-        event.inspector = Some(EventInspector::default());
         event.usage.record_finish(finished);
         let mut input = capture(messages);
         input.answer.append([0, 0], visible);

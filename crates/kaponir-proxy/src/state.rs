@@ -181,6 +181,8 @@ impl Drop for ApiSlot<'_> {
     }
 }
 pub struct State {
+    pub(crate) stop_phrases: crate::stop_phrases::Active,
+    pub(crate) stop_phrase_edits: tokio::sync::Mutex<()>,
     pub(crate) images: crate::image_protection::Service,
     pub(crate) api_slots: ApiSlots,
     pub(crate) learning: Arc<crate::learning::Learning>,
@@ -229,6 +231,7 @@ impl State {
         crate::dataset::initialize(&vault, cfg.dataset_enabled, None, false)?;
         let learning = crate::learning::Learning::load(&vault)?;
         let images = crate::image_protection::Service::load(&vault, &cfg.ocr)?;
+        let stop_phrases = crate::stop_phrases::load(&vault)?;
         let inner = Arc::new(Mutex::new(Inner {
             vault,
             sessions: HashMap::new(),
@@ -265,6 +268,8 @@ impl State {
             }
         }));
         let state = Self {
+            stop_phrases,
+            stop_phrase_edits: Default::default(),
             images,
             learning,
             learning_changes: tokio::sync::Mutex::new(()),
@@ -766,6 +771,10 @@ impl Cx<'_> {
             answer.append(slot, wire);
         }
         self.reply().text(slot, wire, restored);
+    }
+
+    pub(crate) fn note_client_tool_call(&mut self, choice: u64) {
+        self.usage.primary_tool_call |= choice == 0;
     }
 
     pub(crate) fn reply(&mut self) -> &mut crate::conversation::Reply {

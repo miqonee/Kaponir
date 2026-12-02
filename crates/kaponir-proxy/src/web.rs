@@ -317,6 +317,13 @@ async fn export_settings(
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let omitted = crate::stop_phrases::active_rule_count(&st);
+    if omitted > 0 {
+        response.headers_mut().insert(
+            "x-kaponir-stop-phrases-omitted",
+            HeaderValue::from_str(&omitted.to_string()).map_err(|e| internal(e.into()))?,
+        );
+    }
     Ok(response)
 }
 

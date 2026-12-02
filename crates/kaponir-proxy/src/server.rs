@@ -56,6 +56,7 @@ pub fn router(state: Shared) -> Router {
         .route("/metrics", get(crate::metrics::prometheus))
         .route("/healthz", get(|| async { "ok" }))
         .merge(crate::web::routes())
+        .merge(crate::stop_phrases::routes())
         .merge(crate::worker::routes())
         .merge(crate::learning::routes())
         .merge(crate::review::routes())
@@ -412,11 +413,27 @@ async fn proxy_request(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let original = crate::conversation::Transcript::capture(&json);
     let client = crate::opencode::client(&headers, &json);
     let count_tokens = uri.path().ends_with("count_tokens");
     let naming = crate::opencode::title_request(&json, client.known);
     let title_call = naming.is_some();
+    *span
+        .request_kind
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = if count_tokens {
+        "count_tokens"
+    } else if title_call {
+        "session_title"
+    } else {
+        "completion"
+    }
+    .into();
+    if let Some(response) = crate::stop_phrases::gate(&st, &span, &json, api == Api::Anthropic) {
+        return Ok(response);
+    }
+    let original = span
+        .retain_inspector_text()
+        .then(|| crate::conversation::Transcript::capture(&json));
     let (session, source) = session_id(&headers, client.id, api, &json);
     let (session, source) = if client.isolate && source != "explicit" {
         // An affinity ID can be shared by the entire family. A child without
@@ -489,28 +506,22 @@ async fn proxy_request(
                 },
             });
     }
-    *span
-        .request_kind
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = if title_call {
-        "session_title"
-    } else if count_tokens {
-        "count_tokens"
-    } else {
-        "completion"
-    }
-    .into();
-    let has_images =
-        match crate::image_protection::protect(&st, &mut json, &span, &image_session, &original)
-            .await
-        {
-            Ok(found) => found,
-            Err(failure) => {
-                let e = failure.api();
-                span.set_error("", Some(e.status.as_u16()), "image_protection", e.message());
-                return Err(e);
-            }
-        };
+    let has_images = match crate::image_protection::protect(
+        &st,
+        &mut json,
+        &span,
+        &image_session,
+        original.as_ref(),
+    )
+    .await
+    {
+        Ok(found) => found,
+        Err(failure) => {
+            let e = failure.api();
+            span.set_error("", Some(e.status.as_u16()), "image_protection", e.message());
+            return Err(e);
+        }
+    };
     let hint = st
         .cfg
         .system_hint
@@ -614,12 +625,12 @@ async fn proxy_request(
     let mask_us = mask_total_us.saturating_sub(classifier_us);
     span.mask_us.fetch_add(mask_us, Relaxed);
     span.classifier_us.fetch_add(classifier_us, Relaxed);
-    {
+    if let Some(original) = &original {
         let masked = crate::conversation::Transcript::capture(&json);
         let original = if usage.contains_rsa {
             &masked
         } else {
-            &original
+            original
         };
         let masked_payload_json = if has_images {
             serde_json::to_string_pretty(&crate::image_protection::wire::omit_images(&json))

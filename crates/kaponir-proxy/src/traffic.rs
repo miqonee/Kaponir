@@ -201,6 +201,10 @@ pub struct Usage {
     #[serde(skip)]
     pub(crate) answer_finished: Option<bool>,
     #[serde(skip)]
+    pub(crate) primary_tool_call: bool,
+    #[serde(skip)]
+    pub(crate) learning_review_ids: Vec<i64>,
+    #[serde(skip)]
     pub classifier_us: u64,
     #[serde(skip)]
     pub restored_response_buf: String,
@@ -214,6 +218,7 @@ impl Usage {
 
     pub fn add(&mut self, other: &Self) {
         self.contains_rsa |= other.contains_rsa;
+        self.primary_tool_call |= other.primary_tool_call;
         for item in &other.review_items {
             if self.review_items.len() < 128 {
                 self.review_items.push(item.clone());
@@ -359,6 +364,8 @@ impl Usage {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Event {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stop_phrase: Option<crate::stop_phrases::Hit>,
     pub id: u64,
     pub time_ms: u64,
     #[serde(default)]
@@ -689,6 +696,7 @@ pub(crate) struct SessionInfo {
 }
 
 pub struct Span {
+    pub(crate) stop_phrase: Mutex<Option<crate::stop_phrases::Hit>>,
     history: Arc<Traffic>,
     pub(crate) turn: Mutex<Option<crate::conversation::Turn>>,
     pub usage: Mutex<Usage>,
@@ -722,6 +730,7 @@ impl Span {
         history.in_flight.fetch_add(1, Relaxed);
         let id = history.next.fetch_add(1, Relaxed) + 1;
         let span = Arc::new(Self {
+            stop_phrase: Default::default(),
             history: history.clone(),
             provider,
             id,
@@ -756,6 +765,13 @@ impl Span {
             .active
             .insert(id, Arc::downgrade(&span));
         span
+    }
+
+    pub(crate) fn retain_inspector_text(&self) -> bool {
+        self.stop_phrase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
     }
 
     pub(crate) fn plain_reply_wire(&self, openai: bool) -> Option<String> {
@@ -828,11 +844,20 @@ impl Span {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let mut inspector = self
-            .inspector
+        let stop_phrase = self
+            .stop_phrase
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let mut inspector = stop_phrase
+            .is_none()
+            .then(|| {
+                self.inspector
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            })
+            .flatten();
         if let Some(insp) = &mut inspector {
             use crate::image_protection::Stage;
             if final_event && let Some(audit) = &mut insp.images {
@@ -875,7 +900,8 @@ impl Span {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        Event {
+        let mut event = Event {
+            stop_phrase,
             image_progress: inspector
                 .as_ref()
                 .and_then(|i| i.images.as_ref())
@@ -935,7 +961,28 @@ impl Span {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
             inspector,
+        };
+        if event.stop_phrase.is_some() {
+            event.usage.review_items.clear();
+            event.usage.learning_review_ids = std::mem::take(&mut event.usage.review_ids);
+            event.usage.masked_items.clear();
+            event.usage.restore_marks.clear();
+            event.usage.unknown_tokens.clear();
+            event.usage.denied_tokens.clear();
+            event.usage.raw_response_buf.clear();
+            event.usage.restored_response_buf.clear();
+            event.usage.reply = None;
+            event.opencode = None;
+            event.model = None;
+            event.upstream_url = None;
+            if let Some(error) = &mut event.error {
+                error.upstream_url.clear();
+                if error.kind != "policy_blocked" {
+                    error.message.clear();
+                }
+            }
         }
+        event
     }
 }
 impl Drop for Span {
