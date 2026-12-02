@@ -1,15 +1,15 @@
-
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
 
 const asset=await readFile(new URL("../crates/kaponir-proxy/assets/review.js",import.meta.url),"utf8");
-const source=asset.slice(asset.indexOf("function reviewMembers("),asset.indexOf("function findingSource("));
-function harness() {
-  const state={snapshot:null,selected:new Map(),excluded:new Set(),resolvedPicks:new Map()};
-  return {state,...vm.runInNewContext(source+"\n({explicitReviewMembership,reviewPick,updateReviewPick,reconcileReviewPick,pickedCount,selectedPayload})",
-    {ReviewUI:state,defaultDirectory:()=>null})};
+const source=asset.slice(asset.indexOf("function clearPicking("),asset.indexOf("function findingSource("));
+function harness(mocks={}) {
+  const state={data:{total:2},request:1,selectionVersion:1,stale:false,snapshot:null,
+    selected:new Map(),excluded:new Set(),resolvedPicks:new Map()};
+  return {state,...vm.runInNewContext(source+"\n({explicitReviewMembership,reviewPick,updateReviewPick,reconcileReviewPick,pickedCount,selectedPayload,selectAllByFilter})",
+    {ReviewUI:state,location:{hash:"#review"},defaultDirectory:()=>null,...mocks})};
 }
 
 const original={key:"a",occurrence_keys:["a","b"]};
@@ -43,3 +43,57 @@ test("all-filter snapshot tracks the same two original groups after a representa
   assert.equal(JSON.stringify(await h.selectedPayload()),JSON.stringify({snapshot:"pinned",excluded:["a"]}));
 });
 
+
+function delayedSelectAll() {
+  const {promise,resolve,reject}=Promise.withResolvers();
+  const calls=[];
+  let reloads=0;
+  const h=harness({
+    api(url,options) { calls.push({url,options}); return promise; },
+    reviewFilters:()=>({status:"pending",snapshot:"browsed-membership"}),
+    loadReview:async()=>{ reloads++; },
+  });
+  h.state.selected.set(original.key,original);
+  return {h,calls,resolve,reject,reloads:()=>reloads};
+}
+
+for (const [name, invalidate] of [
+  ["a refresh starts", state=>{state.request++;}],
+  ["the filter changes", state=>{state.selectionVersion++;}],
+  ["the list has become stale", state=>{state.stale=true;}],
+  ["an already-running refresh replaces the list", state=>{state.data={...state.data};}],
+]) {
+  test("an obsolete Select All reply changes nothing when "+name, async()=>{
+    const task=delayedSelectAll();
+    const done=task.h.selectAllByFilter();
+    assert.equal(task.calls.length,1);
+    invalidate(task.h.state);
+    task.resolve({snapshot:"obsolete",total:2});
+    await done;
+    assert.equal(task.h.state.snapshot,null);
+    assert.equal(task.h.state.selected.get(original.key),original);
+    assert.equal(task.reloads(),0);
+  });
+}
+
+test("a current Select All reply uses exactly the server snapshot and reloads once",async()=>{
+  const task=delayedSelectAll();
+  const done=task.h.selectAllByFilter();
+  assert.equal(task.calls[0].options.body.snapshot,"browsed-membership");
+  const snapshot={snapshot:"current",total:2};
+  task.resolve(snapshot);
+  await done;
+  assert.equal(task.h.state.snapshot,snapshot);
+  assert.equal(task.h.pickedCount(),2);
+  assert.equal(task.reloads(),1);
+});
+
+test("an error from an obsolete Select All request does not interrupt the current page",async()=>{
+  const task=delayedSelectAll();
+  const done=task.h.selectAllByFilter();
+  task.h.state.request++;
+  task.reject(new Error("old response failed"));
+  await done;
+  assert.equal(task.h.pickedCount(),1);
+  assert.equal(task.reloads(),0);
+});

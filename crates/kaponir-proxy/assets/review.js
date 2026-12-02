@@ -565,6 +565,23 @@ async function selectedPayload(items, includeOccurrences = false) {
   const snapshot = await api("/api/v1/ui/review/selection",{method:"POST",body:reviewFilters()});
   return {snapshot:snapshot.snapshot};
 }
+async function selectAllByFilter() {
+  const {data, request, selectionVersion} = ReviewUI;
+  // A snapshot reply belongs to the displayed result, not to a later refresh.
+  const current = () => data && ReviewUI.data === data && !ReviewUI.stale && location.hash === "#review" &&
+    request === ReviewUI.request && selectionVersion === ReviewUI.selectionVersion;
+  if (!current()) return;
+  let snap;
+  try {
+    snap = await api("/api/v1/ui/review/selection", {method:"POST", body:reviewFilters()});
+  } catch (error) {
+    if (current()) throw error;
+    return;
+  }
+  if (!current()) return;
+  clearPicking(); ReviewUI.snapshot = snap.total ? snap : null;
+  await loadReview();
+}
 function findingSource(item) {
   if (item.path_group?.source_count>1) return tr("Источников · {{0}}",[number(item.path_group.source_count)]);
   if (item.event_id) return tr("Запрос {{0}}", [item.event_id]);
@@ -911,13 +928,8 @@ function renderReviewSelection() {
   quick.replaceChildren();
   const selectAll = $("#review-select-all");
   selectAll.replaceChildren();
-  if(!ReviewUI.snapshot && data.total>selected)selectAll.append(workButton(tr("Выбрать все {{0}} по фильтру",[data.total]),async()=>{
-    const version = ReviewUI.selectionVersion;
-    const snap = await api("/api/v1/ui/review/selection", {method:"POST", body:reviewFilters()});
-    if (location.hash !== "#review" || version !== ReviewUI.selectionVersion) return;
-    clearPicking();ReviewUI.snapshot=snap.total ? snap : null;
-    await loadReview();
-  }));
+  if(!ReviewUI.snapshot && data.total>selected)
+    selectAll.append(workButton(tr("Выбрать все {{0}} по фильтру",[data.total]),selectAllByFilter));
   if(selected)selectionHead.append(workButton("Снять выбор",()=>{clearPicking();renderReview(); $("#review-select-page").focus({preventScroll:true});}));
   const eligible = item => pendingFinding(item) && item.proposal && !item.proposal.declined &&
     (!ReviewUI.jobId || item.proposal.job === ReviewUI.jobId);
