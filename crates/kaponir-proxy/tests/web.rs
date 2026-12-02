@@ -226,6 +226,106 @@ async fn entries(base: &str) -> i64 {
 const PATH_TEXT: &str = "deploy to /srv/zorgbilling/releases";
 
 #[tokio::test]
+async fn git_changelog_is_not_added_to_findings_by_background_model() {
+    const CHANGELOG: &str = "- `94f0e50` — смешанные находки остаются открытыми; добавлено распознавание проверенных вложенных файлов Effect.\n- `54cce76` — фоновый анализ учитывает действующие правила и распознаёт списки по контексту.\n- `ecd3d38` — единый экран управления наборами правил и предпросмотр совпадений для пользовательских правил.";
+    const SHORT_PRIVATE: &str = "f0e122d";
+    const FULL: &str = "5aebaf14d377787c8bace00dcb7d582d56e49076";
+    const EXPLICIT: &str = "a4abaf1fd87787c8bace01dcb7d582d567490708";
+    const SECRET: &str = "FixtureOnly_987654321";
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    let fixture = axum::Router::new().route("/v1/chat/completions", axum::routing::post(
+        move |axum::Json(body): axum::Json<Value>| {
+            let recorded = recorded.clone();
+            async move {
+                let input: Value = serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+                let reply = if let Some(source) = input["source"].as_str() {
+                    recorded.lock().unwrap().push(source.to_string());
+                    let candidates = ["94f0e50", "54cce76", "ecd3d38", SHORT_PRIVATE, FULL, EXPLICIT]
+                        .into_iter().filter(|v| source.contains(v))
+                        .map(|v| json!({"value":v,"kind":"CUSTOM","confidence":0.95}))
+                        .collect::<Vec<_>>();
+                    json!({"candidates":candidates})
+                } else {
+                    let decisions = input["candidates"].as_array().unwrap().iter()
+                        .map(|candidate| json!({
+                            "kind":"CUSTOM", "scope":"team", "confidence":0.95,
+                            "action":"keep", "value":candidate["value"]
+                        })).collect::<Vec<_>>();
+                    json!({"decisions":decisions})
+                };
+                axum::Json(json!({"choices":[{"message":{"role":"assistant","content":reply.to_string()},"finish_reason":"stop"}]}))
+            }
+        }
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, fixture).await.unwrap() });
+    let base = spawn(None).await;
+    let review_url = format!("{base}/api/v1/ui/review");
+    mask(&base, CHANGELOG, json!({"commit":true})).await;
+    assert_eq!(
+        call("GET", review_url.clone(), None).await.1["items"],
+        json!([])
+    );
+
+    let (status, response) = call(
+        "PUT",
+        format!("{base}/api/v1/ui/analysis"),
+        Some(json!({"settings":{
+            "provider":"api", "url":format!("{upstream}/v1/chat/completions"), "model":"fixture",
+            "enabled":true, "background":true, "auto_review":false, "auto_apply":true
+        }})),
+    )
+    .await;
+    assert_eq!(status, 200, "{response}");
+    let masked = mask(
+        &base,
+        &format!("{CHANGELOG}\npassword: {SECRET}"),
+        json!({}),
+    )
+    .await;
+    assert!(!masked["text"].as_str().unwrap().contains(SECRET));
+    let rules_url = format!("{base}/api/v1/rules");
+    let before_rules = call("GET", rules_url.clone(), None).await;
+    let original = format!("{CHANGELOG}\ncommit {EXPLICIT}\n");
+    let mixed = format!("{CHANGELOG}\nproject 94f0e50\nvalue={SHORT_PRIVATE}\nchecksum={FULL}");
+    let analyze = format!("{base}/api/v1/ui/analysis/documents");
+    let (status, response) = call(
+        "POST",
+        analyze.clone(),
+        Some(json!({"documents":[{"name":"git-release","text":original}]})),
+    )
+    .await;
+    assert_eq!(status, 200, "{response}");
+    wait_for_review_jobs(&base, 1).await;
+    assert_eq!(
+        call("GET", review_url.clone(), None).await.1["items"],
+        json!([])
+    );
+
+    let (status, response) = call(
+        "POST",
+        analyze,
+        Some(json!({"documents":[{"name":"git-mixed","text":mixed}]})),
+    )
+    .await;
+    assert_eq!(status, 200, "{response}");
+    wait_for_review_jobs(&base, 2).await;
+    let result = call("GET", review_url, None).await.1;
+    let mut values = result["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["value"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    values.sort_unstable();
+    assert_eq!(values, [FULL, "94f0e50", SHORT_PRIVATE], "{result}");
+    assert_eq!(call("GET", rules_url, None).await, before_rules);
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn deferred_review_batches_detector_findings_from_one_question() {
     assert_eq!(run_review_timing("after_answer").await, [2]);
 }

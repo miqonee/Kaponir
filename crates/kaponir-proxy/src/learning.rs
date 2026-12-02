@@ -3667,6 +3667,16 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
                 continue;
             }
         }
+        // Only discard evidenced Git object IDs from heuristic findings. This
+        // does not install a KEEP rule or affect the masking engine.
+        if matches!(e.kind.as_str(), "PROJ" | "CUSTOM" | "MODULE" | "ID")
+            && e.proposed_kind != "SECRET"
+            && e.classification_proposed_kind != "SECRET"
+            && e.validation_reason.is_empty()
+            && is_git_object_reference(&job.source, &e.value)
+        {
+            continue;
+        }
         if matches!(e.kind.as_str(), "PROJ" | "CUSTOM" | "MODULE")
             && e.proposed_kind != "SECRET"
             && e.classification_proposed_kind != "SECRET"
@@ -4349,6 +4359,14 @@ fn is_git_identifier(source: &str, value: &str) -> bool {
     if value.is_empty() || !(git_object_id(value) || value.bytes().all(|b| b.is_ascii_digit())) {
         return false;
     }
+    all_standalone_copies(source, value, |at| git_record_at(source, value, at))
+}
+
+fn all_standalone_copies(
+    source: &str,
+    value: &str,
+    mut matches: impl FnMut(usize) -> bool,
+) -> bool {
     let mut found = false;
     for (at, _) in source.match_indices(value) {
         if source[..at]
@@ -4362,12 +4380,54 @@ fn is_git_identifier(source: &str, value: &str) -> bool {
         {
             continue;
         }
-        if !git_record_at(source, value, at) {
+        if !matches(at) {
             return false;
         }
         found = true;
     }
     found
+}
+
+fn short_git_object_id(value: &str) -> bool {
+    (7..=12).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn git_changelog_item(line: &str) -> Option<&str> {
+    let line = line.trim_start_matches([' ', '\t']).trim_end_matches('\r');
+    let (value, rest) = line.strip_prefix("- `")?.split_once('`')?;
+    let message = rest
+        .strip_prefix(" — ")
+        .or_else(|| rest.strip_prefix(" - "))?;
+    ((short_git_object_id(value) || git_object_id(value))
+        && message.chars().any(char::is_alphabetic))
+    .then_some(value)
+}
+
+fn git_changelog_at(source: &str, value: &str, at: usize) -> bool {
+    let start = source[..at].rfind('\n').map_or(0, |i| i + 1);
+    let end = source[at..].find('\n').map_or(source.len(), |i| at + i);
+    let line = &source[start..end];
+    if git_changelog_item(line) != Some(value) || line.find('`').map(|i| start + i + 1) != Some(at)
+    {
+        return false;
+    }
+    // An isolated backticked hex literal in a bullet is ambiguous. Require an
+    // adjacent identically-structured changelog record with a different ID.
+    source[..start.saturating_sub(1)]
+        .rsplit('\n')
+        .next()
+        .into_iter()
+        .chain(source.get(end + 1..).and_then(|s| s.split('\n').next()))
+        .filter_map(git_changelog_item)
+        .any(|neighbor| !neighbor.eq_ignore_ascii_case(value))
+}
+
+fn is_git_object_reference(source: &str, value: &str) -> bool {
+    (short_git_object_id(value) || git_object_id(value))
+        && all_standalone_copies(source, value, |at| {
+            (git_object_id(value) && git_record_at(source, value, at))
+                || git_changelog_at(source, value, at)
+        })
 }
 
 // Command inventories contain consecutive absolute executable paths. A single
@@ -4688,6 +4748,40 @@ mod tests {
         assert!(is_git_identifier(&tag, &oid));
         assert!(!is_git_identifier(&format!("{tag}project_id=42"), "42"));
         assert!(!is_git_identifier(&format!("token={oid}"), &oid));
+    }
+
+    #[test]
+    fn git_object_references_require_role_at_each_occurrence() {
+        let changelog =
+            "- `94f0e50` — открытые находки\r\n- `54cce76` — анализ\r\n- `ecd3d38` — наборы правил";
+        for value in ["94f0e50", "54cce76", "ecd3d38"] {
+            assert!(is_git_object_reference(changelog, value));
+            assert!(!is_git_object_reference(
+                &format!("{changelog}\ntoken={value}"),
+                value
+            ));
+        }
+        assert!(!is_git_object_reference(
+            "- `94f0e50` — значение",
+            "94f0e50"
+        ));
+        assert!(!is_git_object_reference(
+            "- `94f0e50` — значение\n- `94f0e50` — повтор",
+            "94f0e50"
+        ));
+        for oid in ["ab".repeat(20), "ab".repeat(32)] {
+            assert!(is_git_object_reference(&format!("commit {oid}\r\n"), &oid));
+            assert!(is_git_object_reference(
+                &format!("{oid}\trefs/heads/main\n"),
+                &oid
+            ));
+            assert!(!is_git_object_reference(&format!("token={oid}"), &oid));
+        }
+        assert!(!is_git_object_reference(
+            "abcdefabcdefabcdefabcdefabcdefabcdefabcdef",
+            "abcdefa"
+        ));
+        assert!(!is_git_object_reference("94f0e50", "94f0e50"));
     }
 
     fn vault() -> SqliteVault {
