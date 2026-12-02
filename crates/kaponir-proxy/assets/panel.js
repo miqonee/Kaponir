@@ -299,7 +299,7 @@ function renderCards(buckets) {
 }
 // server.rs partitions the input masking timer into mask_us and classifier_us.
 // Older events serialize default-zero timings, so zero alone isn't a sample.
-function performanceStats(groups, events) {
+function performanceStats(groups, events, hours) {
   const buckets = groups.map(() => []);
   const byHour = new Map();
   for (const [index, group] of groups.entries())
@@ -318,12 +318,40 @@ function performanceStats(groups, events) {
   const summarize = (values) => ({
     n: values.length, p50: percentile(values, 0.5), p95: percentile(values, 0.95),
   });
-  return { total: summarize(sample), byInterval: buckets.map(summarize) };
+  const emptyCache = () => ({ hits: 0, misses: 0, bypassed: 0, measured: 0 });
+  const cache = emptyCache(), cacheIntervals = groups.map(emptyCache);
+  for (const hour of hours) {
+    const index = byHour.get(hour.hour);
+    const stats = hour.usage?.mask_cache;
+    if (index === undefined || !stats?.measured_requests) continue;
+    for (const counter of [cache, cacheIntervals[index]]) {
+      counter.hits += stats.hits;
+      counter.misses += stats.misses;
+      counter.bypassed += stats.bypassed;
+      counter.measured += stats.measured_requests;
+    }
+  }
+  return {
+    total: { ...summarize(sample), cache },
+    byInterval: buckets.map((values, index) => ({ ...summarize(values), cache: cacheIntervals[index] })),
+  };
 }
 function formatMaskTime(us) {
   return us === null ? "—" : number(us / 1000) + " " + tr("мс");
 }
-function performanceTrend(values) {
+function cacheRate({ hits, misses }) {
+  const attempts = hits + misses;
+  return attempts ? hits / attempts : null;
+}
+const cachePercentFormats = new Map();
+function formatCacheRate(rate) {
+  if (rate === null) return "—";
+  const lang = I18N.language;
+  if (!cachePercentFormats.has(lang)) cachePercentFormats.set(lang,
+    new Intl.NumberFormat(lang, { style: "percent", maximumFractionDigits: 1 }));
+  return cachePercentFormats.get(lang).format(rate);
+}
+function performanceTrend(values, fixedMax) {
   const svg = (tag, attrs) => {
     const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
     for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
@@ -331,7 +359,7 @@ function performanceTrend(values) {
   };
   const plot = svg("svg", { viewBox: "0 0 210 36", preserveAspectRatio: "none",
     class: "performance-trend", "aria-hidden": "true", focusable: "false" });
-  const max = Math.max(1, ...values.filter((value) => value !== null));
+  const max = fixedMax ?? Math.max(1, ...values.filter((value) => value !== null));
   let path = "";
   for (const [i, value] of values.entries()) {
     if (value === null) continue;
@@ -351,6 +379,8 @@ function renderPerformance(groups, { total, byInterval }) {
     h("span", {}, label), h("strong", {}, value));
   const foot = (caption) => h("p", { class: "hint" }, caption);
   const finished = groups.reduce((sum, group) => sum + group.requests, 0);
+  const cache = total.cache;
+  const rate = cacheRate(cache);
   $("#performance-cards").replaceChildren(
     card("Маскирование входа",
       h("div", { class: "performance-percentiles" },
@@ -362,8 +392,14 @@ function renderPerformance(groups, { total, byInterval }) {
       foot(tr("Из {{0}} завершённых запросов", [number(finished)])),
       foot(tr("Только сохранённые замеры; разбивка в таблице активности"))),
     card("Кеш маскирования",
-      h("strong", { class: "performance-value" }, tr("Нет данных")),
-      foot(tr("Повторные подстановки не показывают долю попаданий в кеш"))),
+      h("strong", { class: "performance-value" }, formatCacheRate(rate)),
+      cache.measured ? foot(tr("Измерено запросов: {{0}} из {{1}}", [number(cache.measured), number(finished)])) : null,
+      cache.measured ? foot(tr("В обход: {{0}}", [number(cache.bypassed)])) : null,
+      rate === null
+        ? foot(tr(cache.measured ? "Нет обращений к кешу" : "Нет данных"))
+        : foot(tr("Попадания: {{0}} · промахи: {{1}}", [number(cache.hits), number(cache.misses)])),
+      rate === null ? null : performanceTrend(byInterval.map((bucket) => cacheRate(bucket.cache)), 1),
+      rate === null ? null : foot(tr("Доля попаданий по интервалам"))),
   );
 }
 function chartFilterAttrs(group, source) {
@@ -375,6 +411,14 @@ function chartFilterAttrs(group, source) {
       applyOverviewFilter(overviewFilter.interval === group.key ? null : group.key, overviewFilter.errorsOnly);
     },
   };
+}
+function renderCacheCell(cache) {
+  return h("td", { class: "num traffic-cache-cell" },
+    h("span", { class: "cache-rate" }, formatCacheRate(cacheRate(cache))),
+    cache.measured ? h("small", {}, tr("Измерено: {{0}}", [number(cache.measured)])) : null,
+    cache.measured ? h("small", {}, tr("В обход: {{0}}", [number(cache.bypassed)])) : null,
+    cache.measured ? null : h("small", {}, tr("Нет данных")),
+  );
 }
 function renderChart(groups, byDay, events, performance) {
   const chart = $("#traffic-chart");
@@ -476,7 +520,7 @@ function renderChart(groups, byDay, events, performance) {
       h(
         "thead",
         {},
-        h("tr", {}, ...[tr("Время"), tr("Запросы"), tr("С замером"), "p50", "p95"]
+        h("tr", {}, ...[tr("Время"), tr("Запросы"), tr("С замером"), "p50", "p95", tr("Кеш: доля попаданий")]
           .map((label) => h("th", { scope: "col" }, label))),
       ),
       h(
@@ -495,6 +539,7 @@ function renderChart(groups, byDay, events, performance) {
             h("td", { class: "num" }, number(performance[i].n)),
             h("td", { class: "num" }, formatMaskTime(performance[i].p50)),
             h("td", { class: "num" }, formatMaskTime(performance[i].p95)),
+            renderCacheCell(performance[i].cache),
           ),
         ),
       ),
@@ -1183,7 +1228,7 @@ function renderDashboard() {
     overviewFilter.issues.clear();
   }
   renderCards(buckets);
-  const performance = performanceStats(groups, events);
+  const performance = performanceStats(groups, events, buckets);
   renderPerformance(groups, performance);
   renderChart(groups, buckets.length > 24, events, performance.byInterval);
   renderCategories(buckets);

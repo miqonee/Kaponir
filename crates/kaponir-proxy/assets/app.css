@@ -313,6 +313,7 @@ button.metric-filter:hover, button.metric-filter[aria-pressed="true"] { border-c
 .chart-data tbody th { position: static; background: var(--panel); }
 .chart-data th button, .chart-data td { white-space: nowrap; }
 .chart-data button[aria-pressed="true"] { text-decoration: underline; }
+.traffic-cache-cell small { display: block; color: var(--dim); }
 .overview-sessions-heading { flex-wrap: wrap; }
 .overview-sessions-heading > div:first-child { flex: 1 1 160px; }
 .overview-sessions-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
