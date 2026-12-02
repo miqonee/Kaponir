@@ -296,39 +296,74 @@ function renderCards(buckets) {
   );
   $("#summary-cards").setAttribute("aria-busy", "false");
   $("#welcome-banner").hidden = info.provider_configured === true;
-  const pending = info.review_pending ?? info.stats?.journal_open ?? 0;
-  const next = $("#home-open-pending");
-  next.hidden = !pending;
-  next.textContent = tr("Открыть на проверку · {{0}}", [number(pending)]);
-  $("#home-open-document").classList.toggle("primary", !pending);
-  $("#home-intake-note").textContent = tr(pending
-    ? "Откройте исходный фрагмент и решите, какие значения нужно скрывать."
-    : "Вставьте текст или откройте документ, чтобы увидеть первые значения для проверки.");
 }
-$("#home-open-pending").addEventListener("click", () => showReview());
-function renderLatency(events) {
-  events = events.filter((e) => e.outcome !== "in_progress" && e.timings && proxyUs(e) > 0);
-  const p50 = percentile(events.map(proxyUs), 0.5),
-    p95 = percentile(events.map(proxyUs), 0.95);
-  $("#latency-summary").replaceChildren(
-    h("span", {}, tr("Обработка Kaponir")),
-    h(
-      "strong",
-      {},
-      p50 === null
-        ? "—"
-        : `p50 ${(p50 / 1000).toFixed(2)} ${tr("мс")} · p95 ${(p95 / 1000).toFixed(2)} ${tr("мс")}`,
-    ),
-    h(
-      "span",
-      { class: "hint" },
-      tr("Выборка: {{0}} запросов", [number(events.length)]),
-    ),
-    h(
-      "button",
-      { class: "text-button", onclick: () => showTab("metrics") },
-      tr("Диагностика"),
-    ),
+// server.rs partitions the input masking timer into mask_us and classifier_us.
+// Older events serialize default-zero timings, so zero alone isn't a sample.
+function performanceStats(groups, events) {
+  const buckets = groups.map(() => []);
+  const byHour = new Map();
+  for (const [index, group] of groups.entries())
+    for (let hour = group.start; hour < group.end; hour++) byHour.set(hour, index);
+
+  const sample = [];
+  for (const event of events) {
+    const index = byHour.get(Math.floor(event.time_ms / HOUR_MS));
+    if (index === undefined || event.outcome === "in_progress") continue;
+    const us = (event.timings?.mask_us ?? 0) + (event.timings?.classifier_us ?? 0);
+    if (Number.isFinite(us) && us > 0) {
+      buckets[index].push(us);
+      sample.push(us);
+    }
+  }
+  const summarize = (values) => ({
+    n: values.length, p50: percentile(values, 0.5), p95: percentile(values, 0.95),
+  });
+  return { total: summarize(sample), byInterval: buckets.map(summarize) };
+}
+function formatMaskTime(us) {
+  return us === null ? "—" : number(us / 1000) + " " + tr("мс");
+}
+function performanceTrend(values) {
+  const svg = (tag, attrs) => {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
+    return node;
+  };
+  const plot = svg("svg", { viewBox: "0 0 210 36", preserveAspectRatio: "none",
+    class: "performance-trend", "aria-hidden": "true", focusable: "false" });
+  const max = Math.max(1, ...values.filter((value) => value !== null));
+  let path = "";
+  for (const [i, value] of values.entries()) {
+    if (value === null) continue;
+    const x = values.length === 1 ? 105 : 4 + 202 * i / (values.length - 1);
+    const y = 32 - (28 * value / max);
+    const previous = values[i - 1] != null, next = values[i + 1] != null;
+    if (previous || next) path += `${previous ? "L" : "M"}${x.toFixed(2)},${y.toFixed(2)}`;
+    else plot.append(svg("circle", { cx: x, cy: y, r: 2.5 }));
+  }
+  if (path) plot.prepend(svg("path", { d: path }));
+  return plot;
+}
+function renderPerformance(groups, { total, byInterval }) {
+  const card = (title, ...children) =>
+    h("article", { class: "performance-card" }, h("h3", {}, tr(title)), ...children);
+  const metric = (label, value) => h("div", { class: "performance-metric" },
+    h("span", {}, label), h("strong", {}, value));
+  const foot = (caption) => h("p", { class: "hint" }, caption);
+  const finished = groups.reduce((sum, group) => sum + group.requests, 0);
+  $("#performance-cards").replaceChildren(
+    card("Маскирование входа",
+      h("div", { class: "performance-percentiles" },
+        metric("p50", formatMaskTime(total.p50)), metric("p95", formatMaskTime(total.p95))),
+      total.n ? performanceTrend(byInterval.map((bucket) => bucket.p50)) : null,
+      foot(total.n ? tr("График показывает p50 по интервалам") : tr("Нет замеров за выбранный период"))),
+    card("Выборка",
+      metric(tr("Запросы с замером"), number(total.n)),
+      foot(tr("Из {{0}} завершённых запросов", [number(finished)])),
+      foot(tr("Только сохранённые замеры; разбивка в таблице активности"))),
+    card("Кеш маскирования",
+      h("strong", { class: "performance-value" }, tr("Нет данных")),
+      foot(tr("Повторные подстановки не показывают долю попаданий в кеш"))),
   );
 }
 function chartFilterAttrs(group, source) {
@@ -341,7 +376,7 @@ function chartFilterAttrs(group, source) {
     },
   };
 }
-function renderChart(groups, byDay, events) {
+function renderChart(groups, byDay, events, performance) {
   const chart = $("#traffic-chart");
   const previousTimeline = chart.querySelector(".chart-timeline");
   const followLatest = !previousTimeline ||
@@ -441,12 +476,13 @@ function renderChart(groups, byDay, events) {
       h(
         "thead",
         {},
-        h("tr", {}, h("th", { scope: "col" }, tr("Время")), h("th", { scope: "col" }, tr("Запросы"))),
+        h("tr", {}, ...[tr("Время"), tr("Запросы"), tr("С замером"), "p50", "p95"]
+          .map((label) => h("th", { scope: "col" }, label))),
       ),
       h(
         "tbody",
         {},
-        ...groups.map((b) =>
+        ...groups.map((b, i) =>
           h(
             "tr",
             {},
@@ -456,6 +492,9 @@ function renderChart(groups, byDay, events) {
               h("button", { ...chartFilterAttrs(b, "table"), class: "text-button" }, intervalLabel(b)),
             ),
             h("td", { class: "num" }, number(b.requests)),
+            h("td", { class: "num" }, number(performance[i].n)),
+            h("td", { class: "num" }, formatMaskTime(performance[i].p50)),
+            h("td", { class: "num" }, formatMaskTime(performance[i].p95)),
           ),
         ),
       ),
@@ -1137,16 +1176,17 @@ function renderDashboard() {
     return;
   }
   const focused = document.activeElement;
-  const control = focused?.matches("#overview-error-filter, #traffic-chart button, #traffic-table button") ? focused.id : null;
+  const control = focused?.matches("#overview-error-filter, #traffic-chart button, #traffic-table, #traffic-table button") ? focused.id : null;
   if (overviewFilter.interval && !groups.some((group) => group.key === overviewFilter.interval)) {
     overviewFilter.interval = null;
     overviewFilter.collapsed.clear();
     overviewFilter.issues.clear();
   }
   renderCards(buckets);
-  renderChart(groups, buckets.length > 24, events);
+  const performance = performanceStats(groups, events);
+  renderPerformance(groups, performance);
+  renderChart(groups, buckets.length > 24, events, performance.byInterval);
   renderCategories(buckets);
-  renderLatency(events);
   renderEventViews(buckets, groups, events);
   if (control) (document.getElementById(control) || $("#period")).focus({ preventScroll: true });
   if (focused?.id === "overview-filter-reset" && focused.hidden) $("#recent-events-title").focus();
