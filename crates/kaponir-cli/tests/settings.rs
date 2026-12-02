@@ -346,22 +346,35 @@ fn settings_v1_omits_stop_phrases_and_keeps_the_destination_policy() {
         serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap(),
         baseline
     );
-    let import = Command::new(env!("CARGO_BIN_EXE_kaponir"))
-        .arg("--home")
-        .arg(&target.0.dir)
-        .args(["config", "import"])
-        .arg(&path)
-        .output()
-        .unwrap();
-    assert!(import.status.success(), "{import:?}");
-    assert!(
-        String::from_utf8_lossy(&import.stderr).contains("Local stop phrases were not changed")
-    );
-    let mut historical_preview = baseline;
-    historical_preview["stop_phrase_rules_omitted"] = json!(1);
-    target.0.import_settings(historical_preview).unwrap();
-    assert_eq!(
-        target.vault().private_setting(KEY).unwrap().unwrap(),
-        existing
-    );
+    for omitted in [None, Some(0), Some(3)] {
+        let mut incoming = baseline.clone();
+        if let Some(count) = omitted {
+            incoming["stop_phrase_rules_omitted"] = json!(count);
+        }
+        std::fs::write(&path, serde_json::to_vec(&incoming).unwrap()).unwrap();
+        let import = Command::new(env!("CARGO_BIN_EXE_kaponir"))
+            .arg("--home")
+            .arg(&target.0.dir)
+            .args(["config", "import"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(import.status.success(), "{import:?}");
+        let warning = String::from_utf8_lossy(&import.stderr);
+        assert!(warning.contains("Local stop phrases were not changed"));
+        assert_eq!(
+            warning.contains("The settings file omitted"),
+            omitted == Some(3)
+        );
+        if omitted == Some(3) {
+            assert!(
+                warning
+                    .contains("The settings file omitted 3 stop-phrase rule(s) from the source.")
+            );
+        }
+        assert_eq!(
+            target.vault().private_setting(KEY).unwrap().unwrap(),
+            existing
+        );
+    }
 }

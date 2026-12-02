@@ -506,9 +506,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     }
                 }
                 ConfigCmd::Import { file } => {
-                    let bundle = serde_json::from_slice(&std::fs::read(file)?)
-                        .map_err(|_| anyhow!("invalid settings JSON"))?;
+                    let bundle: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(file)?)
+                            .map_err(|_| anyhow!("invalid settings JSON"))?;
+                    let omitted = bundle["stop_phrase_rules_omitted"]
+                        .as_u64()
+                        .filter(|count| *count > 0);
                     home.import_settings(bundle)?;
+                    if let Some(count) = omitted {
+                        eprintln!(
+                            "The settings file omitted {count} stop-phrase rule(s) from the source."
+                        );
+                    }
                     eprintln!(
                         "Settings files do not transfer stop phrases. Local stop phrases were not changed; add source rules separately if needed."
                     );
