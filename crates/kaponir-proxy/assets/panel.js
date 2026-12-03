@@ -908,7 +908,138 @@ function inspectorRepeatedSystem(current, previous) {
   };
 }
 
-function inspectorComparison(insp,usage,response,repeated={}) {
+// These boundaries come from Transcript::push, not role-looking strings in a
+// user's text. Offsets use the original Unicode byte representation.
+function inspectorBlocks(text, offsets) {
+  if (!Array.isArray(offsets) || !offsets.length || offsets.length>256 || !text) return [];
+  const map=byteMap(text), bytes=new TextEncoder().encode(text).length;
+  const at=n=>Number.isSafeInteger(n) && n>=0 && n<=bytes && (!n || map(n)!==map(n-1)) ? map(n) : -1;
+  const rows=[];
+  let start=0;
+  for (const pair of offsets) {
+    if (!Array.isArray(pair) || pair.length!==2) return [];
+    const [b,e]=pair, body=at(b), clipped=e===32769 && text.endsWith("… [truncated]"),
+      end=clipped ? text.length-"… [truncated]".length : at(e);
+    if (body<=start || end<body || (rows.length && text.slice(start-2,start)!=="\n\n")) return [];
+    const header=text.slice(start,body);
+    if (!/^\[(system|developer|assistant|user|tool|function)\]\n$/.test(header)) break;
+    rows.push({start,body,end,header,clipped});
+    if (clipped) break;
+    start=end+2;
+  }
+  return rows;
+}
+
+// Old rows have no block map. Reconstruct only simple text messages if the
+// complete structured wire payload reproduces the saved transcript verbatim.
+function inspectorLegacyBlocks(insp, text) {
+  if (!text || text!==insp.masked_request || text.endsWith("… [truncated]")) return [];
+  let p;
+  try { p=JSON.parse(insp.masked_payload_json); } catch { return []; }
+  if (!p || typeof p!=="object") return [];
+  const rows=[];
+  let end=0;
+  function add(role,str) {
+    if (rows.length>=256 || typeof str!=="string" || !["system","developer","assistant","user","tool","function"].includes(role)) return false;
+    const start=rows.length ? end+2 : 0, header="["+role+"]\n", body=start+header.length;
+    if ((start && text.slice(end,start)!=="\n\n") || !text.startsWith(header,start) || !text.startsWith(str,body)) return false;
+    end=body+str.length; rows.push({start,body,end,header}); return true;
+  }
+  function parts(v) {
+    if (typeof v==="string") return [v];
+    if (!Array.isArray(v) || !v.every(x=>["text","input_text","output_text"].includes(x?.type) && typeof x.text==="string")) return null;
+    return v.map(x=>x.text);
+  }
+  const system=parts(p.system ?? p.instructions ?? []);
+  if (!system || !system.filter(Boolean).every(x=>add("system",x))) return [];
+  const messages=p.messages ?? (typeof p.input==="string" ? [{role:"user",content:p.input}] : p.input);
+  if (!Array.isArray(messages)) return [];
+  for (const m of messages) {
+    if (!m || m.tool_calls || (m.type && m.type!=="message")) return [];
+    const body=parts(m.content);
+    if (!body || (body.length && !add(m.role,body.join("\n")))) return [];
+  }
+  return end===text.length ? rows : [];
+}
+
+function inspectorPaneFolds(current, previous, side, systemEnd) {
+  const key=side=== "original" ? "original_request" : "masked_request", mapKey=side+"_blocks";
+  const a=current[key] || "", b=previous[key] || "";
+  function sections(i,text) {
+    if (i[mapKey]?.length) return inspectorBlocks(text,i[mapKey]);
+    return inspectorLegacyBlocks(i,text);
+  }
+  const aa=sections(current,a), bb=sections(previous,b), spans=[];
+  if (systemEnd) spans.push({start:0,end:systemEnd,system:true});
+  // If a historic original has no wire-equivalent representation, use the
+  // real retained question span (not a match on the text "[user]"). Its
+  // preceding bytes must match too: a repeated last question alone is not
+  // proof that it occupies the same place in the conversation.
+  if (!aa.length || !bb.length) {
+    const key=side==="original" ? "user_span" : "masked_user_span";
+    function question(ins,text) {
+      const pair=ins[key];
+      if (!Array.isArray(pair) || pair.length!==2 || !text) return;
+      const map=byteMap(text), [b,e]=pair, body=map(b), end=map(e);
+      if (![b,e].every(Number.isSafeInteger) || b<7 || e<b ||
+          new TextEncoder().encode(text.slice(0,body)).length!==b ||
+          new TextEncoder().encode(text.slice(0,end)).length!==e ||
+          text.slice(body-7,body)!=="[user]\n") return;
+      const start=body-7;
+      if (start && text.slice(start-2,start)!=="\n\n") return;
+      return {start,body,end,header:"[user]\n"};
+    }
+    const x=question(current,a), y=question(previous,b);
+    if (!x || !y || a.slice(0,x.start)!==b.slice(0,y.start)) return spans;
+    aa.splice(0,aa.length,x); bb.splice(0,bb.length,y);
+    const from=systemEnd ? systemEnd+2 : 0, stop=x.start-2;
+    if (stop>from) spans.push({start:from,end:stop});
+  }
+  for (let i=0;i<Math.min(aa.length,bb.length);i++) {
+    const x=aa[i], y=bb[i];
+    if (x.header!==y.header) break; // an insertion/reordered role has broken positional alignment
+    if (x.start<systemEnd) continue;
+    if (!x.clipped && !y.clipped && a.slice(x.body,x.end)===b.slice(y.body,y.end)) {
+      if (x.body===x.end) continue;
+      const last=spans.at(-1);
+      if (last && !last.system && last.end+2===x.start) last.end=x.end;
+      else spans.push({start:x.start,end:x.end,system:x.header==="[system]\n" && !i});
+    } else {
+      // Only whole identical lines within the same structured block. Leave
+      // its role and the first changed or cut-off line in place.
+      let n=0, stop=0;
+      while (x.body+n<x.end && y.body+n<y.end && a[x.body+n]===b[y.body+n]) {
+        if (a[x.body+n++]==="\n") stop=n;
+      }
+      if (stop>=96) spans.push({start:x.body,end:x.body+stop});
+      // Complete equal trailing lines after a changed middle are independent
+      // evidence too; do not consume the newline ending the changed line.
+      if (!x.clipped && !y.clipped) {
+        let back=0, tail=0;
+        while (x.end-back>x.body+n && y.end-back>y.body+n && a[x.end-back-1]===b[y.end-back-1]) {
+          if (a[x.end-1-back++]==="\n") tail=back-1;
+        }
+        if (tail>=96) spans.push({start:x.end-tail,end:x.end});
+      }
+    }
+  }
+  return spans;
+}
+
+function inspectorRequestFolds(current,previous) {
+  if (!current.session_id || current.session_id!==previous.session_id || current.session_source!==previous.session_source ||
+      !["explicit","opencode","inferred"].includes(current.session_source) ||
+      current.request_kind!=="completion" || previous.request_kind!=="completion" ||
+      previous.outcome==="in_progress" || !(previous.id<current.id)) return {};
+  const repeated=inspectorRepeatedSystem(current,previous);
+  // Missing keys means the inferred-session linkage itself was not verified.
+  if (!Object.hasOwn(repeated,"original")) return {};
+  const a=current.inspector || {}, b=previous.inspector || {};
+  return {original:inspectorPaneFolds(a,b,"original",repeated.original),wire:inspectorPaneFolds(a,b,"masked",repeated.wire)};
+}
+
+function inspectorComparison(insp,usage,response) {
+  let repeated={}, raw=false;
   const pairs=response ? sessionReplyRanges(insp,usage) : sessionRequestRanges(insp,usage.masked_items);
   const original=pairs.map(r=>({...r,label:response ? "Восстановлено для клиента" : "Скрыто при передаче"}));
   const tokens=pairs.map(r=>({start:r.otherStart,end:r.otherEnd,masked:true,label:"Токен поставщика"}));
@@ -918,16 +1049,21 @@ function inspectorComparison(insp,usage,response,repeated={}) {
     const tools=h("div",{class:"inspector-pane-tools"});
     const copyButton=workButton("Копировать",async()=>{await copy(currentText);toast(tr("Скопировано"));},"small ghost");
     tools.append(copyButton);
-    function render(text,marks,end=0) {
+    function render(text,marks,spans=[]) {
       currentText=text;
       copyButton.disabled=!text;
       // Keep all highlights intact if a saved span crosses the fold boundary.
-      if (end && !marks.some(r=>r.start<end && r.end>end)) {
-        pre.replaceChildren(h("details",{class:"inspector-system-prompt"},
-          h("summary",{},tr("Системный промпт не изменился")),
-          h("div",{},markedDialogue(text.slice(0,end),marks))),
-          markedDialogue(text.slice(end),marks,end));
-      } else pre.replaceChildren(text ? markedDialogue(text,marks) : tr("Нет данных"));
+      const nodes=[]; let at=0;
+      for (const {start,end,system} of spans || []) {
+        if (marks.some(r=>(r.start<start && r.end>start) || (r.start<end && r.end>end))) continue;
+        if (start>at) nodes.push(markedDialogue(text.slice(at,start),marks,at));
+        nodes.push(h("details",{class:"inspector-system-prompt"},
+          h("summary",{},tr(system ? "Системный промпт не изменился" : "Без изменений с предыдущего запроса")),
+          h("div",{},markedDialogue(text.slice(start,end),marks,start))));
+        at=end;
+      }
+      if (text && at<text.length) nodes.push(markedDialogue(text.slice(at),marks,at));
+      pre.replaceChildren(...(text ? nodes : [tr("Нет данных")]));
     }
     render(value,ranges);
     return {pre,tools,render,section:h("section",{class:"inspector-pane"},
@@ -935,10 +1071,6 @@ function inspectorComparison(insp,usage,response,repeated={}) {
   }
   const left=response ? pane("Ответ поставщика",insp.raw_response,tokens) : pane("Исходный запрос",insp.original_request,original);
   const right=response ? pane("Возвращено клиенту",insp.restored_response,original) : pane("Отправлено поставщику",insp.masked_request,tokens);
-  if (!response) {
-    if (repeated.original) left.render(insp.original_request,original,repeated.original);
-    if (repeated.wire) right.render(insp.masked_request,tokens,repeated.wire);
-  }
   const sync=h("input",{type:"checkbox",checked:localStorage.getItem("inspector-sync-scroll")!=="off"});
   const expected=new WeakMap();
   function align(from,to) {
@@ -965,26 +1097,48 @@ function inspectorComparison(insp,usage,response,repeated={}) {
   const explanation=h("span",{class:"hint"},caption);
   explanation.hidden=missing;
   if (!response && insp.masked_payload_json) {
-    let raw=false;
     const toggle=h("button",{type:"button",class:"small secondary","aria-pressed":"false",onclick:()=>{
       raw=!raw;
       toggle.setAttribute("aria-pressed",String(raw)); toggle.textContent=tr(raw?"Текст":"JSON");
-      right.render(raw ? insp.masked_payload_json : insp.masked_request,raw ? [] : tokens,raw ? 0 : repeated.wire);
+      right.render(raw ? insp.masked_payload_json : insp.masked_request,raw ? [] : tokens,raw ? [] : repeated.wire);
       sync.disabled=missing || raw;
       explanation.hidden=raw || missing;
       if (!raw) align(left.pre,right.pre);
     }},"JSON");
     right.tools.prepend(toggle);
   }
-  return h("div",{class:"inspector-comparison"},h("div",{class:"comparison-options"},explanation,
-    h("label",{class:"check"},sync,tr("Синхронная прокрутка"))),h("div",{class:"inspector-panes"},left.section,right.section));
+  const options=h("div",{class:"comparison-options"},explanation,h("label",{class:"check"},sync,tr("Синхронная прокрутка")));
+  const el=h("div",{class:"inspector-comparison"},options,h("div",{class:"inspector-panes"},left.section,right.section));
+  function applyFolds(folds) {
+    if (!folds.original?.length && !folds.wire?.length) return;
+    function apply() {
+      repeated=folds;
+      if (repeated.original?.length) left.render(insp.original_request,original,repeated.original);
+      if (!raw && repeated.wire?.length) right.render(insp.masked_request,tokens,repeated.wire);
+    }
+    const activeSelection=window.getSelection();
+    if ([left.pre,right.pre].some(p=>p.scrollTop || p.contains(document.activeElement) ||
+        (!activeSelection?.isCollapsed && p.contains(activeSelection?.anchorNode)))) {
+      // Do not shift text under someone who started reading/scrolling before
+      // the predecessor arrived. Never suppress the action permanently.
+      const button=workButton("Свернуть повторы",()=>{
+        apply(); button.remove(); (el.querySelector("details summary") || left.pre).focus();
+      },"small secondary");
+      options.append(button);
+    } else apply();
+  }
+  return {el,applyFolds};
 }
 
+let inspectorGeneration=0;
 async function openInspector(id, initialTab = null, target = null) {
+  const generation=++inspectorGeneration;
+  const existing=$("#inspector-dialog"), wasOpen=existing.open;
   try {
     const ev = await api("/api/v1/ui/events/" + id),
       insp = ev.inspector || {},
       dlg = $("#inspector-dialog");
+    if (generation!==inspectorGeneration || (wasOpen && !existing.open) || String(ev.id)!==String(id)) return;
     const nav = h("div", { class: "section-tabs inspector-tabs" }),
       body = h("div", { class: "inspector-body" });
     let previousSystem;
@@ -1012,24 +1166,19 @@ async function openInspector(id, initialTab = null, target = null) {
       request: () => {
         const previous=inspectorPreviousRequest(ev,dashboard?.traffic), usage=ev.usage || {};
         const view=inspectorComparison(insp,usage,false);
-        body.replaceChildren(view);
-        if (!previous || (!inspectorSystemPrefix(insp) &&
-            !inspectorStoredSystemEnd(insp.original_request,insp.user_span,insp.last_user_offset))) return;
+        body.replaceChildren(view.el);
+        if (!previous || !(insp.original_request || insp.masked_request)) return;
         previousSystem ??= api("/api/v1/ui/events/" + previous.id).then(detail=>
           detail.id===previous.id && detail.session_id===ev.session_id &&
           detail.session_source===ev.session_source && detail.request_kind==="completion" &&
-          detail.outcome===previous.outcome ? inspectorRepeatedSystem(ev,detail) : {}).catch(()=>({}));
+          detail.outcome===previous.outcome ? inspectorRequestFolds(ev,detail) : {}).catch(()=>({}));
         previousSystem.then(repeated=>{
-          if (dlg.open && view.isConnected && (repeated.original || repeated.wire) &&
-              !view.contains(document.activeElement) &&
-              ![...view.querySelectorAll(".inspector-pane-content")].some(p=>p.scrollTop)) {
-            view.replaceWith(inspectorComparison(insp,usage,false,repeated));
-          }
+          if (generation===inspectorGeneration && dlg.open && view.el.isConnected) view.applyFolds(repeated);
         });
       },
       images: () => body.replaceChildren(ocrAttachmentCards(insp.images,ev) ||
         h("p",{class:"hint"},tr("Данные об обработке изображения отсутствуют"))),
-      response: () => body.replaceChildren(inspectorComparison(insp,ev.usage || {},true)),
+      response: () => body.replaceChildren(inspectorComparison(insp,ev.usage || {},true).el),
       replacements: () => {
         const items = ev.usage?.masked_items || [];
         body.replaceChildren(
@@ -1207,7 +1356,7 @@ async function openInspector(id, initialTab = null, target = null) {
       record.scrollIntoView({block:"center"});
     }
   } catch (e) {
-    fail(e);
+    if (generation===inspectorGeneration) fail(e);
   }
 }
 window.openInspector = openInspector;

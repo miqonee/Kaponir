@@ -510,7 +510,10 @@ async fn ui_conversation_steps(
         };
         let insp = e.inspector.unwrap_or_default();
         if req.previews_only {
-            steps.push(json!({"id":id, "preview":insp.question_preview(), "outcome":e.outcome}));
+            let background = insp.question_background().filter(|item| item.standalone);
+            steps.push(json!({"id":id, "preview":if background.is_none() { insp.question_preview() } else { None },
+                "background":background.is_some(), "background_exit":background.and_then(|item| item.blocks[0].exit_code),
+                "outcome":e.outcome}));
             continue;
         }
         let mut marks = e.usage.restore_marks;

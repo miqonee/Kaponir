@@ -879,6 +879,8 @@
   "Связь": "Correlation",
   "Попытки": "Attempts",
   "Замены: {{0}} · Повторно из истории: {{1}}": "Replacements: {{0}} · Reused from history: {{1}}",
+  "Свернуть повторы": "Collapse repeats",
+  "Без изменений с предыдущего запроса": "Unchanged since the previous request",
   "Системный промпт не изменился": "System prompt unchanged",
   "Исходный запрос": "Original request",
   "Отправлено поставщику": "Sent to provider",
@@ -1421,7 +1423,7 @@
   "В датасет": "Add to dataset",
   "Оставьте короткий фрагмент с вымышленными данными. Выделите нужное вхождение и отметьте его.": "Use a short excerpt with fictitious data. Select the occurrence and label it.",
   "Фрагмент": "Excerpt",
-  "Оставить открытым": "Keep public",
+  "Оставить открытым": "Keep unmasked",
   "Фрагмент проверен и обезличен": "I reviewed and de-identified the excerpt",
   "Сохранить пример": "Save example",
   "Убрать отметку": "Remove label",
@@ -1681,6 +1683,8 @@
   "Запрос выполняется. Переписка появится после ответа.": "This request is running. Its conversation will appear when the reply arrives.",
   "Текст не сохранён.": "Text was not retained.",
   "Исходный запрос клиента": "Original client request",
+  "Фоновый вывод": "Background output",
+  "Фоновый вывод · shell · код {{0}}": "Background output · shell · exit code {{0}}",
   "Сообщение клиента": "Client message",
   "Предыдущие сообщения в запросе": "Earlier messages in this request",
   "Ответ, полученный клиентом": "Reply received by the client",
@@ -2407,5 +2411,9 @@
   "Добавляйте домены отдельно от обычных правил. Маскирование действует и для поддоменов.": "Add domains separately from general rules. Masking also applies to their subdomains.",
   "Изменить правило «{{0}}»": "Edit rule “{{0}}”",
   "С сохранением формата": "Format-preserving",
-  "Не удалось определить полный домен по фрагменту. Укажите его в разделе «Правила доменов».": "The excerpt does not identify a full domain. Enter it under Domain rules."
+  "Не удалось определить полный домен по фрагменту. Укажите его в разделе «Правила доменов».": "The excerpt does not identify a full domain. Enter it under Domain rules.",
+  "Фоновый поиск больше не предложит это значение. Правила маскирования не изменятся.": "Background discovery will not suggest this value again. Masking rules will not change.",
+  "Скрывать каталог": "Mask directory",
+  "Обязательную защиту учётных данных нельзя отключить этим решением.": "This decision cannot disable mandatory credential protection.",
+  "Область правила не ограничена показанным фрагментом. Подтвердите действие для точного значения.": "The rule is not limited to this excerpt. Confirm the action for the exact value."
 }

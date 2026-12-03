@@ -695,7 +695,14 @@ pub(crate) fn traffic_summary(st: &Shared) -> Value {
 }
 pub(crate) fn event_detail(st: &Shared, mut event: crate::traffic::Event) -> Value {
     event.mark_legacy_images();
+    let background = event
+        .inspector
+        .as_ref()
+        .and_then(|insp| insp.question_background());
     let mut value = json!(event);
+    if let Some(background) = background {
+        value["question_background"] = json!(background);
+    }
     let states = st
         .with_vault(|_, v| Ok(v.journal_states()?))
         .unwrap_or_default();

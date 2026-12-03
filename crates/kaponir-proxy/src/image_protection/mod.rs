@@ -1144,6 +1144,7 @@ pub(crate) async fn protect(
             if !(st.engine().lexicon().whole_rsa_private_key
                 && original.text.contains(kaponir_core::kinds::RSA_PEM_HEADER))
             {
+                inspector.original_blocks.clone_from(&original.blocks);
                 inspector.original_request = crate::traffic::cap_str(&original.text, 32_768);
                 inspector.last_user_offset = original.last_user_offset.filter(|&i| i < 32_768);
                 inspector.user_span = original.user_span.filter(|s| s[1] <= 32_768);

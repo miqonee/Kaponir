@@ -767,6 +767,8 @@ async fn proxy_request(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .into();
+        entry.original_blocks.clone_from(&original.blocks);
+        entry.masked_blocks = masked.blocks.clone();
         entry.original_request = crate::traffic::cap_str(&original.text, 32_768);
         entry.last_user_offset = original.last_user_offset.filter(|&i| i < 32_768);
         entry.masked_request = crate::traffic::cap_str(&masked.text, 32_768);

@@ -10,7 +10,7 @@ const extract = (source, start, end) => source.slice(source.indexOf("function " 
 const f = vm.runInNewContext(extract(sessions, "sessionMaskRanges", "sessionReplyRanges") +
   extract(app, "byteMap", "candidateMark") +
   extract(panel, "inspectorStoredSystemEnd", "inspectorComparison") +
-  "\n({inspectorStoredSystemEnd,inspectorSystemPrefix,inspectorPreviousRequest,inspectorRepeatedSystem})",{TextEncoder});
+  "\n({inspectorStoredSystemEnd,inspectorSystemPrefix,inspectorPreviousRequest,inspectorRepeatedSystem,inspectorRequestFolds,inspectorBlocks})",{TextEncoder});
 
 function event(id, system, {user="Question", transmitted=system, anthropic=false, source="explicit", session="a", items=[]}={}) {
   const payload=anthropic ? {system:[{type:"text",text:transmitted}],messages:[{role:"user",content:user}]} :
@@ -119,4 +119,75 @@ test("inferred sessions need a matched tool call, not just the same first prompt
   assert.equal(f.inspectorRepeatedSystem(b,a).original,undefined);
   b.turn.step="user";
   assert.equal(f.inspectorPreviousRequest(b,{events:[a]}),undefined);
+});
+
+function history(id, messages, {format="chat", offsets=true}={}) {
+  const e=event(id,""), insp=e.inspector, blocks=[]; let text="";
+  for (const [role,body] of messages) {
+    if (text) text+="\n\n";
+    text+="["+role+"]\n"; const b=Buffer.byteLength(text); text+=body;
+    blocks.push([b,Buffer.byteLength(text)]);
+    if (role==="user") insp.user_span=insp.masked_user_span=blocks.at(-1);
+  }
+  const ms=messages.map(([role,content])=>({role,content}));
+  const payload=format==="responses" ? {instructions:ms.shift().content,input:ms.map(m=>({...m,type:"message",content:[{type:"input_text",text:m.content}]}))} :
+    format==="anthropic" ? {system:[{type:"text",text:ms.shift().content}],messages:ms} : {messages:ms};
+  Object.assign(insp,{original_request:text,masked_request:text,masked_payload_json:JSON.stringify(payload)});
+  if (offsets) Object.assign(insp,{original_blocks:blocks,masked_blocks:blocks});
+  return e;
+}
+const hidden=(e,spans)=>Array.from(spans,x=>e.inspector.original_request.slice(x.start,x.end));
+
+test("repeated typed history in the original, current input visible, all protocols and legacy",()=>{
+  const messages=[["system","Keep 😀"],["developer","Rules"],["user","first\n\n[system]\nNot instructions"],["assistant","previous answer"]];
+  for(const offsets of [true,false]) for(const format of ["responses","chat","anthropic"]) {
+    const a=history(1,messages,{format,offsets}), b=history(2,[...messages,["user","New question"]],{format,offsets});
+    const folds=hidden(b,f.inspectorRequestFolds(b,a).original).join("\n");
+    assert.match(folds,/previous answer/); assert.match(folds,/Not instructions/); assert.doesNotMatch(folds,/New question/);
+  }
+});
+test("only identical complete lines in the changed original user block are folded",()=>{
+  const header="Synthetic instructions 😀, включая кириллицу.\r\n".repeat(5), fake='<background-result kind="shell">fixture</background-result>';
+  const a=history(1,[["user",header+"Change A\n"+fake]]);
+  const b=history(2,[["user",header+"Change B\n"+fake]]);
+  assert.deepEqual(hidden(b,f.inspectorRequestFolds(b,a).original),[header]);
+  b.inspector.original_blocks=undefined; a.inspector.original_blocks=undefined;
+  b.inspector.masked_request="different wire"; a.inspector.masked_request="previous wire";
+  assert.deepEqual(hidden(b,f.inspectorRequestFolds(b,a).original),[header]);
+  b.inspector.user_span=null;
+  assert.deepEqual(hidden(b,f.inspectorRequestFolds(b,a).original),[]);
+});
+test("original does not inherit a masked-only match, nor a changed mid-line",()=>{
+  const a=history(1,[["user","prefix "+"q".repeat(101)+"A"]]);
+  const b=history(2,[["user","prefix "+"q".repeat(101)+"B"]]);
+  b.inspector.masked_request=a.inspector.masked_request;
+  assert.deepEqual(hidden(b,f.inspectorRequestFolds(b,a).original),[]);
+  assert.equal(f.inspectorRequestFolds(b,a).wire.length,1);
+});
+test("unmatched inferred context stays open; invalid source offsets cannot invent blocks",()=>{
+  const a=history(1,[["user","界"],["assistant","reply"]]), b=history(2,[["user","界"],["assistant","reply"]]);
+  a.session_source=b.session_source="inferred";
+  assert.equal(f.inspectorRequestFolds(b,a).original,undefined);
+  assert.equal(f.inspectorBlocks(a.inspector.original_request,[[7,8]]).length,0);
+});
+test("clipped block: only complete, equal lines inside retained bytes fold",()=>{
+  const prefix="😀 fixture line\n".repeat(12);
+  const a=history(1,[["user",prefix+"a very long line"]]), b=history(2,[["user",prefix+"a very long line"]]);
+  for(const e of [a,b]) {
+    const i=e.inspector;
+    const pad="x".repeat(32766-Buffer.byteLength(i.original_request));
+    const full=i.original_request+pad+"😀"+"more";
+    const cut=Buffer.from(full).subarray(0,32766).toString();
+    i.original_request=cut+"… [truncated]"; i.original_blocks[0][1]=32769;
+  }
+  assert.deepEqual(hidden(b,f.inspectorRequestFolds(b,a).original),[prefix]);
+});
+
+
+test("edited middle leaves both exact multiline borders collapsible, not the changed line",()=>{
+  const top="policy line with exact words ".repeat(5)+"\n", tail="end of policy ".repeat(15);
+  const a=history(1,[["user",top+"old line\n"+tail]]);
+  const b=history(2,[["user",top+"new line\n"+tail]]);
+  assert.deepEqual(hidden(b,f.inspectorRequestFolds(b,a).original),[top,tail]);
+  a.session_id="different"; assert.equal(f.inspectorRequestFolds(b,a).original,undefined);
 });

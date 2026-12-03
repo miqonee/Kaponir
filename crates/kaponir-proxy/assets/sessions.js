@@ -110,6 +110,39 @@ function sessionMessageMasks(text, wire, ranges) {
       h("dt", {}, tr("Исходный фрагмент")), h("dd", {}, h("code", {}, text.slice(r.start,r.end))),
       h("dt", {}, tr("Отправлено поставщику")), h("dd", {}, h("code", {}, wire.slice(r.otherStart,r.otherEnd))))))));
 }
+function backgroundOutputLabel(code) {
+  return Number.isInteger(code) ? tr("Фоновый вывод · shell · код {{0}}", [code]) : tr("Фоновый вывод") + " · shell";
+}
+
+function sessionQuestionMessage(event, message, ranges, base, openReview) {
+  const presentation=event.question_background;
+  if (!presentation?.blocks?.length) return sessionMessage("Сообщение клиента",message,ranges,base,false,openReview);
+  const map=byteMap(message), encoder=new TextEncoder();
+  let offset=0;
+  const fragments=[];
+  for (const block of presentation.blocks) {
+    const [startByte,endByte]=block.span;
+    const start=map(startByte), end=map(endByte);
+    if (!(start>=offset && end>start) ||
+        encoder.encode(message.slice(0,start)).length!==startByte ||
+        encoder.encode(message.slice(0,end)).length!==endByte ||
+        ranges.some(r=>[start+base,end+base].some(i=>r.start<i && i<r.end))) {
+      // Never discard marks or content if a saved boundary can't be displayed.
+      return sessionMessage(presentation.standalone ? "Фоновый вывод" : "Сообщение клиента",
+        message,ranges,base,false,openReview);
+    }
+    if (start>offset) fragments.push(markedDialogue(message.slice(offset,start),ranges,base+offset,openReview));
+    fragments.push(h("details",{class:"session-background","data-activity":"background-"+start},
+      h("summary",{},backgroundOutputLabel(block.exit_code)),
+      h("div",{class:"message-content"},markedDialogue(message.slice(start,end),ranges,base+start,openReview))));
+    offset=end;
+  }
+  if (offset<message.length) fragments.push(markedDialogue(message.slice(offset),ranges,base+offset,openReview));
+  return h("section",{class:"session-message"},
+    presentation.standalone ? null : h("h3",{},tr("Сообщение клиента")),
+    h("div",{class:"message-content"},fragments));
+}
+
 function sessionQuestion(event, openReview=null) {
   const question=event.inspector || {}, questionUsage=event.usage || {};
   const excerpt=question.turn_excerpt;
@@ -139,7 +172,7 @@ function sessionQuestion(event, openReview=null) {
         .map(r=>({...r,start:r.start-start,end:r.end-start}));
     visibleRanges=[...reviews.filter(r=>r.start>=start && r.end<=end),
       ...masks.map(r=>({...r,start:r.start+start,end:r.end+start}))];
-    request=sessionMessage("Сообщение клиента",message,visibleRanges,start,false,openReview);
+    request=sessionQuestionMessage(event,message,visibleRanges,start,openReview);
     replacements=sessionMessageMasks(message,transmitted,masks);
     if (!excerpt && (before>0 || end<text.length)) {
       const other=[...sessionRequestRanges(question,questionUsage.masked_items),...reviews]
@@ -376,6 +409,7 @@ function openSession(event) {
     tr("Запрос {{0}}", [event.id]);
   const pick = h("select", {"aria-label": tr("Сообщения пользователя")});
   const requestList = h("fieldset", {class:"conversation-requests"}, h("legend", {}, tr("Сообщения пользователя")));
+  const pickLabel = h("span", {}, tr("Сообщения пользователя"));
   const position = h("span", {class:"conversation-position"});
   const content = h("div", {class: "session-messages"});
   const status = h("p", {class: "hint",role:"status"});
@@ -417,8 +451,18 @@ function openSession(event) {
 
   const stepCache=new Map(), previewCache=new Map(), decisionMemory=new Map();
   let questionCache, imageLocation=event.imageLocation;
+  function userCalls(group) {
+    return group.rows.filter(r=>r.turn?.step==="user" && r.request_kind!=="count_tokens");
+  }
+  function cachedPreview(row) {
+    const entry=previewCache.get(row.id);
+    return entry?.outcome===row.outcome ? entry : null;
+  }
   function sourceOf(group) {
-    return group.rows.find(r=>r.turn?.step==="user" && r.request_kind!=="count_tokens") ||
+    const users=userCalls(group);
+    // API clients may reuse an explicit turn ID. A known background callback
+    // must not become the reading source if human text also belongs to the turn.
+    return users.find(row=>!cachedPreview(row)?.background) || users[0] ||
       group.rows.find(r=>r.request_kind!=="count_tokens") || group.rows[0];
   }
   async function readCalls(rows,previewsOnly=false) {
@@ -438,24 +482,23 @@ function openSession(event) {
     }
     return result;
   }
-  async function previewQuestions(groups) {
-    if (groups.length<2) return;
-    const sources=groups.filter(g=>g.linked).map(sourceOf);
+  async function previewQuestions(groups, callCount) {
+    const sources=groups.filter(g=>g.linked).flatMap(group=>{
+      const users=userCalls(group);
+      return users.length ? users : [sourceOf(group)];
+    });
     const missing=sources.filter(r=>previewCache.get(r.id)?.outcome!==r.outcome);
+    if (!missing.length) return;
     try {
-      for (const entry of await readCalls(missing,true)) previewCache.set(entry.id,entry);
+      const entries=await readCalls(missing,true);
+      if (!dialog.open || !requestList.isConnected || groups!==turns) return;
+      for (const entry of entries) {
+        if (missing.some(row=>row.id===entry.id && row.outcome===entry.outcome)) previewCache.set(entry.id,entry);
+      }
+      renderNavigation(callCount);
+      const selected=groups.find(group=>group.key===currentKey);
+      if (selected && sourceOf(selected).id!==selectedRequest) display(selected);
     } catch { /* Ordinal labels keep navigation usable when a preview is unavailable. */ }
-    if (!dialog.open || groups!==turns) return;
-    for (const group of groups) {
-      const preview=previewCache.get(sourceOf(group).id)?.preview;
-      if (!preview) continue;
-      const input=requestList.querySelector('input[value="'+group.key+'"]');
-      const label=input.closest("label");
-      const title=titleOf(group);
-      label.querySelector("strong").textContent=preview;
-      label.querySelector("small").textContent=title+" · "+tr("Вызовов API · {{0}}",[group.rows.length]);
-      pick.querySelector('option[value="'+group.key+'"]').textContent=title+" · "+preview;
-    }
   }
   async function loadQuestion(row) {
     if (questionCache?.id===row.id && questionCache.outcome===row.outcome) return questionCache;
@@ -464,6 +507,7 @@ function openSession(event) {
     return question;
   }
   function titleOf(group) {
+    if (group.background) return backgroundOutputLabel(group.backgroundExit);
     return group.linked ? tr("Сообщение {{0}}", [group.ordinal]) : tr("Запрос {{0}}", [group.rows[0].id]);
   }
   function stepList(group,details,question,onChoose) {
@@ -518,9 +562,9 @@ function openSession(event) {
   async function display(group, issueRow=null) {
     if (!group) return;
     const row=sourceOf(group);
+    const changed=group.key!==currentKey || row.id!==selectedRequest;
     selectedRequest=row.id;
     inspect.hidden=group.rows.length!==1;
-    const changed=group.key!==currentKey;
     currentKey=group.key;
     pick.value=group.key;
     previous.disabled=pick.selectedIndex<=0;
@@ -537,7 +581,7 @@ function openSession(event) {
     if (changed) content.textContent=tr("Загрузка…");
     try {
       const [question,details]=await Promise.all([loadQuestion(row),loadSteps(group.rows)]);
-      if (!dialog.open || version!==generation) return;
+      if (!dialog.open || !requestList.isConnected || version!==generation) return;
       const active=document.activeElement;
       const focusKey=changed ? null : active.dataset.sessionFocus;
       const focusedTool=changed ? null : active.closest("[data-activity]")?.dataset.activity;
@@ -589,11 +633,47 @@ function openSession(event) {
         }
       }
     } catch(error) {
-      if (dialog.open && version===generation) {
+      if (dialog.open && requestList.isConnected && version===generation) {
         stepList(group,stepCache,questionCache);
         content.replaceChildren(h("p",{},error.message),workButton("Повторить",()=>{selection="";return display(group,issueRow);}));
       }
     }
+  }
+  function renderNavigation(callCount) {
+    const focus=requestList.contains(document.activeElement) ? document.activeElement.value : null;
+    const focusIssue=document.activeElement.dataset.turnIssue;
+    let linked=0, hasBackground=false;
+    for (const group of turns) {
+      const row=sourceOf(group), preview=cachedPreview(row);
+      const users=userCalls(group);
+      group.background=group.linked && preview?.background===true &&
+        users.every(user=>cachedPreview(user)?.background===true);
+      group.backgroundExit=group.background ? preview.background_exit : null;
+      group.preview=group.linked ? preview?.preview : null;
+      if (group.background) hasBackground=true;
+      else if (group.linked) group.ordinal=++linked;
+    }
+    const label=tr(hasBackground ? "Ход переписки" : "Сообщения пользователя");
+    pickLabel.textContent=label;
+    pick.setAttribute("aria-label",label);
+    totals.textContent=[(linked || hasBackground) ? tr("Сообщений пользователя · {{0}}",[linked]) : "",
+      tr("Вызовов в переписке · {{0}}",[callCount])].filter(Boolean).join(" · ");
+    requestList.replaceChildren(h("legend",{},label), ...turns.map(g=>{
+      const pending=g.rows.some(r=>r.outcome==="in_progress"), attention=g.rows.some(r=>requestNotes(r).length);
+      const disputed=tr("Спорное решение детектора"), legacy=tr("Спорные решения без сохранённой связи");
+      const issue=g.rows.find(r=>requestNotes(r).some(n=>n===disputed || n===legacy));
+      return h("div",{class:"conversation-entry"},h("label",{},h("input",{type:"radio",name:"conversation-turn",value:g.key,checked:g.key===currentKey,onchange:()=>display(g)}),
+        h("span",{},h("strong",{},g.preview || titleOf(g)),h("small",{},g.preview ? titleOf(g)+" · "+tr("Вызовов API · {{0}}",[g.rows.length]) :
+          g.linked ? tr("Вызовов API · {{0}}",[g.rows.length]) : tr("Связь с сообщением неизвестна")),
+          pending || (attention && !issue) ? h("small",{class:"request-reasons"},tr(pending ? "Выполняется" : "Требует проверки")) : null)),
+        issue ? h("button",{type:"button",class:"text-button request-issue","data-turn-issue":g.key,
+          onclick:()=>display(g,issue)},requestNotes(issue).includes(disputed) ? disputed : legacy) : null);
+    }));
+    if (focusIssue) requestList.querySelector('[data-turn-issue="'+focusIssue+'"]')?.focus({preventScroll:true});
+    else if (focus) requestList.querySelector('input[value="'+focus+'"]')?.focus({preventScroll:true});
+    pick.replaceChildren(...turns.map(g=>h("option",{value:g.key},titleOf(g)+(g.preview ? " · "+g.preview : ""))));
+    if (turns.some(g=>g.key===currentKey)) pick.value=currentKey;
+    dialog.classList.toggle("single-request",turns.length<=1);
   }
   pick.onchange=()=>display(turns[pick.selectedIndex]);
   refreshOpenSession=()=>{
@@ -612,8 +692,6 @@ function openSession(event) {
       return;
     }
     signature=key;
-    const focus=requestList.contains(document.activeElement) ? document.activeElement.value : null;
-    const focusIssue=document.activeElement.dataset.turnIssue;
     const retained=new Set(rows.map(r=>r.id));
     for (const cache of [stepCache,previewCache]) for (const id of cache.keys()) if (!retained.has(id)) cache.delete(id);
     turns=conversationTurns(rows);
@@ -624,23 +702,8 @@ function openSession(event) {
       serviceList.replaceChildren(...service.map(r=>h("li",{},h("button",{type:"button",class:"text-button",onclick:()=>openInspector(r.id,"request")},
           tr("Название сессии OpenCode")," · ",tr("Запрос {{0}}",[r.id])),h("span",{class:"event-status "+r.outcome},outcomeLabel(r)))));
     }
-    const linked=turns.filter(g=>g.linked).length;
-    totals.textContent=[linked ? tr("Сообщений пользователя · {{0}}",[linked]) : "",
-      tr("Вызовов в переписке · {{0}}",[rows.length-service.length])].filter(Boolean).join(" · ");
-    requestList.replaceChildren(h("legend",{},tr("Сообщения пользователя")), ...turns.map(g=>{
-      const pending=g.rows.some(r=>r.outcome==="in_progress"), attention=g.rows.some(r=>requestNotes(r).length);
-      const disputed=tr("Спорное решение детектора"), legacy=tr("Спорные решения без сохранённой связи");
-      const issue=g.rows.find(r=>requestNotes(r).some(n=>n===disputed || n===legacy));
-      return h("div",{class:"conversation-entry"},h("label",{},h("input",{type:"radio",name:"conversation-turn",value:g.key,onchange:()=>display(g)}),
-        h("span",{},h("strong",{},titleOf(g)),h("small",{},g.linked ? tr("Вызовов API · {{0}}",[g.rows.length]) : tr("Связь с сообщением неизвестна")),
-          pending || (attention && !issue) ? h("small",{class:"request-reasons"},tr(pending ? "Выполняется" : "Требует проверки")) : null)),
-        issue ? h("button",{type:"button",class:"text-button request-issue","data-turn-issue":g.key,
-          onclick:()=>display(g,issue)},requestNotes(issue).includes(disputed) ? disputed : legacy) : null);
-    }));
-    if (focusIssue) requestList.querySelector('[data-turn-issue="'+focusIssue+'"]')?.focus({preventScroll:true});
-    else if (focus) requestList.querySelector('input[value="'+focus+'"]')?.focus({preventScroll:true});
-    pick.replaceChildren(...turns.map(g=>h("option",{value:g.key},titleOf(g))));
-    dialog.classList.toggle("single-request",turns.length<=1);
+    const callCount=rows.length-service.length;
+    renderNavigation(callCount);
     const hasTranscript=rows.some(r=>r.request_kind!=="session_title" && r.outcome!=="in_progress");
     scan.disabled=!hasTranscript;
     modelRun.disabled=!modelConfig || !hasTranscript;
@@ -650,14 +713,14 @@ function openSession(event) {
     }
     const selected=turns.find(g=>g.key===currentKey) || turns.find(g=>g.key==="turn-"+event.turn_id) || turns.find(g=>g.rows.some(r=>r.id===event.id)) || turns.at(-1);
     display(selected);
-    previewQuestions(turns);
+    previewQuestions(turns,callCount);
   };
   const close = h("button", {class: "icon-button", "aria-label": tr("Закрыть"), onclick: () => dialog.close()}, "×");
   dialog.onclose = () => { generation++; refreshOpenSession = null; dialog.replaceChildren(); };
   dialog.replaceChildren(h("div", {class: "inspector-shell"},
     h("div", {class: "inspector-header"}, h("div", {}, heading, parentLabel, h("p", {}, identity," · ",totals)), close),
     h("div", {class: "conversation-layout"}, requestList, h("div", {class: "inspector-body"}, h("div", {class: "session-navigation"},
-      h("label", {class: "field"}, tr("Сообщения пользователя"), pick), position, previous, next), status, content, steps, serviceLog,
+      h("label", {class: "field"}, pickLabel, pick), position, previous, next), status, content, steps, serviceLog,
       h("div", {class: "form-actions"}, scan, modelRun, inspect),destination))));
   dialog.showModal();
   refreshOpenSession();

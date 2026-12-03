@@ -149,7 +149,7 @@ function decisionEffect(item, action, prefix) {
   if (action === "mask") return tr("В будущих запросах это значение будет заменяться токеном.");
   if (action === "keep" && item.origin === "detector")
     return tr("Будет создано точное исключение для будущих запросов. Обязательная защита секретов сохранится.");
-  if (action === "keep") return tr("Вы отметите значение как открытое в этом фрагменте. Поиск запомнит решение без создания правила.");
+  if (action === "keep") return tr("Фоновый поиск больше не предложит это значение. Правила маскирования не изменятся.");
   if (action === "reject")
     return tr("Фоновый поиск запомнит отклонение этого значения. Правила маскирования сохранятся.");
   if (action === "dismiss") return tr("Находка перейдёт в «Разобранные». Её можно вернуть на проверку.");
@@ -197,10 +197,85 @@ async function openDomainFinding(domain, scope, edit = false) {
   input.select();
 }
 
-function effectLabel(item, action, scope, prefix) {
-  if (prefix) return tr("Скрывать каталог · {{0}}", [scopeLabel(scope)]);
-  if (action === "keep" && item.origin === "learning") return tr("Оставить открытым");
-  return tr(action === "keep" ? "Оставлять открытым · {{0}}" : "Скрывать · {{0}}", [scopeLabel(scope)]);
+// Each direct decision is bound to the current server row, never a previously
+// edited/cancelled draft. Accepting advice still uses its versioned endpoint.
+function exactReviewContext(item) {
+  const text = item.context, value = item.value;
+  if (!text || !value || item.path_suffix) return false;
+  let start, end;
+  if (item.context_span != null) {
+    const span = item.context_span;
+    if (!Array.isArray(span) || span.length !== 2 || !span.every(Number.isSafeInteger) || span[0] < 0 || span[1] <= span[0]) return false;
+    const index = byteMap(text);
+    start = index(span[0]); end = index(span[1]);
+    const bytes = new TextEncoder();
+    if (bytes.encode(text.slice(0,start)).length !== span[0] || bytes.encode(text.slice(0,end)).length !== span[1]
+        || text.slice(start,end).toLowerCase() !== value.toLowerCase()) return false;
+  } else {
+    start = text.indexOf(value); end = start + value.length;
+    if (start < 0 || text.indexOf(value,start + 1) !== -1) return false;
+  }
+  // An exact-value rule isn't restricted to a substring of the surrounding identifier.
+  return !(/[\p{L}\p{M}\p{N}_]$/u.test(text.slice(0,start)) && /^[\p{L}\p{M}\p{N}_]/u.test(value))
+    && !(/[\p{L}\p{M}\p{N}_]$/u.test(value) && /^[\p{L}\p{M}\p{N}_]/u.test(text.slice(end)));
+}
+const findingScopes = ["personal", "team", "global"];
+function storedFindingScope(item) {
+  const scope = item.scope ?? item.recommended_scope;
+  return findingScopes.includes(scope) ? scope : "";
+}
+function isRuleDecision(item, action) {
+  return action === "mask" || action === "keep" && item.origin === "detector";
+}
+function findingDecision(item, action, proposal) {
+  const advised = proposal?.action === action ? proposal : null;
+  const kind = advised?.kind || item.kind;
+  const baseScope = storedFindingScope(item);
+  const rule = isRuleDecision(item, action);
+  const suggestedScope = advised?.scope ?? baseScope;
+  // A recommendation may narrow a known scope, but must not choose a new or broader one.
+  const needsScope = rule && (!baseScope || !findingScopes.includes(suggestedScope)
+    || findingScopes.indexOf(suggestedScope) > findingScopes.indexOf(baseScope));
+  const scope = needsScope ? "" : suggestedScope;
+  const accepted = needsScope ? null : advised;
+  const domain = usesDomainRules(action, kind);
+  const prefix = directoryTarget(item, action, kind);
+  const protectedKeep = action === "keep" && (item.protected || reviewIssue(item) === "protected_credential");
+  const typeConflict = reviewIssue(item) === "type_format_conflict";
+  const clarify = rule && (!kind || needsScope || typeConflict);
+  const confirmScope = rule && !domain && !prefix && !exactReviewContext(item);
+  return {action, kind, scope, rule, domain, prefix, accepted, protectedKeep, clarify, confirmScope};
+}
+function decisionChoice(item, choice, ro) {
+  const {action, kind, scope, rule, domain, prefix, accepted, protectedKeep, clarify} = choice;
+  const label = domain ? (item.domain_target ? "Добавить домен" : "Указать домен")
+    : prefix ? "Скрывать каталог" : action === "mask" ? "Маскировать" : "Оставить открытым";
+  const submit = () => {
+    if (protectedKeep) return;
+    if (clarify) return manualDecision(item, choice);
+    if (domain && !item.domain_target) return openDomainFinding(null, scope);
+    if (choice.confirmScope || ReviewUI.mixedScopeSet && ReviewUI.mixedScopeSet === ReviewUI.filterSet)
+      return confirmReview([item], accepted ? "proposal" : action, true, choice);
+    if (accepted) return decideProposal(item, true);
+    if (item.validation_reason && action === "mask") return confirmReview([item], action, true, choice);
+    return applyReview([{item, action, kind, scope}], true);
+  };
+  const button = workButton(label, submit, accepted || (!item.proposal && action === "mask") ? "primary" : "secondary", ro || protectedKeep);
+  button.dataset.decision = action;
+  if (accepted && !protectedKeep && !clarify && (!domain || item.domain_target)) button.dataset.acceptProposal = "";
+  const effect = protectedKeep ? tr("Обязательную защиту учётных данных нельзя отключить этим решением.") : domain ? domainEffect(item)
+    : decisionEffect(item, action, prefix);
+  const meta = rule && scope ? [kindLabel(kind), scopeLabel(scope)].filter(Boolean).join(" · ") : "";
+  const hint = h("small", {class:"hint",id:"finding-effect-" + action}, [meta, effect].filter(Boolean).join(". "));
+  button.setAttribute("aria-describedby", hint.id);
+  return h("div", {class:"finding-choice"}, button, hint, prefix ? directoryPreview(item, prefix) : null);
+}
+async function openFindingOccurrences(item) {
+  const nav = findingNavigation;
+  const snap = await api("/api/v1/ui/review/selection", {method:"POST", body:{keys:item.occurrence_keys.join(","), status:"all"}});
+  if (location.hash !== "#review" || nav !== findingNavigation || ReviewUI.detailKey !== item.key) return;
+  ReviewUI.mixedScopeSet = item.proposal_conflict ? snap.snapshot : null;
+  openFindingSet(snap);
 }
 function datasetMark(item) {
   return tr(item.dataset_status === "checked" ? "Проверено в датасете" : "Черновик в датасете");
@@ -243,7 +318,7 @@ function reviewCard(item, selectedPane) {
   if (item.path_group) return pathGroupCard(item);
   const pending = pendingFinding(item), proposal = item.proposal, rec = item.recommendation;
   const ro = !ReviewUI.data.editable, currentJob = activeReview(item);
-  const hasProposal = pending && proposal && !proposal.declined && !currentJob;
+  const hasProposal = pending && proposal && !proposal.declined && !item.proposal_conflict && !currentJob;
   const unmatched = pending && item.unmatched_rule;
   const canAsk = pending && !item.protected && reviewIssue(item) !== "protected_credential" && ReviewUI.data.sources.some(source => source.provider !== "none");
   const article = h("article", {class:"panel review-card", "data-review-key":item.key,
@@ -255,24 +330,14 @@ function reviewCard(item, selectedPane) {
     h("h3", {tabindex:-1}, decisionStatus(item)));
   if (item.deferred_at) heading.append(h("small", {class:"hint"}, tr("Отложено")));
   const primary = h("div", {class:"decision-actions"});
-  const target = pending && !unmatched && !item.proposal_conflict && !currentJob
-    ? directoryTarget(item, hasProposal ? proposal.action : "mask", hasProposal ? proposal.kind : reviewDraft(item).kind) : null;
+  const choices = pending && !unmatched && !item.proposal_conflict && !currentJob
+    ? ["mask", "keep"].map(action => findingDecision(item, action, hasProposal ? proposal : null)) : [];
   if (unmatched) {
     verdict.append(h("p", {}, reviewError("rule_misses_occurrence")), ruleConflict(unmatched, item, ro));
   } else if (hasProposal) {
     const why = proposal.reason;
-    const domain = usesDomainRules(proposal.action, proposal.kind);
-    verdict.append(h("p", {}, domain ? domainEffect(item) : decisionEffect(item, proposal.action, target)));
     if (why && why !== "configured_categorizer") verdict.append(h("p", {class:"decision-reason"}, learningError(why)));
     verdict.append(h("p", {class:"hint"}, [modelName(proposal.model), kindLabel(proposal.kind), scopeLabel(proposal.scope)].filter(Boolean).join(" · ")));
-    if (domain && !item.domain_target) {
-      primary.append(workButton("Указать домен", () => openDomainFinding(null, proposal.scope), "primary", ro));
-    } else {
-      const label = domain ? "Добавить домен" : effectLabel(item, proposal.action, proposal.scope, target);
-      const accept = workButton(label, () => decideProposal(item, true), "primary", ro);
-      accept.dataset.acceptProposal = "";
-      primary.append(accept);
-    }
   } else if (pending) {
     let note;
     if (currentJob) {
@@ -291,35 +356,34 @@ function reviewCard(item, selectedPane) {
     verdict.append(h("p", {}, note));
     if (!currentJob && reviewIssue(item) === "type_format_conflict" && canAsk) {
       primary.append(workButton("Уточнить тип моделью", () => requestReview(item, "standard"), "primary", ro));
-    } else if (!item.proposal_conflict && reviewIssue(item) !== "type_format_conflict") {
-      const draft = reviewDraft(item);
-      const domain = usesDomainRules("mask", draft.kind);
-      primary.prepend(domain && !item.domain_target
-        ? workButton("Указать домен", () => openDomainFinding(null, draft.scope), "primary", ro)
-        : workButton(domain ? "Добавить домен" : effectLabel(item, "mask", draft.scope, target), () =>
-          item.validation_reason ? confirmReview([item], "mask", true) : applyReview([{item, action:"mask", kind:draft.kind, scope:draft.scope}], true), "primary", ro));
     }
+    if (item.proposal_conflict && item.occurrence_keys?.length)
+      primary.append(workButton("Разобрать по одному", () => openFindingOccurrences(item), "secondary"));
   } else if (item.document_rule || item.state === "active" || item.state === "masked" || item.state === "kept") {
     primary.append(workButton("Открыть правило", () => openFindingRule(item), "secondary"));
   }
+  if (choices.length) verdict.append(h("div", {class:"finding-choices"},
+    choices.map(choice => decisionChoice(item, choice, ro))));
   if (pending) {
-    const action = closeFindingAction(item);
-    const close = workButton(action === "dismiss" ? "Закрыть без правила" : "Отклонить находку",
-      () => applyReview([{item, action}], true), "text-button", ro);
-    close.title = decisionEffect(item, action);
     const later = workButton(reviewActionLabel("later"), () => applyReview([{item, action:"defer"}], true), "secondary", ro);
     later.title = reviewActionLabel("laterHint");
-    primary.append(workButton("Исправить", () => manualDecision(item), "secondary", ro), later, close);
+    if (item.proposal_conflict) primary.append(later);
+    else {
+      const action = closeFindingAction(item);
+      const close = workButton(action === "dismiss" ? "Закрыть без правила" : "Отклонить находку",
+        () => applyReview([{item, action}], true), "text-button", ro);
+      close.title = decisionEffect(item, action);
+      primary.append(workButton("Исправить", () => manualDecision(item), "secondary", ro), later, close);
+    }
   }
   if (rec?.state === "failed" && ["invalid_classification_response","invalid_model_json","model_response_truncated"].includes(rec.error))
     verdict.append(h("p", {class:"hint"}, tr("При повторной проверке Kaponir отправит эту находку отдельно.")));
   if (rec?.redacted_git_revision) verdict.append(h("p", {class:"hint"}, tr("Хеш ревизии заменён на [GIT_REVISION] в примере для модели.")));
   if (rec?.type_recheck) verdict.append(h("p", {class:"hint"}, tr("Исходный тип не подходил. Для этой находки использована стандартная проверка типа и решения.")));
-  if (target) verdict.append(directoryPreview(item, target));
   if (primary.childElementCount) verdict.append(primary);
   if (!pending && item.in_dataset) verdict.append(h("p", {class:"hint"}, datasetMark(item)));
   const fragment=candidateExcerpt(item.context,item.value,item.context_span);
-  const prefix=item.document_rule?.path_prefix || target;
+  const prefix=item.document_rule?.path_prefix;
   if (prefix) {
     for (const mark of fragment.querySelectorAll("mark")) {
       if (mark.textContent.startsWith(prefix)) {
@@ -327,7 +391,7 @@ function reviewCard(item, selectedPane) {
         mark.textContent=surface.slice(0,length); mark.after(surface.slice(length));
       }
     }
-    if (!target) verdict.append(h("code",{},prefix));
+    verdict.append(h("code",{},prefix));
   }
   const quote = h("blockquote", {class:"candidate-fragment"}, fragment);
   const excerpt = item.path_suffix
@@ -381,11 +445,8 @@ function reviewCard(item, selectedPane) {
         }));
     }).catch(()=>{});
   }
-  if (item.occurrence_keys?.length) heading.append(workButton(tr("Показать вхождения · {{0}}", [number(item.occurrence_keys.length)]),
-    async () => {
-      const snap = await api("/api/v1/ui/review/selection", {method:"POST", body:{keys:item.occurrence_keys.join(","), status:"all"}});
-      openFindingSet(snap);
-    }, "text-button"));
+  if (!item.proposal_conflict && item.occurrence_keys?.length) heading.append(workButton(tr("Показать вхождения · {{0}}", [number(item.occurrence_keys.length)]),
+    () => openFindingOccurrences(item), "text-button"));
   const tabs = contentTabs("Подробности находки", [
     {key:"excerpt", title:"Фрагмент", content:excerpt}, {key:"origin", title:"Происхождение", content:origin}], selectedPane);
   const footer = h("footer", {class:"decision-footer"});
@@ -412,24 +473,39 @@ function displayedExcerpt(item) {
   return ReviewUI.detailKey === item.key && $("#finding-detail [data-pane=excerpt][aria-selected=true]") &&
     $("#finding-detail .candidate-fragment mark") ? item.excerpt_id : null;
 }
-function manualDecision(item) {
+function manualDecision(item, choice) {
   const seen = displayedExcerpt(item);
-  const dialog = $("#review-confirm"), draft = reviewDraft(item);
-  const kind = makeKindSelect(draft.kind), scope = makeScopeSelect(draft.scope);
+  const dialog = $("#review-confirm");
+  const initialScope = choice ? choice.scope : storedFindingScope(item);
+  const kind = makeKindSelect(choice?.kind || item.kind), scope = makeScopeSelect(initialScope);
+  scope.prepend(h("option", {value:"", disabled:true}, reviewError("invalid_scope")));
+  scope.value = initialScope;
   const kindField = reviewField("decision-kind", "Тип значения", kind);
   const scopeField = reviewField("decision-scope", "Область правила", scope);
   const dismiss = closeFindingAction(item);
   const options = [["mask","Скрывать значение"], ["keep",item.origin === "detector" ? "Создать исключение" : "Оставить открытым"],
-    [dismiss, item.origin === "detector" ? "Закрыть без правила" : "Отклонить находку"]];
+    [dismiss, item.origin === "detector" ? "Закрыть без правила" : "Отклонить находку"]].filter(([value]) => value !== "keep" || !(item.protected || reviewIssue(item) === "protected_credential"));
   const action = h("select", {autofocus:true}, options.map(([value,label]) => h("option", {value}, tr(label))));
   const target = h("select", {}, h("option", {value:"directory"}, tr("Каталог учётной записи")),
     h("option", {value:"whole"}, tr("Весь путь")));
   const targetField = reviewField("decision-target", "Что скрывать", target);
   const preview = h("div");
   const effect = h("p", {class:"decision-effect"});
+  const scopeError = h("p", {id:"decision-scope-error",class:"hint",hidden:true}, reviewError("invalid_scope"));
+  scopeField.append(scopeError);
+  function markScopeError(invalid) {
+    scopeError.hidden = !invalid;
+    scope.setAttribute("aria-invalid", String(invalid));
+    if (invalid) scope.setAttribute("aria-describedby", scopeError.id);
+    else scope.removeAttribute("aria-describedby");
+  }
+  scope.addEventListener("invalid", () => markScopeError(true));
   function update() {
     kindField.hidden = action.value === dismiss;
-    scopeField.hidden = kindField.hidden || (item.origin === "learning" && action.value === "keep");
+    scopeField.hidden = !isRuleDecision(item, action.value);
+    scope.required = !scopeField.hidden;
+    scope.disabled = scopeField.hidden;
+    if (scopeField.hidden) markScopeError(false);
     const directory = directoryTarget(item, action.value, kind.value);
     targetField.hidden = !directory;
     const prefix = directory && target.value === "directory" ? directory : null;
@@ -438,20 +514,35 @@ function manualDecision(item) {
     submit.textContent = tr(domain ? (item.domain_target ? "Добавить домен" : "Указать домен") : "Применить решение");
     preview.replaceChildren(...(prefix ? [directoryPreview(item, prefix)] : []));
   }
-  kind.onchange = () => { draft.kind = kind.value; if (!draft.scopeChanged) scope.value = draft.scope = defaultScopeForKind(kind.value); update(); };
-  scope.onchange = () => { draft.scopeChanged = true; draft.scope = scope.value; };
-  if (!item.proposal?.declined && item.proposal?.action === "keep") action.value = "keep";
-  const submit = h("button", {id:"review-confirm-apply",class:"primary",type:"button",onclick:()=>{
-    dialog.close();
-    if (usesDomainRules(action.value, kind.value) && !item.domain_target) return openDomainFinding(null, scope.value).catch(fail);
-    applyReview([{item, action:action.value, kind:kind.value, scope:scope.value, whole_path:!targetField.hidden && target.value === "whole"}], true, seen);
-  }});
+  // The type changes the rule format, not the selected authority boundary.
+  kind.onchange = update;
+  scope.onchange = () => { markScopeError(false); update(); };
+  if (choice) action.value = choice.action;
+  else if (!item.proposal?.declined && item.proposal?.action === "keep" && options.some(([value]) => value === "keep")) action.value = "keep";
+  const submit = h("button", {id:"review-confirm-apply",class:"primary",type:"submit"});
   target.onchange = action.onchange = update; update();
   const cancel = h("button", {type:"button",class:"secondary",onclick:()=>dialog.close()}, tr("Отмена"));
-  dialog.replaceChildren(h("div", {class:"review-confirm-body"}, h("h2",{id:"review-confirm-title"},tr("Ручное решение")),
+  const form = h("form", {class:"review-confirm-body",method:"dialog","aria-labelledby":"review-confirm-title"},
+    h("h2",{id:"review-confirm-title"},tr("Ручное решение")),
     h("code", {class:"decision-value"}, item.value), reviewField("decision-action", "Действие", action),
     h("div", {class:"manual-fields"}, kindField,scopeField), targetField, effect, preview,
-    h("div", {class:"dialog-actions"},cancel,submit)));
+    h("div", {class:"dialog-actions"},cancel,submit));
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    if (submit.disabled || !dialog.open || ReviewUI.busy || ReviewUI.stale) return;
+    const rule = isRuleDecision(item, action.value);
+    if (rule && !findingScopes.includes(scope.value)) {
+      markScopeError(true);
+      scope.focus();
+      return;
+    }
+    submit.disabled = true;
+    dialog.close();
+    if (usesDomainRules(action.value, kind.value) && !item.domain_target) return openDomainFinding(null, scope.value).catch(fail);
+    applyReview([{item, action:action.value, kind:kind.value, scope:rule ? scope.value : undefined,
+      whole_path:!targetField.hidden && target.value === "whole"}], true, seen);
+  });
+  dialog.replaceChildren(form);
   dialog.showModal();
 }
 function decideProposal(item, accept) {
@@ -1059,10 +1150,10 @@ async function maskSelectedFindings() {
   if (items.length) confirmReview(items, "mask");
   else setReviewFeedback(tr("В выборке больше нет находок на проверку."));
 }
-function confirmReview(items, operation, fromCard = false) {
+function confirmReview(items, operation, fromCard = false, explicitChoice = null) {
   const seen = fromCard ? displayedExcerpt(items[0]) : null;
   const dialog = $("#review-confirm"), entries = items.map((item) => {
-    const draft = reviewDraft(item);
+    const draft = explicitChoice || reviewDraft(item);
     if (operation === "proposal" || operation === "decline-proposal") {
       const proposal = item.proposal;
       return {item, action:operation === "proposal" ? "accept-proposal" : operation, proposal_id:proposal.id,
@@ -1075,11 +1166,12 @@ function confirmReview(items, operation, fromCard = false) {
   const origin = document.activeElement;
   dialog.replaceChildren(h("div", { class: "review-confirm-body" }, h("h2", { id: "review-confirm-title" }, tr("Проверить изменения")),
     h("p", { class: "hint" }, tr("Записей: {{0}}", [entries.length])),
-    operation === "mask" ? h("p", {}, tr("Выбранные значения будут скрываться в будущих запросах.")) : null,
+    explicitChoice?.confirmScope ? h("p", {class:"hint"}, tr("Область правила не ограничена показанным фрагментом. Подтвердите действие для точного значения.")) : null,
+    operation === "mask" && !explicitChoice ? h("p", {}, tr("Выбранные значения будут скрываться в будущих запросах.")) : null,
     h("div", { class: "review-confirm-list" }, ...entries.map((entry) => h("div", {}, h("code", {}, operation !== "decline-proposal" && directoryTarget(entry.item, entry.effect, entry.kind) || entry.item.value),
-      h("p", {}, `${kindLabel(entry.kind)} · ${scopeLabel(entry.scope)}`),
+      h("p", {}, entry.effect === "keep" && entry.item.origin === "learning" ? kindLabel(entry.kind) : `${kindLabel(entry.kind)} · ${scopeLabel(entry.scope)}`),
       domainEntry(entry) ? h("p", {class:"hint"}, domainEffect(entry.item))
-        : operation === "mask" ? null : h("p", { class: "hint" }, operation === "decline-proposal" ? tr("Находка останется на ручной проверке.") : decisionEffect(entry.item,entry.effect,directoryTarget(entry.item,entry.effect,entry.kind))), entry.item.validation_reason ? h("p",{class:"hint"},reviewError(entry.item.validation_reason)) : null))),
+        : operation === "mask" && !explicitChoice && !directoryTarget(entry.item, entry.effect, entry.kind) ? null : h("p", { class: "hint" }, operation === "decline-proposal" ? tr("Находка останется на ручной проверке.") : decisionEffect(entry.item,entry.effect,directoryTarget(entry.item,entry.effect,entry.kind))), entry.item.validation_reason ? h("p",{class:"hint"},reviewError(entry.item.validation_reason)) : null))),
     h("div", { class: "form-actions" }, h("button", { class: "primary", id: "review-confirm-apply", onclick: () => { dialog.close(); origin?.focus(); applyReview(entries, fromCard, seen); } }, tr("Применить изменения")),
       h("button", { class: "secondary", autofocus:true, onclick: () => { dialog.close(); origin?.focus(); } }, tr("Отмена")))));
   dialog.showModal();

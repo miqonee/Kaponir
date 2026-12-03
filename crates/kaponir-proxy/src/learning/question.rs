@@ -137,11 +137,17 @@ fn capture_parts(messages: &Value) -> Value {
             _ => {}
         }
     }
-    let mut input = json!({"number":number,"parts":parts});
+    let mut input = json!({"number":number,"parts":parts,"source_complete":!partial});
     if partial {
         input["partial"] = Value::Bool(true);
     }
     input
+}
+
+pub(super) fn complete_capture(input: &Value) -> bool {
+    input["source_complete"] == true
+        && input["partial"] != true
+        && input["answer_truncated"] != true
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -181,6 +187,8 @@ pub(super) struct Question {
     passes: usize,
     counted: usize,
     partial: bool,
+    #[serde(default)]
+    capture_complete: bool,
 }
 
 impl Question {
@@ -292,6 +300,7 @@ pub(super) fn collect(
             progress: None,
             started: None,
             source: String::new(),
+            source_complete: false,
             context: String::new(),
             error: String::new(),
             inference: Vec::new(),
@@ -314,6 +323,7 @@ pub(super) fn collect(
                 passes: 0,
                 counted: 0,
                 partial: false,
+                capture_complete: true,
             }),
         }
     });
@@ -341,6 +351,7 @@ pub(super) fn collect(
                 q.add(event.id, text);
             }
         }
+        q.capture_complete &= complete_capture(input);
         q.partial |=
             input["partial"] == true || final_answer.is_some() && input["answer_truncated"] == true;
         if let Some(text) = final_answer {
@@ -442,6 +453,10 @@ pub(super) fn claim(job: &mut Job) {
         q.origins.push((job.source.len(), part.event));
     }
     q.pending.drain(..q.origins.len());
+    job.source_complete = q.capture_complete
+        && q.passes == 0
+        && q.pending.is_empty()
+        && matches!(q.current_release, Some(Release::Answer));
 }
 
 /// Reload arrivals accepted during inference. A late continuation reuses this
@@ -755,7 +770,7 @@ mod tests {
         let input = capture_parts(&history);
         assert_eq!(
             input,
-            json!({"number":2,"parts":[{"role":"user","content":"question"},{"role":"tool","content":"tool result"}]})
+            json!({"number":2,"parts":[{"role":"user","content":"question"},{"role":"tool","content":"tool result"}],"source_complete":true})
         );
         let v = vault();
         let id = step(&v, 7, 100, &history, true, "done");

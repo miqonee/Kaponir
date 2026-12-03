@@ -74,6 +74,10 @@ pub struct EventInspector {
     pub model: String,
     #[serde(deserialize_with = "crate::image_protection::wire::legacy_snapshot")]
     pub original_request: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) original_blocks: Vec<[usize; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) masked_blocks: Vec<[usize; 2]>,
     /// UTF-8 byte offset of the final user message header in the retained transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_user_offset: Option<usize>,
@@ -110,6 +114,47 @@ impl EventInspector {
                 .starts_with(prefix)
                 .then_some([offset + prefix.len(), self.masked_request.len()])
         })
+    }
+
+    pub(crate) fn question_background(
+        &self,
+    ) -> Option<crate::conversation::BackgroundPresentation> {
+        let text = if let Some(excerpt) = &self.turn_excerpt {
+            &excerpt.original
+        } else {
+            // The legacy last-user offset alone does not delimit a complete body.
+            let [start, end] = self.user_span?;
+            self.original_request.get(start..end)?
+        };
+        let mut result = crate::conversation::background_presentation(text)?;
+        let masked = if let Some(excerpt) = &self.turn_excerpt {
+            Some(excerpt.masked.as_str())
+        } else {
+            self.masked_user_span
+                .and_then(|[start, end]| self.masked_request.get(start..end))
+        };
+        let masked = masked
+            .and_then(crate::conversation::background_presentation)
+            .filter(|masked| masked.blocks.len() == result.blocks.len());
+        // The sidebar is a protected preview. Do not surface a code whose
+        // corresponding value is masked or whose association is unverified.
+        for (index, block) in result.blocks.iter_mut().enumerate() {
+            if !masked
+                .as_ref()
+                .is_some_and(|masked| masked.blocks[index].exit_code == block.exit_code)
+            {
+                block.exit_code = None;
+            }
+        }
+        if self.images.as_ref().is_some_and(|images| {
+            images
+                .attachments
+                .iter()
+                .any(|attachment| attachment.role == "user" && attachment.latest)
+        }) {
+            result.standalone = false;
+        }
+        Some(result)
     }
 
     pub(crate) fn question_preview(&self) -> Option<String> {
