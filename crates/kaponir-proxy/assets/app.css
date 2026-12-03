@@ -2109,6 +2109,8 @@ button.inline-decision { display:inline; border:0; border-radius:0; min-height:0
   .ocr-settings-actions button { margin-inline-start: 0; }
 }
 
+.inspector-preview-limit { margin: 8px 14px 0; }
+.inspector-preview-note { margin: 0 0 8px; }
 .inspector-system-prompt { margin: 0 0 4px; border: 1px solid var(--line); border-radius: 6px; }
 .inspector-system-prompt summary { cursor: pointer; padding: 6px 10px; font: 12px/1.5 var(--mono); color: var(--text); }
 .inspector-system-prompt > div { padding: 4px 10px 8px; }

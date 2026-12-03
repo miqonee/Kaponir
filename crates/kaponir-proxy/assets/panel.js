@@ -815,6 +815,10 @@ function inspectorStoredSystemEnd(text, span, lastUserOffset) {
   return end;
 }
 
+function inspectorSingleSystem(end) {
+  return end ? [{start:0,body:"[system]\n".length,end}] : [];
+}
+
 // Saved provider JSON, when complete, is an independent source of the wire
 // boundary. A role-looking line inside a prompt is not evidence of a role.
 function inspectorSystemPrefix(insp) {
@@ -824,7 +828,7 @@ function inspectorSystemPrefix(insp) {
   try { payload=JSON.parse(insp.masked_payload_json); }
   catch {
     const end=inspectorStoredSystemEnd(wire,insp.masked_user_span,insp.masked_last_user_offset);
-    return end ? {end} : null;
+    return end ? {end,blocks:inspectorSingleSystem(end)} : null;
   }
   if (!Array.isArray(payload?.messages)) return null;
   function blocks(value) {
@@ -847,8 +851,16 @@ function inspectorSystemPrefix(insp) {
     if (parts.length) system.push(parts.join("\n"));
   }
   if (!system.some(Boolean)) return null;
-  const leading=system.map(text=>"[system]\n"+text).join("\n\n");
-  return wire===leading || wire.startsWith(leading+"\n\n[") ? {end:leading.length} : null;
+  let leading="";
+  const rows=system.map(value=>{
+    if (leading) leading+="\n\n";
+    const start=leading.length;
+    leading+="[system]\n";
+    const body=leading.length;
+    leading+=value;
+    return {start,body,end:leading.length};
+  });
+  return wire===leading || wire.startsWith(leading+"\n\n[") ? {end:leading.length,blocks:rows} : null;
 }
 
 // Project the verified wire boundary onto the original only if every
@@ -899,13 +911,17 @@ function inspectorRepeatedSystem(current, previous) {
         !(a.tool_results || []).some(r=>r.id && !r.id.startsWith("legacy:") &&
           !r.id.endsWith("… [truncated]") && calls.has(r.id))) return {};
   }
-  const wireA=inspectorSystemPrefix(a)?.end || 0, wireB=inspectorSystemPrefix(b)?.end || 0;
-  const originalA=inspectorOriginalSystemEnd(a,wireA,current.usage?.masked_items),
-    originalB=inspectorOriginalSystemEnd(b,wireB,previous.usage?.masked_items);
-  return {
-    wire: wireA && wireB && a.masked_request.slice(0,wireA)===b.masked_request.slice(0,wireB) ? wireA : 0,
-    original: originalA && originalB && a.original_request.slice(0,originalA)===b.original_request.slice(0,originalB) ? originalA : 0,
-  };
+  const ap=inspectorSystemProof(a,current.usage?.masked_items),
+    bp=inspectorSystemProof(b,previous.usage?.masked_items);
+  // Equal flattened text is not enough: an actual second system block and
+  // a literal "[system]" line inside the first block can look identical.
+  function repeated(side,key) {
+    const x=ap[side], y=bp[side];
+    return x.length && x.length===y.length && x.every((r,i)=>
+      r.start===y[i].start && r.body===y[i].body && r.end===y[i].end &&
+      a[key].slice(r.start,r.end)===b[key].slice(y[i].start,y[i].end)) ? x.at(-1).end : 0;
+  }
+  return {original:repeated("original","original_request"),wire:repeated("wire","masked_request")};
 }
 
 // These boundaries come from Transcript::push, not role-looking strings in a
@@ -922,7 +938,7 @@ function inspectorBlocks(text, offsets) {
       end=clipped ? text.length-"… [truncated]".length : at(e);
     if (body<=start || end<body || (rows.length && text.slice(start-2,start)!=="\n\n")) return [];
     const header=text.slice(start,body);
-    if (!/^\[(system|developer|assistant|user|tool|function)\]\n$/.test(header)) break;
+    if (!/^\[(system|developer|assistant|user|tool|function)\]\n$/.test(header)) return [];
     rows.push({start,body,end,header,clipped});
     if (clipped) break;
     start=end+2;
@@ -962,68 +978,28 @@ function inspectorLegacyBlocks(insp, text) {
   return end===text.length ? rows : [];
 }
 
-function inspectorPaneFolds(current, previous, side, systemEnd) {
-  const key=side=== "original" ? "original_request" : "masked_request", mapKey=side+"_blocks";
-  const a=current[key] || "", b=previous[key] || "";
-  function sections(i,text) {
-    if (i[mapKey]?.length) return inspectorBlocks(text,i[mapKey]);
-    return inspectorLegacyBlocks(i,text);
+function inspectorLeadingSystem(text, rows) {
+  const next=rows.findIndex(block=>block.header!=="[system]\n");
+  const system=next<0 ? rows : rows.slice(0,next);
+  if (!system.length || system.some(block=>block.clipped) || !system.some(block=>block.end>block.body)) return [];
+  // Never infer the end of the system prompt from arbitrary rendered text.
+  // A clipped tail of another known role is safe; a clipped system is not.
+  if (next>=0 && rows.slice(next).some(block=>block.header==="[system]\n")) return [];
+  if (next<0 && (system.at(-1).end!==text.length || text.endsWith("… [truncated]"))) return [];
+  return system;
+}
+
+function inspectorSystemProof(insp, items) {
+  function rows(text, offsets) {
+    if (offsets?.length) return inspectorLeadingSystem(text,inspectorBlocks(text,offsets));
+    const legacy=inspectorLegacyBlocks(insp,text);
+    return legacy.length ? inspectorLeadingSystem(text,legacy) : undefined;
   }
-  const aa=sections(current,a), bb=sections(previous,b), spans=[];
-  if (systemEnd) spans.push({start:0,end:systemEnd,system:true});
-  // If a historic original has no wire-equivalent representation, use the
-  // real retained question span (not a match on the text "[user]"). Its
-  // preceding bytes must match too: a repeated last question alone is not
-  // proof that it occupies the same place in the conversation.
-  if (!aa.length || !bb.length) {
-    const key=side==="original" ? "user_span" : "masked_user_span";
-    function question(ins,text) {
-      const pair=ins[key];
-      if (!Array.isArray(pair) || pair.length!==2 || !text) return;
-      const map=byteMap(text), [b,e]=pair, body=map(b), end=map(e);
-      if (![b,e].every(Number.isSafeInteger) || b<7 || e<b ||
-          new TextEncoder().encode(text.slice(0,body)).length!==b ||
-          new TextEncoder().encode(text.slice(0,end)).length!==e ||
-          text.slice(body-7,body)!=="[user]\n") return;
-      const start=body-7;
-      if (start && text.slice(start-2,start)!=="\n\n") return;
-      return {start,body,end,header:"[user]\n"};
-    }
-    const x=question(current,a), y=question(previous,b);
-    if (!x || !y || a.slice(0,x.start)!==b.slice(0,y.start)) return spans;
-    aa.splice(0,aa.length,x); bb.splice(0,bb.length,y);
-    const from=systemEnd ? systemEnd+2 : 0, stop=x.start-2;
-    if (stop>from) spans.push({start:from,end:stop});
-  }
-  for (let i=0;i<Math.min(aa.length,bb.length);i++) {
-    const x=aa[i], y=bb[i];
-    if (x.header!==y.header) break; // an insertion/reordered role has broken positional alignment
-    if (x.start<systemEnd) continue;
-    if (!x.clipped && !y.clipped && a.slice(x.body,x.end)===b.slice(y.body,y.end)) {
-      if (x.body===x.end) continue;
-      const last=spans.at(-1);
-      if (last && !last.system && last.end+2===x.start) last.end=x.end;
-      else spans.push({start:x.start,end:x.end,system:x.header==="[system]\n" && !i});
-    } else {
-      // Only whole identical lines within the same structured block. Leave
-      // its role and the first changed or cut-off line in place.
-      let n=0, stop=0;
-      while (x.body+n<x.end && y.body+n<y.end && a[x.body+n]===b[y.body+n]) {
-        if (a[x.body+n++]==="\n") stop=n;
-      }
-      if (stop>=96) spans.push({start:x.body,end:x.body+stop});
-      // Complete equal trailing lines after a changed middle are independent
-      // evidence too; do not consume the newline ending the changed line.
-      if (!x.clipped && !y.clipped) {
-        let back=0, tail=0;
-        while (x.end-back>x.body+n && y.end-back>y.body+n && a[x.end-back-1]===b[y.end-back-1]) {
-          if (a[x.end-1-back++]==="\n") tail=back-1;
-        }
-        if (tail>=96) spans.push({start:x.end-tail,end:x.end});
-      }
-    }
-  }
-  return spans;
+  const wire=rows(insp.masked_request,insp.masked_blocks) ?? inspectorSystemPrefix(insp)?.blocks ?? [];
+  const original=rows(insp.original_request,insp.original_blocks) ??
+    inspectorSingleSystem(wire.length===1 ? inspectorOriginalSystemEnd(insp,wire[0].end,items) :
+      inspectorStoredSystemEnd(insp.original_request,insp.user_span,insp.last_user_offset));
+  return {original,wire};
 }
 
 function inspectorRequestFolds(current,previous) {
@@ -1034,43 +1010,107 @@ function inspectorRequestFolds(current,previous) {
   const repeated=inspectorRepeatedSystem(current,previous);
   // Missing keys means the inferred-session linkage itself was not verified.
   if (!Object.hasOwn(repeated,"original")) return {};
-  const a=current.inspector || {}, b=previous.inspector || {};
-  return {original:inspectorPaneFolds(a,b,"original",repeated.original),wire:inspectorPaneFolds(a,b,"masked",repeated.wire)};
+  const system=end=>end ? [{start:0,end}] : [];
+  return {original:system(repeated.original),wire:system(repeated.wire)};
+}
+
+// The two snapshots have separate byte limits. A suffix that the client typed
+// is not a clipping notice if the stored bounds prove it is part of the text.
+function inspectorPreviewClipped(text, blocks) {
+  const marker="… [truncated]";
+  if (!text?.endsWith(marker)) return false;
+  const bytes=new TextEncoder().encode(text.slice(0,-marker.length)).length;
+  return bytes>=32765 && bytes<=32768 && blocks?.at(-1)?.[1]!==bytes+new TextEncoder().encode(marker).length;
+}
+
+function inspectorFoldPairs(insp, original, wire, items) {
+  if (original.length!==1 || wire.length!==1) return [];
+  const [left]=original, [right]=wire, a=insp.original_request, b=insp.masked_request;
+  if (!a || !b || left.start!==0 || right.start!==0) return [];
+  const {original:aa,wire:bb}=inspectorSystemProof(insp,items);
+  if (!aa.length || aa.length!==bb.length || aa.at(-1).end!==left.end || bb.at(-1).end!==right.end) return [];
+  const known=new Map(), ambiguous=new Set();
+  for (const item of items || []) {
+    if (typeof item?.original!=="string" || !item.original || typeof item.token!=="string" || !item.token) continue;
+    if (known.has(item.token) && known.get(item.token)!==item.original) ambiguous.add(item.token);
+    known.set(item.token,item.original);
+  }
+  // Compare complete corresponding blocks using only known, unambiguous replacements.
+  const substitutions=[...known].filter(([token])=>!ambiguous.has(token)).map(([token,original])=>({token,original}));
+  const same=aa.every((x,i)=>{
+    const y=bb[i], clear=a.slice(x.body,x.end), sent=b.slice(y.body,y.end);
+    if (clear===sent) return true;
+    let o=0,w=0;
+    for (const r of sessionMaskRanges(clear,sent,substitutions)) {
+      if (clear.slice(o,r.start)!==sent.slice(w,r.otherStart)) return false;
+      o=r.end; w=r.otherEnd;
+    }
+    return clear.slice(o)===sent.slice(w);
+  });
+  return same ? [[left,right]] : [];
 }
 
 function inspectorComparison(insp,usage,response) {
-  let repeated={}, raw=false;
+  let repeated={}, raw=false, links=[];
+  const savedOpen=new Map();
+  const peerLink=span=>links.find(pair=>pair.includes(span));
+  // Keep all highlights intact if a saved mark crosses a fold boundary.
+  const renderable=({start,end},marks)=>!marks.some(r=>
+    (r.start<start && r.end>start) || (r.start<end && r.end>end));
   const pairs=response ? sessionReplyRanges(insp,usage) : sessionRequestRanges(insp,usage.masked_items);
   const original=pairs.map(r=>({...r,label:response ? "Восстановлено для клиента" : "Скрыто при передаче"}));
   const tokens=pairs.map(r=>({start:r.otherStart,end:r.otherEnd,masked:true,label:"Токен поставщика"}));
-  function pane(title,value,ranges) {
+  function pane(title,value,ranges,blocks) {
     const pre=h("div",{class:"inspector-pane-content",tabindex:0,"aria-label":tr(title)});
     let currentText;
     const tools=h("div",{class:"inspector-pane-tools"});
+    const clipping=h("p",{class:"hint inspector-preview-limit",hidden:true},tr("Сохранённый снимок обрезан"));
+    const details=new Map();
     const copyButton=workButton("Копировать",async()=>{await copy(currentText);toast(tr("Скопировано"));},"small ghost");
     tools.append(copyButton);
-    function render(text,marks,spans=[]) {
+    function render(text,marks,spans=[],clipped=false) {
       currentText=text;
+      clipping.hidden=response || !clipped;
+      details.clear();
       copyButton.disabled=!text;
-      // Keep all highlights intact if a saved span crosses the fold boundary.
       const nodes=[]; let at=0;
-      for (const {start,end,system} of spans || []) {
-        if (marks.some(r=>(r.start<start && r.end>start) || (r.start<end && r.end>end))) continue;
+      for (const span of spans || []) {
+        const {start,end}=span;
+        if (!renderable(span,marks)) continue;
         if (start>at) nodes.push(markedDialogue(text.slice(at,start),marks,at));
-        nodes.push(h("details",{class:"inspector-system-prompt"},
-          h("summary",{},tr(system ? "Системный промпт не изменился" : "Без изменений с предыдущего запроса")),
-          h("div",{},markedDialogue(text.slice(start,end),marks,start))));
+        const detail=h("details",{class:"inspector-system-prompt"},
+          h("summary",{},tr("Системный промпт не изменился")),
+          h("div",{},markedDialogue(text.slice(start,end),marks,start)));
+        detail.open=savedOpen.get(span)===true;
+        details.set(span,detail);
+        // Summary activation (including Enter and Space) is synchronous. Do
+        // not use the asynchronously delivered toggle event to mirror state.
+        detail.firstElementChild.addEventListener("click",event=>{
+          const pair=peerLink(span);
+          if (!pair || event.defaultPrevented) return;
+          event.preventDefault();
+          const open=!detail.open;
+          for (const [i,member] of pair.entries()) {
+            savedOpen.set(member,open);
+            const view=(i===0 ? left : right).details.get(member);
+            if (view && view.open!==open) view.open=open;
+          }
+        });
+        detail.addEventListener("toggle",()=>{
+          if (details.get(span)===detail && detail.isConnected) savedOpen.set(span,detail.open);
+        });
+        nodes.push(detail);
         at=end;
       }
       if (text && at<text.length) nodes.push(markedDialogue(text.slice(at),marks,at));
       pre.replaceChildren(...(text ? nodes : [tr("Нет данных")]));
     }
-    render(value,ranges);
-    return {pre,tools,render,section:h("section",{class:"inspector-pane"},
-      h("div",{class:"inspector-pane-head"},h("span",{},tr(title)),tools),pre)};
+    render(value,ranges,[],inspectorPreviewClipped(value,blocks));
+    return {pre,tools,render,details,section:h("section",{class:"inspector-pane"},
+      h("div",{class:"inspector-pane-head"},h("span",{},tr(title)),tools),clipping,pre)};
   }
-  const left=response ? pane("Ответ поставщика",insp.raw_response,tokens) : pane("Исходный запрос",insp.original_request,original);
-  const right=response ? pane("Возвращено клиенту",insp.restored_response,original) : pane("Отправлено поставщику",insp.masked_request,tokens);
+  const left=response ? pane("Ответ поставщика",insp.raw_response,tokens) : pane("Исходный запрос",insp.original_request,original,insp.original_blocks);
+  const right=response ? pane("Возвращено клиенту",insp.restored_response,original) : pane("Отправлено поставщику",insp.masked_request,tokens,insp.masked_blocks);
   const sync=h("input",{type:"checkbox",checked:localStorage.getItem("inspector-sync-scroll")!=="off"});
   const expected=new WeakMap();
   function align(from,to) {
@@ -1094,13 +1134,20 @@ function inspectorComparison(insp,usage,response) {
   const incomplete=!missing && clear.slice(last?.end || 0)!==wire.slice(last?.otherEnd || 0);
   const caption=incomplete ? tr(pairs.length ? "В сохранённом тексте удалось сопоставить только часть замен." : "Для подсветки нужны сведения о заменах из этого события.") :
     !pairs.length ? tr("Сохранённые тексты совпадают.") : tr(response ? "Подчёркнуты токены и восстановленные значения." : "Подчёркнуты скрытые значения и их токены.");
+  const leftClipped=!response && inspectorPreviewClipped(insp.original_request,insp.original_blocks);
+  const rightClipped=!response && inspectorPreviewClipped(insp.masked_request,insp.masked_blocks);
+  const note=(leftClipped || rightClipped) ? h("p",{class:"hint inspector-preview-note"},tr("У каждого снимка свой предел в 32 КиБ. После подстановок они могут обрываться в разных местах. Копируется сохранённый снимок.")) : null;
   const explanation=h("span",{class:"hint"},caption);
   explanation.hidden=missing;
   if (!response && insp.masked_payload_json) {
     const toggle=h("button",{type:"button",class:"small secondary","aria-pressed":"false",onclick:()=>{
       raw=!raw;
       toggle.setAttribute("aria-pressed",String(raw)); toggle.textContent=tr(raw?"Текст":"JSON");
-      right.render(raw ? insp.masked_payload_json : insp.masked_request,raw ? [] : tokens,raw ? [] : repeated.wire);
+      // Snapshot the current native state before switching views. The
+      // outgoing toggle event may not have fired yet.
+      if (raw) for (const [span,detail] of right.details) savedOpen.set(span,detail.open);
+      right.render(raw ? insp.masked_payload_json : insp.masked_request,raw ? [] : tokens,raw ? [] : repeated.wire,
+        raw ? inspectorPreviewClipped(insp.masked_payload_json) : rightClipped);
       sync.disabled=missing || raw;
       explanation.hidden=raw || missing;
       if (!raw) align(left.pre,right.pre);
@@ -1108,20 +1155,27 @@ function inspectorComparison(insp,usage,response) {
     right.tools.prepend(toggle);
   }
   const options=h("div",{class:"comparison-options"},explanation,h("label",{class:"check"},sync,tr("Синхронная прокрутка")));
-  const el=h("div",{class:"inspector-comparison"},options,h("div",{class:"inspector-panes"},left.section,right.section));
+  const linkNote=h("p",{class:"hint inspector-preview-note",hidden:true},
+    tr("Системные промпты раскрываются вместе только при подтверждённом соответствии."));
+  const el=h("div",{class:"inspector-comparison"},options,note,linkNote,h("div",{class:"inspector-panes"},left.section,right.section));
   function applyFolds(folds) {
     if (!folds.original?.length && !folds.wire?.length) return;
     function apply() {
       repeated=folds;
-      if (repeated.original?.length) left.render(insp.original_request,original,repeated.original);
-      if (!raw && repeated.wire?.length) right.render(insp.masked_request,tokens,repeated.wire);
+      if (repeated.original?.length) left.render(insp.original_request,original,repeated.original,leftClipped);
+      if (!raw && repeated.wire?.length) right.render(insp.masked_request,tokens,repeated.wire,rightClipped);
+      // Filter both ends on actual renderability so a crossing highlight can
+      // still veto a fold and never create a clickable phantom counterpart.
+      links=inspectorFoldPairs(insp,repeated.original || [],repeated.wire || [],usage.masked_items)
+        .filter(([l,r])=>left.details.has(l) && renderable(r,tokens));
+      linkNote.hidden=!left.details.size && !right.details.size && !links.length;
     }
     const activeSelection=window.getSelection();
     if ([left.pre,right.pre].some(p=>p.scrollTop || p.contains(document.activeElement) ||
         (!activeSelection?.isCollapsed && p.contains(activeSelection?.anchorNode)))) {
       // Do not shift text under someone who started reading/scrolling before
       // the predecessor arrived. Never suppress the action permanently.
-      const button=workButton("Свернуть повторы",()=>{
+      const button=workButton("Свернуть системный промпт",()=>{
         apply(); button.remove(); (el.querySelector("details summary") || left.pre).focus();
       },"small secondary");
       options.append(button);

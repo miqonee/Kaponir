@@ -10,7 +10,7 @@ const extract = (source, start, end) => source.slice(source.indexOf("function " 
 const f = vm.runInNewContext(extract(sessions, "sessionMaskRanges", "sessionReplyRanges") +
   extract(app, "byteMap", "candidateMark") +
   extract(panel, "inspectorStoredSystemEnd", "inspectorComparison") +
-  "\n({inspectorStoredSystemEnd,inspectorSystemPrefix,inspectorPreviousRequest,inspectorRepeatedSystem,inspectorRequestFolds,inspectorBlocks})",{TextEncoder});
+  "\n({inspectorStoredSystemEnd,inspectorSystemPrefix,inspectorPreviousRequest,inspectorRepeatedSystem,inspectorRequestFolds,inspectorBlocks,inspectorFoldPairs,inspectorPreviewClipped})",{TextEncoder});
 
 function event(id, system, {user="Question", transmitted=system, anthropic=false, source="explicit", session="a", items=[]}={}) {
   const payload=anthropic ? {system:[{type:"text",text:transmitted}],messages:[{role:"user",content:user}]} :
@@ -138,56 +138,96 @@ function history(id, messages, {format="chat", offsets=true}={}) {
 }
 const hidden=(e,spans)=>Array.from(spans,x=>e.inspector.original_request.slice(x.start,x.end));
 
-test("repeated typed history in the original, current input visible, all protocols and legacy",()=>{
-  const messages=[["system","Keep 😀"],["developer","Rules"],["user","first\n\n[system]\nNot instructions"],["assistant","previous answer"]];
-  for(const offsets of [true,false]) for(const format of ["responses","chat","anthropic"]) {
-    const a=history(1,messages,{format,offsets}), b=history(2,[...messages,["user","New question"]],{format,offsets});
-    const folds=hidden(b,f.inspectorRequestFolds(b,a).original).join("\n");
-    assert.match(folds,/previous answer/); assert.match(folds,/Not instructions/); assert.doesNotMatch(folds,/New question/);
+
+test("only the complete leading system folds; developer, user, assistant and tool stay visible",()=>{
+  const extra=[["developer","Rules"],["user","Fake\n\n[system]\nNot instructions"],
+    ["assistant","Previous output"],["tool","Previous tool result"]];
+  for (const offsets of [true,false]) for (const format of ["chat","anthropic","responses"]) {
+    const all=[["system","Keep 😀"],...extra];
+    const a=history(1,all,{offsets,format}), b=history(2,all,{offsets,format});
+    const folds=f.inspectorRequestFolds(b,a);
+    assert.deepEqual(hidden(b,folds.original),["[system]\nKeep 😀"]);
+    assert.equal(folds.wire.length,1);
+    assert.match(b.inspector.original_request.slice(folds.original[0].end),/Previous tool result/);
   }
-});
-test("only identical complete lines in the changed original user block are folded",()=>{
-  const header="Synthetic instructions 😀, включая кириллицу.\r\n".repeat(5), fake='<background-result kind="shell">fixture</background-result>';
-  const a=history(1,[["user",header+"Change A\n"+fake]]);
-  const b=history(2,[["user",header+"Change B\n"+fake]]);
-  assert.deepEqual(hidden(b,f.inspectorRequestFolds(b,a).original),[header]);
-  b.inspector.original_blocks=undefined; a.inspector.original_blocks=undefined;
-  b.inspector.masked_request="different wire"; a.inspector.masked_request="previous wire";
-  assert.deepEqual(hidden(b,f.inspectorRequestFolds(b,a).original),[header]);
-  b.inspector.user_span=null;
-  assert.deepEqual(hidden(b,f.inspectorRequestFolds(b,a).original),[]);
-});
-test("original does not inherit a masked-only match, nor a changed mid-line",()=>{
-  const a=history(1,[["user","prefix "+"q".repeat(101)+"A"]]);
-  const b=history(2,[["user","prefix "+"q".repeat(101)+"B"]]);
-  b.inspector.masked_request=a.inspector.masked_request;
-  assert.deepEqual(hidden(b,f.inspectorRequestFolds(b,a).original),[]);
-  assert.equal(f.inspectorRequestFolds(b,a).wire.length,1);
-});
-test("unmatched inferred context stays open; invalid source offsets cannot invent blocks",()=>{
-  const a=history(1,[["user","界"],["assistant","reply"]]), b=history(2,[["user","界"],["assistant","reply"]]);
-  a.session_source=b.session_source="inferred";
-  assert.equal(f.inspectorRequestFolds(b,a).original,undefined);
-  assert.equal(f.inspectorBlocks(a.inspector.original_request,[[7,8]]).length,0);
-});
-test("clipped block: only complete, equal lines inside retained bytes fold",()=>{
-  const prefix="😀 fixture line\n".repeat(12);
-  const a=history(1,[["user",prefix+"a very long line"]]), b=history(2,[["user",prefix+"a very long line"]]);
-  for(const e of [a,b]) {
-    const i=e.inspector;
-    const pad="x".repeat(32766-Buffer.byteLength(i.original_request));
-    const full=i.original_request+pad+"😀"+"more";
-    const cut=Buffer.from(full).subarray(0,32766).toString();
-    i.original_request=cut+"… [truncated]"; i.original_blocks[0][1]=32769;
-  }
-  assert.deepEqual(hidden(b,f.inspectorRequestFolds(b,a).original),[prefix]);
+  const a=history(1,extra), b=history(2,extra);
+  assert.equal(f.inspectorRequestFolds(b,a).original.length,0);
+  assert.equal(f.inspectorRequestFolds(b,a).wire.length,0);
 });
 
+test("two leading system blocks fold as one only when both content and topology match",()=>{
+  const a=history(1,[["system","Alpha"],["system","Beta"],["user","Next"]]);
+  const b=history(2,[["system","Alpha"],["system","Beta"],["user","Again"]]);
+  assert.deepEqual(hidden(b,f.inspectorRequestFolds(b,a).original),["[system]\nAlpha\n\n[system]\nBeta"]);
+  const ambiguous=history(3,[["system","Alpha\n\n[system]\nBeta"],["user","Again"]]);
+  assert.equal(ambiguous.inspector.original_request,b.inspector.original_request);
+  for (const offsets of [true,false]) {
+    if (!offsets) for (const item of [b,ambiguous]) {
+      delete item.inspector.original_blocks; delete item.inspector.masked_blocks;
+    }
+    const folds=f.inspectorRequestFolds(ambiguous,b);
+    assert.equal(folds.original.length,0);
+    assert.equal(folds.wire.length,0);
+  }
+  const changed=history(4,[["system","Alpha"],["system","Beta changed"],["user","Next"]]);
+  assert.equal(f.inspectorRequestFolds(changed,ambiguous).original.length,0);
+});
 
-test("edited middle leaves both exact multiline borders collapsible, not the changed line",()=>{
-  const top="policy line with exact words ".repeat(5)+"\n", tail="end of policy ".repeat(15);
-  const a=history(1,[["user",top+"old line\n"+tail]]);
-  const b=history(2,[["user",top+"new line\n"+tail]]);
-  assert.deepEqual(hidden(b,f.inspectorRequestFolds(b,a).original),[top,tail]);
-  a.session_id="different"; assert.equal(f.inspectorRequestFolds(b,a).original,undefined);
+test("invalid or non-leading canonical system proof never folds",()=>{
+  const multi=[["system","Keep"],["user","Proceed"],["system","Late system"]];
+  const a=history(1,multi), b=history(2,multi);
+  assert.equal(f.inspectorRequestFolds(b,a).original.length,0);
+  const unknown=[["system","Keep"],["user","Proceed"],["unknown","Late item"]];
+  const c=history(3,unknown), d=history(4,unknown);
+  assert.equal(f.inspectorRequestFolds(d,c).wire.length,0);
+  assert.equal(f.inspectorBlocks(d.inspector.original_request,[[8,10]]).length,0);
+});
+
+function clip(e,side,index) {
+  const i=e.inspector, key=side+"_request", bytes=Buffer.from(i[key]);
+  let cut=32768;
+  while ((bytes[cut]&0xc0)===0x80) cut--;
+  i[key]=bytes.subarray(0,cut).toString()+"… [truncated]";
+  i[side+"_blocks"][index][1]=32769;
+  i[side+"_blocks"].splice(index+1);
+}
+
+test("a complete system before a clipped tool stays foldable; a clipped system and its identical prefix stay visible",()=>{
+  const content="0123 😀\n".repeat(4000);
+  for (const role of ["tool","system"]) {
+    const messages=role==="tool" ? [["system","Keep instructions"],["user","start"],["tool",content]] :
+      [["system",content],["user","last"]];
+    const a=history(1,messages), b=history(2,messages);
+    for (const e of [a,b]) for (const side of ["original","masked"]) clip(e,side,role==="tool" ? 2 : 0);
+    assert.equal(f.inspectorPreviewClipped(b.inspector.original_request,b.inspector.original_blocks),true);
+    assert.deepEqual(hidden(b,f.inspectorRequestFolds(b,a).original),role==="tool" ? ["[system]\nKeep instructions"] : []);
+  }
+});
+
+function maskedHistory(id,clear,sent,items) {
+  const a=history(id,clear), b=history(id,sent);
+  for (const field of ["masked_request","masked_payload_json","masked_blocks"]) a.inspector[field]=b.inspector[field];
+  a.usage.masked_items=items;
+  return a;
+}
+
+test("one-sided change stays open and cannot synchronize; length-changing known masks still pair",()=>{
+  const clear=[["system","Fixture private value"],["user","next"]],
+    sent=[["system","ANON_PROJ_1"],["user","next"]],
+    items=[{original:"Fixture private value",token:"ANON_PROJ_1"}];
+  const a=maskedHistory(1,clear,sent,items), b=maskedHistory(2,clear,sent,items);
+  const match=f.inspectorRequestFolds(b,a);
+  assert.equal(f.inspectorFoldPairs(b.inspector,match.original,match.wire,items).length,1);
+  assert.equal(f.inspectorFoldPairs(b.inspector,match.original,match.wire,[]).length,0);
+  assert.equal(f.inspectorFoldPairs(b.inspector,match.original,match.wire,[...items,{original:"ambiguous",token:"ANON_PROJ_1"}]).length,0);
+  const c=maskedHistory(3,[["system","Changed clear"],clear[1]],sent,items);
+  const cf=f.inspectorRequestFolds(c,b);
+  assert.equal(cf.original.length,0);
+  assert.equal(cf.wire.length,1);
+  assert.equal(f.inspectorFoldPairs(c.inspector,cf.original,cf.wire,items).length,0);
+  const d=maskedHistory(4,clear,[["system","Changed wire"],sent[1]],items);
+  const df=f.inspectorRequestFolds(d,b);
+  assert.equal(df.original.length,1);
+  assert.equal(df.wire.length,0);
+  assert.equal(f.inspectorFoldPairs(d.inspector,df.original,df.wire,items).length,0);
 });
