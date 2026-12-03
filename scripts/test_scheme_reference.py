@@ -1,5 +1,6 @@
 from contextlib import redirect_stdout
 from io import StringIO
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -10,7 +11,7 @@ from unittest.mock import Mock, patch
 import evaluate_model_schemes as schemes
 from privacy_expansion_profiles import GEMMA_IT_MODELS
 from run_legacy_new_models import MODELS, build_jobs
-from scheme_reference import (REQUESTED_REFERENCE, matching_requested_references,
+from scheme_reference import (REQUESTED_REFERENCE, archived_extraction_prompt, matching_requested_references,
                               reference, verify_reference_inputs)
 
 
@@ -52,6 +53,24 @@ class SchemeReferenceTests(unittest.TestCase):
                     self.assertEqual(plan['source_sha256'], old['signature']['source_sha256'])
                     self.assertEqual(plan['prompt_sha256'], old['signature']['prompts'])
         self.assertEqual(archive.read_bytes(), before)
+
+    def test_archived_prompt_is_exact_and_separate_from_current_prompt(self):
+        model = 'nanbeige42-3b'
+        historical, _ = reference(model)
+        archived = archived_extraction_prompt(model)
+        current, _, kinds = schemes.prompts_and_kinds()
+        self.assertEqual(hashlib.sha256(archived.encode()).hexdigest(), historical['extraction_prompt_sha256'])
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+                schemes, 'prompts_and_kinds', return_value=(current + ' Changed.', '', kinds)):
+            plan = self.prepared(Path(temporary), MODELS[0])
+            self.assertEqual(plan['extraction_prompt_sha256'], historical['extraction_prompt_sha256'])
+            plan['extraction_prompt_sha256'] = hashlib.sha256(current.encode()).hexdigest()
+            if plan['extraction_prompt_sha256'] == historical['extraction_prompt_sha256']:
+                plan['extraction_prompt_sha256'] = '0' * 64
+            with patch.object(schemes, 'runtime_processes') as startup, self.assertRaisesRegex(
+                    ValueError, 'input_differs:extraction_prompt_sha256'):
+                schemes.execute(SimpleNamespace(runtime=Path('/unused')), plan)
+            startup.assert_not_called()
 
     def test_reference_mode_rejects_old_model_calls_or_per_model_format_changes(self):
         with tempfile.TemporaryDirectory() as temporary:
