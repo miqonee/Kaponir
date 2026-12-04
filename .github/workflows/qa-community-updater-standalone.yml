@@ -1,0 +1,201 @@
+name: Community updater isolated standalone QA
+on: create
+permissions: {}
+jobs:
+  standalone:
+    if: >-
+      github.repository == 'miqonee/Kaponir' &&
+      github.ref == 'refs/heads/qa/community-updater-standalone-54ffb67' &&
+      github.event.ref_type == 'branch' &&
+      github.event.ref == 'qa/community-updater-standalone-54ffb67' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: bash
+    env:
+      QA_EVENT_SHA: ${{ github.sha }}
+      QA_EVENT_REF: ${{ github.ref }}
+      QA_EVENT_REPO: ${{ github.repository }}
+      QA_EVENT_SHORT_REF: ${{ github.event.ref }}
+      QA_EVENT_REF_TYPE: ${{ github.event.ref_type }}
+    steps:
+      - name: Fetch and verify exact sources, then run one isolated standalone suite
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          # Runner boilerplate is public. Our own stdout emits only fixed gate markers.
+          exec 3>&1
+          exec >/dev/null 2>&1
+          stage=guard
+          lab=
+          runner_temp=
+          cleanup() {
+            if [[ -n "$lab" && -d "$lab" && ! -L "$lab" && "$lab" == "$runner_temp"/kapqa.* ]]; then
+              sudo -n /usr/bin/rm -rf --one-file-system -- "$lab" >/dev/null 2>&1
+            fi
+          }
+          on_exit() {
+            local rc=$?
+            trap - EXIT
+            if ! cleanup; then
+              printf '%s\n' 'QA_FAIL cleanup' >&3
+              exit 1
+            fi
+            if (( rc != 0 )); then
+              printf 'QA_FAIL %s\n' "$stage" >&3
+            else
+              printf '%s\n' 'QA_PASS standalone' >&3
+            fi
+            exit "$rc"
+          }
+          trap on_exit EXIT
+          trap 'exit 1' INT TERM
+          [[ "$QA_EVENT_REPO" == 'miqonee/Kaponir' &&
+             "$QA_EVENT_REF" == 'refs/heads/qa/community-updater-standalone-54ffb67' &&
+             "$QA_EVENT_SHORT_REF" == 'qa/community-updater-standalone-54ffb67' &&
+             "$QA_EVENT_REF_TYPE" == branch &&
+             "$QA_EVENT_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_RUN_ATTEMPT" == 1 &&
+             "$GITHUB_EVENT_NAME" == create ]]
+          /usr/bin/python3 -I -B -c \
+            'import json,sys; e=json.load(open(sys.argv[1],encoding="utf-8")); assert e["ref_type"]=="branch" and e["ref"]=="qa/community-updater-standalone-54ffb67" and e["repository"]["full_name"]=="miqonee/Kaponir"' \
+            "$GITHUB_EVENT_PATH"
+
+          stage=host-preflight
+          [[ "$(uname -s):$(uname -m)" == Linux:x86_64 && "$(id -u)" != 0 ]]
+          [[ ! -e /.dockerenv && ! -L /.dockerenv && ! -e /run/.containerenv && ! -L /run/.containerenv &&
+             ! -v KAPONIR_IN_CONTAINER ]]
+          for tool in /usr/bin/git /usr/bin/tar /usr/bin/python3 /usr/bin/openssl /usr/bin/unshare \
+                      /usr/bin/mount /usr/bin/mountpoint /usr/bin/findmnt /usr/bin/setpriv /usr/bin/sudo /usr/sbin/ip \
+                      /usr/sbin/sysctl /usr/bin/pkg-config /usr/bin/cc; do
+            test -x "$tool"
+          done
+          test -f /etc/ssl/certs/ca-certificates.crt
+          /usr/bin/sudo -n /bin/true >/dev/null 2>&1
+          /usr/bin/pkg-config --exists openssl
+          runner_temp="$(realpath -e -- "$RUNNER_TEMP")"
+          runner_home="$(realpath -e -- "$HOME")"
+          [[ "$runner_home" == /home/runner && "$runner_temp" == "$runner_home"/work/* && ! -L "$RUNNER_TEMP" ]]
+          [[ "$(df -PB1 "$runner_temp" | awk 'NR==2 {print $4}')" -ge 8589934592 ]]
+          toolchain=1.100.1-x86_64-unknown-linux-gnu
+          rustup="$(command -v rustup)"
+          [[ "$rustup" == "$runner_home"/.cargo/bin/rustup && -x "$rustup" ]]
+          qa_uid_available() {
+            [[ "$1" =~ ^[1-9][0-9]*$ && -r "$2" && -r "$3" ]] || return 1
+            awk -F: -v id="$1" '$3==id { collision=1 } END { if (collision) exit 1 }' "$2" "$3"
+          }
+          unshare_flags_ok() {
+            local text=$1 flag
+            for flag in --mount --net --pid --ipc --fork --kill-child --mount-proc --propagation; do
+              grep -Eq -- "(^|[[:space:],])$flag([[:space:]=]|\[|$)" <<<"$text" || return 1
+            done
+          }
+          qa_id=61234
+          qa_uid_available "$qa_id" /etc/passwd /etc/group
+          unshare_flags_ok "$(/usr/bin/unshare --help)"
+          lab="$(mktemp -d "$runner_temp/kapqa.XXXXXXXX")"
+          test -d "$lab"
+
+          stage=anonymous-fetch
+          git_safe() {
+            /usr/bin/env -i PATH=/usr/bin:/bin HOME="$lab" LANG=C LC_ALL=C \
+              GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
+              GIT_ASKPASS=/bin/false GIT_ALLOW_PROTOCOL=https \
+              /usr/bin/git -c credential.helper= -c http.followRedirects=false \
+                -c core.hooksPath=/dev/null "$@" 3>&-
+          }
+          git_safe init --quiet --template= "$lab/repo" >"$lab/setup.log" 2>&1
+          git_safe -C "$lab/repo" fetch --quiet --depth=3 --no-tags \
+              https://github.com/miqonee/Kaponir.git "$QA_EVENT_SHA" >>"$lab/setup.log" 2>&1
+
+          stage=immutable-ancestry
+          [[ "$(git_safe -C "$lab/repo" rev-parse --verify FETCH_HEAD)" == "$QA_EVENT_SHA" ]]
+          read -r q p extra <<<"$(git_safe -C "$lab/repo" rev-list -n1 --parents "$QA_EVENT_SHA")"
+          [[ "$q" == "$QA_EVENT_SHA" && "$p" =~ ^[0-9a-f]{40}$ && -z "$extra" ]]
+          read -r actual_p f extra <<<"$(git_safe -C "$lab/repo" rev-list -n1 --parents "$p")"
+          [[ "$actual_p" == "$p" && "$f" == ffd26d40145a65d7c0b3669eed79f2cd9cc46c14 && -z "$extra" ]]
+          expected_tree=54ffb67e808e1b931b0d4b044dccc3aa97dae841
+          [[ "$(git_safe -C "$lab/repo" rev-parse "$p^{tree}")" == "$expected_tree" ]]
+          [[ "$(git_safe -C "$lab/repo" rev-parse "$f^{tree}")" == 4bb66f8614faf1578441df8f420bc428c45ee259 ]]
+          [[ "$(git_safe -C "$lab/repo" ls-tree -r --name-only "$q" .github/workflows)" == \
+            '.github/workflows/qa-community-updater-standalone.yml' ]]
+          {
+            printf 'D\t%s\n' .github/workflows/ci.yml .github/workflows/community-release.yml
+            printf 'A\t%s\n' .github/workflows/qa-community-updater-standalone.yml \
+              qa/community-updater-standalone/fixture_transport.py \
+              qa/community-updater-standalone/namespace.sh \
+              qa/community-updater-standalone/prepare_unsigned_fixture.py \
+              qa/community-updater-standalone/qa.py
+          } | LC_ALL=C sort >"$lab/allowed"
+          git_safe -C "$lab/repo" diff-tree --no-commit-id --name-status -r --no-renames \
+            "$p" "$q" | LC_ALL=C sort >"$lab/actual"
+          cmp --quiet "$lab/allowed" "$lab/actual"
+          while IFS=$'\t' read -r op file; do
+            if [[ "$op" == A ]]; then
+              git_safe -C "$lab/repo" ls-tree "$q" -- "$file" | grep -Eq '^100644 blob [0-9a-f]{40}[[:space:]]'
+            fi
+          done <"$lab/allowed"
+          printf '%s\n' 'QA_PASS immutable-ancestry' >&3
+
+          stage=export-exact-product
+          mkdir -m 0700 "$lab/payload"
+          mkdir "$lab/payload/source"
+          git_safe -C "$lab/repo" archive "$p" | /usr/bin/tar -xf - -C "$lab/payload/source"
+          git_safe -C "$lab/repo" archive "$q" qa/community-updater-standalone \
+            | /usr/bin/tar -xf - -C "$lab/payload"
+          # Rehash the exported source; fail closed if archive attributes omitted or changed anything.
+          git_safe init --quiet --template= "$lab/payload/source" >/dev/null 2>&1
+          git_safe -C "$lab/payload/source" add -f -A >/dev/null 2>&1
+          [[ "$(git_safe -C "$lab/payload/source" write-tree)" == "$expected_tree" ]]
+          # The export's reconstruction index is scratch, never the fetched repo or a user's checkout.
+          mv -- "$lab/payload/source/.git" "$lab/rehash-index"
+          printf '%s\n' "$p" >"$lab/payload/source-commit"
+
+          stage=locked-prefetch
+          [[ ! -e "$lab/payload/source/.cargo/config" && ! -L "$lab/payload/source/.cargo/config" &&
+             ! -e "$lab/payload/source/.cargo/config.toml" && ! -L "$lab/payload/source/.cargo/config.toml" ]]
+          mkdir "$lab/payload/cargo" "$lab/payload/rustup"
+          # No credentials or runner command-file variables are passed to either prefetch command.
+          /usr/bin/env -i PATH=/usr/bin:/bin HOME="$lab/payload" LANG=C LC_ALL=C \
+            RUSTUP_HOME="$lab/payload/rustup" CARGO_HOME="$lab/payload/cargo" \
+            "$rustup" toolchain install "$toolchain" --profile minimal >"$lab/prefetch.log" 2>&1 3>&-
+          # Refuse any additional registry or Git source. Sources must be predeclared by the exact lock.
+          /usr/bin/python3 -I -B -c \
+            'import sys,tomllib; a=tomllib.load(open(sys.argv[1],"rb"))["package"]; assert all("source" not in p or p["source"]=="registry+https://github.com/rust-lang/crates.io-index" for p in a)' \
+            "$lab/payload/source/Cargo.lock" >>"$lab/prefetch.log" 2>&1
+          (
+            cd "$lab/payload/source"
+            /usr/bin/env -i PATH="$lab/payload/rustup/toolchains/$toolchain/bin:/usr/bin:/bin" \
+                HOME="$lab/payload" LANG=C LC_ALL=C \
+                CARGO_HOME="$lab/payload/cargo" RUSTUP_HOME="$lab/payload/rustup" \
+                CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse \
+                "$lab/payload/rustup/toolchains/$toolchain/bin/cargo" fetch --locked \
+                --target x86_64-unknown-linux-gnu 3>&-
+          ) >>"$lab/prefetch.log" 2>&1
+          printf '%s\n' 'QA_PASS locked-prefetch' >&3
+
+          stage=isolated-child
+          # The host runner stays on its own network for control-plane connectivity.
+          host_net="$(readlink /proc/self/ns/net)"
+          host_mnt="$(readlink /proc/self/ns/mnt)"
+          host_pid="$(readlink /proc/self/ns/pid)"
+          if ! sudo -n /usr/bin/env -i PATH=/usr/bin:/bin LANG=C LC_ALL=C \
+            /usr/bin/unshare --mount --net --pid --ipc --fork --kill-child --mount-proc \
+              --propagation private /bin/bash \
+              "$lab/payload/qa/community-updater-standalone/namespace.sh" \
+              "$lab/payload" "$qa_id" "$host_net" "$host_mnt" "$host_pid" "$toolchain" \
+              >"$lab/isolated.log" 2>&1 3>&-; then
+            # Emit only a fixed failure class. Never cat the private logs.
+            for code in namespace tls build-a build-b fixtures positive negative; do
+              if grep -Fqx "QA_CHILD_FAIL $code" "$lab/isolated.log"; then
+                printf 'QA_CHILD_FAIL %s\n' "$code" >&3
+                break
+              fi
+            done
+            exit 1
+          fi
+          for gate in isolation two-stamped-elf check-apply-restart rollback-restore negative; do
+            grep -Fqx "QA_CHILD_PASS $gate" "$lab/isolated.log"
+            printf 'QA_CHILD_PASS %s\n' "$gate" >&3
+          done
