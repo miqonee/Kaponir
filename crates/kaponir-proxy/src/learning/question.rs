@@ -4,7 +4,7 @@ use super::{
     Job, MAX_SOURCE, Settings, bounded_message_text, digest, put, queue_has_room, record,
     store_job, transaction,
 };
-use crate::conversation::{PartKind, Turn, human_block, tool_result};
+use crate::conversation::{Turn, human_block, tool_result};
 use crate::traffic::Event;
 use kaponir_vault::SqliteVault;
 use serde::{Deserialize, Serialize};
@@ -137,11 +137,17 @@ fn capture_parts(messages: &Value) -> Value {
             _ => {}
         }
     }
-    let mut input = json!({"number":number,"parts":parts});
+    let mut input = json!({"number":number,"parts":parts,"source_complete":!partial});
     if partial {
         input["partial"] = Value::Bool(true);
     }
     input
+}
+
+pub(super) fn complete_capture(input: &Value) -> bool {
+    input["source_complete"] == true
+        && input["partial"] != true
+        && input["answer_truncated"] != true
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -181,6 +187,8 @@ pub(super) struct Question {
     passes: usize,
     counted: usize,
     partial: bool,
+    #[serde(default)]
+    capture_complete: bool,
 }
 
 impl Question {
@@ -232,7 +240,10 @@ impl Question {
     }
 
     pub(super) fn origin(&self, source: &str, value: &str) -> Option<u64> {
-        let offset = source.find(value)?;
+        self.origin_at(source.find(value)?)
+    }
+
+    pub(super) fn origin_at(&self, offset: usize) -> Option<u64> {
         self.origins
             .iter()
             .find(|(end, _)| *end > offset)
@@ -243,11 +254,7 @@ impl Question {
 fn answer<'a>(event: &Event, input: &'a Value) -> Option<&'a str> {
     if event.usage.answer_finished == Some(false)
         || ((event.streaming || event.outcome != "ok") && event.usage.answer_finished != Some(true))
-        || event.inspector.as_ref()?.reply.as_ref().is_some_and(|r| {
-            r.parts
-                .iter()
-                .any(|p| p.slot[0] == 0 && p.kind == PartKind::Call)
-        })
+        || event.usage.primary_tool_call
     {
         return None;
     }
@@ -296,6 +303,7 @@ pub(super) fn collect(
             progress: None,
             started: None,
             source: String::new(),
+            source_complete: false,
             context: String::new(),
             error: String::new(),
             inference: Vec::new(),
@@ -318,6 +326,7 @@ pub(super) fn collect(
                 passes: 0,
                 counted: 0,
                 partial: false,
+                capture_complete: true,
             }),
         }
     });
@@ -332,6 +341,7 @@ pub(super) fn collect(
                 .usage
                 .review_ids
                 .iter()
+                .chain(&event.usage.learning_review_ids)
                 .copied()
                 .filter(|id| !q.reviewed.contains(id) && !q.current_review.contains(id)),
         );
@@ -344,6 +354,7 @@ pub(super) fn collect(
                 q.add(event.id, text);
             }
         }
+        q.capture_complete &= complete_capture(input);
         q.partial |=
             input["partial"] == true || final_answer.is_some() && input["answer_truncated"] == true;
         if let Some(text) = final_answer {
@@ -445,6 +456,10 @@ pub(super) fn claim(job: &mut Job) {
         q.origins.push((job.source.len(), part.event));
     }
     q.pending.drain(..q.origins.len());
+    job.source_complete = q.capture_complete
+        && q.passes == 0
+        && q.pending.is_empty()
+        && matches!(q.current_release, Some(Release::Answer));
 }
 
 /// Reload arrivals accepted during inference. A late continuation reuses this
@@ -511,7 +526,6 @@ mod tests {
         let mut event:Event=serde_json::from_value(json!({"id":call,"time_ms":time,"provider":"openai","status":200,
             "outcome":"ok","duration_ms":1,"sent":true,"usage":Usage::default(),"session_id":"session"})).unwrap();
         event.streaming = true;
-        event.inspector = Some(EventInspector::default());
         event.usage.record_finish(finished);
         let mut input = capture(messages);
         input.answer.append([0, 0], visible);
@@ -552,6 +566,64 @@ mod tests {
         );
         store_job(v, job).unwrap();
         (elapsed.is_some(), extracted)
+    }
+
+    #[test]
+    fn completed_provider_answers_do_not_depend_on_inspector_or_server_tools() {
+        let st = crate::State::new(
+            kaponir_core::Engine::builder([4; 32]).build().unwrap(),
+            vault(),
+            "test",
+            crate::ProxyConfig::default(),
+        )
+        .unwrap();
+        let mut event: Event =
+            serde_json::from_value(json!({"id":1,"time_ms":100,"provider":"openai",
+            "status":200,"outcome":"ok","duration_ms":1,"sent":true,"usage":Usage::default()}))
+            .unwrap();
+        let input = json!({"answer":"A finished fixture answer"});
+        for (mut body, anthropic, complete) in [
+            (
+                json!({"choices":[{"finish_reason":"stop","message":{"content":"A finished fixture answer","function_call":null,"tool_calls":null}}]}),
+                false,
+                true,
+            ),
+            (
+                json!({"choices":[{"finish_reason":"function_call","message":{"function_call":{"name":"fixture","arguments":"{}"}}}]}),
+                false,
+                false,
+            ),
+            (
+                json!({"stop_reason":"end_turn","content":[
+                    {"type":"server_tool_use","id":"srvtool_fixture","name":"fixture_search","input":{"query":"rain"}},
+                    {"type":"web_search_tool_result","tool_use_id":"srvtool_fixture","content":[]},
+                    {"type":"text","text":"A finished fixture answer"}
+                ]}),
+                true,
+                true,
+            ),
+            (
+                json!({"stop_reason":"tool_use","content":[
+                    {"type":"tool_use","id":"tool_fixture","name":"fixture","input":{}}
+                ]}),
+                true,
+                false,
+            ),
+        ] {
+            let (_, usage) = st
+                .with_usage("fixture", false, |cx| {
+                    if anthropic {
+                        crate::anthropic::restore_response(&mut body, cx)
+                    } else {
+                        crate::openai::restore_response(&mut body, cx)
+                    }
+                })
+                .unwrap();
+            event.usage = usage;
+            assert!(event.inspector.is_none());
+            assert_eq!(answer(&event, &input).is_some(), complete);
+            assert_eq!(event.usage.primary_tool_call, !complete);
+        }
     }
 
     #[test]
@@ -701,7 +773,7 @@ mod tests {
         let input = capture_parts(&history);
         assert_eq!(
             input,
-            json!({"number":2,"parts":[{"role":"user","content":"question"},{"role":"tool","content":"tool result"}]})
+            json!({"number":2,"parts":[{"role":"user","content":"question"},{"role":"tool","content":"tool result"}],"source_complete":true})
         );
         let v = vault();
         let id = step(&v, 7, 100, &history, true, "done");

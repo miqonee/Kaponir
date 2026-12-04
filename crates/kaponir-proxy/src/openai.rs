@@ -114,7 +114,8 @@ pub fn restore_response(body: &mut Value, cx: &mut Cx<'_>) -> anyhow::Result<()>
             if let Some(reason) = msg["refusal"].as_str() {
                 cx.reply_text([ci, 1], reason, reason);
             }
-            if let Some(f) = msg.get("function_call") {
+            if let Some(f) = legacy_function_call(msg) {
+                cx.note_client_tool_call(ci);
                 cx.reply().call(
                     [ci, 0],
                     &Value::Null,
@@ -135,8 +136,27 @@ pub fn restore_response(body: &mut Value, cx: &mut Cx<'_>) -> anyhow::Result<()>
     Ok(())
 }
 
+fn legacy_function_call(message: &Value) -> Option<&Value> {
+    let call = message.get("function_call")?;
+    (call["name"].is_string() || call["arguments"].is_string()).then_some(call)
+}
+
 fn record_call(call: &Value, slot: [u64; 2], cx: &mut Cx<'_>) {
     let f = &call["function"];
+    let custom = &call["custom"];
+    let typed_function = f["name"].is_string() || f["arguments"].is_string();
+    let typed_custom = custom["name"].is_string() || custom["input"].is_string();
+    // Tool type can be omitted from continuation deltas.
+    let valid = match call["type"].as_str() {
+        Some("function") => typed_function,
+        Some("custom") => typed_custom,
+        None => typed_function || typed_custom,
+        Some(_) => false,
+    };
+    if !valid {
+        return;
+    }
+    cx.note_client_tool_call(slot[0]);
     cx.reply().call(
         slot,
         &call["id"],
@@ -217,7 +237,8 @@ impl Rewriter for StreamRewriter {
                 if let Some(reason) = delta["refusal"].as_str() {
                     cx.reply_text([ci, 1], reason, reason);
                 }
-                if let Some(f) = delta.get("function_call") {
+                if let Some(f) = legacy_function_call(delta) {
+                    cx.note_client_tool_call(ci);
                     cx.reply().call(
                         [ci, 0],
                         &Value::Null,

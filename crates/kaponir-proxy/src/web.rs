@@ -116,6 +116,15 @@ pub(crate) fn routes() -> Router<Shared> {
             }),
         )
         .route(
+            "/ui/stop-phrases.js",
+            get(|| async {
+                asset(
+                    include_str!("../assets/stop-phrases.js"),
+                    "text/javascript; charset=utf-8",
+                )
+            }),
+        )
+        .route(
             "/ui/sessions.js",
             get(|| async {
                 asset(
@@ -317,6 +326,13 @@ async fn export_settings(
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let omitted = crate::stop_phrases::active_rule_count(&st);
+    if omitted > 0 {
+        response.headers_mut().insert(
+            "x-kaponir-stop-phrases-omitted",
+            HeaderValue::from_str(&omitted.to_string()).map_err(|e| internal(e.into()))?,
+        );
+    }
     Ok(response)
 }
 
@@ -494,7 +510,10 @@ async fn ui_conversation_steps(
         };
         let insp = e.inspector.unwrap_or_default();
         if req.previews_only {
-            steps.push(json!({"id":id, "preview":insp.question_preview(), "outcome":e.outcome}));
+            let background = insp.question_background().filter(|item| item.standalone);
+            steps.push(json!({"id":id, "preview":if background.is_none() { insp.question_preview() } else { None },
+                "background":background.is_some(), "background_exit":background.and_then(|item| item.blocks[0].exit_code),
+                "outcome":e.outcome}));
             continue;
         }
         let mut marks = e.usage.restore_marks;

@@ -284,6 +284,38 @@ def check_manual_mask(page, base, api):
     ]
     assert api('/api/v1/rules') == rules_before
 
+    for method, amount, second in [('explicit','725 USD','735 USD'),('filter','825 USD','835 USD')]:
+        prefix = f'card-count-{method}-'
+        def seed(value, label):
+            api('/api/v1/ui/discover', {
+                'documents':[{'name':prefix+label+'.txt','text':'Цена: '+value}], 'remember': True,
+            })
+        seed(amount,'first')
+        seed(amount,'second')
+        seed(second,'other')
+        review.locator('#review-query').fill(prefix)
+        if method=='filter':
+            review.get_by_role('button',name='Выбрать все 2 по фильтру').click()
+            expect(toolbar).to_contain_text('Выбрано: 2')
+        else:
+            for value in [amount,second]:
+                review.get_by_role('checkbox',name='Выбрать значение: '+value,exact=True).check()
+        seed(amount,'late')
+        seed('945 USD','unselected')
+        review.locator('#review-refresh').click()
+        group_pick=review.get_by_role('checkbox',name='Выбрать значение: '+amount,exact=True)
+        expect(group_pick).to_have_js_property('indeterminate',True)
+        if method=='filter':
+            outside=review.get_by_role('checkbox',name='Выбрать значение: 945 USD',exact=True)
+            expect(outside).to_be_disabled()
+            expect(outside).not_to_be_checked()
+        review.get_by_role('button',name=amount,exact=True).click()
+        detail.get_by_role('button',name='Отклонить находку',exact=True).click()
+        expect(toolbar).to_contain_text('Выбрано: 1')
+        pending=api('/api/v1/ui/review?q='+prefix)['items']
+        assert {row['value'] for row in pending}=={second,'945 USD'}, pending
+        toolbar.get_by_role('button',name='Снять выбор').click()
+
     many = ['zorgmanualpage' + chr(97 + i // 26) + chr(97 + i % 26) for i in range(251)]
     for start in range(0, len(many), 100):
         paths = '\n'.join('/srv/' + name + '/config.toml' for name in many[start:start + 100])
@@ -291,7 +323,7 @@ def check_manual_mask(page, base, api):
     review.locator('#review-query').fill('zorgmanualpage')
     review.get_by_role('button', name='Выбрать все 251 по фильтру').click()
     # A live list refresh must not cancel the user's multi-page selection.
-    bulk_read = re.compile(r'/api/v1/ui/review\?snapshot=[^&]+&status=all&offset=0&limit=250$')
+    bulk_read = re.compile(r'/api/v1/ui/review\?snapshot=[^&]+&status=selection&offset=0&limit=250$')
     held = []
     page.route(bulk_read, lambda route: held.append(route))
     with page.expect_request(bulk_read):
@@ -561,7 +593,128 @@ def main():
                     assert uncertain_card.locator('[data-accept-proposal]').count()==0
                     expect(uncertain_card.get_by_role('button', name='Исправить', exact=True)).to_be_enabled()
                     assert json.dumps(api('/api/v1/rules'))==before
+                    # Render rare states with synthetic rows using this same live asset.
+                    matrix = page.evaluate("""source => {
+                        const item = {...source, id:"synthetic", key:"detector:synthetic"};
+                        const inspect = (fields, editable=true) => {
+                            const old = ReviewUI.data.editable;
+                            try {
+                                ReviewUI.data.editable = editable;
+                                const el = reviewCard({...item, ...fields});
+                                return {enabled:[...el.querySelectorAll('button[data-decision]:enabled')].map(b=>b.dataset.decision),
+                                    split:[...el.querySelectorAll('button')].some(b=>b.textContent==='Разобрать по одному')};
+                            } finally { ReviewUI.data.editable = old; }
+                        };
+                        return [inspect({}),inspect({recommendation:{state:"failed"}},false),
+                            inspect({protected:true}),inspect({proposal_conflict:true,occurrence_keys:["a","b"],
+                                recommendation:{state:"needs_review",reason:"type_format_conflict"}}),
+                            inspect({proposal:{action:"keep",declined:true}})];
+                    }""", uncertain)
+                    assert [row['enabled'] for row in matrix] == [['mask','keep'],[],['mask'],[],['mask','keep']]
+                    assert matrix[3]['split']
+                    # Scope must stay unset when unknown, and changing type never expands it.
+                    dialog = page.locator('#review-confirm')
+                    submit = dialog.locator('#review-confirm-apply')
+                    scope = dialog.locator('#decision-scope')
+                    manual = uncertain_card.get_by_role('button', name='Исправить', exact=True)
+                    endpoint = '/ui/review/detector/' + uncertain['id'] + '/keep'
+                    scope_requests = []
+                    def record_scope(request):
+                        if request.method == 'POST' and request.url.endswith(endpoint):
+                            scope_requests.append(request.post_data_json)
+                    page.on('request',record_scope)
+                    page.evaluate("source => showFinding({...source, scope:null, recommended_scope:null})", uncertain)
+                    manual.click()
+                    dialog.locator('#decision-action').select_option('keep')
+                    dialog.locator('#decision-kind').select_option('ORG')
+                    expect(scope).to_have_value('')
+                    submit.click()
+                    expect(scope).to_be_focused()
+                    expect(scope).to_have_attribute('aria-invalid', 'true')
+                    expect(dialog).to_be_visible()
+                    assert scope_requests == []
+                    scope.select_option('team')
+                    dialog.locator('#decision-kind').select_option('CLIENT')
+                    expect(scope).to_have_value('team')
+                    expect(scope).to_have_attribute('aria-invalid', 'false')
+                    dialog.get_by_role('button',name='Отмена').click()
+                    # A corporate-scope proposal cannot bypass the explicit choice from a team finding.
+                    page.evaluate("""source => showFinding({...source, scope:"team", proposal:{
+                        id:"synthetic-wider-proposal", action:"keep", kind:source.kind, scope:"global", declined:false
+                    }})""", uncertain)
+                    uncertain_card.get_by_role('button',name='Оставить открытым',exact=True).click()
+                    expect(scope).to_have_value('')
+                    submit.press('Enter')
+                    expect(scope).to_be_focused()
+                    assert scope_requests == []
+                    dialog.get_by_role('button',name='Отмена').click()
+                    # Known team scope remains team when the type changes to one whose generic default is global.
+                    seed('zorgscopepreserve')
+                    page.locator('#review-refresh').click()
+                    scope_item = next(i for i in rows() if i['value']=='zorgscopepreserve')
+                    stable_card = card_for(scope_item)
+                    stable_card.get_by_role('button',name='Исправить',exact=True).click()
+                    dialog.locator('#decision-action').select_option('keep')
+                    expect(scope).to_have_value('team')
+                    dialog.locator('#decision-kind').select_option('ORG')
+                    expect(scope).to_have_value('team')
+                    with page.expect_response(lambda r:r.request.method == 'POST' and r.url.endswith('/' + scope_item['id'] + '/keep')) as kept:
+                        submit.press('Enter')
+                    assert kept.value.ok
+                    assert kept.value.request.post_data_json['scope'] == 'team'
+                    confirmed_keep = [
+                        (group['scope'], rule['kind'], rule['action'])
+                        for group in api('/api/v1/rules') for rule in group['file']['rule']
+                        if rule.get('value') == scope_item['value']
+                    ]
+                    assert confirmed_keep == [('team','KEEP','keep')], confirmed_keep
+                    page.remove_listener('request',record_scope)
+                    # No edit dialog is required to disagree with either ready recommendation.
+                    for action, value in [('keep', 'zorgreviewdirectprivate'), ('mask', 'zorgreviewpublictooldirect')]:
+                        seed(value)
+                        page.locator('#review-refresh').click()
+                        item = next(i for i in rows() if i['value'] == value)
+                        decision_card = card_for(item)
+                        decision_card.get_by_role('button', name='Получить предложение ИИ', exact=True).click()
+                        advice = 'mask' if action == 'keep' else 'keep'
+                        expect(decision_card.locator('[data-accept-proposal]')).to_have_attribute('data-decision', advice)
+                        direct = decision_card.locator('[data-decision=' + action + ']')
+                        expect(direct).to_have_text('Оставить открытым' if action == 'keep' else 'Маскировать')
+                        if action == 'keep':
+                            # A rejected write leaves the finding available and does not retry a POST.
+                            count = []
+                            url = '**/ui/review/detector/' + str(item['id']) + '/keep'
+                            def stale(route):
+                                count.append(route.request.post_data_json)
+                                route.fulfill(status=400, json={'error':{'message':'review_stale'}})
+                            page.route(url, stale)
+                            direct.evaluate('(b)=>{ b.click(); b.click() }')
+                            expect(page.locator('#review-result')).to_contain_text('Ошибок · 1')
+                            expect(page.locator('#review-error-list .review-failure')).to_contain_text('устарела')
+                            expect(direct).to_be_enabled()
+                            assert len(count) == 1 and count[0]['expected_excerpt'] == item['excerpt_id']
+                            page.unroute(url, stale)
+                        else:
+                            page.set_viewport_size({'width':390, 'height':844})
+                            choose_preference(page, 'language', 'en')
+                            expect(direct).to_have_text('Mask')
+                            expect(decision_card.locator('[data-decision=keep]')).to_have_text('Keep unmasked')
+                            assert direct.evaluate('(b)=>b.getBoundingClientRect().right <= innerWidth')
+                        with page.expect_response(lambda r:r.request.method == 'POST' and r.url.endswith('/'+action)) as change:
+                            direct.press('Enter')
+                        assert change.value.ok
+                        body = change.value.request.post_data_json
+                        assert body['expected_excerpt'] == item['excerpt_id'] and 'proposal_id' not in body
+                        assert body['scope'] == item.get('scope', item.get('recommended_scope'))
+                        assert not any(k in body for k in ['value', 'context', 'quote'])
+                        expect(page.locator('#review-confirm')).to_be_hidden()
+                        wait_for(lambda:not any(i['key']==item['key'] for i in rows()))
+                        assert (value in api('/api/v1/ui/mask', {'text':value})['text']) == (action == 'keep')
+                        if action == 'mask':
+                            page.set_viewport_size({'width':1440, 'height':1000})
+                            choose_preference(page, 'language', 'ru')
                     # One invalid row must not erase a usable neighboring recommendation.
+                    before=json.dumps(api('/api/v1/rules'))
                     seed('zorgreviewvalidanswer');seed('zorgreviewinvalidanswer');page.locator('#review-refresh').click()
                     mixed=[i for i in rows() if i['value'] in ['zorgreviewvalidanswer','zorgreviewinvalidanswer']]
                     assert len(mixed)==2
@@ -646,13 +799,47 @@ def main():
                     with page.expect_response(lambda r:r.url.endswith('/analysis/documents') and r.request.method == 'POST') as response:
                         page.locator('#d-analyze').click()
                     assert response.value.json()['queued'] == 0
+                    # Learning KEEP affects later analysis of the value, not just this excerpt.
+                    # Unlike the detector exception, this does not create or modify runtime rules.
+                    choose_preference(page, 'language', 'ru')
+                    original_learning_keep = next(row for row in rows('all')
+                        if row.get('source')=='financial-fixture.md' and row['value']=='40%')
+                    original_key = original_learning_keep['key']
+                    page.evaluate('key => showReview([key])', original_key)
+                    page.locator('[id=' + json.dumps('finding-' + original_key) + ']').click()
+                    learning_card = page.locator('#finding-detail [data-review-key=' + json.dumps(original_key) + ']')
+                    expect(learning_card.locator('#finding-effect-keep')).to_have_text(
+                        'Фоновый поиск больше не предложит это значение. Правила маскирования не изменятся.')
+                    choose_preference(page, 'language', 'en')
+                    expect(learning_card.locator('#finding-effect-keep')).to_have_text(
+                        'Background discovery will not suggest this value again. Masking rules will not change.')
+                    no_new_rules = api('/api/v1/rules')
+                    expect(page.locator('#finding-detail')).to_have_js_property('inert', False)
+                    learning_button = learning_card.get_by_role('button',name='Keep unmasked',exact=True)
+                    expect(learning_button).to_be_enabled()
+                    learning_button.focus()
+                    expect(learning_button).to_be_focused()
+                    with page.expect_response(lambda r:r.request.method=='POST' and '/review/learning/' in r.url and r.url.endswith('/keep')) as learning_keep:
+                        page.keyboard.press('Enter')
+                    assert learning_keep.value.ok and 'proposal_id' not in learning_keep.value.request.post_data_json
+                    decided_learning = next(row for row in rows('all') if row['key']==original_learning_keep['key'])
+                    assert decided_learning['state']=='rejected' and decided_learning['reason']=='human_keep'
+                    assert api('/api/v1/rules') == no_new_rules
+                    same_value = api('/api/v1/ui/analysis/documents', {'documents': [
+                        {'name':'learning-keep-future.md','text':'New quotation: Аванс 40%, цена 1 320,00 ₽.'}]})
+                    same_job = same_value['ids'][0]
+                    fresh_occurrence = wait_for(lambda:next((row for row in rows('all')
+                        if row.get('job_id')==same_job and row['value']=='40%'), None))
+                    assert fresh_occurrence['key'] != original_learning_keep['key']
+                    assert fresh_occurrence['state']=='rejected' and fresh_occurrence['reason']=='previously_rejected'
+                    assert api('/api/v1/rules') == no_new_rules
                     check_manual_mask(page, base, api)
                     assert not errors,errors
                 except Exception:
                     page.screenshot(path=str(args.output/'failure.png'),full_page=True);(args.output/'browser-errors.json').write_text(json.dumps(errors))
                     (args.output/'failure-state.json').write_text(json.dumps({'learning':api('/api/v1/ui/learning'),'review':rows('all')},ensure_ascii=False,indent=2));raise
                 finally:browser.close()
-            report={'passed':True,'checks':['help popup','honest category stages','async model review','prompt JSON profile roundtrip and API payload','explicit apply','rollback and restore','close and reopen','KEEP exception','no heuristic fallback','inconclusive review stays pending','invalid rows preserve valid neighbors','event links and privacy','explicit review from event','numeric corrections require confirmation','selection and grouping','RU/EN themes and mobile',
+            report={'passed':True,'checks':['help popup','honest category stages','async model review','prompt JSON profile roundtrip and API payload','explicit apply','rollback and restore','close and reopen','scoped detector KEEP exception','learning KEEP blocks future discovery without a rule','no heuristic fallback','inconclusive review stays pending','invalid rows preserve valid neighbors','event links and privacy','explicit review from event','numeric corrections require confirmation','selection and grouping','RU/EN themes and mobile',
                 'single and bulk masking without a model', 'selection across server pages',
                 'occurrence highlights in findings, documents and text', 'local-only text masking']}
             (args.output/'result.json').write_text(json.dumps(report,indent=2)+'\n')

@@ -296,39 +296,110 @@ function renderCards(buckets) {
   );
   $("#summary-cards").setAttribute("aria-busy", "false");
   $("#welcome-banner").hidden = info.provider_configured === true;
-  const pending = info.review_pending ?? info.stats?.journal_open ?? 0;
-  const next = $("#home-open-pending");
-  next.hidden = !pending;
-  next.textContent = tr("Открыть на проверку · {{0}}", [number(pending)]);
-  $("#home-open-document").classList.toggle("primary", !pending);
-  $("#home-intake-note").textContent = tr(pending
-    ? "Откройте исходный фрагмент и решите, какие значения нужно скрывать."
-    : "Вставьте текст или откройте документ, чтобы увидеть первые значения для проверки.");
 }
-$("#home-open-pending").addEventListener("click", () => showReview());
-function renderLatency(events) {
-  events = events.filter((e) => e.outcome !== "in_progress" && e.timings && proxyUs(e) > 0);
-  const p50 = percentile(events.map(proxyUs), 0.5),
-    p95 = percentile(events.map(proxyUs), 0.95);
-  $("#latency-summary").replaceChildren(
-    h("span", {}, tr("Обработка Kaponir")),
-    h(
-      "strong",
-      {},
-      p50 === null
-        ? "—"
-        : `p50 ${(p50 / 1000).toFixed(2)} ${tr("мс")} · p95 ${(p95 / 1000).toFixed(2)} ${tr("мс")}`,
-    ),
-    h(
-      "span",
-      { class: "hint" },
-      tr("Выборка: {{0}} запросов", [number(events.length)]),
-    ),
-    h(
-      "button",
-      { class: "text-button", onclick: () => showTab("metrics") },
-      tr("Диагностика"),
-    ),
+// server.rs partitions the input masking timer into mask_us and classifier_us.
+// Older events serialize default-zero timings, so zero alone isn't a sample.
+function performanceStats(groups, events, hours) {
+  const buckets = groups.map(() => []);
+  const byHour = new Map();
+  for (const [index, group] of groups.entries())
+    for (let hour = group.start; hour < group.end; hour++) byHour.set(hour, index);
+
+  const sample = [];
+  for (const event of events) {
+    const index = byHour.get(Math.floor(event.time_ms / HOUR_MS));
+    if (index === undefined || event.outcome === "in_progress") continue;
+    const us = (event.timings?.mask_us ?? 0) + (event.timings?.classifier_us ?? 0);
+    if (Number.isFinite(us) && us > 0) {
+      buckets[index].push(us);
+      sample.push(us);
+    }
+  }
+  const summarize = (values) => ({
+    n: values.length, p50: percentile(values, 0.5), p95: percentile(values, 0.95),
+  });
+  const emptyCache = () => ({ hits: 0, misses: 0, bypassed: 0, measured: 0 });
+  const cache = emptyCache(), cacheIntervals = groups.map(emptyCache);
+  for (const hour of hours) {
+    const index = byHour.get(hour.hour);
+    const stats = hour.usage?.mask_cache;
+    if (index === undefined || !stats?.measured_requests) continue;
+    for (const counter of [cache, cacheIntervals[index]]) {
+      counter.hits += stats.hits;
+      counter.misses += stats.misses;
+      counter.bypassed += stats.bypassed;
+      counter.measured += stats.measured_requests;
+    }
+  }
+  return {
+    total: { ...summarize(sample), cache },
+    byInterval: buckets.map((values, index) => ({ ...summarize(values), cache: cacheIntervals[index] })),
+  };
+}
+function formatMaskTime(us) {
+  return us === null ? "—" : number(us / 1000) + " " + tr("мс");
+}
+function cacheRate({ hits, misses }) {
+  const attempts = hits + misses;
+  return attempts ? hits / attempts : null;
+}
+const cachePercentFormats = new Map();
+function formatCacheRate(rate) {
+  if (rate === null) return "—";
+  const lang = I18N.language;
+  if (!cachePercentFormats.has(lang)) cachePercentFormats.set(lang,
+    new Intl.NumberFormat(lang, { style: "percent", maximumFractionDigits: 1 }));
+  return cachePercentFormats.get(lang).format(rate);
+}
+function performanceTrend(values, fixedMax) {
+  const svg = (tag, attrs) => {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
+    return node;
+  };
+  const plot = svg("svg", { viewBox: "0 0 210 36", preserveAspectRatio: "none",
+    class: "performance-trend", "aria-hidden": "true", focusable: "false" });
+  const max = fixedMax ?? Math.max(1, ...values.filter((value) => value !== null));
+  let path = "";
+  for (const [i, value] of values.entries()) {
+    if (value === null) continue;
+    const x = values.length === 1 ? 105 : 4 + 202 * i / (values.length - 1);
+    const y = 32 - (28 * value / max);
+    const previous = values[i - 1] != null, next = values[i + 1] != null;
+    if (previous || next) path += `${previous ? "L" : "M"}${x.toFixed(2)},${y.toFixed(2)}`;
+    else plot.append(svg("circle", { cx: x, cy: y, r: 2.5 }));
+  }
+  if (path) plot.prepend(svg("path", { d: path }));
+  return plot;
+}
+function renderPerformance(groups, { total, byInterval }) {
+  const card = (title, ...children) =>
+    h("article", { class: "performance-card" }, h("h3", {}, tr(title)), ...children);
+  const metric = (label, value) => h("div", { class: "performance-metric" },
+    h("span", {}, label), h("strong", {}, value));
+  const foot = (caption) => h("p", { class: "hint" }, caption);
+  const finished = groups.reduce((sum, group) => sum + group.requests, 0);
+  const cache = total.cache;
+  const rate = cacheRate(cache);
+  $("#performance-cards").replaceChildren(
+    card("Маскирование входа",
+      h("div", { class: "performance-percentiles" },
+        metric("p50", formatMaskTime(total.p50)), metric("p95", formatMaskTime(total.p95))),
+      total.n ? performanceTrend(byInterval.map((bucket) => bucket.p50)) : null,
+      foot(total.n ? tr("График показывает p50 по интервалам") : tr("Нет замеров за выбранный период"))),
+    card("Выборка",
+      metric(tr("Запросы с замером"), number(total.n)),
+      foot(tr("Из {{0}} завершённых запросов", [number(finished)])),
+      foot(tr("Только сохранённые замеры; разбивка в таблице активности"))),
+    card("Кеш маскирования",
+      h("strong", { class: "performance-value" }, formatCacheRate(rate)),
+      cache.measured ? foot(tr("Измерено запросов: {{0}} из {{1}}", [number(cache.measured), number(finished)])) : null,
+      cache.measured ? foot(tr("В обход: {{0}}", [number(cache.bypassed)])) : null,
+      rate === null
+        ? foot(tr(cache.measured ? "Нет обращений к кешу" : "Нет данных"))
+        : foot(tr("Попадания: {{0}} · промахи: {{1}}", [number(cache.hits), number(cache.misses)])),
+      rate === null ? null : performanceTrend(byInterval.map((bucket) => cacheRate(bucket.cache)), 1),
+      rate === null ? null : foot(tr("Доля попаданий по интервалам"))),
   );
 }
 function chartFilterAttrs(group, source) {
@@ -341,7 +412,15 @@ function chartFilterAttrs(group, source) {
     },
   };
 }
-function renderChart(groups, byDay, events) {
+function renderCacheCell(cache) {
+  return h("td", { class: "num traffic-cache-cell" },
+    h("span", { class: "cache-rate" }, formatCacheRate(cacheRate(cache))),
+    cache.measured ? h("small", {}, tr("Измерено: {{0}}", [number(cache.measured)])) : null,
+    cache.measured ? h("small", {}, tr("В обход: {{0}}", [number(cache.bypassed)])) : null,
+    cache.measured ? null : h("small", {}, tr("Нет данных")),
+  );
+}
+function renderChart(groups, byDay, events, performance) {
   const chart = $("#traffic-chart");
   const previousTimeline = chart.querySelector(".chart-timeline");
   const followLatest = !previousTimeline ||
@@ -441,12 +520,13 @@ function renderChart(groups, byDay, events) {
       h(
         "thead",
         {},
-        h("tr", {}, h("th", { scope: "col" }, tr("Время")), h("th", { scope: "col" }, tr("Запросы"))),
+        h("tr", {}, ...[tr("Время"), tr("Запросы"), tr("С замером"), "p50", "p95", tr("Кеш: доля попаданий")]
+          .map((label) => h("th", { scope: "col" }, label))),
       ),
       h(
         "tbody",
         {},
-        ...groups.map((b) =>
+        ...groups.map((b, i) =>
           h(
             "tr",
             {},
@@ -456,6 +536,10 @@ function renderChart(groups, byDay, events) {
               h("button", { ...chartFilterAttrs(b, "table"), class: "text-button" }, intervalLabel(b)),
             ),
             h("td", { class: "num" }, number(b.requests)),
+            h("td", { class: "num" }, number(performance[i].n)),
+            h("td", { class: "num" }, formatMaskTime(performance[i].p50)),
+            h("td", { class: "num" }, formatMaskTime(performance[i].p95)),
+            renderCacheCell(performance[i].cache),
           ),
         ),
       ),
@@ -731,6 +815,10 @@ function inspectorStoredSystemEnd(text, span, lastUserOffset) {
   return end;
 }
 
+function inspectorSingleSystem(end) {
+  return end ? [{start:0,body:"[system]\n".length,end}] : [];
+}
+
 // Saved provider JSON, when complete, is an independent source of the wire
 // boundary. A role-looking line inside a prompt is not evidence of a role.
 function inspectorSystemPrefix(insp) {
@@ -740,7 +828,7 @@ function inspectorSystemPrefix(insp) {
   try { payload=JSON.parse(insp.masked_payload_json); }
   catch {
     const end=inspectorStoredSystemEnd(wire,insp.masked_user_span,insp.masked_last_user_offset);
-    return end ? {end} : null;
+    return end ? {end,blocks:inspectorSingleSystem(end)} : null;
   }
   if (!Array.isArray(payload?.messages)) return null;
   function blocks(value) {
@@ -763,8 +851,16 @@ function inspectorSystemPrefix(insp) {
     if (parts.length) system.push(parts.join("\n"));
   }
   if (!system.some(Boolean)) return null;
-  const leading=system.map(text=>"[system]\n"+text).join("\n\n");
-  return wire===leading || wire.startsWith(leading+"\n\n[") ? {end:leading.length} : null;
+  let leading="";
+  const rows=system.map(value=>{
+    if (leading) leading+="\n\n";
+    const start=leading.length;
+    leading+="[system]\n";
+    const body=leading.length;
+    leading+=value;
+    return {start,body,end:leading.length};
+  });
+  return wire===leading || wire.startsWith(leading+"\n\n[") ? {end:leading.length,blocks:rows} : null;
 }
 
 // Project the verified wire boundary onto the original only if every
@@ -815,46 +911,206 @@ function inspectorRepeatedSystem(current, previous) {
         !(a.tool_results || []).some(r=>r.id && !r.id.startsWith("legacy:") &&
           !r.id.endsWith("… [truncated]") && calls.has(r.id))) return {};
   }
-  const wireA=inspectorSystemPrefix(a)?.end || 0, wireB=inspectorSystemPrefix(b)?.end || 0;
-  const originalA=inspectorOriginalSystemEnd(a,wireA,current.usage?.masked_items),
-    originalB=inspectorOriginalSystemEnd(b,wireB,previous.usage?.masked_items);
-  return {
-    wire: wireA && wireB && a.masked_request.slice(0,wireA)===b.masked_request.slice(0,wireB) ? wireA : 0,
-    original: originalA && originalB && a.original_request.slice(0,originalA)===b.original_request.slice(0,originalB) ? originalA : 0,
-  };
+  const ap=inspectorSystemProof(a,current.usage?.masked_items),
+    bp=inspectorSystemProof(b,previous.usage?.masked_items);
+  // Equal flattened text is not enough: an actual second system block and
+  // a literal "[system]" line inside the first block can look identical.
+  function repeated(side,key) {
+    const x=ap[side], y=bp[side];
+    return x.length && x.length===y.length && x.every((r,i)=>
+      r.start===y[i].start && r.body===y[i].body && r.end===y[i].end &&
+      a[key].slice(r.start,r.end)===b[key].slice(y[i].start,y[i].end)) ? x.at(-1).end : 0;
+  }
+  return {original:repeated("original","original_request"),wire:repeated("wire","masked_request")};
 }
 
-function inspectorComparison(insp,usage,response,repeated={}) {
+// These boundaries come from Transcript::push, not role-looking strings in a
+// user's text. Offsets use the original Unicode byte representation.
+function inspectorBlocks(text, offsets) {
+  if (!Array.isArray(offsets) || !offsets.length || offsets.length>256 || !text) return [];
+  const map=byteMap(text), bytes=new TextEncoder().encode(text).length;
+  const at=n=>Number.isSafeInteger(n) && n>=0 && n<=bytes && (!n || map(n)!==map(n-1)) ? map(n) : -1;
+  const rows=[];
+  let start=0;
+  for (const pair of offsets) {
+    if (!Array.isArray(pair) || pair.length!==2) return [];
+    const [b,e]=pair, body=at(b), clipped=e===32769 && text.endsWith("… [truncated]"),
+      end=clipped ? text.length-"… [truncated]".length : at(e);
+    if (body<=start || end<body || (rows.length && text.slice(start-2,start)!=="\n\n")) return [];
+    const header=text.slice(start,body);
+    if (!/^\[(system|developer|assistant|user|tool|function)\]\n$/.test(header)) return [];
+    rows.push({start,body,end,header,clipped});
+    if (clipped) break;
+    start=end+2;
+  }
+  return rows;
+}
+
+// Old rows have no block map. Reconstruct only simple text messages if the
+// complete structured wire payload reproduces the saved transcript verbatim.
+function inspectorLegacyBlocks(insp, text) {
+  if (!text || text!==insp.masked_request || text.endsWith("… [truncated]")) return [];
+  let p;
+  try { p=JSON.parse(insp.masked_payload_json); } catch { return []; }
+  if (!p || typeof p!=="object") return [];
+  const rows=[];
+  let end=0;
+  function add(role,str) {
+    if (rows.length>=256 || typeof str!=="string" || !["system","developer","assistant","user","tool","function"].includes(role)) return false;
+    const start=rows.length ? end+2 : 0, header="["+role+"]\n", body=start+header.length;
+    if ((start && text.slice(end,start)!=="\n\n") || !text.startsWith(header,start) || !text.startsWith(str,body)) return false;
+    end=body+str.length; rows.push({start,body,end,header}); return true;
+  }
+  function parts(v) {
+    if (typeof v==="string") return [v];
+    if (!Array.isArray(v) || !v.every(x=>["text","input_text","output_text"].includes(x?.type) && typeof x.text==="string")) return null;
+    return v.map(x=>x.text);
+  }
+  const system=parts(p.system ?? p.instructions ?? []);
+  if (!system || !system.filter(Boolean).every(x=>add("system",x))) return [];
+  const messages=p.messages ?? (typeof p.input==="string" ? [{role:"user",content:p.input}] : p.input);
+  if (!Array.isArray(messages)) return [];
+  for (const m of messages) {
+    if (!m || m.tool_calls || (m.type && m.type!=="message")) return [];
+    const body=parts(m.content);
+    if (!body || (body.length && !add(m.role,body.join("\n")))) return [];
+  }
+  return end===text.length ? rows : [];
+}
+
+function inspectorLeadingSystem(text, rows) {
+  const next=rows.findIndex(block=>block.header!=="[system]\n");
+  const system=next<0 ? rows : rows.slice(0,next);
+  if (!system.length || system.some(block=>block.clipped) || !system.some(block=>block.end>block.body)) return [];
+  // Never infer the end of the system prompt from arbitrary rendered text.
+  // A clipped tail of another known role is safe; a clipped system is not.
+  if (next>=0 && rows.slice(next).some(block=>block.header==="[system]\n")) return [];
+  if (next<0 && (system.at(-1).end!==text.length || text.endsWith("… [truncated]"))) return [];
+  return system;
+}
+
+function inspectorSystemProof(insp, items) {
+  function rows(text, offsets) {
+    if (offsets?.length) return inspectorLeadingSystem(text,inspectorBlocks(text,offsets));
+    const legacy=inspectorLegacyBlocks(insp,text);
+    return legacy.length ? inspectorLeadingSystem(text,legacy) : undefined;
+  }
+  const wire=rows(insp.masked_request,insp.masked_blocks) ?? inspectorSystemPrefix(insp)?.blocks ?? [];
+  const original=rows(insp.original_request,insp.original_blocks) ??
+    inspectorSingleSystem(wire.length===1 ? inspectorOriginalSystemEnd(insp,wire[0].end,items) :
+      inspectorStoredSystemEnd(insp.original_request,insp.user_span,insp.last_user_offset));
+  return {original,wire};
+}
+
+function inspectorRequestFolds(current,previous) {
+  if (!current.session_id || current.session_id!==previous.session_id || current.session_source!==previous.session_source ||
+      !["explicit","opencode","inferred"].includes(current.session_source) ||
+      current.request_kind!=="completion" || previous.request_kind!=="completion" ||
+      previous.outcome==="in_progress" || !(previous.id<current.id)) return {};
+  const repeated=inspectorRepeatedSystem(current,previous);
+  // Missing keys means the inferred-session linkage itself was not verified.
+  if (!Object.hasOwn(repeated,"original")) return {};
+  const system=end=>end ? [{start:0,end}] : [];
+  return {original:system(repeated.original),wire:system(repeated.wire)};
+}
+
+// The two snapshots have separate byte limits. A suffix that the client typed
+// is not a clipping notice if the stored bounds prove it is part of the text.
+function inspectorPreviewClipped(text, blocks) {
+  const marker="… [truncated]";
+  if (!text?.endsWith(marker)) return false;
+  const bytes=new TextEncoder().encode(text.slice(0,-marker.length)).length;
+  return bytes>=32765 && bytes<=32768 && blocks?.at(-1)?.[1]!==bytes+new TextEncoder().encode(marker).length;
+}
+
+function inspectorFoldPairs(insp, original, wire, items) {
+  if (original.length!==1 || wire.length!==1) return [];
+  const [left]=original, [right]=wire, a=insp.original_request, b=insp.masked_request;
+  if (!a || !b || left.start!==0 || right.start!==0) return [];
+  const {original:aa,wire:bb}=inspectorSystemProof(insp,items);
+  if (!aa.length || aa.length!==bb.length || aa.at(-1).end!==left.end || bb.at(-1).end!==right.end) return [];
+  const known=new Map(), ambiguous=new Set();
+  for (const item of items || []) {
+    if (typeof item?.original!=="string" || !item.original || typeof item.token!=="string" || !item.token) continue;
+    if (known.has(item.token) && known.get(item.token)!==item.original) ambiguous.add(item.token);
+    known.set(item.token,item.original);
+  }
+  // Compare complete corresponding blocks using only known, unambiguous replacements.
+  const substitutions=[...known].filter(([token])=>!ambiguous.has(token)).map(([token,original])=>({token,original}));
+  const same=aa.every((x,i)=>{
+    const y=bb[i], clear=a.slice(x.body,x.end), sent=b.slice(y.body,y.end);
+    if (clear===sent) return true;
+    let o=0,w=0;
+    for (const r of sessionMaskRanges(clear,sent,substitutions)) {
+      if (clear.slice(o,r.start)!==sent.slice(w,r.otherStart)) return false;
+      o=r.end; w=r.otherEnd;
+    }
+    return clear.slice(o)===sent.slice(w);
+  });
+  return same ? [[left,right]] : [];
+}
+
+function inspectorComparison(insp,usage,response) {
+  let repeated={}, raw=false, links=[];
+  const savedOpen=new Map();
+  const peerLink=span=>links.find(pair=>pair.includes(span));
+  // Keep all highlights intact if a saved mark crosses a fold boundary.
+  const renderable=({start,end},marks)=>!marks.some(r=>
+    (r.start<start && r.end>start) || (r.start<end && r.end>end));
   const pairs=response ? sessionReplyRanges(insp,usage) : sessionRequestRanges(insp,usage.masked_items);
   const original=pairs.map(r=>({...r,label:response ? "Восстановлено для клиента" : "Скрыто при передаче"}));
   const tokens=pairs.map(r=>({start:r.otherStart,end:r.otherEnd,masked:true,label:"Токен поставщика"}));
-  function pane(title,value,ranges) {
+  function pane(title,value,ranges,blocks) {
     const pre=h("div",{class:"inspector-pane-content",tabindex:0,"aria-label":tr(title)});
     let currentText;
     const tools=h("div",{class:"inspector-pane-tools"});
+    const clipping=h("p",{class:"hint inspector-preview-limit",hidden:true},tr("Сохранённый снимок обрезан"));
+    const details=new Map();
     const copyButton=workButton("Копировать",async()=>{await copy(currentText);toast(tr("Скопировано"));},"small ghost");
     tools.append(copyButton);
-    function render(text,marks,end=0) {
+    function render(text,marks,spans=[],clipped=false) {
       currentText=text;
+      clipping.hidden=response || !clipped;
+      details.clear();
       copyButton.disabled=!text;
-      // Keep all highlights intact if a saved span crosses the fold boundary.
-      if (end && !marks.some(r=>r.start<end && r.end>end)) {
-        pre.replaceChildren(h("details",{class:"inspector-system-prompt"},
+      const nodes=[]; let at=0;
+      for (const span of spans || []) {
+        const {start,end}=span;
+        if (!renderable(span,marks)) continue;
+        if (start>at) nodes.push(markedDialogue(text.slice(at,start),marks,at));
+        const detail=h("details",{class:"inspector-system-prompt"},
           h("summary",{},tr("Системный промпт не изменился")),
-          h("div",{},markedDialogue(text.slice(0,end),marks))),
-          markedDialogue(text.slice(end),marks,end));
-      } else pre.replaceChildren(text ? markedDialogue(text,marks) : tr("Нет данных"));
+          h("div",{},markedDialogue(text.slice(start,end),marks,start)));
+        detail.open=savedOpen.get(span)===true;
+        details.set(span,detail);
+        // Summary activation (including Enter and Space) is synchronous. Do
+        // not use the asynchronously delivered toggle event to mirror state.
+        detail.firstElementChild.addEventListener("click",event=>{
+          const pair=peerLink(span);
+          if (!pair || event.defaultPrevented) return;
+          event.preventDefault();
+          const open=!detail.open;
+          for (const [i,member] of pair.entries()) {
+            savedOpen.set(member,open);
+            const view=(i===0 ? left : right).details.get(member);
+            if (view && view.open!==open) view.open=open;
+          }
+        });
+        detail.addEventListener("toggle",()=>{
+          if (details.get(span)===detail && detail.isConnected) savedOpen.set(span,detail.open);
+        });
+        nodes.push(detail);
+        at=end;
+      }
+      if (text && at<text.length) nodes.push(markedDialogue(text.slice(at),marks,at));
+      pre.replaceChildren(...(text ? nodes : [tr("Нет данных")]));
     }
-    render(value,ranges);
-    return {pre,tools,render,section:h("section",{class:"inspector-pane"},
-      h("div",{class:"inspector-pane-head"},h("span",{},tr(title)),tools),pre)};
+    render(value,ranges,[],inspectorPreviewClipped(value,blocks));
+    return {pre,tools,render,details,section:h("section",{class:"inspector-pane"},
+      h("div",{class:"inspector-pane-head"},h("span",{},tr(title)),tools),clipping,pre)};
   }
-  const left=response ? pane("Ответ поставщика",insp.raw_response,tokens) : pane("Исходный запрос",insp.original_request,original);
-  const right=response ? pane("Возвращено клиенту",insp.restored_response,original) : pane("Отправлено поставщику",insp.masked_request,tokens);
-  if (!response) {
-    if (repeated.original) left.render(insp.original_request,original,repeated.original);
-    if (repeated.wire) right.render(insp.masked_request,tokens,repeated.wire);
-  }
+  const left=response ? pane("Ответ поставщика",insp.raw_response,tokens) : pane("Исходный запрос",insp.original_request,original,insp.original_blocks);
+  const right=response ? pane("Возвращено клиенту",insp.restored_response,original) : pane("Отправлено поставщику",insp.masked_request,tokens,insp.masked_blocks);
   const sync=h("input",{type:"checkbox",checked:localStorage.getItem("inspector-sync-scroll")!=="off"});
   const expected=new WeakMap();
   function align(from,to) {
@@ -878,29 +1134,65 @@ function inspectorComparison(insp,usage,response,repeated={}) {
   const incomplete=!missing && clear.slice(last?.end || 0)!==wire.slice(last?.otherEnd || 0);
   const caption=incomplete ? tr(pairs.length ? "В сохранённом тексте удалось сопоставить только часть замен." : "Для подсветки нужны сведения о заменах из этого события.") :
     !pairs.length ? tr("Сохранённые тексты совпадают.") : tr(response ? "Подчёркнуты токены и восстановленные значения." : "Подчёркнуты скрытые значения и их токены.");
+  const leftClipped=!response && inspectorPreviewClipped(insp.original_request,insp.original_blocks);
+  const rightClipped=!response && inspectorPreviewClipped(insp.masked_request,insp.masked_blocks);
+  const note=(leftClipped || rightClipped) ? h("p",{class:"hint inspector-preview-note"},tr("У каждого снимка свой предел в 32 КиБ. После подстановок они могут обрываться в разных местах. Копируется сохранённый снимок.")) : null;
   const explanation=h("span",{class:"hint"},caption);
   explanation.hidden=missing;
   if (!response && insp.masked_payload_json) {
-    let raw=false;
     const toggle=h("button",{type:"button",class:"small secondary","aria-pressed":"false",onclick:()=>{
       raw=!raw;
       toggle.setAttribute("aria-pressed",String(raw)); toggle.textContent=tr(raw?"Текст":"JSON");
-      right.render(raw ? insp.masked_payload_json : insp.masked_request,raw ? [] : tokens,raw ? 0 : repeated.wire);
+      // Snapshot the current native state before switching views. The
+      // outgoing toggle event may not have fired yet.
+      if (raw) for (const [span,detail] of right.details) savedOpen.set(span,detail.open);
+      right.render(raw ? insp.masked_payload_json : insp.masked_request,raw ? [] : tokens,raw ? [] : repeated.wire,
+        raw ? inspectorPreviewClipped(insp.masked_payload_json) : rightClipped);
       sync.disabled=missing || raw;
       explanation.hidden=raw || missing;
       if (!raw) align(left.pre,right.pre);
     }},"JSON");
     right.tools.prepend(toggle);
   }
-  return h("div",{class:"inspector-comparison"},h("div",{class:"comparison-options"},explanation,
-    h("label",{class:"check"},sync,tr("Синхронная прокрутка"))),h("div",{class:"inspector-panes"},left.section,right.section));
+  const options=h("div",{class:"comparison-options"},explanation,h("label",{class:"check"},sync,tr("Синхронная прокрутка")));
+  const linkNote=h("p",{class:"hint inspector-preview-note",hidden:true},
+    tr("Системные промпты раскрываются вместе только при подтверждённом соответствии."));
+  const el=h("div",{class:"inspector-comparison"},options,note,linkNote,h("div",{class:"inspector-panes"},left.section,right.section));
+  function applyFolds(folds) {
+    if (!folds.original?.length && !folds.wire?.length) return;
+    function apply() {
+      repeated=folds;
+      if (repeated.original?.length) left.render(insp.original_request,original,repeated.original,leftClipped);
+      if (!raw && repeated.wire?.length) right.render(insp.masked_request,tokens,repeated.wire,rightClipped);
+      // Filter both ends on actual renderability so a crossing highlight can
+      // still veto a fold and never create a clickable phantom counterpart.
+      links=inspectorFoldPairs(insp,repeated.original || [],repeated.wire || [],usage.masked_items)
+        .filter(([l,r])=>left.details.has(l) && renderable(r,tokens));
+      linkNote.hidden=!left.details.size && !right.details.size && !links.length;
+    }
+    const activeSelection=window.getSelection();
+    if ([left.pre,right.pre].some(p=>p.scrollTop || p.contains(document.activeElement) ||
+        (!activeSelection?.isCollapsed && p.contains(activeSelection?.anchorNode)))) {
+      // Do not shift text under someone who started reading/scrolling before
+      // the predecessor arrived. Never suppress the action permanently.
+      const button=workButton("Свернуть системный промпт",()=>{
+        apply(); button.remove(); (el.querySelector("details summary") || left.pre).focus();
+      },"small secondary");
+      options.append(button);
+    } else apply();
+  }
+  return {el,applyFolds};
 }
 
+let inspectorGeneration=0;
 async function openInspector(id, initialTab = null, target = null) {
+  const generation=++inspectorGeneration;
+  const existing=$("#inspector-dialog"), wasOpen=existing.open;
   try {
     const ev = await api("/api/v1/ui/events/" + id),
       insp = ev.inspector || {},
       dlg = $("#inspector-dialog");
+    if (generation!==inspectorGeneration || (wasOpen && !existing.open) || String(ev.id)!==String(id)) return;
     const nav = h("div", { class: "section-tabs inspector-tabs" }),
       body = h("div", { class: "inspector-body" });
     let previousSystem;
@@ -928,24 +1220,19 @@ async function openInspector(id, initialTab = null, target = null) {
       request: () => {
         const previous=inspectorPreviousRequest(ev,dashboard?.traffic), usage=ev.usage || {};
         const view=inspectorComparison(insp,usage,false);
-        body.replaceChildren(view);
-        if (!previous || (!inspectorSystemPrefix(insp) &&
-            !inspectorStoredSystemEnd(insp.original_request,insp.user_span,insp.last_user_offset))) return;
+        body.replaceChildren(view.el);
+        if (!previous || !(insp.original_request || insp.masked_request)) return;
         previousSystem ??= api("/api/v1/ui/events/" + previous.id).then(detail=>
           detail.id===previous.id && detail.session_id===ev.session_id &&
           detail.session_source===ev.session_source && detail.request_kind==="completion" &&
-          detail.outcome===previous.outcome ? inspectorRepeatedSystem(ev,detail) : {}).catch(()=>({}));
+          detail.outcome===previous.outcome ? inspectorRequestFolds(ev,detail) : {}).catch(()=>({}));
         previousSystem.then(repeated=>{
-          if (dlg.open && view.isConnected && (repeated.original || repeated.wire) &&
-              !view.contains(document.activeElement) &&
-              ![...view.querySelectorAll(".inspector-pane-content")].some(p=>p.scrollTop)) {
-            view.replaceWith(inspectorComparison(insp,usage,false,repeated));
-          }
+          if (generation===inspectorGeneration && dlg.open && view.el.isConnected) view.applyFolds(repeated);
         });
       },
       images: () => body.replaceChildren(ocrAttachmentCards(insp.images,ev) ||
         h("p",{class:"hint"},tr("Данные об обработке изображения отсутствуют"))),
-      response: () => body.replaceChildren(inspectorComparison(insp,ev.usage || {},true)),
+      response: () => body.replaceChildren(inspectorComparison(insp,ev.usage || {},true).el),
       replacements: () => {
         const items = ev.usage?.masked_items || [];
         body.replaceChildren(
@@ -1046,6 +1333,10 @@ async function openInspector(id, initialTab = null, target = null) {
                 `${((ev.timings?.upstream_us || 0) / 1000).toFixed(0)} ${tr("мс")}`,
               ],
               ["Токены LLM", number(ev.usage?.total_tokens)],
+              ...(ev.stop_phrase ? [
+                ["Стоп-фразы", tr(ev.stop_phrase.action === "deny" ? "Блокировать запрос" : "Только записать")],
+                ["ID правила", ev.stop_phrase.rule_id], ["Версия политики", ev.stop_phrase.revision],
+              ] : []),
               ["Попытки", (ev.attempts || []).join(" → ") || "—"],
             ].flatMap(([k, v]) => [h("dt", {}, tr(k)), h("dd", {}, v)]),
           ),
@@ -1119,7 +1410,7 @@ async function openInspector(id, initialTab = null, target = null) {
       record.scrollIntoView({block:"center"});
     }
   } catch (e) {
-    fail(e);
+    if (generation===inspectorGeneration) fail(e);
   }
 }
 window.openInspector = openInspector;
@@ -1133,16 +1424,17 @@ function renderDashboard() {
     return;
   }
   const focused = document.activeElement;
-  const control = focused?.matches("#overview-error-filter, #traffic-chart button, #traffic-table button") ? focused.id : null;
+  const control = focused?.matches("#overview-error-filter, #traffic-chart button, #traffic-table, #traffic-table button") ? focused.id : null;
   if (overviewFilter.interval && !groups.some((group) => group.key === overviewFilter.interval)) {
     overviewFilter.interval = null;
     overviewFilter.collapsed.clear();
     overviewFilter.issues.clear();
   }
   renderCards(buckets);
-  renderChart(groups, buckets.length > 24, events);
+  const performance = performanceStats(groups, events, buckets);
+  renderPerformance(groups, performance);
+  renderChart(groups, buckets.length > 24, events, performance.byInterval);
   renderCategories(buckets);
-  renderLatency(events);
   renderEventViews(buckets, groups, events);
   if (control) (document.getElementById(control) || $("#period")).focus({ preventScroll: true });
   if (focused?.id === "overview-filter-reset" && focused.hidden) $("#recent-events-title").focus();
@@ -1260,7 +1552,7 @@ function renderSettings() {
       ),
     ),
   );
-  return loadSystemPrompt();
+  return Promise.all([loadSystemPrompt(), loadStopPhrases()]);
 }
 async function loadAnalysis() {
   await Promise.all([loadLearningSettings(), loadWorkerSummary(), loadLearningHistory()]);
@@ -1768,18 +2060,24 @@ $("#language-switch").addEventListener("change", async (e) => {
   showTab(location.hash.slice(1) || "overview", false);
 });
 // The same versioned JSON is accepted by `kaponir config import`.
+function exportedStopPhraseNotice(count) {
+  return Number.isSafeInteger(count) && count > 0
+    ? " · " + tr("Стоп-фразы не перенесены: {{0}}", [count])
+    : "";
+}
 $("#config-export").addEventListener("click", async () => {
   const button = $("#config-export");
   button.disabled = true;
   try {
-    const bundle = await api("/api/v1/ui/config/export", {
-      method: "POST",
+    const { data: bundle, headers } = await api("/api/v1/ui/config/export", {
+      method: "POST", withHeaders: true,
       body: { include_secrets: $("#config-secrets").checked },
     });
+    const omitted = Number(headers.get("x-kaponir-stop-phrases-omitted") ?? bundle.stop_phrase_rules_omitted);
     const text = JSON.stringify(bundle, null, 2);
     $("#config-json").value = text;
     downloadJson(text, "kaponir-settings.json");
-    $("#config-status").textContent = tr("Настройки экспортированы");
+    $("#config-status").textContent = tr("Настройки экспортированы") + exportedStopPhraseNotice(omitted);
   } catch (e) {
     $("#config-status").textContent = e.message;
     fail(e);
@@ -1794,7 +2092,7 @@ function previewSettingsImport() {
     if(bundle.format!=="kaponir-settings" || !bundle.config || !bundle.rules || !bundle.providers){status.textContent="";return;}
     const collections=Object.entries(bundle.rules).map(([scope,rules])=>scopeLabel(scope)+" · "+(rules.rule||[]).length);
     const connections=bundle.providers.connections || [];
-    status.textContent=tr("Импорт заменит настройки установки, правила и подключения")+" · "+collections.join(" / ")+" · "+tr("Подключения · {{0}}",[connections.length]);
+    status.textContent=tr("Импорт заменит настройки установки, правила и подключения")+" · "+collections.join(" / ")+" · "+tr("Подключения · {{0}}",[connections.length]) + exportedStopPhraseNotice(bundle.stop_phrase_rules_omitted);
   }catch{status.textContent="";}
 }
 $("#config-json").addEventListener("input",previewSettingsImport);
@@ -1830,7 +2128,7 @@ $("#config-import").addEventListener("click", async () => {
     refreshFilePickers();
     $("#config-status").textContent = tr(
       "Настройки применены. Перезапустите сервер для обновления всех параметров, включая адрес и доступ.",
-    );
+    ) + " " + tr("Стоп-фразы не входят в файл настроек. Импорт не изменяет локальные стоп-фразы.") + exportedStopPhraseNotice(bundle.stop_phrase_rules_omitted);
   } catch (e) {
     $("#config-status").textContent = e.message;
     fail(e);

@@ -2084,3 +2084,6 @@ async fn legacy_session_memory_can_be_excluded_without_rules_or_deleting_tokens(
     assert_eq!(restored["text"], "questions");
     assert_eq!(call("GET", audit_url, None).await.1["items"], json!([]));
 }
+
+#[path = "web/review_recovery.rs"]
+mod review_recovery;

@@ -266,7 +266,7 @@ class Experiment:
 
 
 def main(argv=None, client_factory=None, worker_hook=None, checkpoint_hook=None,
-         experiment_lineage=None):
+         experiment_lineage=None, *, extraction_prompt=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--model', required=True)
     p.add_argument('--hf-url', help='Pinned public GGUF URL; registers a custom artifact before evaluation')
@@ -369,10 +369,14 @@ def main(argv=None, client_factory=None, worker_hook=None, checkpoint_hook=None,
                 if state['status'] != 'completed':
                     state['status'] = 'running'
                     state.pop('error', None)
-            frozen_extract, _, frozen_kinds = prompts_and_kinds()
+            extract_prompt, _, kinds = prompts_and_kinds()
+            if extraction_prompt is not None:
+                if not args.frozen_detectors or experiment_lineage is None:
+                    raise ValueError('archived_extraction_requires_frozen_experiment')
+                extract_prompt = extraction_prompt
             provenance = {
-                'extraction_prompt_sha256': hashlib.sha256(frozen_extract.encode()).hexdigest(),
-                'kind_schema_sha256': hashlib.sha256(json.dumps(frozen_kinds).encode()).hexdigest(),
+                'extraction_prompt_sha256': hashlib.sha256(extract_prompt.encode()).hexdigest(),
+                'kind_schema_sha256': hashlib.sha256(json.dumps(kinds).encode()).hexdigest(),
                 'detector_binary_sha256': (None if args.frozen_detectors else
                     file_sha(args.detectors)),
                 'detector_export_sha256': hashlib.sha256(json.dumps(detector_data, sort_keys=True).encode()).hexdigest(),
@@ -409,7 +413,6 @@ def main(argv=None, client_factory=None, worker_hook=None, checkpoint_hook=None,
             else:
                 state['discovery_checkpoint_policy']=checkpoint_policy
                 state['discovery_checkpoint_initial_calls']=len(client.records)
-            extract_prompt, _, kinds = prompts_and_kinds()
             experiment = Experiment(client, args, sources, kinds, state, save)
             def stage(name, values, decisions):
                 # The union pass later extends `first`; keep this stage's pool frozen.

@@ -41,6 +41,8 @@ def parser():
     command.add_argument('--variants', nargs='+', choices=VARIANTS, default=list(VARIANTS))
     command.add_argument('--paired-reference', action='store_true',
                          help='Require the complete existing Gemma A/B/C/D request protocol')
+    command.add_argument('--frozen-reference-kinds', action='store_true',
+                         help='Prepare the archived comparison with its exact historical kind source')
     modes = command.add_mutually_exclusive_group()
     modes.add_argument('--prepare-only', action='store_true')
     modes.add_argument('--preflight-only', action='store_true')
@@ -106,7 +108,11 @@ def prepare_calibration(args):
     args.quality_contract = {'dataset': 'calibration-controls-v1', 'reference_classes': ['mask', 'keep']}
     args.historical_reference = args.model_profile['historical_reference']
     instructions = prompts(args.policy.read_text())
-    _, _, kinds = prompts_and_kinds()
+    kind_source = None
+    if getattr(args, 'frozen_reference_kinds', False):
+        from privacy_abcd_reference import frozen_kind_source
+        kind_source = frozen_kind_source()
+    _, _, kinds = prompts_and_kinds(kind_source)
     dataset = SimpleNamespace(cases=cases, sources=sources, documents=DOCUMENTS,
                               expected=expected, case_data=data)
     plan = make_plan(args, cases, data, sources, instructions, kinds,
@@ -117,6 +123,8 @@ def prepare_calibration(args):
 def main(argv=None):
     command = parser()
     args = configure(command.parse_args(argv), command)
+    if args.frozen_reference_kinds and not (args.paired_reference and args.prepare_only):
+        command.error('frozen reference kinds require --paired-reference and --prepare-only')
     if args.paired_reference and (args.dataset_kind != 'calibration' or args.profile != 'common'):
         command.error('paired reference requires common calibration')
     if args.paired_reference:

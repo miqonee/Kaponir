@@ -36,6 +36,16 @@ def reference(model):
         'old_model_inference_repeated': False}
 
 
+def archived_extraction_prompt(model):
+    """Use the exact prompt text bound to this archived experiment."""
+    state, _ = reference(model)
+    path = ROOT / 'benchmark/data/validation/archived-extraction-prompt.txt'
+    raw = path.read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == state['extraction_prompt_sha256'],
+            'legacy_reference_input_differs:extraction_prompt_sha256')
+    return raw.decode('utf-8')
+
+
 def profile_from_reference(profile, model, *, reference_mode=REQUESTED_REFERENCE):
     state, binding = reference(model)
     settings = state['signature']['settings']

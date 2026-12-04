@@ -18,11 +18,14 @@ from compare_local_models import ROOT, DOCUMENTS, score_application_review
 from evaluate_external_model import ExternalClient, parse_model_json, explicit_json_contract
 
 
-def prompts_and_kinds():
+CURRENT_KIND_SOURCE = ROOT / 'crates/kaponir-core/src/kinds.rs'
+
+
+def prompts_and_kinds(kind_source=None):
     code=(ROOT/'crates/kaponir-proxy/src/learning.rs').read_text()
     extract=re.search(r'const EXTRACT_PROMPT: &str = "([^"]+)";',code).group(1)
     review=re.search(r'const PROMPT: &str = "([^"]+)";',code).group(1)
-    kinds=re.findall(r'"([A-Z_]+)"',(ROOT/'crates/kaponir-core/src/kinds.rs').read_text().split('pub const STANDARD:')[1].split('];')[0])
+    kinds=re.findall(r'"([A-Z_]+)"',(kind_source or CURRENT_KIND_SOURCE).read_text().split('pub const STANDARD:')[1].split('];')[0])
     return extract,review,kinds
 
 

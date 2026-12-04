@@ -86,6 +86,9 @@ def prepare(args):
     if reference_model:
         producers.append('scheme_reference.py')
     extraction, _, kinds = prompts_and_kinds()
+    if reference_model:
+        from scheme_reference import archived_extraction_prompt
+        extraction = archived_extraction_prompt(reference_model)
     plan = {'version': 1, 'experiment_kind': 'six-schemes-expansion-v1', 'model': args.model,
         'profile': profile, 'methods': list(METHODS), 'shadow': True, 'rules_changed': 0,
         'source_sha256': {name: hashlib.sha256(text.encode()).hexdigest() for name, text in sources.items()},
@@ -257,6 +260,12 @@ class MeasuredClient(LocalClient):
 
 
 def execute(args, plan):
+    extraction = None
+    if 'legacy_reference' in plan:
+        from scheme_reference import archived_extraction_prompt
+        extraction = archived_extraction_prompt(plan['legacy_reference']['model'])
+        require(hashlib.sha256(extraction.encode()).hexdigest() == plan['extraction_prompt_sha256'],
+                'legacy_reference_input_differs:extraction_prompt_sha256')
     require(not runtime_processes(args.runtime), 'runtime_busy_no_parallel_inference')
     require(not any((args.output / name).exists() for name in
                     ('result.json', 'transports.json', 'native-mode-observations.json')),
@@ -320,6 +329,7 @@ def execute(args, plan):
     started = time.monotonic()
     try:
         legacy.main(command, client_factory=factory, worker_hook=worker_hook, checkpoint_hook=checkpoint,
+            extraction_prompt=extraction,
             experiment_lineage={'kind': plan['experiment_kind'], 'plan_sha256': plan['plan_sha256'],
                                 'verification_sha256': digest(verification), 'profile': profile})
     finally:

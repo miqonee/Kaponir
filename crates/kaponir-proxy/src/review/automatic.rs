@@ -146,7 +146,8 @@ pub(super) fn apply_mask(
     rec: &Value,
     threshold: f64,
 ) -> anyhow::Result<bool> {
-    if rec["state"] != "succeeded"
+    if key.starts_with("learning:learning:entry:gliner:")
+        || rec["state"] != "succeeded"
         || rec["action"] != "mask"
         || rec["redacted_git_revision"] == true
         || !rec["confidence"]

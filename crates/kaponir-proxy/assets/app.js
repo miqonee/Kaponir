@@ -172,7 +172,7 @@ for (const button of [$('#access-settings'), $('#proxy-access')]) button.addEven
   catch (error) { fail(error); }
 });
 
-async function api(path, { method = 'GET', body, timeoutMs = 45000 } = {}) {
+async function api(path, { method = 'GET', body, timeoutMs = 45000, withHeaders = false } = {}) {
   const headers = {};
   if (body !== undefined) headers['content-type'] = 'application/json';
   if (token) headers.authorization = 'Bearer ' + token;
@@ -181,7 +181,7 @@ async function api(path, { method = 'GET', body, timeoutMs = 45000 } = {}) {
   if (availability !== null && (availability === 'true') !== datasetAvailable) location.reload();
   if (r.status === 401) {
     await askToken();
-    return api(path, { method, body, timeoutMs });
+    return api(path, { method, body, timeoutMs, withHeaders });
   }
   const data = await r.json().catch(() => null);
   if (!r.ok) {
@@ -191,7 +191,7 @@ async function api(path, { method = 'GET', body, timeoutMs = 45000 } = {}) {
     error.details = data?.error?.details;
     throw error;
   }
-  return data;
+  return withHeaders ? { data, headers: r.headers } : data;
 }
 
 function toast(msg, err = false) {

@@ -37,6 +37,11 @@ import urllib.request
 import uuid
 from collections import OrderedDict
 try:
+    GuardHelper
+except NameError:
+    from kaponir_gliner import GuardHelper
+
+try:
     plan_text
     strict_json
 except NameError:
@@ -609,6 +614,7 @@ class Worker:
         self.data, self.models, self.root = config['data_dir'], config['model_dir'], config['input_root']
         for p in [self.data,self.models]: p.mkdir(parents=True,exist_ok=True,mode=0o700)
         self.db = self.data/'jobs.sqlite3'
+        self.guard_helper = GuardHelper(self.models)
         self.lock = threading.RLock()
         self.stop = threading.Event()
         self.process = None
@@ -881,6 +887,7 @@ class Worker:
             tmp.replace(self.activation_file)
             self.enabled = enabled
             if not enabled:
+                self.guard_helper.stop()
                 for ident in list(self.evaluations):
                     self.update(ident, control='cancelled')
                 self.stop_runtime()
@@ -997,7 +1004,7 @@ class Worker:
         models['qwen3-0.6b'] = dict(models['q4'])
         models['qwen3-0.6b-q8'] = dict(models['q5'])
         runtime = self.runtime_info()
-        return {'configured':True,'online':True,'enabled':self.enabled,'state':('stopping' if (self.active or self.evaluations) and not self.enabled else 'ready' if self.enabled else 'disabled'),'can_manage':True,'token_planning':True,'model_verification':True,'model_dir':str(self.models),'runtime':runtime,'resources':self.resources(),'runtime_state':('processing' if self.active or self.evaluations else 'loaded' if self.process and self.process.poll() is None else 'idle'),'last_inference_at':self.last_inference_at,'runtime_json_schema_supported':self.process_supports_json_schema,'input_root':str(self.root),'models':models,'runtime_ready':runtime['ready'],'catalog':catalog,'hf_import':True,
+        return {'gliner_helper':self.guard_helper.status(),'configured':True,'online':True,'enabled':self.enabled,'state':('stopping' if (self.active or self.evaluations) and not self.enabled else 'ready' if self.enabled else 'disabled'),'can_manage':True,'token_planning':True,'model_verification':True,'model_dir':str(self.models),'runtime':runtime,'resources':self.resources(),'runtime_state':('processing' if self.active or self.evaluations else 'loaded' if self.process and self.process.poll() is None else 'idle'),'last_inference_at':self.last_inference_at,'runtime_json_schema_supported':self.process_supports_json_schema,'input_root':str(self.root),'models':models,'runtime_ready':runtime['ready'],'catalog':catalog,'hf_import':True,
                 'ocr_ready':rapidocr_installed(),'image_support':importlib.util.find_spec('PIL') is not None and rapidocr_installed(),'pdf_support':importlib.util.find_spec('pypdfium2') is not None,
                 'threads':self.cfg['threads'],'hardware':self.hardware,'calibration':dict(self.calibration),'active_model':self.process_variant,'slots':self.process_slots,'max_pages':self.cfg['max_pages'],'active':self.active,'evaluations':len(self.evaluations),'jobs':[j for j in self.jobs() if j['kind'] != 'evaluate']}
 
@@ -1907,6 +1914,9 @@ def handler(worker, token):
                 if not isinstance(body,dict):raise ValueError('expected JSON object')
                 if path=='/enable':result=worker.activate(True)
                 elif path=='/disable':result=worker.activate(False)
+                elif path in ('/gliner/install','/gliner/extract'):
+                    if not worker.enabled: raise ValueError('worker_disabled')
+                    result = worker.guard_helper.install() if path.endswith('/install') else worker.guard_helper.extract(body.get('text'))
                 elif path=='/calibrate':result=worker.start_calibration(body)
                 elif path=='/evaluate':result=worker.evaluate(body)
                 elif path=='/privacy-suggest':result=worker.suggest_privacy_spans(body)

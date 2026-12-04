@@ -1348,7 +1348,17 @@ async function loadWorkspaceModels() {
       calibration.append(applySlots);
     }
   }
+  const helper = glinerControl();
+  helper.check.checked = !!cfg.gliner_helper;
+  helper.check.onchange = async () => {
+    helper.check.disabled = true;
+    try { await save({gliner_helper:helper.check.checked}); }
+    finally { helper.check.checked = !!cfg.gliner_helper; updateChoice(); }
+  };
   function updateChoice() {
+    helper.node.hidden = !pick.value;
+    helper.update({worker,model:pick.value,label:pick.selectedOptions[0]?.textContent,editable:info.editable,
+      active:cfg.analysis?.provider === "local" && cfg.analysis.model === pick.value});
     const button = modelControls.querySelector("button");
     const installed = !!models[pick.value]?.downloaded;
     button.disabled = !info.editable || !pick.value;
@@ -1385,7 +1395,7 @@ async function loadWorkspaceModels() {
         source && activeName(source) ? h("small", {}, caption) : null)));
   }
   const localSetup = h("div", {id:"workspace-local-setup"},
-    modelControls, candidates.length ? h("p", {class:"hint"}, tr("Подходит по памяти и проверен на задачах поиска и категоризации · {{0}}", [candidates[0].label || candidates[0].id])) : null,
+    modelControls, helper.node, candidates.length ? h("p", {class:"hint"}, tr("Подходит по памяти и проверен на задачах поиска и категоризации · {{0}}", [candidates[0].label || candidates[0].id])) : null,
     !catalog.length ? h("p", {class:"hint"}, tr("Чтобы выбрать локальную модель, откройте службу моделей. Для внешней модели укажите API в настройках обнаружения.")) : null,
     studyBox);
   localSetup.hidden = remote && !desk.localSetupOpen;

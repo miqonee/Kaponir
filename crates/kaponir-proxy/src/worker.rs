@@ -18,6 +18,7 @@ pub(crate) fn routes() -> Router<Shared> {
         .route("/api/v1/ui/worker/start", post(start))
         .route("/api/v1/ui/worker/stop", post(stop))
         .route("/api/v1/ui/worker/jobs", post(submit))
+        .route("/api/v1/ui/worker/gliner/install", post(install_gliner))
         .route("/api/v1/ui/worker/calibrate", post(calibrate))
         .route("/api/v1/ui/worker/models/download", post(download))
         .route("/api/v1/ui/worker/models/verify", post(verify))
@@ -65,6 +66,8 @@ pub(crate) async fn forward(
         .timeout(Duration::from_secs(
             if matches!(path, "/status" | "/workspace/jobs") {
                 1
+            } else if path == "/gliner/extract" {
+                90
             } else if path == "/privacy-suggest" {
                 300
             } else if path == "/evaluate" {
@@ -107,6 +110,17 @@ pub(crate) async fn forward(
     }
     Ok(Json(value))
 }
+async fn install_gliner(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    authorized(&st, &headers, true)?;
+    if st.control.is_none() {
+        return Err(error(StatusCode::FORBIDDEN, "read_only"));
+    }
+    forward(&st, "/gliner/install", Some(json!({}))).await
+}
+
 async fn calibrate(
     State(st): State<Shared>,
     headers: HeaderMap,

@@ -59,6 +59,7 @@ fn check_rule_revision(
 struct CachedMask {
     text: String,
     usage: Usage,
+    responses_edits: Option<crate::responses::Edits>,
 }
 
 /// Сколько замаскированных блоков держать в кэше сессии.
@@ -89,6 +90,9 @@ pub(crate) struct Session {
     cache: HashMap<[u8; 32], CachedMask>,
     /// Потоки sidecar-восстановления по id.
     streams: HashMap<String, StreamRestorer>,
+    response_ids: std::collections::VecDeque<[u8; 32]>,
+    responses_known_cursor: usize,
+
     last_used: Instant,
     dirty: bool,
 }
@@ -97,8 +101,11 @@ impl Session {
     fn new(known: Vec<Known>) -> Self {
         let seen = known.iter().cloned().collect();
         Self {
+            responses_known_cursor: known.len(),
+            response_ids: Default::default(),
             known,
             seen,
+
             cache: HashMap::new(),
             streams: HashMap::new(),
             last_used: Instant::now(),
@@ -181,6 +188,8 @@ impl Drop for ApiSlot<'_> {
     }
 }
 pub struct State {
+    pub(crate) stop_phrases: crate::stop_phrases::Active,
+    pub(crate) stop_phrase_edits: tokio::sync::Mutex<()>,
     pub(crate) images: crate::image_protection::Service,
     pub(crate) api_slots: ApiSlots,
     pub(crate) learning: Arc<crate::learning::Learning>,
@@ -229,6 +238,7 @@ impl State {
         crate::dataset::initialize(&vault, cfg.dataset_enabled, None, false)?;
         let learning = crate::learning::Learning::load(&vault)?;
         let images = crate::image_protection::Service::load(&vault, &cfg.ocr)?;
+        let stop_phrases = crate::stop_phrases::load(&vault)?;
         let inner = Arc::new(Mutex::new(Inner {
             vault,
             sessions: HashMap::new(),
@@ -265,6 +275,8 @@ impl State {
             }
         }));
         let state = Self {
+            stop_phrases,
+            stop_phrase_edits: Default::default(),
             images,
             learning,
             learning_changes: tokio::sync::Mutex::new(()),
@@ -560,7 +572,16 @@ impl State {
         tx: bool,
         f: impl FnOnce(&mut Cx<'_>) -> anyhow::Result<T>,
     ) -> anyhow::Result<(T, Usage)> {
-        self.with_capture(session, tx, None, f)
+        self.with_capture(session, tx, None, None, f)
+    }
+
+    pub(crate) fn with_mask_usage<T>(
+        &self,
+        session: &str,
+        span: &crate::traffic::Span,
+        f: impl FnOnce(&mut Cx<'_>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<(T, Usage)> {
+        self.with_capture(session, true, None, Some(span), f)
     }
 
     pub(crate) fn with_reply_usage<T>(
@@ -573,7 +594,13 @@ impl State {
             .learning_input
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.with_capture(session, false, input.as_mut().map(|i| &mut i.answer), f)
+        self.with_capture(
+            session,
+            false,
+            input.as_mut().map(|i| &mut i.answer),
+            None,
+            f,
+        )
     }
 
     fn with_capture<T>(
@@ -581,6 +608,7 @@ impl State {
         session: &str,
         tx: bool,
         answer: Option<&mut crate::learning::question::Answer>,
+        failed_mask: Option<&crate::traffic::Span>,
         f: impl FnOnce(&mut Cx<'_>) -> anyhow::Result<T>,
     ) -> anyhow::Result<(T, Usage)> {
         let mut usage = Usage::default();
@@ -621,6 +649,8 @@ impl State {
             disclosed: false,
             screening: false,
             answer,
+            responses_evidence: None,
+            responses_edits: None,
             usage: &mut usage,
             engine: &engine,
             occurrences: &self.occurrences,
@@ -650,6 +680,11 @@ impl State {
                     sess.seen = sess.known.iter().cloned().collect();
                     sess.dirty = dirty_before;
                 }
+                // A rolled-back mask still used the cache. Store counts only.
+                drop(guard);
+                if let Some(span) = failed_mask {
+                    span.add_mask_cache(usage.mask_cache);
+                }
                 Err(e)
             }
         }
@@ -662,6 +697,9 @@ pub struct Cx<'a> {
     pub(crate) disclosed: bool,
     pub(crate) screening: bool,
     answer: Option<&'a mut crate::learning::question::Answer>,
+    pub(crate) responses_evidence: Option<crate::responses::Evidence>,
+    // Outer option means capture is active; inner option marks available exact offsets.
+    responses_edits: Option<Option<crate::responses::Edits>>,
     usage: &'a mut Usage,
     engine: &'a Engine,
     occurrences: &'a crate::occurrences::OccurrencePolicy,
@@ -672,6 +710,68 @@ pub struct Cx<'a> {
 }
 
 impl Cx<'_> {
+    pub(crate) fn refresh_responses_knowledge(&mut self) -> bool {
+        let known = &self.session.known;
+        let last = std::mem::replace(&mut self.session.responses_known_cursor, known.len());
+        let learned = known.get(last..).is_none_or(|new| {
+            new.iter().any(|k| {
+                kaponir_core::kinds::category(&k.kind) == kaponir_core::Category::Credential
+            })
+        });
+        if learned {
+            self.session.cache.clear();
+        }
+        learned
+    }
+    pub(crate) fn remember_response_id(&mut self, digest: [u8; 32]) {
+        let ids = &mut self.session.response_ids;
+        if !ids.contains(&digest) {
+            if ids.len() >= 512 {
+                ids.pop_front();
+            }
+            ids.push_back(digest);
+        }
+    }
+    pub(crate) fn issued_response_id_policy(&self, digest: &[u8; 32], id: &str) -> Option<bool> {
+        if !self.session.response_ids.contains(digest) {
+            return None;
+        }
+        self.structural_id_entropy(id)
+    }
+    // Only whole-identifier statistical ambiguity qualifies for an issuer exception.
+    // Actual rules, credentials, and session-known values never do.
+    pub(crate) fn structural_id_entropy(&self, id: &str) -> Option<bool> {
+        use kaponir_core::score::{UncertainAction, Verdict};
+        if self.commands.may_match(id)
+            || self.occurrences.may_have_grants(id)
+            || self
+                .session
+                .known
+                .iter()
+                .any(|k| !k.text.is_empty() && id.contains(&k.text))
+        {
+            return None;
+        }
+        let policy = self.engine.policy();
+        let mut would_mask = false;
+        for c in self.engine.analyze(&Input::text(id)) {
+            if !(c.start == 0
+                && c.end == id.len()
+                && !c.hard
+                && c.recognizer == "secrets"
+                && c.origin == kaponir_core::Origin::Builtin
+                && c.evidence.iter().any(|e| e.source.starts_with("entropy:")))
+            {
+                return None;
+            }
+            would_mask |= match policy.thresholds(c.category).verdict(c.probability()) {
+                Verdict::Mask => true,
+                Verdict::Keep => false,
+                Verdict::Uncertain => policy.uncertain == UncertainAction::Mask,
+            };
+        }
+        Some(would_mask)
+    }
     pub(crate) fn whole_rsa_enabled(&self) -> bool {
         self.engine.lexicon().whole_rsa_private_key
     }
@@ -768,26 +868,71 @@ impl Cx<'_> {
         self.reply().text(slot, wire, restored);
     }
 
+    pub(crate) fn note_client_tool_call(&mut self, choice: u64) {
+        self.usage.primary_tool_call |= choice == 0;
+    }
+
     pub(crate) fn reply(&mut self) -> &mut crate::conversation::Reply {
         self.usage.reply.get_or_insert_with(Default::default)
     }
 
+    pub(crate) fn mask_responses_edits(
+        &mut self,
+        text: &str,
+        field: Option<&str>,
+    ) -> anyhow::Result<(String, Option<crate::responses::Edits>)> {
+        self.responses_edits = Some(Some(Default::default()));
+        let r = if let Some(k) = field {
+            self.mask_tool_field(k, text)
+        } else {
+            self.mask(text)
+        };
+        let edits = self.responses_edits.take().flatten();
+        Ok((r?, edits))
+    }
     /// Маскирует блок текста с кэшем сессии.
     pub fn mask(&mut self, text: &str) -> anyhow::Result<String> {
-        if self.screen(text, None) || text.trim().is_empty() {
+        if self.screen(text, None) {
+            return Ok(text.to_string()); // Preflight does not look up the cache.
+        }
+        if text.trim().is_empty() {
+            self.usage.mask_cache.bypassed += 1;
             return Ok(text.to_string());
         }
         // Permissions can expire within a chat. Never reuse a mask decision
         // for a matched document from an earlier request.
         if self.commands.may_match(text) || self.occurrences.may_have_grants(text) {
+            self.usage.mask_cache.bypassed += 1;
             return Ok(self.mask_full(&Input::text(text))?.text);
         }
         let key = *blake3::hash(text.as_bytes()).as_bytes();
-        if let Some(m) = self.session.cache.get(&key) {
+        if let Some(m) = self.session.cache.get(&key)
+            && (self.responses_evidence.is_none() || m.responses_edits.is_some())
+        {
+            if let (Some(e), Some(edits)) = (&mut self.responses_evidence, &m.responses_edits) {
+                e.observe_cached(text, edits)?;
+            }
+            if let Some(t) = &mut self.responses_edits {
+                *t = m.responses_edits.clone();
+            }
+            self.usage.mask_cache.hits += 1;
             self.usage.add_cached(&m.usage);
             return Ok(m.text.clone());
         }
+        self.usage.mask_cache.misses += 1;
         let m = self.mask_full(&Input::text(text))?;
+        let responses_edits = if self.responses_evidence.is_some() {
+            let edits = match &self.responses_edits {
+                Some(t) => t.clone(),
+                None => crate::responses::Edits::capture(&m)?,
+            };
+            let Some(edits) = edits else {
+                return Ok(m.text);
+            };
+            Some(edits)
+        } else {
+            None
+        };
         if self.session.cache.len() >= CACHE_LIMIT {
             self.session.cache.clear();
         }
@@ -796,6 +941,7 @@ impl Cx<'_> {
             CachedMask {
                 text: m.text.clone(),
                 usage: Usage::masked(&m),
+                responses_edits,
             },
         );
         Ok(m.text)
@@ -818,6 +964,7 @@ impl Cx<'_> {
             return self.mask(text);
         };
         let mut edits = self.occurrences.edits(text).unwrap_or_default();
+        self.usage.mask_cache.bypassed += 1;
         edits.additional_masks.push(credential);
         Ok(self.mask_with_edits(&Input::text(text), Some(edits))?.text)
     }
@@ -841,6 +988,13 @@ impl Cx<'_> {
         };
         self.session.known = std::mem::take(&mut self.opts.known);
         let mut m = r?;
+        if let Some(t) = &mut self.responses_edits {
+            *t = crate::responses::Edits::capture(&m)?;
+        }
+        if let Some(e) = &mut self.responses_evidence {
+            e.observe(input.text, &m)?;
+        }
+
         if may_disclose && !self.disclosed {
             self.disclosed = self.commands.open_in(&m.text);
         }
@@ -925,5 +1079,92 @@ impl Cx<'_> {
 
     pub(crate) fn streams(&mut self) -> &mut HashMap<String, StreamRestorer> {
         &mut self.session.streams
+    }
+}
+
+#[cfg(test)]
+mod mask_cache_metrics_tests {
+    use super::*;
+    use crate::traffic::{MaskCache, Span};
+
+    fn fixture() -> State {
+        State::new(
+            Engine::builder([9; 32]).build().unwrap(),
+            SqliteVault::open_in_memory(&[1; 32]).unwrap(),
+            "test",
+            ProxyConfig::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn mask_cache_records_plain_text_hits_and_respects_session_and_rule_resets() {
+        let st = fixture();
+        let request = |session, screening| {
+            let span = Span::new(st.traffic.clone(), "openai");
+            let (_, usage) = st
+                .with_mask_usage(session, &span, |cx| {
+                    if screening {
+                        cx.screening = true;
+                        cx.mask("example")?;
+                        cx.screening = false;
+                    }
+                    cx.mask("  ")?;
+                    cx.mask("example")
+                })
+                .unwrap();
+            assert_eq!(usage.replacements, 0);
+            assert_eq!(usage.cached_replacements, 0);
+            span.add(&usage);
+            span.finish();
+            usage.mask_cache
+        };
+        let miss = MaskCache {
+            misses: 1,
+            bypassed: 1,
+            ..Default::default()
+        };
+        let hit = MaskCache {
+            hits: 1,
+            bypassed: 1,
+            ..Default::default()
+        };
+        assert_eq!(request("first", true), miss);
+        assert_eq!(request("first", false), hit);
+        assert_eq!(request("second", false), miss);
+        st.replace_engine(Engine::builder([9; 32]).build().unwrap());
+        assert_eq!(request("first", false), miss);
+        let t = st.traffic.snapshot().total.usage.mask_cache;
+        assert_eq!(
+            t,
+            MaskCache {
+                hits: 1,
+                misses: 3,
+                bypassed: 4,
+                measured_requests: 4
+            }
+        );
+    }
+
+    #[test]
+    fn rolled_back_attempts_count_once_and_do_not_prime_the_cache() {
+        let st = fixture();
+        let span = Span::new(st.traffic.clone(), "openai");
+        let failed: anyhow::Result<((), Usage)> = st.with_mask_usage("s", &span, |cx| {
+            cx.mask("example")?;
+            anyhow::bail!("fixture rollback")
+        });
+        assert!(failed.is_err());
+        drop(span);
+        let span = Span::new(st.traffic.clone(), "openai");
+        let (_, usage) = st
+            .with_mask_usage("s", &span, |cx| cx.mask("example"))
+            .unwrap();
+        assert_eq!(usage.mask_cache.misses, 1);
+        span.add(&usage);
+        span.finish();
+        drop(span);
+        let t = st.traffic.snapshot().total.usage.mask_cache;
+        assert_eq!((t.hits, t.misses, t.measured_requests), (0, 2, 2));
     }
 }

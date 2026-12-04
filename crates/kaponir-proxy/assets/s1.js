@@ -352,6 +352,75 @@ function applyLocalPreset(role) {
   updateProfileNote(role);
 }
 
+// The catalogue label also covers custom HF registrations whose IDs are hashes.
+function suggestGliner(model, label) {
+  const name = (label || "") + " " + (model || "");
+  const size = name.match(/(?:^|[^a-z0-9.])e?(\d+(?:\.\d+)?)b(?=$|[^a-z0-9])/i);
+  return !!size && Number(size[1]) > 0 && Number(size[1]) <= 8;
+}
+
+function glinerControl() {
+  const check = h("input", {type:"checkbox"});
+  const install = h("button", {type:"button",class:"secondary"}, tr("Установить GLiNER Guard"));
+  const info = h("p", {class:"hint"});
+  const status = h("span", {class:"hint",role:"status"});
+  const body = h("div", {class:"form-stack"},
+    h("label", {class:"check"}, check, tr("Дополнительная модель · GLiNER Guard")), info,
+    h("div", {class:"form-actions"}, install, status));
+  const fold = h("details", {}, h("summary", {}, tr("Дополнительная модель · GLiNER Guard")));
+  const node = h("div", {}, fold);
+  let current, installing = false, latest;
+  function render() {
+    if (!current) return;
+    const {worker, model, label, editable, active} = current;
+    const state = worker.gliner_helper?.state;
+    check.disabled = !editable || !active || (!check.checked && state !== "ready");
+    const recommended = suggestGliner(model, label);
+    fold.hidden = recommended || check.checked;
+    const parent = fold.hidden ? node : fold;
+    if (body.parentNode !== parent) parent.append(body);
+    info.textContent = tr(recommended ? "Для этой локальной модели можно добавить фоновый поиск пропущенных узлов и логинов. Находки поступят на ручную проверку." :
+      "Помощник ищет пропущенные узлы и логины в фоне и предлагает их для ручной проверки.");
+    install.hidden = state === "ready" || !model;
+    install.disabled = installing || !editable || !worker.enabled || !worker.gliner_helper || state === "installing";
+    status.textContent = tr(!worker.enabled ? "Запустите службу локальных моделей." :
+      !worker.gliner_helper ? "Обновите локальный воркер для установки помощника." :
+      state === "installing" ? "Устанавливаются зависимости и веса GLiNER…" :
+      state === "failed" ? "Установка не удалась. Можно повторить." :
+      state === "ready" ? "GLiNER Guard установлен" : "Веса 1,23 ГБ и зависимости для CPU");
+  }
+  async function poll() {
+    installing = true;
+    try {
+      while (node.isConnected && current.worker.gliner_helper?.state === "installing") {
+        await new Promise(resolve => setTimeout(resolve, 2000));
+        if (!node.isConnected) return;
+        current.worker = await api("/api/v1/ui/worker");
+        latest = current.worker.gliner_helper;
+        render();
+      }
+    } catch (error) { status.textContent = error.message; }
+    finally { installing = false; render(); }
+  }
+  install.onclick = async () => {
+    install.disabled = true;
+    try {
+      latest = current.worker.gliner_helper = await api("/api/v1/ui/worker/gliner/install", {method:"POST",body:{}});
+      render();
+      if (!installing) await poll();
+    } catch (error) { render(); status.textContent = error.message; }
+  };
+  return {node, check, update(options) {
+    current = {...options,worker:{...options.worker}};
+    if (latest && current.worker.enabled) current.worker.gliner_helper = latest;
+    render();
+    if (!installing && options.worker.gliner_helper?.state === "installing") queueMicrotask(() => {
+      if (!installing && node.isConnected) poll();
+    });
+  }};
+}
+let analysisGliner;
+
 function learningFormVisibility() {
   const a = $("#analysis-provider").value,
     c = $("#categorization-provider").value;
@@ -359,6 +428,15 @@ function learningFormVisibility() {
     option.disabled = option.hidden = !categorizationProviderAvailable(option.value);
   }
   $("#analysis-local-fields").hidden = a !== "local";
+  if (!analysisGliner) {
+    analysisGliner = glinerControl();
+    analysisGliner.check.checked = !!LearningUI.analysis?.settings.gliner_helper;
+    $("#analysis-local-fields").append(analysisGliner.node);
+  }
+  const analysisPick = $("#analysis-local-model");
+  analysisGliner.update({worker:WORKER.data || {}, model:analysisPick.value,
+    label:analysisPick.selectedOptions[0]?.textContent, editable:LearningUI.analysis?.editable, active:a === "local"});
+
   $("#analysis-api-fields").hidden = a !== "api";
   $("#analysis-review-timing").hidden = !$("#analysis-auto-review").checked;
   $("#categorization-local-fields").hidden = c !== "local";
@@ -434,6 +512,7 @@ function renderLearningForms() {
     ensureModelChoice(canonicalModel(s.model), role);
     $(`#${role}-provider`).value = provider;
     if (role === "analysis") {
+      if (analysisGliner) analysisGliner.check.checked = !!s.gliner_helper;
       $("#analysis-enabled").checked = s.enabled;
       $("#analysis-local-model").value =
         s.provider === "local" ? canonicalModel(s.model) : "qwen3-0.6b";
@@ -482,6 +561,7 @@ function readLearningForm(role) {
           : $("#analysis-local-model").value,
       url: $("#analysis-url").value.trim(),
       background: $("#analysis-background").checked,
+      gliner_helper: analysisGliner.check.checked,
       auto_review: $("#analysis-auto-review").checked,
       review_timing: $("#analysis-review-timing input:checked").value,
       auto_apply: $("#analysis-auto").checked,

@@ -74,6 +74,10 @@ pub struct EventInspector {
     pub model: String,
     #[serde(deserialize_with = "crate::image_protection::wire::legacy_snapshot")]
     pub original_request: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) original_blocks: Vec<[usize; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) masked_blocks: Vec<[usize; 2]>,
     /// UTF-8 byte offset of the final user message header in the retained transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_user_offset: Option<usize>,
@@ -110,6 +114,47 @@ impl EventInspector {
                 .starts_with(prefix)
                 .then_some([offset + prefix.len(), self.masked_request.len()])
         })
+    }
+
+    pub(crate) fn question_background(
+        &self,
+    ) -> Option<crate::conversation::BackgroundPresentation> {
+        let text = if let Some(excerpt) = &self.turn_excerpt {
+            &excerpt.original
+        } else {
+            // The legacy last-user offset alone does not delimit a complete body.
+            let [start, end] = self.user_span?;
+            self.original_request.get(start..end)?
+        };
+        let mut result = crate::conversation::background_presentation(text)?;
+        let masked = if let Some(excerpt) = &self.turn_excerpt {
+            Some(excerpt.masked.as_str())
+        } else {
+            self.masked_user_span
+                .and_then(|[start, end]| self.masked_request.get(start..end))
+        };
+        let masked = masked
+            .and_then(crate::conversation::background_presentation)
+            .filter(|masked| masked.blocks.len() == result.blocks.len());
+        // The sidebar is a protected preview. Do not surface a code whose
+        // corresponding value is masked or whose association is unverified.
+        for (index, block) in result.blocks.iter_mut().enumerate() {
+            if !masked
+                .as_ref()
+                .is_some_and(|masked| masked.blocks[index].exit_code == block.exit_code)
+            {
+                block.exit_code = None;
+            }
+        }
+        if self.images.as_ref().is_some_and(|images| {
+            images
+                .attachments
+                .iter()
+                .any(|attachment| attachment.role == "user" && attachment.latest)
+        }) {
+            result.standalone = false;
+        }
+        Some(result)
     }
 
     pub(crate) fn question_preview(&self) -> Option<String> {
@@ -160,8 +205,34 @@ pub struct EventError {
     pub message: String,
 }
 
+/// Local mask-cache lookups, not substitutions or provider token-cache usage.
+/// Coverage distinguishes an archive without instrumentation from a measured
+/// request with no eligible blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaskCache {
+    pub hits: u64,
+    pub misses: u64,
+    pub bypassed: u64,
+    pub measured_requests: u64,
+}
+
+impl MaskCache {
+    fn empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn add(&mut self, other: Self) {
+        self.hits += other.hits;
+        self.misses += other.misses;
+        self.bypassed += other.bypassed;
+        self.measured_requests += other.measured_requests;
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Usage {
+    #[serde(default, skip_serializing_if = "MaskCache::empty")]
+    pub mask_cache: MaskCache,
     /// Новые замены в текущем сообщении (не раздуваются кэшем истории).
     pub replacements: u64,
     /// Повторные подстановки из кэша истории диалога.
@@ -201,6 +272,10 @@ pub struct Usage {
     #[serde(skip)]
     pub(crate) answer_finished: Option<bool>,
     #[serde(skip)]
+    pub(crate) primary_tool_call: bool,
+    #[serde(skip)]
+    pub(crate) learning_review_ids: Vec<i64>,
+    #[serde(skip)]
     pub classifier_us: u64,
     #[serde(skip)]
     pub restored_response_buf: String,
@@ -213,7 +288,9 @@ impl Usage {
     }
 
     pub fn add(&mut self, other: &Self) {
+        self.mask_cache.add(other.mask_cache);
         self.contains_rsa |= other.contains_rsa;
+        self.primary_tool_call |= other.primary_tool_call;
         for item in &other.review_items {
             if self.review_items.len() < 128 {
                 self.review_items.push(item.clone());
@@ -359,6 +436,8 @@ impl Usage {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Event {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stop_phrase: Option<crate::stop_phrases::Hit>,
     pub id: u64,
     pub time_ms: u64,
     #[serde(default)]
@@ -689,6 +768,7 @@ pub(crate) struct SessionInfo {
 }
 
 pub struct Span {
+    pub(crate) stop_phrase: Mutex<Option<crate::stop_phrases::Hit>>,
     history: Arc<Traffic>,
     pub(crate) turn: Mutex<Option<crate::conversation::Turn>>,
     pub usage: Mutex<Usage>,
@@ -722,12 +802,19 @@ impl Span {
         history.in_flight.fetch_add(1, Relaxed);
         let id = history.next.fetch_add(1, Relaxed) + 1;
         let span = Arc::new(Self {
+            stop_phrase: Default::default(),
             history: history.clone(),
             provider,
             id,
             start: Instant::now(),
             started_at_ms: now_ms(),
-            usage: Default::default(),
+            usage: Mutex::new(Usage {
+                mask_cache: MaskCache {
+                    measured_requests: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
             connection_id: Default::default(),
             model: Default::default(),
             upstream_url: Default::default(),
@@ -758,6 +845,13 @@ impl Span {
         span
     }
 
+    pub(crate) fn retain_inspector_text(&self) -> bool {
+        self.stop_phrase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
+    }
+
     pub(crate) fn plain_reply_wire(&self, openai: bool) -> Option<String> {
         self.usage
             .lock()
@@ -765,6 +859,14 @@ impl Span {
             .reply
             .as_ref()?
             .plain_wire(openai)
+    }
+
+    pub(crate) fn add_mask_cache(&self, cache: MaskCache) {
+        self.usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mask_cache
+            .add(cache);
     }
 
     pub fn add(&self, usage: &Usage) {
@@ -828,11 +930,20 @@ impl Span {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let mut inspector = self
-            .inspector
+        let stop_phrase = self
+            .stop_phrase
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let mut inspector = stop_phrase
+            .is_none()
+            .then(|| {
+                self.inspector
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            })
+            .flatten();
         if let Some(insp) = &mut inspector {
             use crate::image_protection::Stage;
             if final_event && let Some(audit) = &mut insp.images {
@@ -875,7 +986,8 @@ impl Span {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        Event {
+        let mut event = Event {
+            stop_phrase,
             image_progress: inspector
                 .as_ref()
                 .and_then(|i| i.images.as_ref())
@@ -935,7 +1047,28 @@ impl Span {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
             inspector,
+        };
+        if event.stop_phrase.is_some() {
+            event.usage.review_items.clear();
+            event.usage.learning_review_ids = std::mem::take(&mut event.usage.review_ids);
+            event.usage.masked_items.clear();
+            event.usage.restore_marks.clear();
+            event.usage.unknown_tokens.clear();
+            event.usage.denied_tokens.clear();
+            event.usage.raw_response_buf.clear();
+            event.usage.restored_response_buf.clear();
+            event.usage.reply = None;
+            event.opencode = None;
+            event.model = None;
+            event.upstream_url = None;
+            if let Some(error) = &mut event.error {
+                error.upstream_url.clear();
+                if error.kind != "policy_blocked" {
+                    error.message.clear();
+                }
+            }
         }
+        event
     }
 }
 impl Drop for Span {
@@ -955,6 +1088,29 @@ impl Drop for Span {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absent_legacy_coverage_is_not_the_same_as_measured_zero() {
+        let mut old = serde_json::to_value(Bucket::default()).unwrap();
+        old["requests"] = 3.into();
+        assert!(old["usage"].get("mask_cache").is_none());
+        let mut bucket: Bucket = serde_json::from_value(old).unwrap();
+        assert!(bucket.usage.mask_cache.empty());
+        let span = Span::new(Arc::new(Traffic::default()), "openai");
+        span.finish();
+        add_to_bucket(&mut bucket, &span.event(true));
+        let wire = serde_json::to_value(&bucket).unwrap();
+        assert_eq!(wire["requests"], 4);
+        assert_eq!(
+            wire["usage"]["mask_cache"],
+            serde_json::json!({
+                "hits":0, "misses":0, "bypassed":0, "measured_requests":1,
+            })
+        );
+        let bucket: Bucket = serde_json::from_value(wire).unwrap();
+        assert_eq!(bucket.requests, 4);
+        assert_eq!(bucket.usage.mask_cache.measured_requests, 1);
+    }
 
     #[test]
     fn legacy_turns_require_a_retained_structural_boundary() {

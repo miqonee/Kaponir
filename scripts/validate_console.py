@@ -232,7 +232,10 @@ def check_session_conversation(page, api, session_id, output):
     expect(steps.get_by_role('columnheader')).to_have_text(['Запрос','Начало','Состояние','Замены'])
     steps.locator('tbody').last.get_by_role('button', name=f'Запрос {latest["id"]}', exact=True).click()
     wire = page.locator('#inspector-dialog .inspector-pane').last.locator('.inspector-pane-content')
+    # Tool output is never collapsed, even when earlier results are identical.
+    expect(wire.locator('details')).to_have_count(0)
     expect(wire.locator('mark').filter(has_text='ANON_SECRET_').first).to_be_visible()
+    expect(wire.locator('mark').filter(has_text='ANON_SECRET_').last).to_be_visible()
     expect(wire).not_to_contain_text("test''fixture")
     page.keyboard.press('Escape')
     expect(steps.locator('tbody').first).to_be_visible()
@@ -458,11 +461,244 @@ def check_repeated_system_prompt(page, api):
         page.locator('#events-refresh').click()
         page.locator(f'#events-table [data-session-open="{latest["session_id"]}"]').wait_for()
         page.evaluate('(id)=>window.openInspector(id,"request")', latest['id'])
-        expect(accordions).to_have_count(2)
+        expect(viewer.locator('.inspector-pane-content').first.locator('details').first).to_be_visible()
+        expect(viewer.locator('.inspector-pane-content').last.locator('details').first).to_be_visible()
         for pane in viewer.locator('.inspector-pane-content').all():
-            expect(pane.locator('details')).not_to_contain_text(label)
+            for fold in pane.locator('details').all():
+                expect(fold).not_to_contain_text(label)
             expect(pane).to_contain_text(label)
         page.keyboard.press('Escape')
+
+
+def check_original_system_fold_and_navigation(page, api, base, output):
+    from playwright.sync_api import expect
+    shared = ('Синтетическая инструкция 😀. ' * 3 + '\r\n') * 4
+    results = []
+    for tail in ['old tail', 'new tail']:
+        api('/v1/chat/completions', {'model':'fixture-model','messages':[
+            {'role':'system','content':shared},
+            {'role':'user','content':tail},
+        ]}, {'X-Kaponir-Session':'inspector-system-navigation'})
+        row = max(api('/api/v1/metrics')['traffic']['events'], key=lambda r:r['id'])
+        results.append(api('/api/v1/ui/events/' + str(row['id'])))
+    first, latest = results
+    saved = latest['inspector']
+    assert saved['original_blocks'] and saved['masked_blocks'] and saved['original_request'].endswith('new tail')
+    page.context.grant_permissions(['clipboard-read','clipboard-write'], origin=base)
+    page.locator('#sidebar [data-tab=events]').click()
+    page.locator('#events-refresh').click()
+    page.locator(f'#events-table [data-session-open="{latest["session_id"]}"]').click()
+    page.locator('#session-dialog').get_by_role('button',name='Подробности запроса').click()
+    viewer = page.locator('#inspector-dialog')
+    viewer.locator('[data-key=request]').click()
+    pane = viewer.locator('.inspector-pane').first
+    fold = pane.locator('details')
+    expect(fold).to_have_count(1)
+    expect(fold.locator('div')).not_to_be_visible()
+    summary = fold.locator('summary')
+    expect(summary).to_have_text('Системный промпт не изменился')
+    assert 'new tail' in pane.inner_text() and shared[:18] not in pane.inner_text()
+    summary.press('Space')
+    expect(fold.locator('div')).to_be_visible()
+    assert fold.locator('div').text_content() == '[system]\n' + shared
+    summary.press('Enter')
+    expect(fold.locator('div')).not_to_be_visible()
+    pane.get_by_role('button',name='Копировать').click()
+    # Browser clipboard uses platform line endings; intercept copy as well to
+    # verify the application passes the precise saved CRLF string.
+    assert page.evaluate('navigator.clipboard.readText()').replace('\r\n','\n') == saved['original_request'].replace('\r\n','\n')
+    page.evaluate("""() => { const old = navigator.clipboard.writeText.bind(navigator.clipboard);
+        navigator.clipboard.writeText = text => { window.__foldCopied=text; return old(text); }; }""")
+    pane.get_by_role('button',name='Копировать').click()
+    assert page.evaluate('window.__foldCopied') == saved['original_request']
+    page.screenshot(path=str(output/'original-fold-ru.png'))
+    page.keyboard.press('Escape')
+    page.keyboard.press('Escape')
+    choose_preference(page, 'language', 'en')
+    page.evaluate('(id)=>window.openInspector(id,"request")',latest['id'])
+    expect(pane.locator('summary')).to_have_text('System prompt unchanged')
+    page.keyboard.press('Escape')
+    # Stale detail must not reopen/replace the newer selected request.
+    page.evaluate("""([oldId,newId]) => { const originalFetch=window.fetch;
+        let release; const gate=new Promise(r=>release=r);
+        let trap=true;
+        window.fetch=async (...args)=>{if(trap && String(args[0]).endsWith('/events/'+oldId)){
+            trap=false; await gate;} return originalFetch(...args); };
+        window.__race=(async()=>{const old=window.openInspector(oldId,"request");
+            await window.openInspector(newId,"request"); release(); await old; window.fetch=originalFetch;})();
+    }""",[first['id'],latest['id']])
+    page.evaluate('window.__race')
+    expect(viewer.locator('h3')).to_contain_text(str(latest['id']))
+    expect(pane.locator('summary')).to_have_text('System prompt unchanged')
+    # Closing and re-opening synchronously must not let the prior queued
+    # close event cancel the newer request. Hold the predecessor until the
+    # user has focused the original: text must not move, and an action remains.
+    page.evaluate("""async ([oldId,newId]) => {
+        const f=window.fetch; let release;
+        const gate=new Promise(resolve=>release=resolve);
+        window.fetch=async (...args)=>{
+            if(String(args[0]).endsWith('/events/'+newId)) await new Promise(r=>setTimeout(r,50));
+            if(String(args[0]).endsWith('/events/'+oldId)) await gate;
+            return f(...args);
+        };
+        window.__releaseFold=()=>{ release(); window.fetch=f; };
+        document.querySelector('#inspector-dialog').close();
+        await window.openInspector(newId,"request");
+    }""", [first['id'],latest['id']])
+    pane.locator('.inspector-pane-content').focus()
+    page.evaluate('window.__releaseFold()')
+    action=viewer.get_by_role('button',name='Collapse system prompt')
+    expect(action).to_be_visible()
+    expect(pane.locator('details')).to_have_count(0)
+    action.press('Enter')
+    expect(pane.locator('details summary')).to_be_focused()
+    expect(pane.locator('details div')).not_to_be_visible()
+    page.keyboard.press('Escape')
+
+
+def check_visible_non_system_history(page, api):
+    from playwright.sync_api import expect
+    choose_preference(page, 'language', 'ru')
+    common = {
+        role: 'Synthetic repeated '+role+' text. '+('Long single-message prefix 😀.\n' * 8)
+        for role in ('developer','user','assistant','tool')
+    }
+    retained = [
+        {'role':role,'content':body,**({'tool_call_id':'fixture-output'} if role=='tool' else {})}
+        for role,body in common.items()
+    ]
+    system_prefix = 'Shared system lead must not fold if the last line changes.\n' * 8
+    viewer = page.locator('#inspector-dialog')
+    for session, systems in (
+        ('inspector-visible-history', [None,None]),
+        ('inspector-changed-system-line', [system_prefix+'Previous system line.',system_prefix+'Changed system line.']),
+    ):
+        for index,system in enumerate(systems):
+            messages = ([{'role':'system','content':system}] if system else []) + retained + [
+                {'role':'user','content':f'New text for step {index}.'},
+            ]
+            api('/v1/chat/completions', {'model':'fixture-model','messages':messages}, {'X-Kaponir-Session':session})
+        row = max(api('/api/v1/metrics')['traffic']['events'],key=lambda item:item['id'])
+        page.locator('#sidebar [data-tab=events]').click()
+        page.locator('#events-refresh').click()
+        page.locator(f'#events-table [data-session-open="{row["session_id"]}"]').wait_for()
+        page.evaluate('(id)=>window.openInspector(id,"request")',row['id'])
+        expect(viewer.locator('h3')).to_contain_text(str(row['id']))
+        expect(viewer.locator('.inspector-pane-content')).to_have_count(2)
+        for pane in viewer.locator('.inspector-pane-content').all():
+            expect(pane.locator('details')).to_have_count(0)
+            visible = pane.inner_text()
+            for role,body in common.items():
+                assert f'[{role}]' in visible and body.split('\n',1)[0] in visible
+            assert 'New text for step 1.' in visible
+            if systems[-1]:
+                assert system_prefix.split('\n',1)[0] in visible and 'Changed system line.' in visible
+        page.keyboard.press('Escape')
+
+
+def check_linked_disclosures(page, api, base, output):
+    from playwright.sync_api import expect
+    secret = 'SyntheticVeryLongMaskTermFixtureOnly'
+    api('/api/v1/rules', {'scope':'personal','rule':{'kind':'PROJ','value':secret}})
+    instructions = ''.join(f'Synthetic line {i} contains {secret}.\n' for i in range(49))
+    history = 'Earlier question stays the same.'
+    tail_prefix = ''.join(f'Synthetic tool line {i:04d} unchanged on both requests.\n' for i in range(30))
+    for turn in ['Old response.', 'Edited response.']:
+        api('/v1/chat/completions', {'model':'fixture-model','messages':[
+            {'role':'system','content':instructions},
+            {'role':'user','content':history},
+            {'role':'assistant','content':turn},
+            {'role':'tool','tool_call_id':'synthetic-tool','content':tail_prefix + 'Changed tail: ' + turn +
+                ''.join(f'\nTail line {i:04d}: 0123456789abcdefghijklmnopqrstuvwxyz' for i in range(900))},
+        ]}, {'X-Kaponir-Session':'inspector-linked-fixture'})
+    row = max(api('/api/v1/metrics')['traffic']['events'],key=lambda r:r['id'])
+    detail = api(f'/api/v1/ui/events/{row["id"]}')
+    saved = detail['inspector']
+    a,b = saved['original_request'],saved['masked_request']
+    assert len(a.encode()) == len(b.encode()) == 32783 and a.endswith('… [truncated]') and b.endswith('… [truncated]')
+    assert b.count('ANON_PROJ_') == 49 and 'ANON_PROJ_' not in a
+    assert a.splitlines()[-2] != b.splitlines()[-2] and a.count('Tail line') != b.count('Tail line')
+    page.context.grant_permissions(['clipboard-read','clipboard-write'], origin=base)
+    page.locator('#sidebar [data-tab=events]').click()
+    page.locator('#events-refresh').click()
+    page.locator(f'#events-table [data-session-open="{row["session_id"]}"]').wait_for()
+    page.evaluate('(id)=>window.openInspector(id,"request")', row['id'])
+    dialog = page.locator('#inspector-dialog')
+    left,right = dialog.locator('.inspector-pane').first,dialog.locator('.inspector-pane').last
+    a_folds,b_folds = left.locator('details'),right.locator('details')
+    expect(a_folds).to_have_count(1)
+    expect(b_folds).to_have_count(1)
+    expect(dialog.locator('.inspector-preview-limit')).to_have_text(['Сохранённый снимок обрезан']*2)
+    expect(dialog.get_by_text('У каждого снимка свой предел в 32 КиБ.',exact=False)).to_be_visible()
+
+    a_folds.first.locator('summary').press('Enter')
+    expect(b_folds.first.locator('div')).to_be_visible()
+    expect(a_folds.first.locator('summary')).to_be_focused()
+    expect(a_folds.first.locator('mark').first).to_have_text(secret)
+    expect(b_folds.first.locator('mark').first).to_contain_text('ANON_PROJ_')
+    b_folds.first.locator('summary').press('Space')
+    expect(a_folds.first.locator('div')).not_to_be_visible()
+    expect(b_folds.first.locator('summary')).to_be_focused()
+
+    # Delayed native toggle notifications cannot resurrect the first state.
+    a_folds.first.evaluate('''el => {
+      const summary=el.querySelector('summary');
+      el.addEventListener('toggle',()=>{ if (el.open) summary.click(); },{once:true});
+      summary.click();
+    }''')
+    expect(a_folds.first.locator('div')).not_to_be_visible()
+    expect(b_folds.first.locator('div')).not_to_be_visible()
+
+    # Three quick native activations share one state, even before the
+    # asynchronous DOM toggle notifications run.
+    states = dialog.evaluate("""el => {
+      const folds=[...el.querySelectorAll('.inspector-pane')].map(p=>p.querySelector('details'));
+      return [1,0,0].map(i=>{ folds[i].querySelector('summary').click(); return folds.map(d=>d.open); });
+    }""")
+    assert states == [[True,True],[False,False],[True,True]]
+    expect(b_folds.first.locator('div')).to_be_visible()
+    b_folds.first.locator('summary').press('Space')
+    expect(a_folds.first.locator('div')).not_to_be_visible()
+
+    # A never-opened peer cannot overwrite a real activation when JSON
+    # immediately replaces the peer, before the queued toggle event runs.
+    dialog.evaluate('''el => {
+      el.querySelector('.inspector-pane:first-child details summary').click();
+      el.querySelector('.inspector-pane:last-child [aria-pressed]').click();
+    }''')
+    expect(right.locator('details')).to_have_count(0)
+    expect(a_folds.first.locator('div')).to_be_visible()
+    right.get_by_role('button',name='Текст',exact=True).click()
+    expect(b_folds.first.locator('div')).to_be_visible()
+    a_folds.first.locator('summary').press('Enter')
+    expect(b_folds.first.locator('div')).not_to_be_visible()
+
+    # All history must stay visible, even while the system preface is closed.
+    for pane in (left,right):
+        text = pane.locator('.inspector-pane-content').inner_text()
+        assert history in text and 'Edited response.' in text and 'Synthetic tool line 0000' in text
+
+    # Scroll sync is separate. Linked state survives an absent peer.
+    dialog.get_by_role('checkbox', name='Синхронная прокрутка').uncheck()
+    b_folds.first.locator('summary').press('Enter')
+    expect(a_folds.first.locator('div')).to_be_visible()
+    right.get_by_role('button',name='JSON').click()
+    expect(right.locator('details')).to_have_count(0)
+    a_folds.first.locator('summary').press('Space')
+    right.get_by_role('button',name='Текст',exact=True).click()
+    expect(b_folds.first.locator('div')).not_to_be_visible()
+    expect(a_folds.first.locator('div')).not_to_be_visible()
+    for pane, text in [(left,a), (right,b)]:
+        pane.get_by_role('button',name='Копировать').click()
+        assert page.evaluate('navigator.clipboard.readText()') == text
+    page.screenshot(path=str(output/'inspector-linked-independent-cuts.png'))
+    page.keyboard.press('Escape')
+    choose_preference(page, 'language', 'en')
+    page.evaluate('(id)=>window.openInspector(id,"request")', row['id'])
+    expect(dialog.get_by_text('Each preview has its own 32 KiB limit.',exact=False)).to_be_visible()
+    expect(a_folds.last.locator('div')).not_to_be_visible()
+    expect(b_folds.first.locator('div')).not_to_be_visible()
+    page.keyboard.press('Escape')
 
 
 def check_inline_decisions(page, api, output):
@@ -584,6 +820,7 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
+    parser.add_argument('--inspection-only', action='store_true', help='Run original-request inspector regressions only')
     parser.add_argument('--output', type=Path, default=Path('artifacts/console'))
     args = parser.parse_args()
     binary = args.binary.resolve()
@@ -687,12 +924,23 @@ def main():
                 page.on('pageerror', lambda error: errors.append(str(error)))
                 page.goto(base + '/ui/#overview')
                 page.locator('#summary-cards .metric-value').first.wait_for()
-                assert page.locator('.task-home').bounding_box()['y'] < 300
+                assert page.locator('.performance-panel').bounding_box()['y'] < 300
                 assert page.locator('#summary-cards').bounding_box()['y'] < 800
                 api('/api/v1/connections', {'kind': 'openai', 'name': 'Fixture', 'base_url': upstream, 'api_key': 'fixture-key', 'pool': True, 'models': ['fixture-model'], 'auto_models': False})
                 page.locator('#overview-refresh').click()
                 page.wait_for_function("() => document.querySelector('#welcome-banner').hidden")
                 assert api('/api/v1/metrics')['traffic']['total']['requests'] == 0
+
+                if args.inspection_only:
+                    choose_preference(page, 'language', 'ru')
+                    check_repeated_system_prompt(page, api)
+                    check_original_system_fold_and_navigation(page, api, base, args.output)
+                    choose_preference(page, 'language', 'ru')
+                    check_linked_disclosures(page, api, base, args.output)
+                    check_visible_non_system_history(page, api)
+                    assert not errors, errors
+                    print('Inspector Chromium: system-only disclosures, visible repeated history, keyboard, exact copy, RU/EN, stale navigation passed.')
+                    return
 
                 first = {'model': 'fixture-model', 'stream': True, 'messages': [{'role': 'user', 'content': 'password: ConsoleFixture_47!Secret'}]}
                 responses = []
@@ -715,9 +963,15 @@ def main():
                 page.locator('#events-refresh').click()
                 wait_for(lambda: page.locator('#events-table .session-row').count() == 1)
                 page.locator('#events-table .session-toggle').first.click()
-                page.locator('#events-table .session-children button').first.click()
-                page.locator('#inspector-dialog[open]').wait_for()
-                assert 'ConsoleFixture_47!Secret' in page.locator('#inspector-dialog').inner_text()
+                latest_id = max(e['id'] for e in traffic['events'])
+                page.locator(f'#events-table .session-children [data-request-id="{latest_id}"]').click()
+                viewer = page.locator('#inspector-dialog[open]')
+                viewer.wait_for()
+                viewer.locator('[data-key=request]').click()
+                original = viewer.locator('.inspector-pane-content').first
+                expect(original.locator('details')).to_have_count(0)
+                assert 'Проверь смету.' in original.inner_text() and 'ConsoleFixture_47!Secret' in original.inner_text()
+                expect(original.locator('mark').filter(has_text='ConsoleFixture_47!Secret')).to_be_visible()
                 page.keyboard.press('Escape')
                 assert not page.locator('#inspector-dialog').is_visible()
                 assert page.evaluate('Boolean(document.activeElement.dataset.requestId)')

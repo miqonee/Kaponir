@@ -1109,7 +1109,7 @@ pub(crate) async fn protect(
     body: &mut Value,
     span: &Span,
     session: &str,
-    original: &crate::conversation::Transcript,
+    original: Option<&crate::conversation::Transcript>,
 ) -> Result<bool, Failure> {
     let blocks = wire::scan(body, session);
     if blocks.is_empty() {
@@ -1139,22 +1139,24 @@ pub(crate) async fn protect(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let inspector = lock.get_or_insert_with(EventInspector::default);
-        // With envelope protection active, wait for text masking before retaining
-        // a transcript. Image processing can fail or publish progress first.
-        if !(st.engine().lexicon().whole_rsa_private_key
-            && original.text.contains(kaponir_core::kinds::RSA_PEM_HEADER))
-        {
-            inspector.original_request = crate::traffic::cap_str(&original.text, 32_768);
-            inspector.last_user_offset = original.last_user_offset.filter(|&i| i < 32_768);
-            inspector.user_span = original.user_span.filter(|s| s[1] <= 32_768);
+        if let Some(original) = original {
+            // RSA-bearing transcripts wait until the protected view is ready.
+            if !(st.engine().lexicon().whole_rsa_private_key
+                && original.text.contains(kaponir_core::kinds::RSA_PEM_HEADER))
+            {
+                inspector.original_blocks.clone_from(&original.blocks);
+                inspector.original_request = crate::traffic::cap_str(&original.text, 32_768);
+                inspector.last_user_offset = original.last_user_offset.filter(|&i| i < 32_768);
+                inspector.user_span = original.user_span.filter(|s| s[1] <= 32_768);
+            }
+            inspector.tool_results = crate::conversation::incoming_tools(body)
+                .into_iter()
+                .map(|mut result| {
+                    result.result.clear();
+                    result
+                })
+                .collect();
         }
-        inspector.tool_results = crate::conversation::incoming_tools(body)
-            .into_iter()
-            .map(|mut result| {
-                result.result.clear();
-                result
-            })
-            .collect();
         inspector.images = Some(audit);
     }
     if !settings.enabled {
@@ -1172,6 +1174,10 @@ pub(crate) async fn protect(
             .collect::<Result<Vec<_>, _>>()?;
         let (processed, timings) =
             process(st, settings.clone(), Some(span), images, metadata, started).await?;
+        // Deliver the protected wire payload, but do not persist inspector image copies.
+        if original.is_none() {
+            return Ok((processed, timings));
+        }
         let tag = session.to_owned();
         let st = st.clone();
         let id = span.id;

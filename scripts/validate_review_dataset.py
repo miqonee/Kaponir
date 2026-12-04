@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import Barrier
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 from playwright.sync_api import expect, sync_playwright
@@ -81,9 +81,39 @@ def exercise(page, api, base):
     choose_preference(page, 'language', 'ru')
     page.locator('#review-query').fill('study')
 
+    # Use a real grouped finding and synthesize only the AI disagreement in the rendered DTO.
+    for i in range(2):
+        project('grouplaterfixture', i)
+    page.locator('#review-query').fill('grouplaterfixture')
+    open_value('grouplaterfixture')
+    grouped = findings('grouplaterfixture', 'pending')[0]
+    keys = set(grouped['occurrence_keys'])
+    assert len(keys) == 2
+    card = page.locator('#finding-detail')
+    page.evaluate('item => showFinding({...item, proposal_conflict:true, proposal:null})', grouped)
+    card.get_by_role('button', name='Разобрать по одному', exact=True).click()
+    expect(page.locator('#review-list').get_by_role('button',name='grouplaterfixture',exact=True)).to_have_count(2)
+    page.locator('#review-list').get_by_role('button',name='grouplaterfixture',exact=True).first.click()
+    expect(card.get_by_role('button',name='Маскировать',exact=True)).to_be_enabled()
+    expect(card.get_by_role('button',name='Оставить открытым',exact=True)).to_be_enabled()
+    card.get_by_role('button',name='Оставить открытым',exact=True).click()
+    expect(page.locator('#review-confirm')).to_be_visible()
+    page.locator('#review-confirm').get_by_role('button',name='Отмена').click()
+    page.reload()
+    page.locator('#review-query').fill('grouplaterfixture')
+    open_value('grouplaterfixture')
+    page.evaluate('item => showFinding({...item, proposal_conflict:true, proposal:null})', grouped)
+    with page.expect_response(lambda r: r.request.method == 'POST' and r.url.endswith('/defer')) as deferred:
+        later.press('Enter')
+    assert deferred.value.ok and set(deferred.value.request.post_data_json['occurrences']) == keys
+    records = findings('grouplaterfixture')
+    assert {row['key'] for row in records} == keys and all(row['state']=='pending' and row.get('deferred_at') for row in records)
+    assert api('/api/v1/rules') == rules_before and api(dataset)['total'] == dataset_before
+    page.locator('#review-query').fill('study')
+
     open_value('studycedar')
     expect(page.locator('#finding-detail mark')).to_have_text('studycedar')
-    page.locator('#finding-detail').get_by_role('button', name=re.compile('^Скрывать ·')).click()
+    page.locator('#finding-detail').get_by_role('button', name='Маскировать', exact=True).click()
     expect(page.locator('#review-result')).to_contain_text('проверено 1, черновиков 2')
     expect(page.locator('#finding-detail h2')).not_to_have_text('studycedar')
     cedar = findings('studycedar', 'history')
@@ -97,9 +127,7 @@ def exercise(page, api, base):
     assert span['action'] == 'mask' and span['kind'] == 'PROJ'
 
     open_value('studyiris')
-    page.locator('#finding-detail').get_by_role('button', name='Исправить', exact=True).click()
-    page.locator('#decision-action').select_option('keep')
-    page.locator('#review-confirm-apply').click()
+    page.locator('#finding-detail').get_by_role('button', name='Оставить открытым', exact=True).press('Enter')
     expect(page.locator('#review-result')).to_contain_text('проверено 1, черновиков 0')
     kept = findings('studyiris', 'history')[0]
     assert kept['reason'] == 'human_keep' and exact(kept)['spans'][0]['action'] == 'keep'
@@ -227,7 +255,16 @@ def check_individual_path(page, api, base):
         page.locator('#review-query').fill(path)
         page.locator('#review-list').get_by_role('button', name=path, exact=True).click()
         card = page.locator('#finding-detail')
-        expect(card.locator('.candidate-fragment mark')).to_have_text(root[:-1])
+        expect(card.locator('.candidate-fragment mark')).to_have_text(path)
+        expect(card.locator('.finding-choice').filter(has=page.locator('[data-decision=mask]')).locator('.directory-preview')).to_contain_text(root)
+        projected = page.evaluate('''item => {
+            const proposal = {id:"fixture", action:"keep", kind:"PATH", scope:item.scope, declined:false};
+            const card = reviewCard({...item, proposal});
+            return [card.querySelector(".candidate-fragment mark").textContent,
+                card.querySelector("[data-accept-proposal]").dataset.decision,
+                Boolean(card.querySelector("[data-decision=keep]").parentElement.querySelector(".directory-preview"))];
+        }''', item)
+        assert projected == [path, 'keep', False]
         if whole:
             card.get_by_role('button', name='Исправить').click()
             dialog = page.locator('#review-confirm')
@@ -642,8 +679,13 @@ def check_disabled_installation(page, api, base):
     page.locator('#review-list').get_by_role('button', name=names[0], exact=True).click()
     expect(page.locator('#finding-detail')).not_to_contain_text('датасет')
     expect(page.locator('#review-quick-actions')).not_to_contain_text('датасет')
-    page.locator('#finding-detail').get_by_role('button', name=re.compile('^Скрывать ·')).click()
-    wait_for(lambda: api(review + '?status=history&q=' + names[0])['total'] > 0)
+    endpoint = f"/{first['origin']}/{quote(first['id'], safe='')}/mask"
+    with page.expect_response(lambda r: r.request.method=='POST' and r.url.endswith(endpoint)) as applied:
+        page.locator('#finding-detail').get_by_role('button', name='Маскировать', exact=True).click()
+    assert applied.value.ok, applied.value.text()
+    history = wait_for(lambda: next((row for row in api(review + '?status=history&q=' + names[0])['items']
+        if row['key']==first['key'] and (row.get('document_rule') or {}).get('action')=='mask'), None))
+    assert history['value'] == names[0]
     masked = api('/api/v1/ui/mask', {'text': names[0], 'commit':False})
     assert any(r['original'] == names[0] for r in masked['replacements']), masked
     result = api(review + '/skip', {'keys':[other['key']]})

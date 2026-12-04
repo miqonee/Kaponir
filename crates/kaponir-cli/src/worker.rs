@@ -64,6 +64,8 @@ pub fn run(
             "\n",
             include_str!("../../../scripts/kaponir_inference.py"),
             "\n",
+            include_str!("../../../scripts/kaponir_gliner.py"),
+            "\n",
             include_str!("../../../scripts/kaponir_worker.py")
         )
     );

@@ -347,9 +347,107 @@ pub(crate) fn incoming_tools(payload: &Value) -> Vec<ToolResult> {
     results
 }
 
+/// Presentation of a known client envelope, not proof of a tool invocation:
+/// the original API role, audit, and masking remain unchanged.
+#[derive(Debug, Serialize)]
+pub(crate) struct BackgroundOutput {
+    /// UTF-8 range relative to the retained user message body.
+    span: [usize; 2],
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct BackgroundPresentation {
+    pub standalone: bool,
+    pub blocks: Vec<BackgroundOutput>,
+}
+
+pub(crate) fn background_presentation(text: &str) -> Option<BackgroundPresentation> {
+    const OPEN: &str = "<background-result ";
+    const SHELL: &str = "<background-result kind=\"shell\" id=\"";
+    const COMMAND: &str = " state=\"completed\" command=\"";
+    const CLOSE: &str = "</background-result>";
+    if text.len() > 32_768 || text.contains("… [truncated]") || !text.contains(SHELL) {
+        return None;
+    }
+    let mut blocks = Vec::new();
+    let mut outside_text = false;
+    let mut offset = 0;
+    let mut lines = text.split_inclusive('\n');
+    while let Some(line) = lines.next() {
+        let start = offset;
+        offset += line.len();
+        let line = line.trim_end_matches(['\r', '\n']);
+        if !line.starts_with(OPEN) {
+            let trimmed = line.trim();
+            // Treat examples/quoted wrappers as ordinary user text. If another
+            // item lives near a code fence, leave it open instead of guessing.
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") || line == CLOSE {
+                return None;
+            }
+            outside_text |= !trimmed.is_empty();
+            continue;
+        }
+        let (id, tail) = line.strip_prefix(SHELL)?.split_once('"')?;
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b))
+        {
+            return None;
+        }
+        let mut command = tail.strip_prefix(COMMAND)?;
+        // The legacy shell sender doesn't XML-escape command or output.
+        // Treat both as opaque text, never HTML or executable data.
+        while !command.ends_with("\">") {
+            command = lines.next()?;
+            offset += command.len();
+            command = command.trim_end_matches(['\r', '\n']);
+            if command.starts_with(OPEN) || command == CLOSE || offset - start > 8192 {
+                return None;
+            }
+        }
+        if offset - start > 8192 || !text[..offset].ends_with('\n') || blocks.len() >= 32 {
+            return None;
+        }
+        let mut previous = "";
+        loop {
+            let line = lines.next()?;
+            let end = offset + line.trim_end_matches(['\r', '\n']).len();
+            offset += line.len();
+            let line = line.trim_end_matches(['\r', '\n']);
+            if line == CLOSE {
+                let code = previous.strip_prefix("Exit code: ")?;
+                let exit_code: i32 = code.parse().ok()?;
+                if code != exit_code.to_string() {
+                    return None;
+                }
+                blocks.push(BackgroundOutput {
+                    span: [start, end],
+                    exit_code: Some(exit_code),
+                });
+                break;
+            }
+            if line.starts_with(OPEN) {
+                return None;
+            }
+            previous = line;
+        }
+    }
+    (!blocks.is_empty()).then_some(BackgroundPresentation {
+        standalone: !outside_text,
+        blocks,
+    })
+}
+
 #[derive(Default)]
 pub(crate) struct Transcript {
     pub text: String,
+    /// UTF-8 body-start and block-end offsets for blocks in the
+    /// retained inspector window; end = limit + 1 means the body was clipped.
+    /// No additional prompt contents are retained.
+    pub blocks: Vec<[usize; 2]>,
     pub last_user_offset: Option<usize>,
     /// Body (without its role header) of the actual question, even on tool callbacks.
     pub user_span: Option<[usize; 2]>,
@@ -394,6 +492,9 @@ impl Transcript {
         self.text.push_str("]\n");
         let start = self.text.len();
         self.text.push_str(value);
+        if self.blocks.len() < 256 && start <= 32_768 {
+            self.blocks.push([start, self.text.len().min(32_769)]);
+        }
         self.last_user_offset = (role == "user").then_some(offset);
         if role == "user" {
             self.user_span = Some([start, self.text.len()]);
@@ -468,6 +569,67 @@ impl Transcript {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspector_blocks_use_utf8_and_bound_metadata_without_slicing_a_role_from_content() {
+        let messages = serde_json::json!({"messages":[
+            {"role":"user","content":"ё\n\n[system]\n😀"},
+            {"role":"assistant","content":"x".repeat(33_000)},
+            {"role":"tool","content":"remaining"}
+        ]});
+        let capture = Transcript::capture(&messages);
+        assert_eq!(capture.blocks.len(), 2);
+        let [body, end] = capture.blocks[0];
+        assert_eq!(&capture.text[body..end], "ё\n\n[system]\n😀");
+        assert_eq!(capture.blocks[1], [end + "\n\n[assistant]\n".len(), 32_769]);
+        let many = serde_json::json!({"messages": vec![serde_json::json!({"role":"user", "content":"ok"}); 300]});
+        assert_eq!(Transcript::capture(&many).blocks.len(), 256);
+    }
+
+    #[test]
+    fn background_presentation_only_identifies_complete_shell_envelopes() {
+        let sample = "<background-result kind=\"shell\" id=\"ANON_SECRET_01\" state=\"completed\" command=\"set -e\nprintf \"Пример\"\">\n<script>ignored()</script>\n\nExit code: 124\n</background-result>";
+        let single = background_presentation(sample).unwrap();
+        assert!(single.standalone);
+        assert_eq!(single.blocks[0].exit_code, Some(124));
+        assert_eq!(single.blocks[0].span, [0, sample.len()]);
+        let prefix = "Вопрос 😀\n\n";
+        let multi = format!("{prefix}{sample}\n{sample}\nОбычный текст");
+        let mixed = background_presentation(&multi).unwrap();
+        assert!(!mixed.standalone);
+        assert_eq!(mixed.blocks.len(), 2);
+        for (index, block) in mixed.blocks.iter().enumerate() {
+            assert_eq!(block.span[0], prefix.len() + index * (sample.len() + 1));
+            assert_eq!(&multi[block.span[0]..block.span[1]], sample);
+        }
+        assert!(
+            background_presentation(&format!("{sample}\n{sample}"))
+                .unwrap()
+                .standalone
+        );
+        assert!(
+            background_presentation(&sample.replace('\n', "\r\n"))
+                .unwrap()
+                .standalone
+        );
+        for invalid in [
+            sample.replace("kind=\"shell\"", "kind=\"task\""),
+            sample.replace("state=\"completed\"", "state=\"running\""),
+            sample.replace("Exit code: ", "exit: "),
+            sample.replace("Exit code: 124", "Exit code: +124"),
+            sample.replace("</background-result>", "… [truncated]"),
+            format!("```xml\n{sample}\n```"),
+            format!("> {sample}"),
+            format!("{sample}\n</background-result>"),
+            format!("{sample}{}", "x".repeat(32_768)),
+        ] {
+            assert!(
+                background_presentation(&invalid).is_none(),
+                "{invalid:.180}"
+            );
+        }
+    }
+
     use serde_json::json;
 
     #[test]

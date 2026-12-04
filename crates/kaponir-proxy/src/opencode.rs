@@ -392,8 +392,21 @@ fn save_title(
     started: u64,
     id: u64,
     line: &str,
+    span: Option<&Span>,
 ) -> anyhow::Result<()> {
-    let mut text = st.with(mask_session, true, |cx| cx.mask(line))?;
+    let mut text = if let Some(span) = span {
+        let (text, usage) = st.with_mask_usage(mask_session, span, |cx| cx.mask(line))?;
+        // The title can prime the cache, but it is not another provider request.
+        span.add_mask_cache(usage.mask_cache);
+        text
+    } else {
+        // A repair must not invent instrumentation for historical traffic.
+        st.with(mask_session, true, |cx| cx.mask(line))?
+    };
+    // A log-only match keeps the normal masking path, not its derived title.
+    if span.is_some_and(|span| !span.retain_inspector_text()) {
+        return Ok(());
+    }
     if text.chars().count() > 100 {
         text = text.chars().take(97).collect();
         text.push_str("...");
@@ -419,6 +432,7 @@ pub(crate) fn capture_title(st: &State, session: &str, span: &Span, openai: bool
             span.started_at_ms,
             span.id,
             &line,
+            Some(span),
         )
         .is_err()
     {
@@ -510,6 +524,7 @@ pub(crate) fn repair_event(st: &State, event: &mut Event) -> anyhow::Result<()> 
                 event.started_at_ms,
                 event.id,
                 &line,
+                None,
             )?;
         }
     }
