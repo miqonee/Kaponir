@@ -4,7 +4,7 @@ use super::{
     Job, MAX_SOURCE, Settings, bounded_message_text, digest, put, queue_has_room, record,
     store_job, transaction,
 };
-use crate::conversation::{PartKind, Turn, human_block, tool_result};
+use crate::conversation::{Turn, human_block, tool_result};
 use crate::traffic::Event;
 use kaponir_vault::SqliteVault;
 use serde::{Deserialize, Serialize};
@@ -243,11 +243,7 @@ impl Question {
 fn answer<'a>(event: &Event, input: &'a Value) -> Option<&'a str> {
     if event.usage.answer_finished == Some(false)
         || ((event.streaming || event.outcome != "ok") && event.usage.answer_finished != Some(true))
-        || event.inspector.as_ref()?.reply.as_ref().is_some_and(|r| {
-            r.parts
-                .iter()
-                .any(|p| p.slot[0] == 0 && p.kind == PartKind::Call)
-        })
+        || event.usage.primary_tool_call
     {
         return None;
     }
@@ -332,6 +328,7 @@ pub(super) fn collect(
                 .usage
                 .review_ids
                 .iter()
+                .chain(&event.usage.learning_review_ids)
                 .copied()
                 .filter(|id| !q.reviewed.contains(id) && !q.current_review.contains(id)),
         );
@@ -511,7 +508,6 @@ mod tests {
         let mut event:Event=serde_json::from_value(json!({"id":call,"time_ms":time,"provider":"openai","status":200,
             "outcome":"ok","duration_ms":1,"sent":true,"usage":Usage::default(),"session_id":"session"})).unwrap();
         event.streaming = true;
-        event.inspector = Some(EventInspector::default());
         event.usage.record_finish(finished);
         let mut input = capture(messages);
         input.answer.append([0, 0], visible);
@@ -552,6 +548,64 @@ mod tests {
         );
         store_job(v, job).unwrap();
         (elapsed.is_some(), extracted)
+    }
+
+    #[test]
+    fn completed_provider_answers_do_not_depend_on_inspector_or_server_tools() {
+        let st = crate::State::new(
+            kaponir_core::Engine::builder([4; 32]).build().unwrap(),
+            vault(),
+            "test",
+            crate::ProxyConfig::default(),
+        )
+        .unwrap();
+        let mut event: Event =
+            serde_json::from_value(json!({"id":1,"time_ms":100,"provider":"openai",
+            "status":200,"outcome":"ok","duration_ms":1,"sent":true,"usage":Usage::default()}))
+            .unwrap();
+        let input = json!({"answer":"A finished fixture answer"});
+        for (mut body, anthropic, complete) in [
+            (
+                json!({"choices":[{"finish_reason":"stop","message":{"content":"A finished fixture answer","function_call":null,"tool_calls":null}}]}),
+                false,
+                true,
+            ),
+            (
+                json!({"choices":[{"finish_reason":"function_call","message":{"function_call":{"name":"fixture","arguments":"{}"}}}]}),
+                false,
+                false,
+            ),
+            (
+                json!({"stop_reason":"end_turn","content":[
+                    {"type":"server_tool_use","id":"srvtool_fixture","name":"fixture_search","input":{"query":"rain"}},
+                    {"type":"web_search_tool_result","tool_use_id":"srvtool_fixture","content":[]},
+                    {"type":"text","text":"A finished fixture answer"}
+                ]}),
+                true,
+                true,
+            ),
+            (
+                json!({"stop_reason":"tool_use","content":[
+                    {"type":"tool_use","id":"tool_fixture","name":"fixture","input":{}}
+                ]}),
+                true,
+                false,
+            ),
+        ] {
+            let (_, usage) = st
+                .with_usage("fixture", false, |cx| {
+                    if anthropic {
+                        crate::anthropic::restore_response(&mut body, cx)
+                    } else {
+                        crate::openai::restore_response(&mut body, cx)
+                    }
+                })
+                .unwrap();
+            event.usage = usage;
+            assert!(event.inspector.is_none());
+            assert_eq!(answer(&event, &input).is_some(), complete);
+            assert_eq!(event.usage.primary_tool_call, !complete);
+        }
     }
 
     #[test]

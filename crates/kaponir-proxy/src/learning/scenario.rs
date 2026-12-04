@@ -127,6 +127,7 @@ pub(super) async fn check(
     token: Option<String>,
     targets: &[Target<'_>],
     document: Option<&str>,
+    turn: Option<AnalysisTurn<'_>>,
 ) -> anyhow::Result<Vec<Judgment>> {
     let scenario = settings.scenario;
     let mut result = vec![Judgment::review("target_occurrence_uncertain"); targets.len()];
@@ -197,6 +198,7 @@ pub(super) async fn check(
         &scenario.prompt(),
         scenario.schema(&ids),
         input,
+        turn,
     )
     .await?;
     let rows = reply["decisions"]

@@ -497,12 +497,30 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     include_secrets,
                 } => {
                     let bundle = home.export_settings(include_secrets)?;
+                    let count = home.omitted_stop_phrase_count()?;
                     kaponir_cli::write_secret(&output, &serde_json::to_string_pretty(&bundle)?)?;
+                    if count > 0 {
+                        eprintln!(
+                            "Stop phrases omitted from the settings file: {count} rule(s). Add them separately on the destination if needed."
+                        );
+                    }
                 }
                 ConfigCmd::Import { file } => {
-                    let bundle = serde_json::from_slice(&std::fs::read(file)?)
-                        .map_err(|_| anyhow!("invalid settings JSON"))?;
+                    let bundle: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(file)?)
+                            .map_err(|_| anyhow!("invalid settings JSON"))?;
+                    let omitted = bundle["stop_phrase_rules_omitted"]
+                        .as_u64()
+                        .filter(|count| *count > 0);
                     home.import_settings(bundle)?;
+                    if let Some(count) = omitted {
+                        eprintln!(
+                            "The settings file omitted {count} stop-phrase rule(s) from the source."
+                        );
+                    }
+                    eprintln!(
+                        "Settings files do not transfer stop phrases. Local stop phrases were not changed; add source rules separately if needed."
+                    );
                     eprintln!(
                         "Settings imported. Restart any running kaponir server to apply all settings."
                     );

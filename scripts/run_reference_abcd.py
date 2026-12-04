@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Run all A/B/C/D for only the new eight, after the six-scheme queue."""
 import argparse
+import gzip
+import hashlib
 from pathlib import Path
 import subprocess
 import sys
 import time
 
-from privacy_abcd_reference import FIELDS, REFERENCE, bind, reference
+from compare_local_models import ROOT
+from privacy_abcd_reference import FIELDS, REFERENCE, REFERENCE_KINDS, bind, frozen_kind_source, reference
 from privacy_expansion_profiles import GEMMA_IT_MODELS
 from run_complete_research import Controller as Base, TERMINAL, terminal_result as original_terminal
 from run_legacy_new_models import MODELS, snapshot as scheme_snapshot
@@ -16,15 +19,60 @@ from summarize_privacy_policy import build_report, digest, load_run, render_mark
 DEFAULT_ORDER = tuple(model for model in MODELS if model != 'lfm2.5-2.6b') + ('lfm2.5-2.6b',)
 
 
+LEGACY_COMMIT = 'af51741d6f4d00e4a57b2737605dabd1edf157d0'
+LEGACY_CONFIG = ('research/privacy-policy-phase2/checkpoints/2026-11-17/'
+                 'evidence/abcd-reference-v1/config.json.gz')
+LEGACY_CONFIG_SHA256 = '3fc2c7e76d2e8563b49a79b27f7cd5a483496883516202189123e0e33957ce9b'
+
+
 def snapshot(root):
+    root = Path(root)
+    archived_kinds = frozen_kind_source(root)
     value = scheme_snapshot(root)
-    value[REFERENCE] = file_sha(Path(root) / REFERENCE)
+    value[REFERENCE] = file_sha(root / REFERENCE)
+    value[REFERENCE_KINDS] = file_sha(archived_kinds)
     return value
 
 
-def build_jobs(config):
+def legacy_manifest():
+    archived = (ROOT / LEGACY_CONFIG).read_bytes()
+    require(hashlib.sha256(archived).hexdigest() == LEGACY_CONFIG_SHA256,
+            'ABCD_legacy_archive_changed')
+    config = strict_json(gzip.decompress(archived).decode('utf-8'))
+    declared = config['producer_inputs_sha256']
+    require(config['source_commit'] == LEGACY_COMMIT and REFERENCE_KINDS not in declared
+            and declared['crates/kaponir-core/src/kinds.rs'] == reference()['signature']['kind_source_sha256'],
+            'ABCD_legacy_archive_invalid')
+    return declared
+
+
+def verify_runner(config, *, allow_local_preparation=False):
+    root = Path(config['runner_root']).resolve()
+    if 'producer_inputs_sha256' not in config:
+        require(allow_local_preparation and root == ROOT.resolve(),
+                'ABCD_runner_manifest_required')
+        frozen_kind_source(root)
+        return 'current'
+    registered = config['producer_inputs_sha256']
+    require(isinstance(registered, dict), 'ABCD_runner_manifest_invalid')
+    if REFERENCE_KINDS in registered:
+        require(snapshot(root) == registered, 'frozen_ABCD_source_changed')
+        return 'current'
+
+    # A missing new fixture is not permission to run any older producer.
+    expected = legacy_manifest()
+    require(config.get('source_commit') == LEGACY_COMMIT and registered == expected,
+            'ABCD_legacy_manifest_not_registered')
+    for relative, expected_sha in expected.items():
+        path = root / relative
+        require(path.is_file() and file_sha(path) == expected_sha,
+                'frozen_ABCD_source_changed:' + relative)
+    return 'legacy'
+
+
+def build_jobs(config, *, mode='current'):
     require(set(config['model_dirs']) == set(MODELS), 'ABCD_requires_exactly_eight_new_models')
-    order = tuple(config.get('model_order', DEFAULT_ORDER))
+    order = tuple(config.get('model_order', MODELS if mode == 'legacy' else DEFAULT_ORDER))
     require(len(order) == len(MODELS) and set(order) == set(MODELS),
             'ABCD_order_requires_each_new_model_exactly_once')
     root, output = Path(config['runner_root']), Path(config['output'])
@@ -48,16 +96,22 @@ def build_jobs(config):
 
 
 def prepare_jobs(config):
+    mode = verify_runner(config, allow_local_preparation=True)
+    flags = ['--prepare-only']
+    if mode == 'current':
+        flags.append('--frozen-reference-kinds')
     rows = []
-    for job in build_jobs(config):
+    for job in build_jobs(config, mode=mode):
         output = Path(config['output']) / 'prepared' / job['model']
         command = list(job['command']);command[command.index('--output') + 1] = str(output)
-        result = subprocess.run(command + ['--prepare-only'], cwd=config['runner_root'], capture_output=True, text=True)
+        result = subprocess.run(command + flags, cwd=config['runner_root'], capture_output=True, text=True)
         require(result.returncode == 0, 'ABCD_prepare_failed:' + job['model'] + ':' + result.stderr[-250:])
         plan = strict_json((output / 'plan.json').read_text());binding = bind(plan)
+        require(plan['signature']['paired_reference'] == binding, 'ABCD_prepared_reference_changed')
         rows.append({'model': job['model'], 'path': str(output / 'plan.json'),
                      'plan_sha256': plan['plan_sha256'], 'reference': binding,
                      'planned_requests': len(plan['requests'])})
+    require(verify_runner(config, allow_local_preparation=True) == mode, 'ABCD_runner_mode_changed')
     value = {'models': 8, 'variants': ['A', 'B', 'C', 'D'], 'cases_per_variant': 32,
              'model_order': [row['model'] for row in rows],
              'outcomes': 1024, 'unique_cases': 32, 'planned_requests': sum(r['planned_requests'] for r in rows),
@@ -104,12 +158,13 @@ def dependency_ready(config):
 
 class Controller(Base):
     def __init__(self, config, resume=False):
-        super().__init__(config, resume, build_jobs(config), terminal_result)
+        self.source_mode = verify_runner(config)
+        super().__init__(config, resume, build_jobs(config, mode=self.source_mode), terminal_result)
         self.state['model_order'] = [job['model'] for job in self.jobs]
         self.save()
 
     def check_source(self):
-        require(snapshot(self.root) == self.config['producer_inputs_sha256'], 'frozen_ABCD_source_changed')
+        require(verify_runner(self.config) == self.source_mode, 'ABCD_runner_mode_changed')
         require(file_sha(Path(self.config['scheme_config'])) == self.config['scheme_config_sha256'],
                 'six_scheme_config_file_changed')
 

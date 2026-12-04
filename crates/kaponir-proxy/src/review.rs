@@ -5,6 +5,7 @@ pub(crate) mod coverage;
 pub(crate) mod domains;
 mod path_prefixes;
 pub(crate) mod paths;
+mod read_page;
 use crate::{
     Shared, learning,
     server::{ApiError, authorized, error, internal},
@@ -329,7 +330,78 @@ fn action_item(st: &Shared, origin: &str, id: &str) -> anyhow::Result<Option<Val
 }
 
 pub(crate) fn items(st: &Shared) -> anyhow::Result<Vec<Value>> {
-    let rows = st.with_vault(|_, v| Ok(v.journal(None, i64::MAX as usize)?))?;
+    let mut rows = projection(st, false)?;
+    page_details(st, &mut rows)?;
+    Ok(rows)
+}
+
+/// Don't prune by projected status or LIMIT: open rows may become covered (and return if a rule is edited).
+/// Raw terminal detector decisions cannot return automatically. Only learning conflicts for an existing
+/// rule and raw pending entries can enter the queue; read every candidate needed for exact grouping.
+fn projection(st: &Shared, candidates_only: bool) -> anyhow::Result<Vec<Value>> {
+    let mut all = st.with_vault(|_, v| {
+        let mut rows = v
+            .journal(candidates_only.then_some("open"), i64::MAX as usize)?
+            .iter()
+            .map(detector_item)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        rows.extend(
+            learning::review_entries(v, candidates_only)?
+                .into_iter()
+                .map(learning_item),
+        );
+        Ok(rows)
+    })?;
+    if !all.is_empty() {
+        enrich(st, &mut all, candidates_only, &active_rules(st)?)?;
+    }
+    Ok(all)
+}
+fn items_by_keys<'a>(
+    st: &Shared,
+    keys: impl IntoIterator<Item = &'a str>,
+) -> anyhow::Result<HashMap<String, Value>> {
+    let keys: HashSet<_> = keys.into_iter().collect();
+    if keys.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids: Vec<i64> = keys
+        .iter()
+        .filter_map(|key| key.strip_prefix("detector:")?.parse().ok())
+        .collect();
+    let mut rows = st.with_vault(|_, v| {
+        let mut rows = v
+            .journal_rows_by_id(&ids)?
+            .iter()
+            .map(detector_item)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        for key in keys {
+            if let Some(id) = key
+                .strip_prefix("learning:")
+                .filter(|id| id.starts_with("learning:entry:"))
+                && let Some(data) = v.app_record(id)?
+            {
+                let item = learning_item(serde_json::to_value(serde_json::from_slice::<
+                    learning::Entry,
+                >(&data)?)?);
+                if item["key"] == key {
+                    rows.push(item);
+                }
+            }
+        }
+        Ok(rows)
+    })?;
+    enrich(st, &mut rows, true, &active_rules(st)?)?;
+    page_details(st, &mut rows)?;
+    Ok(rows
+        .into_iter()
+        .map(|item| (item["key"].as_str().unwrap().to_owned(), item))
+        .collect())
+}
+fn enrich(st: &Shared, all: &mut [Value], subset: bool, rules: &ActiveRules) -> anyhow::Result<()> {
+    if all.is_empty() {
+        return Ok(());
+    }
     let mut events = HashMap::new();
     for event in st.traffic.summary_snapshot().events {
         for id in event.usage.review_ids {
@@ -338,38 +410,51 @@ pub(crate) fn items(st: &Shared) -> anyhow::Result<Vec<Value>> {
                 .or_insert((event.id, event.session_id.clone()));
         }
     }
-    let mut all = Vec::new();
-    for row in rows {
-        let mut item = detector_item(&row)?;
-        if let Some((event, session)) = events.get(&row.id) {
+    for item in &mut *all {
+        if item["origin"] == "detector"
+            && let Some((event, session)) = item["id"]
+                .as_str()
+                .and_then(|id| id.parse::<i64>().ok())
+                .and_then(|id| events.get(&id))
+        {
             item["event_id"] = json!(event);
             item["session"] = json!(session);
             item["source_type"] = json!("session");
         }
-        all.push(item);
     }
-    all.extend(learning::review_entries(st)?.into_iter().map(learning_item));
-    let rules = active_rules(st)?;
     let revision = st.learning.snapshot().revision;
-    let (mut recommendations, mut decisions, mut declined, mut deferred, dataset) =
+    let (mut recommendations, mut decisions, mut declined, mut deferred) =
         st.with_vault(|_, v| {
-            let records = |kind: &str| -> anyhow::Result<HashMap<String, Value>> {
+            let records = |kind: &str, prefix: &str| -> anyhow::Result<HashMap<String, Value>> {
+                if subset {
+                    let n = v.app_record_count(kind)?;
+                    if n == 0 {
+                        return Ok(HashMap::new());
+                    }
+                    if n > all.len() {
+                        let mut rows = HashMap::new();
+                        for row in &*all {
+                            let id = format!("{prefix}:{}", row["key"].as_str().unwrap());
+                            if let Some(bytes) = v.app_record(&id)? {
+                                rows.insert(id, serde_json::from_slice(&bytes)?);
+                            }
+                        }
+                        return Ok(rows);
+                    }
+                }
                 v.app_records(kind, i64::MAX as usize)?
                     .into_iter()
-                    .map(|(id, data)| Ok((id, serde_json::from_slice(&data)?)))
+                    .map(|(id, bytes)| Ok((id, serde_json::from_slice(&bytes)?)))
                     .collect()
             };
             Ok((
-                records("review-recommendation")?,
-                records("review-decision")?,
-                records("review-declined")?,
-                records("review-deferred")?,
-                crate::dataset::enabled(v)?
-                    .then(|| crate::dataset::example_index(v))
-                    .transpose()?,
+                records("review-recommendation", "review-rec")?,
+                records("review-decision", "review-decision")?,
+                records("review-declined", "review-declined")?,
+                records("review-deferred", "review-deferred")?,
             ))
         })?;
-    for item in &mut all {
+    for item in &mut *all {
         rules.project(item);
         let key = item["key"].as_str().unwrap().to_owned();
         attach_proposal(
@@ -386,18 +471,37 @@ pub(crate) fn items(st: &Shared) -> anyhow::Result<Vec<Value>> {
         {
             item["deferred_at"] = record["created"].clone();
         }
-        item["excerpt_id"] = json!(excerpt_signature(item));
-        if let Some(index) = &dataset {
-            let id = crate::dataset::finding_id(item);
-            let status = index.status(&id);
-            item["in_dataset"] = json!(status.is_some());
-            if let Some(status) = status {
-                item["dataset_id"] = json!(id);
-                item["dataset_status"] = json!(status);
+    }
+    Ok(())
+}
+
+fn page_details(st: &Shared, rows: &mut [Value]) -> anyhow::Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    st.with_vault(|_, v| {
+        let enabled = crate::dataset::enabled(v)?;
+        for item in rows {
+            // Display-only path groups already carry the original representative signature.
+            if item["path_group"].is_object() {
+                continue;
+            }
+            item["excerpt_id"] = json!(excerpt_signature(item));
+            if enabled {
+                let id = crate::dataset::finding_id(item);
+                let example = v
+                    .app_record(&id)?
+                    .map(|bytes| serde_json::from_slice::<Value>(&bytes))
+                    .transpose()?;
+                item["in_dataset"] = json!(example.is_some());
+                if let Some(row) = example {
+                    item["dataset_id"] = json!(id);
+                    item["dataset_status"] = row["status"].clone();
+                }
             }
         }
-    }
-    Ok(all)
+        Ok(())
+    })
 }
 pub(crate) fn routes() -> Router<Shared> {
     Router::new()
@@ -672,6 +776,7 @@ pub(crate) struct Filters {
     sort: Option<String>,
     keys: Option<String>,
     snapshot: Option<String>,
+    selection_snapshot: Option<String>,
     job_id: Option<String>,
     learning_job: Option<String>,
     rule_id: Option<String>,
@@ -684,7 +789,10 @@ pub(crate) struct Filters {
     limit: Option<usize>,
 }
 fn filtered(st: &Shared, q: &Filters) -> anyhow::Result<(usize, Vec<Value>)> {
-    let all = items(st)?;
+    let all = projection(
+        st,
+        !matches!(q.status.as_deref(), Some("all" | "history" | "selection")),
+    )?;
     let saved = q
         .snapshot
         .as_deref()
@@ -978,6 +1086,43 @@ impl SavedSelection {
         saved
     }
 
+    // Expose only the displayed occurrences' snapshot metadata. The client must
+    // use the original group key regardless of the latest representative.
+    fn mark_page_membership(&self, page: &mut [Value]) {
+        let mut owners = HashMap::new();
+        for key in &self.keys {
+            let size = self.occurrences.get(key).map_or(1, Vec::len);
+            owners.insert(key.as_str(), (key.as_str(), size));
+            if let Some(keys) = self.occurrences.get(key) {
+                owners.extend(keys.iter().map(|id| (id.as_str(), (key.as_str(), size))));
+            }
+        }
+        for row in page {
+            let mut groups = BTreeMap::<&str, (usize, Vec<String>)>::new();
+            let mut attach = |id: &str| {
+                if let Some(&(key, size)) = owners.get(id) {
+                    groups
+                        .entry(key)
+                        .or_insert_with(|| (size, Vec::new()))
+                        .1
+                        .push(id.to_owned());
+                }
+            };
+            if let Some(members) = row["occurrence_keys"].as_array() {
+                for id in members.iter().filter_map(Value::as_str) {
+                    attach(id);
+                }
+            } else if let Some(key) = row["key"].as_str() {
+                attach(key);
+            }
+            let info: BTreeMap<_, _> = groups
+                .into_iter()
+                .map(|(key, (size, ids))| (key, json!({"size":size,"ids":ids})))
+                .collect();
+            row["selection_groups"] = json!(info);
+        }
+    }
+
     // A snapshot fixes both the selected rows and what each proposed rule would mask.
     fn for_masking(&self, rows: Vec<Value>) -> Vec<Value> {
         let mut by_key: HashMap<_, _> = rows
@@ -993,6 +1138,10 @@ impl SavedSelection {
             if let Some(others) = self.occurrences.get(key) {
                 members.extend(others.iter().filter_map(|k| by_key.remove(k)));
             }
+            let mark = |mut row: Value| {
+                row["snapshot_key"] = json!(key);
+                row
+            };
             if let Some(prefix) = self
                 .prefixes
                 .get(key)
@@ -1002,11 +1151,12 @@ impl SavedSelection {
                     selected.extend(
                         paths::group(members)
                             .into_iter()
-                            .filter(|r| r["path_group"]["prefix"] == *prefix),
+                            .filter(|r| r["path_group"]["prefix"] == *prefix)
+                            .map(mark),
                     );
                 }
             } else {
-                selected.extend(group_values(members));
+                selected.extend(group_values(members).into_iter().map(mark));
             }
         }
         selected
@@ -1036,39 +1186,55 @@ async fn list(
     Query(q): Query<Filters>,
 ) -> ResultJson {
     authorized(&st, &headers, true)?;
-    let (pending, selected) = filtered(&st, &q).map_err(internal)?;
-    let total = selected.len();
-    let model_count = total
-        + selected
-            .iter()
-            .filter_map(|row| row["path_group"]["paths"].as_array())
-            .map(|paths| paths.len() - 1)
-            .sum::<usize>();
-    let snapshot =
-        if q.stable == Some(true) && q.snapshot.is_none() && total > q.limit.unwrap_or(100) {
-            let saved = SavedSelection::from_items(&selected);
-            // Include the full membership so a snapshot cannot acquire new duplicates later.
-            let id = blake3::hash(&serde_json::to_vec(&saved).map_err(|e| internal(e.into()))?)
-                .to_hex()
-                .to_string();
-            write(
-                &st,
-                &format!("selection:{id}"),
-                "review-selection",
-                &selection_record(&saved),
-            )
-            .map_err(internal)?;
-            Some(id)
-        } else {
-            q.snapshot.clone()
-        };
-    let offset = q.offset.unwrap_or(0).min(total);
-    let limit = q.limit.unwrap_or(100).clamp(1, 250);
-    let page = selected
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .collect::<Vec<_>>();
+    let limit = q.limit.unwrap_or(100).clamp(1, 1000);
+    let read_page::Page {
+        pending,
+        total,
+        model_count,
+        snapshot,
+        offset,
+        mut page,
+    } = if read_page::recent_history(&q) {
+        read_page::history(&st, &q, limit).map_err(internal)?
+    } else {
+        let (pending, selected) = filtered(&st, &q).map_err(internal)?;
+        let total = selected.len();
+        let model_count = total
+            + selected
+                .iter()
+                .filter_map(|row| row["path_group"]["paths"].as_array())
+                .map(|paths| paths.len() - 1)
+                .sum::<usize>();
+        let snapshot = read_page::pin(&st, &q, total, limit, || {
+            SavedSelection::from_items(&selected)
+        })
+        .map_err(internal)?;
+        let offset = q.offset.unwrap_or(0).min(total);
+        let page = selected
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect::<Vec<_>>();
+
+        read_page::Page {
+            pending,
+            total,
+            model_count,
+            snapshot,
+            offset,
+            page,
+        }
+    };
+    page_details(&st, &mut page).map_err(internal)?;
+    if let Some(id) = q.selection_snapshot.as_ref().or_else(|| {
+        q.snapshot
+            .as_ref()
+            .filter(|_| q.status.as_deref() == Some("selection"))
+    }) {
+        saved_selection(&st, id)
+            .map_err(|e| bad(&learning::safe_error(&e)))?
+            .mark_page_membership(&mut page);
+    }
     let sources = ["categorization", "analysis"].map(|role| {
         learning::review_configuration(&st, role, None)
             .unwrap_or(json!({"role":role,"provider":"none","model":""}))
@@ -1234,10 +1400,12 @@ impl Selection {
             }
             None => self.keys.clone(),
         };
-        let mut all: HashMap<_, _> = items(st)?
-            .into_iter()
-            .map(|i| (i["key"].as_str().unwrap().to_owned(), i))
-            .collect();
+        let mut all = items_by_keys(
+            st,
+            keys.iter()
+                .filter(|key| !excluded.contains(key))
+                .map(String::as_str),
+        )?;
         let mut seen = HashSet::new();
         keys.into_iter()
             .filter(|key| !excluded.contains(key) && seen.insert(key.clone()))
@@ -1475,7 +1643,7 @@ async fn retry(
             let key = target["key"].as_str()?;
             (!matches!(
                 job["results"][key].as_str(),
-                Some("succeeded" | "needs_review")
+                Some("succeeded" | "needs_review" | "skipped")
             ))
             .then(|| key.to_owned())
         })
@@ -1757,7 +1925,11 @@ async fn run(st: Shared, submitted: Value, targets: Vec<Target>) {
             job["source"]["scenario"] = json!(learning::Scenario::D);
         }
         let remaining;
-        let work = if processed > 0 {
+        let work = if processed > 0
+            || job["total"]
+                .as_u64()
+                .is_some_and(|n| n < targets.len() as u64)
+        {
             let Ok(Some(saved)) = full_job(&st, id) else {
                 return;
             };
@@ -1848,24 +2020,7 @@ async fn run_packets(
             Ok(selected)
         })?
     } else {
-        items(st)?
-            .into_iter()
-            .map(|i| (i["key"].as_str().unwrap().to_owned(), i))
-            .collect()
-    };
-    let pending_targets;
-    let targets = if is_automatic {
-        pending_targets = targets
-            .iter()
-            .filter(|target| map.contains_key(&target.key))
-            .cloned()
-            .collect::<Vec<_>>();
-        let skipped = (targets.len() - pending_targets.len()) as u64;
-        job["skipped"] = json!(job["skipped"].as_u64().unwrap_or(0) + skipped);
-        job["total"] = json!(job["total"].as_u64().unwrap_or(0).saturating_sub(skipped));
-        pending_targets.as_slice()
-    } else {
-        targets
+        items_by_keys(st, targets.iter().map(|target| target.key.as_str()))?
     };
     let source = job["source"].clone();
     let id = job["id"].as_str().unwrap().to_owned();
@@ -1885,13 +2040,12 @@ async fn run_packets(
                 if recheck {
                     effective["scenario"] = json!("standard");
                 }
-                let (mut records, identified) = infer_bounded(st, &effective, id, map, batch).await;
+                let mut result = infer_bounded(st, &effective, id, batch).await;
                 if recheck {
-                    for (_, row) in &mut records {
+                    for (_, row) in &mut result.records {
                         row["type_recheck"] = json!(true);
                     }
                 }
-                let result = (records, identified);
                 (index, batch, result, start.elapsed().as_secs_f64())
             }
         })
@@ -1917,8 +2071,17 @@ async fn run_packets(
     let mut first_error = None;
     while let Some((index, batch, result, seconds)) = packets.next().await {
         job["last_packet_seconds"] = json!(seconds);
-        let (records, identified) = result;
-        let mut outcomes = HashMap::new();
+        let PacketResult {
+            records,
+            identified,
+            skipped,
+        } = result;
+        let skipped_count = skipped.len() as u64;
+        let skipped_value = json!("skipped");
+        let mut outcomes: HashMap<_, _> = skipped
+            .iter()
+            .map(|key| (key.as_str(), &skipped_value))
+            .collect();
         for (key, rec) in &records {
             if rec["state"] == "failed" {
                 first_error.get_or_insert_with(|| {
@@ -1928,10 +2091,20 @@ async fn run_packets(
             } else if rec["state"] == "needs_review" {
                 job["manual"] = json!(job["manual"].as_u64().unwrap_or(0) + 1);
             }
-            outcomes.insert(key, rec);
+            outcomes.insert(key.as_str(), rec);
         }
-        let completed = job["processed"].as_u64().unwrap_or(0) + batch.len() as u64;
+        let completed =
+            job["processed"].as_u64().unwrap_or(0) + (batch.len() as u64 - skipped_count);
         job["processed"] = json!(completed);
+        if skipped_count > 0 {
+            job["skipped"] = json!(job["skipped"].as_u64().unwrap_or(0) + skipped_count);
+            job["total"] = json!(
+                job["total"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .saturating_sub(skipped_count)
+            );
+        }
         job["completed"] = json!(job["completed"].as_u64().unwrap_or(0) + identified as u64);
         active -= batch.len();
         if let Some(next) = batches.get(scheduled) {
@@ -2081,21 +2254,54 @@ fn review_batches<'a>(
     }
     batches
 }
-async fn infer_bounded(
-    st: &Shared,
-    source: &Value,
-    id: &str,
-    map: &HashMap<String, Value>,
-    batch: &[Target],
-) -> (Vec<(String, Value)>, usize) {
-    let mut pending = vec![batch];
-    let mut records = Vec::new();
-    let mut identified = 0;
-    while let Some(part) = pending.pop() {
-        match infer_packet(st, source, id, map, part).await {
+#[derive(Default)]
+struct PacketResult {
+    records: Vec<(String, Value)>,
+    identified: usize,
+    skipped: Vec<String>,
+}
+async fn infer_bounded(st: &Shared, source: &Value, id: &str, batch: &[Target]) -> PacketResult {
+    let mut pending = vec![batch.iter().collect::<Vec<_>>()];
+    let mut result = PacketResult::default();
+    while let Some(mut part) = pending.pop() {
+        // Check policy only after the actual shared slot is acquired. The prepared
+        // packet can then use the usual transport without queueing for a second slot.
+        let turn = learning::AnalysisTurn::for_review(st, source).await;
+        let prepared = {
+            let _rules = st.rule_changes.lock().await;
+            active_rules(st).and_then(|rules| {
+                let (current, skipped) = st.with_vault(|_, v| {
+                    let mut current = HashMap::new();
+                    let mut skipped = Vec::new();
+                    for &target in &part {
+                        if let Some(mut row) = automatic::finding(v, &target.key)? {
+                            rules.project(&mut row);
+                            if needs_decision(&row) && row["protected"] != true {
+                                current.insert(target.key.as_str(), row);
+                                continue;
+                            }
+                        }
+                        skipped.push(target.key.clone());
+                    }
+                    Ok((current, skipped))
+                })?;
+                part.retain(|target| current.contains_key(target.key.as_str()));
+                result.skipped.extend(skipped);
+                review_input(st, current, &part)
+            })
+        };
+        // By construction the rule edit lock has been released before network I/O.
+        if part.is_empty() {
+            continue;
+        }
+        let reply = match prepared {
+            Ok(packet) => infer_packet(st, source, id, &part, packet, turn).await,
+            Err(e) => Err(e),
+        };
+        match reply {
             Ok(rows) => {
-                identified += rows.len();
-                records.extend(rows);
+                result.identified += rows.len();
+                result.records.extend(rows);
             }
             Err(e) => {
                 let code = learning::safe_error(&e);
@@ -2108,8 +2314,8 @@ async fn infer_bounded(
                     "model_context_budget_exceeded" | "model_response_truncated"
                 );
                 if part.len() > 1 && (preflight || source["provider"] != "local" && too_large) {
-                    let (left, right) = part.split_at(part.len() / 2);
-                    pending.extend([right, left]);
+                    let right = part.split_off(part.len() / 2);
+                    pending.extend([right, part]);
                     continue;
                 }
                 for target in part {
@@ -2127,12 +2333,12 @@ async fn infer_bounded(
                             rec["error"] = json!(code);
                         }
                     }
-                    records.push((target.key.clone(), rec));
+                    result.records.push((target.key.clone(), rec));
                 }
             }
         }
     }
-    (records, identified)
+    result
 }
 // A truncated file URL can look like a password in isolation. Review only its
 // structure when the exact occurrence is grounded, and keep the digest local.
@@ -2180,22 +2386,21 @@ fn git_revision_in_url<'a>(
     .then_some(digest)
 }
 
-async fn infer_packet(
+struct PreparedReview<'a> {
+    current: HashMap<&'a str, Value>,
+    input: Vec<Value>,
+    redacted_revisions: HashSet<String>,
+}
+fn review_input<'a>(
     st: &Shared,
-    source: &Value,
-    job_id: &str,
-    current: &HashMap<String, Value>,
-    batch: &[Target],
-) -> anyhow::Result<Vec<(String, Value)>> {
-    anyhow::ensure!(
-        source["revision"] == st.learning.snapshot().revision,
-        "configuration_changed"
-    );
+    current: HashMap<&'a str, Value>,
+    batch: &[&Target],
+) -> anyhow::Result<PreparedReview<'a>> {
     let mut input = Vec::new();
     let mut redacted_revisions = HashSet::new();
     for target in batch {
         let item = current
-            .get(&target.key)
+            .get(target.key.as_str())
             .ok_or_else(|| anyhow::anyhow!("entry_not_found"))?;
         anyhow::ensure!(fingerprint(item) == target.fingerprint, "review_stale");
         anyhow::ensure!(item["protected"] != true, "protected_credential");
@@ -2227,11 +2432,31 @@ async fn infer_packet(
         }
         input.push(packet);
     }
+    Ok(PreparedReview {
+        current,
+        input,
+        redacted_revisions,
+    })
+}
+async fn infer_packet(
+    st: &Shared,
+    source: &Value,
+    job_id: &str,
+    batch: &[&Target],
+    packet: PreparedReview<'_>,
+    turn: Option<learning::AnalysisTurn<'_>>,
+) -> anyhow::Result<Vec<(String, Value)>> {
+    let PreparedReview {
+        current,
+        input,
+        redacted_revisions,
+    } = packet;
     let reply = learning::review_infer(
         st,
         source,
         json!(input),
-        schema(&batch.iter().map(model_id).collect::<Vec<_>>()),
+        schema(&batch.iter().map(|t| model_id(t)).collect::<Vec<_>>()),
+        turn,
     )
     .await?;
     anyhow::ensure!(
@@ -2255,7 +2480,7 @@ async fn infer_packet(
     for target in batch {
         let id = model_id(target);
         let d = decisions.iter().find(|d| d["id"] == id).unwrap();
-        let item = &current[&target.key];
+        let item = &current[target.key.as_str()];
         let mut rec = match validate_decision(
             d,
             item["value"].as_str().unwrap_or_default(),
@@ -2327,6 +2552,7 @@ struct Apply {
     expected_job: Option<String>,
     proposal_id: Option<String>,
     seen_excerpt: Option<String>,
+    expected_excerpt: Option<String>,
     #[serde(default)]
     occurrences: Vec<String>,
 }
@@ -2348,8 +2574,9 @@ async fn apply(
     let seen = req.seen_excerpt.is_some();
     if req
         .seen_excerpt
-        .as_ref()
-        .is_some_and(|id| *id != excerpt_signature(&item))
+        .iter()
+        .chain(req.expected_excerpt.iter())
+        .any(|id| *id != excerpt_signature(&item))
     {
         return Err(bad("review_stale"));
     }
@@ -2574,7 +2801,11 @@ fn close_group(st: &Shared, item: &Value, keys: &[String]) -> ResultJson {
     } else {
         "rejected"
     };
-    let mut result = json!({"ok":true,"state":state,"updated":closed.len()});
+    let resolved: Vec<_> = closed
+        .iter()
+        .filter_map(|row| row["key"].as_str())
+        .collect();
+    let mut result = json!({"ok":true,"state":state,"updated":closed.len(),"closed_keys":resolved});
     crate::dataset::record_review(st, &mut result, |v| {
         if !crate::dataset::capture_enabled(v)? {
             return Ok(Value::Null);

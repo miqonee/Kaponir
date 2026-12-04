@@ -22,9 +22,10 @@ use crate::sse::{Rewriter, SseParser};
 use crate::{Shared, anthropic, openai};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Api {
+pub(crate) enum Api {
     Anthropic,
     OpenAi,
+    Responses,
 }
 
 impl Api {
@@ -32,6 +33,7 @@ impl Api {
         match self {
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
+            Self::Responses => "responses",
         }
     }
 }
@@ -44,10 +46,12 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/messages/count_tokens", post(anthropic_messages))
         .route("/v1/chat/completions", post(openai_chat))
+        .route("/v1/responses", post(openai_responses))
         .route("/v1/models", get(models))
         .route("/p/{id}/v1/messages", post(anthropic_messages))
         .route("/p/{id}/v1/messages/count_tokens", post(anthropic_messages))
         .route("/p/{id}/v1/chat/completions", post(openai_chat))
+        .route("/p/{id}/v1/responses", post(openai_responses))
         .route("/p/{id}/v1/models", get(models))
         .route("/api/v1/anonymize", post(api_anonymize))
         .route("/api/v1/deanonymize", post(api_deanonymize))
@@ -56,6 +60,7 @@ pub fn router(state: Shared) -> Router {
         .route("/metrics", get(crate::metrics::prometheus))
         .route("/healthz", get(|| async { "ok" }))
         .merge(crate::web::routes())
+        .merge(crate::stop_phrases::routes())
         .merge(crate::worker::routes())
         .merge(crate::learning::routes())
         .merge(crate::review::routes())
@@ -223,6 +228,12 @@ fn session_id(
     if let Some(id) = opencode {
         return (format!("opencode:{id}"), "opencode");
     }
+    if api == Api::Responses {
+        return (
+            inferred_session(api.protocol(), crate::responses::session_anchor(body)),
+            "inferred",
+        );
+    }
     let first = body
         .get("messages")
         .and_then(Value::as_array)
@@ -332,6 +343,37 @@ fn upstream_url(base: &str, uri: &Uri) -> String {
     format!("{}{path}", base.trim_end_matches('/'))
 }
 
+struct Outgoing {
+    url: String,
+    headers: HeaderMap,
+    responses_recipient: Option<[u8; 32]>,
+}
+fn outgoing(
+    st: &Shared,
+    uri: &Uri,
+    incoming: &HeaderMap,
+    api: Api,
+    base: &str,
+    provider: Option<&crate::providers::Provider>,
+) -> Outgoing {
+    let url = upstream_url(provider.map_or(base, |p| p.base_url.as_str()), uri);
+    let mut headers = if api == Api::Responses {
+        crate::responses::forwarding_headers(incoming)
+    } else {
+        forward_headers(incoming)
+    };
+    strip_local_token(st, &mut headers);
+    if let Some(p) = provider {
+        headers = crate::providers::headers(headers, &p.kind, p);
+    }
+    let responses_recipient = (api == Api::Responses)
+        .then(|| crate::responses::recipient_key(&url, provider.map(|p| p.id.as_str()), &headers));
+    Outgoing {
+        url,
+        headers,
+        responses_recipient,
+    }
+}
 fn respond(status: StatusCode, headers: HeaderMap, body: Body) -> Response {
     let mut r = Response::new(body);
     *r.status_mut() = status;
@@ -361,6 +403,16 @@ async fn openai_chat(
         .unwrap_or_else(IntoResponse::into_response)
 }
 
+async fn openai_responses(
+    State(st): State<Shared>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    proxy(st, Api::Responses, uri, headers, body)
+        .await
+        .unwrap_or_else(IntoResponse::into_response)
+}
 async fn proxy(
     st: Shared,
     api: Api,
@@ -404,6 +456,18 @@ async fn proxy_request(
             format!("request body is not JSON: {e}"),
         )
     })?;
+    if api == Api::Responses {
+        if uri.query().is_some() {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                "Query parameters are unsupported on /v1/responses",
+            ));
+        }
+        crate::responses::normalize(&mut json).map_err(|e| {
+            span.set_error("", Some(400), "unsupported_responses_input", e.0);
+            error(StatusCode::BAD_REQUEST, e.0)
+        })?;
+    }
     *span
         .model
         .lock()
@@ -412,13 +476,36 @@ async fn proxy_request(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let original = crate::conversation::Transcript::capture(&json);
     let client = crate::opencode::client(&headers, &json);
     let count_tokens = uri.path().ends_with("count_tokens");
     let naming = crate::opencode::title_request(&json, client.known);
     let title_call = naming.is_some();
+    *span
+        .request_kind
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = if count_tokens {
+        "count_tokens"
+    } else if title_call {
+        "session_title"
+    } else {
+        "completion"
+    }
+    .into();
+    // Responses has already normalized wire items into role-typed messages.
+    // Apply the same policy before inspector retention, OCR or routing.
+    if let Some(response) = crate::stop_phrases::gate(&st, &span, &json, api) {
+        return Ok(response);
+    }
+    let original = span
+        .retain_inspector_text()
+        .then(|| crate::conversation::Transcript::capture(&json));
     let (session, source) = session_id(&headers, client.id, api, &json);
-    let (session, source) = if client.isolate && source != "explicit" {
+    let (session, source) = if api == Api::Responses
+        && source == "inferred"
+        && crate::responses::session_anchor(&json).is_none()
+    {
+        (format!("unlinked-responses:{}", span.id), "unlinked")
+    } else if client.isolate && source != "explicit" {
         // An affinity ID can be shared by the entire family. A child without
         // its own ID must not inherit another chat's identity or memory.
         (format!("unlinked-opencode:{}", span.id), "unlinked")
@@ -489,38 +576,40 @@ async fn proxy_request(
                 },
             });
     }
-    *span
-        .request_kind
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = if title_call {
-        "session_title"
-    } else if count_tokens {
-        "count_tokens"
-    } else {
-        "completion"
-    }
-    .into();
-    let has_images =
-        match crate::image_protection::protect(&st, &mut json, &span, &image_session, &original)
-            .await
-        {
-            Ok(found) => found,
-            Err(failure) => {
-                let e = failure.api();
-                span.set_error("", Some(e.status.as_u16()), "image_protection", e.message());
-                return Err(e);
-            }
-        };
+    let has_images = match crate::image_protection::protect(
+        &st,
+        &mut json,
+        &span,
+        &image_session,
+        original.as_ref(),
+    )
+    .await
+    {
+        Ok(found) => found,
+        Err(failure) => {
+            let e = failure.api();
+            span.set_error("", Some(e.status.as_u16()), "image_protection", e.message());
+            return Err(e);
+        }
+    };
     let hint = st
         .cfg
         .system_hint
         .then(|| crate::system_hint(st.engine().codec().prefix()));
     let base = match api {
         Api::Anthropic => &st.cfg.anthropic_upstream,
-        Api::OpenAi => &st.cfg.openai_upstream,
+        Api::OpenAi | Api::Responses => &st.cfg.openai_upstream,
     };
-    let kind = api.protocol();
-    crate::providers::refresh(&st, connection_id(&uri), false).await?;
+    let kind = if api == Api::Responses {
+        "openai"
+    } else {
+        api.protocol()
+    };
+    // No outbound model refresh on a potentially rejected Responses request.
+    if api != Api::Responses {
+        crate::providers::refresh(&st, connection_id(&uri), false).await?;
+    }
+
     let model = json
         .get("model")
         .and_then(Value::as_str)
@@ -536,14 +625,22 @@ async fn proxy_request(
         &attempted,
         None,
     )?;
-    let recipient = crate::chat_commands::recipient(kind, base, provider.as_ref());
+    let mut target = outgoing(&st, &uri, &headers, api, base, provider.as_ref());
+    let recipient = target.responses_recipient.map_or_else(
+        || crate::chat_commands::recipient(kind, base, provider.as_ref()),
+        |key| blake3::Hash::from(key).to_hex().to_string(),
+    );
     let chat = crate::chat_commands::namespace(&session, st.owner(), &headers);
+    let id_scope = target
+        .responses_recipient
+        .as_ref()
+        .map(|key| crate::responses::id_scope(&chat, key));
     let mut learning = (!title_call && !count_tokens && st.learning.enabled())
         .then(|| json.get("messages").map(crate::learning::question::capture))
         .flatten();
     let mask_started = std::time::Instant::now();
     let (disclosed, usage) = st
-        .with_usage(&session, true, |cx| {
+        .with_mask_usage(&session, &span, |cx| {
             cx.configure_commands(
                 &commands,
                 &chat,
@@ -551,12 +648,21 @@ async fn proxy_request(
                 matches!(source, "inferred" | "unlinked"),
                 title_call || count_tokens,
             )?;
+            if api == Api::Responses {
+                cx.responses_evidence = Some(Default::default());
+            }
             if let Some(capture) = &mut learning {
                 capture.commands = cx.commands.clone();
             }
             let mut mask = |cx: &mut crate::state::Cx<'_>, hint: Option<&str>| match api {
                 Api::Anthropic => anthropic::mask_request(&mut json, cx, hint),
                 Api::OpenAi => openai::mask_request(&mut json, cx, hint),
+                Api::Responses => crate::responses::mask_request(
+                    &mut json,
+                    cx,
+                    hint,
+                    id_scope.as_ref().expect("Responses target"),
+                ),
             };
             let system_prompt = if title_call {
                 None
@@ -576,15 +682,26 @@ async fn proxy_request(
                 if !instructions.is_empty() {
                     instructions.push_str("\n\n");
                 }
-                instructions.push_str(&cx.mask(&prompt)?);
+                if api == Api::Responses {
+                    instructions.push_str(&prompt);
+                } else {
+                    instructions.push_str(&cx.mask(&prompt)?);
+                }
             }
             let instructions = (!instructions.is_empty()).then_some(instructions.as_str());
             mask(cx, instructions)?;
+            if api == Api::Responses {
+                crate::responses::validate_egress(&json, &target.headers, cx)?;
+            }
             Ok(cx.disclosed)
         })
         .map_err(|e| {
             if let Some(e) = e.downcast_ref::<crate::chat_commands::Invalid>() {
                 return invalid_command(e);
+            }
+            if let Some(failure) = e.downcast_ref::<crate::responses::Unsupported>() {
+                span.set_error("", Some(422), "unsafe_responses_field", failure.0);
+                return error(StatusCode::UNPROCESSABLE_ENTITY, failure.0);
             }
             if e.is::<crate::inline_file::Unreadable>() {
                 span.set_error("", Some(422), "unreadable_attachment", e.to_string());
@@ -614,12 +731,24 @@ async fn proxy_request(
     let mask_us = mask_total_us.saturating_sub(classifier_us);
     span.mask_us.fetch_add(mask_us, Relaxed);
     span.classifier_us.fetch_add(classifier_us, Relaxed);
-    {
-        let masked = crate::conversation::Transcript::capture(&json);
+    // The inspector uses normalized messages, while the outbound capture and
+    // provider use the native wire format. Skip both transcript passes when
+    // this request has no retained inspector text.
+    let inspector = original.as_ref().map(|original| {
+        (
+            original,
+            crate::conversation::Transcript::capture(&json),
+            crate::conversation::incoming_tools(&json),
+        )
+    });
+    if api == Api::Responses {
+        crate::responses::wire(&mut json);
+    }
+    if let Some((original, masked, tool_results)) = inspector {
         let original = if usage.contains_rsa {
             &masked
         } else {
-            &original
+            original
         };
         let masked_payload_json = if has_images {
             serde_json::to_string_pretty(&crate::image_protection::wire::omit_images(&json))
@@ -632,7 +761,7 @@ async fn proxy_request(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = insp.get_or_insert_with(Default::default);
-        entry.tool_results = crate::conversation::incoming_tools(&json);
+        entry.tool_results = tool_results;
         entry.model = json
             .get("model")
             .and_then(Value::as_str)
@@ -659,15 +788,16 @@ async fn proxy_request(
 
     // Reuse exactly the same masked bytes. Never retry after forwarding response data,
     // on transport errors, or on ambiguous upstream failures (e.g. HTTP 5xx).
-    let resp = loop {
-        let base = provider
+    let (resp, reply_scope) = loop {
+        let Outgoing {
+            url: target_url,
+            headers: outgoing_headers,
+            responses_recipient,
+        } = target;
+        let scope = responses_recipient
             .as_ref()
-            .map_or(base.as_str(), |p| p.base_url.as_str());
-        let target_url = upstream_url(base, &uri);
-        let mut outgoing = forward_headers(&headers);
-        strip_local_token(&st, &mut outgoing);
+            .map(|key| crate::responses::id_scope(&chat, key));
         if let Some(p) = &provider {
-            outgoing = crate::providers::headers(outgoing, kind, p);
             attempted.push(p.id.clone());
         }
         *span
@@ -693,7 +823,7 @@ async fn proxy_request(
         let send_res = st
             .http
             .post(&target_url)
-            .headers(outgoing)
+            .headers(outgoing_headers)
             .header(header::CONTENT_TYPE, "application/json")
             .body(body.clone())
             .send()
@@ -720,7 +850,7 @@ async fn proxy_request(
             || provider.as_ref().is_none_or(|p| !p.retry_on_429)
             || attempted.len() >= 64
         {
-            break resp;
+            break (resp, scope);
         }
         let Some(next) = crate::providers::select_for_session(
             &st,
@@ -732,9 +862,10 @@ async fn proxy_request(
             provider.as_ref(),
         )?
         else {
-            break resp;
+            break (resp, scope);
         };
         provider = Some(next);
+        target = outgoing(&st, &uri, &headers, api, base, provider.as_ref());
     };
     let status = resp.status();
     crate::image_protection::upstream_stage(
@@ -758,6 +889,9 @@ async fn proxy_request(
         let rw: Box<dyn Rewriter> = match api {
             Api::Anthropic => Box::<anthropic::StreamRewriter>::default(),
             Api::OpenAi => Box::<openai::StreamRewriter>::default(),
+            Api::Responses => Box::new(crate::responses::StreamRewriter::new(
+                reply_scope.expect("Responses target"),
+            )),
         };
         span.streaming.store(true, Relaxed);
         let stream = restore_stream(
@@ -832,6 +966,9 @@ async fn proxy_request(
     let restored = st.with_reply_usage(&session, &span, |cx| match api {
         Api::Anthropic => anthropic::restore_response(&mut v, cx),
         Api::OpenAi => openai::restore_response(&mut v, cx),
+        Api::Responses => {
+            crate::responses::restore_response(&mut v, cx, &reply_scope.expect("Responses target"))
+        }
     });
     span.restore_us
         .fetch_add(restore_started.elapsed().as_micros() as u64, Relaxed);

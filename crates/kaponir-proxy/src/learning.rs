@@ -1856,6 +1856,29 @@ fn adapt_api_request(body: &mut Value, reply: &Value, format: &str) -> bool {
         && fields.remove("response_format").is_some()
 }
 
+/// Reservation of the shared API analysis slot. Keep its usual waiting telemetry
+/// and release it on cancellation or if no reviewed candidate is still eligible.
+pub(crate) struct AnalysisTurn<'a> {
+    slot: crate::state::ApiSlot<'a>,
+    meter: Option<telemetry::Call>,
+}
+impl<'a> AnalysisTurn<'a> {
+    async fn reserve(st: &'a Shared) -> Self {
+        let meter = telemetry::Call::start("waiting_slot");
+        let slot = st
+            .api_slots
+            .acquire(st.learning.snapshot().analysis.parallelism)
+            .await;
+        Self { slot, meter }
+    }
+    pub(crate) async fn for_review(st: &'a Shared, source: &Value) -> Option<Self> {
+        if source["provider"] == "api" {
+            Some(Self::reserve(st).await)
+        } else {
+            None
+        }
+    }
+}
 async fn api_model(
     st: &Shared,
     s: &AnalysisSettings,
@@ -1863,16 +1886,16 @@ async fn api_model(
     prompt: &str,
     schema: Value,
     input: Value,
+    turn: Option<AnalysisTurn<'_>>,
 ) -> anyhow::Result<InferenceReply> {
     let mut url = model_url(&s.url)?;
     if let Some(base) = chat_base(url.path()) {
         url.set_path(&format!("{base}/chat/completions"));
     }
-    let meter = telemetry::Call::start("waiting_slot");
-    let _slot = st
-        .api_slots
-        .acquire(st.learning.snapshot().analysis.parallelism)
-        .await;
+    let AnalysisTurn { slot: _slot, meter } = match turn {
+        Some(turn) => turn,
+        None => AnalysisTurn::reserve(st).await,
+    };
     let started = std::time::Instant::now();
     let prompt = api_prompt(prompt, &schema);
     let mut body = json!({
@@ -2013,7 +2036,7 @@ async fn extract(
             )
             .await
         }
-        "api" => api_model(st, s, token, &prompt, schema, input).await,
+        "api" => api_model(st, s, token, &prompt, schema, input, None).await,
         _ => anyhow::bail!("analysis_disabled"),
     };
     let value = match result {
@@ -2067,6 +2090,7 @@ async fn classify_request(
     prompt: &str,
     schema: Value,
     input: Value,
+    turn: Option<AnalysisTurn<'_>>,
 ) -> anyhow::Result<Value> {
     if s.provider == "local" {
         local_model(
@@ -2088,7 +2112,7 @@ async fn classify_request(
             inference: s.inference.clone(),
             ..Default::default()
         };
-        api_model(st, &connection, token, prompt, schema, input).await?
+        api_model(st, &connection, token, prompt, schema, input, turn).await?
     }
     .into_result()
 }
@@ -2110,6 +2134,7 @@ async fn classify(
             CLASSIFY_PROMPT,
             classification_schema(candidates.len()),
             input,
+            None,
         )
         .await?;
         serde_json::from_value::<Decisions>(reply)
@@ -2277,7 +2302,7 @@ async fn test_categorization(
             quote: &e.quote,
             verified_at: None,
         }];
-        let result = scenario::check(&st, &settings, token, &targets, None)
+        let result = scenario::check(&st, &settings, token, &targets, None, None)
             .await
             .map_err(bad)?;
         return Ok(Json(json!({"ok":true,"decisions":result})));
@@ -2922,15 +2947,23 @@ pub(crate) fn pending_values(
     Ok(values)
 }
 
-pub(crate) fn review_entries(st: &State) -> anyhow::Result<Vec<Value>> {
-    st.with_vault(|_, v| {
+pub(crate) fn review_entries(v: &SqliteVault, candidates_only: bool) -> anyhow::Result<Vec<Value>> {
+    let entries = if candidates_only {
+        let mut entries = list::<Entry>(v, "learning-entry-pending", i64::MAX as usize)?;
+        entries.extend(
+            list::<Entry>(v, "learning-entry-conflict", i64::MAX as usize)?
+                .into_iter()
+                .filter(|e| e.reason == "existing_rule"),
+        );
+        entries
+    } else {
         learning_entries(v, i64::MAX as usize, true)?
-            .into_iter()
-            .map(|entry| Ok(serde_json::to_value(entry)?))
-            .collect()
-    })
+    };
+    entries
+        .into_iter()
+        .map(|e| Ok(serde_json::to_value(e)?))
+        .collect()
 }
-
 pub(crate) fn review_source(st: &State, source: &str) -> anyhow::Result<Value> {
     source_for(&st.learning.snapshot(), source)
 }
@@ -3033,6 +3066,7 @@ pub(crate) async fn review_infer(
     selected: &Value,
     items: Value,
     schema: Value,
+    turn: Option<AnalysisTurn<'_>>,
 ) -> anyhow::Result<Value> {
     let role = selected["role"].as_str().unwrap();
     let (mut settings, token) = st.with_vault(|_, v| {
@@ -3073,7 +3107,8 @@ pub(crate) async fn review_infer(
                     .and_then(|n| usize::try_from(n).ok()),
             })
             .collect();
-        let rows = scenario::check(st, &settings.categorization, token, &targets, None).await?;
+        let rows =
+            scenario::check(st, &settings.categorization, token, &targets, None, turn).await?;
         return Ok(
             json!({"decisions":items.iter().zip(rows).map(|(i,row)|json!({"id":i["id"],"action":row.verdict,
             "kind":row.kind.as_deref().unwrap_or_else(||i["kind"].as_str().unwrap_or("CUSTOM")),
@@ -3149,7 +3184,7 @@ pub(crate) async fn review_infer(
             ..AnalysisSettings::default()
         }
     };
-    api_model(st, &connection, token, PROMPT, schema, input)
+    api_model(st, &connection, token, PROMPT, schema, input, turn)
         .await?
         .into_result()
 }
@@ -3558,6 +3593,7 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
                 cat_key.clone(),
                 &targets,
                 Some(&source),
+                None,
             )
             .await
             {

@@ -116,6 +116,15 @@ pub(crate) fn routes() -> Router<Shared> {
             }),
         )
         .route(
+            "/ui/stop-phrases.js",
+            get(|| async {
+                asset(
+                    include_str!("../assets/stop-phrases.js"),
+                    "text/javascript; charset=utf-8",
+                )
+            }),
+        )
+        .route(
             "/ui/sessions.js",
             get(|| async {
                 asset(
@@ -317,6 +326,13 @@ async fn export_settings(
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let omitted = crate::stop_phrases::active_rule_count(&st);
+    if omitted > 0 {
+        response.headers_mut().insert(
+            "x-kaponir-stop-phrases-omitted",
+            HeaderValue::from_str(&omitted.to_string()).map_err(|e| internal(e.into()))?,
+        );
+    }
     Ok(response)
 }
 

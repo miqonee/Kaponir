@@ -211,6 +211,7 @@ kaponir ui [те же параметры serve] [--no-open]
 |---|---|
 | `POST /v1/messages`, `POST /v1/messages/count_tokens` | Anthropic Messages. |
 | `POST /v1/chat/completions` | OpenAI Chat Completions. |
+| `POST /v1/responses`, `POST /p/{id}/v1/responses` | [Нативный stateless Responses](RESPONSES_API.md): текст, клиентские функции, JSON/SSE. |
 | `GET /v1/models` | Объединённый каталог моделей. |
 | `POST /api/v1/anonymize` | Sidecar-маскирование. |
 | `POST /api/v1/deanonymize` | Восстановление текста. |
@@ -221,12 +222,14 @@ kaponir ui [те же параметры serve] [--no-open]
 
 При `api_token` REST и метрики используют `Authorization: Bearer`, прокси — `x-kaponir-token`.
 Явный `X-Kaponir-Session` связывает историю и распределение подключений; без него сессия выводится
-из первого сообщения разговора. OpenAI Responses API не реализован.
+из первого сообщения разговора. Для Responses используется первое пользовательское сообщение,
+и нужно передавать всю историю, а не ID предыдущего ответа.
 
 ### Команды маскирования в чате
 
 Напишите команду первой строкой своего сообщения, а сам вопрос — со второй строки. Kaponir
-обрабатывает её в шлюзе OpenAI Chat Completions и Anthropic Messages. В переписке исходный
+обрабатывает её в шлюзе OpenAI Chat Completions, Anthropic Messages и для поддерживаемых
+текстовых сообщений Responses. В переписке исходный
 запрос содержит команду, а в представлении «Отправлено поставщику» виден фактический текст.
 
 ```text

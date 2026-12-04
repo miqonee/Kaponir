@@ -24,7 +24,7 @@ from benchmark_resources import ProcessSampler, hardware_snapshot, throughput_me
 from compare_local_models import DOCUMENTS, ROOT
 from evaluate_context_controls import ControlledClient, digest, prepare_cases
 from evaluate_validation_schemes import atomic_json, resources
-from experiment_inference import prompts_and_kinds, sampling_settings
+from experiment_inference import CURRENT_KIND_SOURCE, prompts_and_kinds, sampling_settings
 from kaponir_worker import (FILES, RUNTIME_NAME, RUNTIME_SHA, RUNTIME_URL,
                             Worker, configuration, http_json, schema_prompt)
 from privacy_policy_experiment import (VARIANTS, common_batches, metrics, payload,
@@ -195,6 +195,14 @@ def make_plan(args, cases, case_data, sources, instructions, kinds, batches):
         model_profile = None
     if model_profile:
         quantization = model_profile.get('quantization', quantization)
+    frozen = getattr(args, 'frozen_reference_kinds', False)
+    if frozen:
+        if not (getattr(args, 'paired_reference', False) and getattr(args, 'prepare_only', False)):
+            raise ValueError('frozen_reference_kinds_require_paired_preparation')
+        from privacy_abcd_reference import REFERENCE_KINDS, frozen_kind_source
+        kind_source = frozen_kind_source()
+    else:
+        kind_source = CURRENT_KIND_SOURCE
     signatures = {'settings': settings, 'git_head': revision,
         'case_data_sha256': digest(case_data),
         'source_sha256': case_data['source_sha256'],
@@ -202,7 +210,7 @@ def make_plan(args, cases, case_data, sources, instructions, kinds, batches):
         'policy_sha256': file_sha(args.policy),
         'kinds_sha256': digest(kinds),
         'code_sha256': {name: file_sha(ROOT / 'scripts' / name) for name in producer_files},
-        'kind_source_sha256': file_sha(ROOT / 'crates/kaponir-core/src/kinds.rs'),
+        'kind_source_sha256': file_sha(kind_source),
         'model_artifact': list(FILES[args.model]), 'quantization': quantization,
         'quality_contract': getattr(args, 'quality_contract', {
             'dataset': 'calibration-controls-v1', 'reference_classes': ['mask', 'keep']}),
@@ -210,6 +218,8 @@ def make_plan(args, cases, case_data, sources, instructions, kinds, batches):
         'declared_profile_deviations': {key: {'requested': value, 'declared': model_profile[key]}
             for key, value in settings.items() if model_profile and key in model_profile
             and model_profile[key] != value}}
+    if frozen:
+        signatures['kind_source_path'] = REFERENCE_KINDS
     requests = []
     for variant in variants:
         for index, batch in enumerate(batches):

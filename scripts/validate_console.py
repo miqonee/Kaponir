@@ -687,7 +687,7 @@ def main():
                 page.on('pageerror', lambda error: errors.append(str(error)))
                 page.goto(base + '/ui/#overview')
                 page.locator('#summary-cards .metric-value').first.wait_for()
-                assert page.locator('.task-home').bounding_box()['y'] < 300
+                assert page.locator('.performance-panel').bounding_box()['y'] < 300
                 assert page.locator('#summary-cards').bounding_box()['y'] < 800
                 api('/api/v1/connections', {'kind': 'openai', 'name': 'Fixture', 'base_url': upstream, 'api_key': 'fixture-key', 'pool': True, 'models': ['fixture-model'], 'auto_models': False})
                 page.locator('#overview-refresh').click()

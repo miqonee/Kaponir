@@ -1,5 +1,5 @@
 "use strict";
-const ReviewUI = { data: null, view: "pending", selected: new Map(), drafts: new Map(), offset: 0, busy: false,
+const ReviewUI = { data: null, view: "pending", selected: new Map(), excluded: new Set(), resolvedPicks: new Map(), drafts: new Map(), offset: 0, busy: false,
   request: 0, selectionVersion: 0, groups: false, jobs: new Map(), modelSource: "", selectionKey: "", keys: new URLSearchParams(location.search).get("review_keys") || "" };
 const reviewReasons = {
   review_unknown_kind: "В ответе модели неизвестный тип значения.",
@@ -89,13 +89,11 @@ function reviewDraft(item) {
   return ReviewUI.drafts.get(item.key);
 }
 function selectReviewItem(item, checked) {
+  if (ReviewUI.stale || !ReviewUI.data) return;
   ++ReviewUI.selectionVersion;
-
-  if (ReviewUI.snapshot) {
-    if (checked) ReviewUI.excluded.delete(item.key); else ReviewUI.excluded.add(item.key);
-  } else if (checked) ReviewUI.selected.set(item.key, item); else ReviewUI.selected.delete(item.key);
-  if(ReviewUI.snapshot && pickedCount()===0)clearPicking();
-  renderReviewSelection(); return checked;
+  updateReviewPick(item,checked,explicitReviewMembership());
+  if (ReviewUI.snapshot && !pickedCount()) clearPicking();
+  refreshReviewChecks(); renderReviewSelection();
 }
 function findingOrigin(item) {
   if (item.origin === "detector") return tr("Быстрый детектор");
@@ -485,28 +483,104 @@ function reviewFilters() {
 }
 function clearPicking() {
   ++ReviewUI.selectionVersion;
-  ReviewUI.snapshot = null; ReviewUI.excluded = new Set(); ReviewUI.selected.clear();
+  ReviewUI.snapshot = null; ReviewUI.excluded = new Set(); ReviewUI.selected.clear(); ReviewUI.resolvedPicks.clear();
 }
-function picked(item) {return ReviewUI.snapshot ? !ReviewUI.excluded.has(item.key) : ReviewUI.selected.has(item.key);}
-function pickedCount() {return ReviewUI.snapshot ? ReviewUI.snapshot.total - ReviewUI.excluded.size : ReviewUI.selected.size;}
+function reviewMembers(row) { return row.occurrence_keys || [row.key]; }
+function explicitReviewMembership() {
+  const owners=new Map();
+  for (const [key,row] of ReviewUI.selected)
+    for (const id of reviewMembers(row))
+      if (!ReviewUI.resolvedPicks.get(key)?.has(id)) owners.set(id,key);
+  return owners;
+}
+function reviewPick(row, owners) {
+  const groups=new Set();
+  let selected=0;
+  if(ReviewUI.snapshot) {
+    for (const [key,group] of Object.entries(row.selection_groups || {})) {
+      const count=group.ids.filter(id=>!ReviewUI.resolvedPicks.get(key)?.has(id)).length;
+      if (!count) continue;
+      groups.add(key);
+      if (!ReviewUI.excluded.has(key)) selected+=count;
+    }
+  } else {
+    for (const id of reviewMembers(row)) {
+      if (!owners.has(id)) continue;
+      groups.add(owners.get(id)); selected++;
+    }
+  }
+  return {groups,selected,enabled:!ReviewUI.snapshot || groups.size>0,partial:selected>0 && selected<reviewMembers(row).length};
+}
+function updateReviewPick(row, checked, owners) {
+  const {groups}=reviewPick(row,owners);
+  if(ReviewUI.snapshot) {
+    for (const key of groups) {
+      if (checked) ReviewUI.excluded.delete(key); else ReviewUI.excluded.add(key);
+    }
+  } else if(checked && !groups.size) {
+    ReviewUI.selected.set(row.key,row); ReviewUI.resolvedPicks.delete(row.key);
+    for (const id of reviewMembers(row)) owners.set(id,row.key);
+  } else if(!checked) {
+    for (const key of groups) {
+      for (const id of reviewMembers(ReviewUI.selected.get(key))) owners.delete(id);
+      ReviewUI.selected.delete(key); ReviewUI.resolvedPicks.delete(key);
+    }
+  }
+}
+function reconcileReviewPick(row, actedIds, snapshot) {
+  if (snapshot !== ReviewUI.snapshot) return;
+  const applied = new Set(actedIds);
+  const groups = snapshot ? Object.entries(row.selection_groups || {}) :
+    [...ReviewUI.selected].map(([key,item])=>[key,{ids:reviewMembers(item),size:reviewMembers(item).length}]);
+  for (const [key,{ids,size}] of groups) {
+    if (snapshot && ReviewUI.excluded.has(key)) continue;
+    const matched=ids.filter(id=>applied.has(id));
+    if (!matched.length) continue;
+    const resolved=ReviewUI.resolvedPicks.get(key) || new Set();
+    for (const id of matched) resolved.add(id);
+    if (resolved.size===size) {
+      if (snapshot) ReviewUI.excluded.add(key); else ReviewUI.selected.delete(key);
+      ReviewUI.resolvedPicks.delete(key);
+    } else ReviewUI.resolvedPicks.set(key,resolved);
+  }
+}
+function pickedCount() {return ReviewUI.snapshot ? ReviewUI.snapshot.total-ReviewUI.excluded.size : ReviewUI.selected.size;}
 async function selectedPayload(items, includeOccurrences = false) {
-  function explicit(rows) {
+  function explicit(rows, frozen=false) {
     const keys=[],prefixes={};
     for (const item of rows) {
+      const resolved=frozen ? ReviewUI.resolvedPicks.get(item.key) : null;
+      const remaining=reviewMembers(item).filter(id=>!resolved?.has(id));
       const prefix = item.path_group?.prefix || defaultDirectory(item);
-      if (includeOccurrences && prefix) {
-        for (const key of item.occurrence_keys || [item.key]) prefixes[key]=prefix;
-      }
-      keys.push(...(includeOccurrences ? item.occurrence_keys || [item.key] : item.path_group?.paths.map(p=>p.keys[0]) || [item.key]));
+      if (includeOccurrences && prefix) for (const id of remaining) prefixes[id]=prefix;
+      const ids=includeOccurrences ? remaining : item.path_group?.paths.map(path=>path.keys.find(id=>!resolved?.has(id))) || [remaining.includes(item.key) ? item.key : remaining[0]];
+      keys.push(...ids.filter(Boolean));
     }
     return Object.keys(prefixes).length ? {keys,prefixes} : {keys};
   }
   if (items) return explicit(items);
   if (ReviewUI.snapshot) return {snapshot:ReviewUI.snapshot.snapshot,excluded:[...ReviewUI.excluded]};
-  if (ReviewUI.selected.size) return explicit(ReviewUI.selected.values());
+  if (ReviewUI.selected.size) return explicit(ReviewUI.selected.values(),true);
   if(ReviewUI.data?.snapshot)return {snapshot:ReviewUI.data.snapshot};
   const snapshot = await api("/api/v1/ui/review/selection",{method:"POST",body:reviewFilters()});
   return {snapshot:snapshot.snapshot};
+}
+async function selectAllByFilter() {
+  const {data, request, selectionVersion} = ReviewUI;
+  // A snapshot reply belongs to the displayed result, not to a later refresh.
+  const current = () => data && ReviewUI.data === data && !ReviewUI.stale && location.hash === "#review" &&
+    request === ReviewUI.request && selectionVersion === ReviewUI.selectionVersion;
+  if (!current()) return;
+  let snap;
+  try {
+    snap = await api("/api/v1/ui/review/selection", {method:"POST", body:reviewFilters()});
+  } catch (error) {
+    if (current()) throw error;
+    return;
+  }
+  if (!current()) return;
+  clearPicking(); ReviewUI.snapshot = snap.total ? snap : null;
+  await loadReview();
 }
 function findingSource(item) {
   if (item.path_group?.source_count>1) return tr("Источников · {{0}}",[number(item.path_group.source_count)]);
@@ -631,6 +705,7 @@ async function adjacentFinding(key, step) {
   }
   const item = data.items[target - data.offset];
   if (!item) return;
+  revealReviewRow(item.key);
   showFinding(item, false);
   const button = $("#finding-detail").querySelector(step > 0 ? ".next-finding" : ".previous-finding");
   (button.disabled ? $("#finding-detail .back-to-findings") : button).focus({preventScroll:true});
@@ -655,7 +730,7 @@ function showFinding(item, moveFocus = true) {
   if(item.job_recommendation && item.job_recommendation.job_id!==item.recommendation?.job_id){
     card.prepend(h("p",{class:"inline-notice"},tr("Решение в этом задании")," · ",item.job_recommendation.reason||reviewError(item.job_recommendation.error)));
   }
-  const close=workButton("Назад к списку",()=>{showFinding(null);document.getElementById("finding-"+item.key)?.focus();}, "text-button back-to-findings");
+  const close=workButton("Назад к списку",()=>{revealReviewRow(item.key);showFinding(null);document.getElementById("finding-"+item.key)?.focus();}, "text-button back-to-findings");
   const data=ReviewUI.data, position=data.offset+data.items.findIndex(row=>row.key===item.key)+1;
   const nav=h("nav", {class:"finding-pager","aria-label":tr("Просмотр находок")}, close,
     h("span", {class:"hint"}, tr("{{0}} из {{1}}", [position, data.total])),
@@ -671,17 +746,19 @@ function showFinding(item, moveFocus = true) {
     if(matchMedia("(max-width: 800px)").matches)detail.scrollIntoView({block:"start"});
   }
 }
-function findingRow(item) {
+function findingRow(item, owners) {
   const issue = pendingFinding(item) && !activeReview(item) ? reviewIssue(item) : null;
   const rule = item.decision?.rule_id ? item.decision : item.document_rule ||
     (pendingFinding(item) && !item.proposal?.declined ? item.proposal : null);
   const withoutRule = !rule && ["dismissed","rejected"].includes(item.state);
   const scope = rule?.scope || item.scope;
-  const checkbox=h("input",{type:"checkbox",checked:picked(item),"aria-label":tr("Выбрать значение: {{0}}",[item.value]),
-    onchange:event=>{selectReviewItem(item,event.target.checked);row.classList.toggle("picked",picked(item));syncPageCheck();}});
+  const pick=reviewPick(item,owners);
+  const checkbox=h("input",{type:"checkbox","aria-label":tr("Выбрать значение: {{0}}",[item.value]),
+    onchange:event=>selectReviewItem(item,event.target.checked)});
+  updateReviewCheck(checkbox,pick);
   const record=h("button",{class:"finding-value",id:"finding-"+item.key,"aria-controls":"finding-detail",
     "aria-expanded":String(item.key===ReviewUI.detailKey),onclick:()=>showFinding(item)},item.value);
-  const row=h("tr",{class:picked(item)?"picked":"",onclick:e=>{
+  const row=h("tr",{class:pick.selected?"picked":"","data-review-row":item.key,onclick:e=>{
     if (!e.target.closest("button,input,label,a,select") && !e.target.closest("td:first-child") && window.getSelection()?.isCollapsed) showFinding(item);
   }},h("td",{},h("label",{class:"row-check"},checkbox)),
     h("td",{},record,item.path_group ? h("small",{class:"hint"},pathGroupCounts(item.path_group.paths)) : item.occurrence_keys ? h("small",{class:"hint"},tr("Вхождений · {{0}}",[number(item.occurrence_keys.length)])) : null,h("small",{class:"mobile-source"},findingSource(item))),
@@ -690,16 +767,48 @@ function findingRow(item) {
     h("td",{},h("span",{class:"event-status finding-status", "data-issue":!!issue, "data-proposal":!!item.proposal && !item.proposal.declined && pendingFinding(item)},decisionStatus(item)),issue ? h("small",{class:"hint review-issue"},reviewError(issue)) : null,item.deferred_at ? h("small",{class:"hint"},tr("Отложено")) : null,item.in_dataset?h("small",{class:"hint"},datasetMark(item)):null));
   return row;
 }
-function syncPageCheck() {
-  const current=ReviewUI.data?.items || [], count=current.filter(picked).length;
-  $("#review-select-page").checked=!!count && count===current.length;
-  $("#review-select-page").indeterminate=count>0 && count<current.length;
+function updateReviewCheck(input,pick) {
+  input.checked=pick.selected>0; input.indeterminate=pick.partial; input.disabled=ReviewUI.stale || !pick.enabled;
+}
+function syncPageCheck(owners) {
+  const states=ReviewUI.data?.items.map(item=>reviewPick(item,owners)).filter(pick=>pick.enabled)||[];
+  const all=states.every(pick=>pick.selected&&!pick.partial), some=states.some(pick=>pick.selected);
+  const input=$("#review-select-page");
+  input.checked=some&&all; input.indeterminate=some&&!all; input.disabled=ReviewUI.stale||!states.length;
+}
+function refreshReviewChecks() {
+  const owners=explicitReviewMembership(),items=new Map(ReviewUI.data.items.map(item=>[item.key,item]));
+  for (const row of $("#review-list").querySelectorAll("[data-review-row]")) {
+    const item=items.get(row.dataset.reviewRow);
+    if (!item) continue;
+    const pick=reviewPick(item,owners);
+    updateReviewCheck(row.querySelector("input"),pick);row.classList.toggle("picked",pick.selected>0);
+  }
+  syncPageCheck(owners);
+}
+const REVIEW_WINDOW = 100;
+function reviewWindowFor(index) { return Math.max(0,Math.floor(index/REVIEW_WINDOW)*REVIEW_WINDOW); }
+function revealReviewRow(key) {
+  const index=ReviewUI.data?.items.findIndex(item=>item.key===key) ?? -1;
+  if (ReviewUI.stale || index<0 || reviewWindowFor(index)===(ReviewUI.windowStart||0)) return;
+  ReviewUI.windowStart=reviewWindowFor(index); renderReview();
+}
+async function goReviewPage(offset) {
+  if (ReviewUI.stale) return;
+  ReviewUI.offset=offset;
+  const data=await loadReview();
+  if (!data || data!==ReviewUI.data || location.hash!=="#review" || document.activeElement!==document.body) return;
+  const target=$("#review-list .finding-value") || $("#review-list");
+  target.focus({preventScroll:true}); target.scrollIntoView({block:"nearest"});
 }
 function renderReview() {
   const data=ReviewUI.data;
   if (!data) return;
-  $("#review-groups").disabled = !data.items.length;
+  $("#review-groups").disabled = ReviewUI.stale || !data.items.length;
   const nodes=[];
+  const start=ReviewUI.windowStart=Math.min(ReviewUI.windowStart||0,reviewWindowFor(data.items.length-1));
+  const visible=data.items.slice(start,start+REVIEW_WINDOW);
+  const owners=explicitReviewMembership();
   const filters=reviewFilters();
   const filtered=!!(filters.q || filters.kind || filters.action || filters.source!=="all" || filters.sort!=="recent");
   const hasFilters = filtered || filters.status !== ReviewUI.view;
@@ -714,7 +823,19 @@ function renderReview() {
       h("thead", {}, h("tr", {}, columns.map((label, index) =>
         h("th", {scope:"col", class:index === 2 ? "source-cell" : null},
           index === 0 ? h("span", {class:"sr-only"}, tr(label)) : tr(label))))),
-      h("tbody", {}, items.map(findingRow)));
+      h("tbody", {}, items.map(item=>findingRow(item,owners))));
+  }
+  if (data.items.length>REVIEW_WINDOW) {
+    const shift = step => {
+      if (ReviewUI.stale) return;
+      ReviewUI.windowStart=start+step*REVIEW_WINDOW; renderReview();
+      const first=$("#review-list .finding-value");
+      first?.focus({preventScroll:true}); first?.scrollIntoView({block:"nearest"});
+    };
+    nodes.push(h("nav",{class:"review-window","aria-label":tr("Строки загруженной страницы")},
+      workButton("Предыдущие строки",()=>shift(-1),"text-button",ReviewUI.stale || !start),
+      h("span",{class:"hint"},tr("Строки {{0}}–{{1}} из {{2}} на странице",[start+1,start+visible.length,data.items.length])),
+      workButton("Следующие строки",()=>shift(1),"text-button",ReviewUI.stale || start+visible.length>=data.items.length)));
   }
   if(!data.items.length) {
     const scoped=!!(ReviewUI.jobId || ReviewUI.learningJob || ReviewUI.keys || ReviewUI.filterSet);
@@ -730,16 +851,16 @@ function renderReview() {
   }
   else if(ReviewUI.groups) {
     const groups = new Map();
-    for (const item of data.items) {
+    for (const item of visible) {
       if (!groups.has(item.kind)) groups.set(item.kind, []);
       groups.get(item.kind).push(item);
     }
     for (const [kind, items] of groups) nodes.push(h("details",{open:true,class:"review-group"},h("summary",{},kindLabel(kind)),table(items,kindLabel(kind))));
-  } else nodes.push(table(data.items,tr("Находки")));
+  } else nodes.push(table(visible,tr("Находки")));
   $("#review-list").replaceChildren(...nodes);
-  $("#review-pagination").replaceChildren(workButton("Назад",()=>{ReviewUI.offset-=data.limit;loadReview(true);},"secondary",!ReviewUI.offset),
+  $("#review-pagination").replaceChildren(workButton("Назад",()=>goReviewPage(data.offset-data.limit),"secondary",!data.offset),
     h("span",{class:"hint"},tr("{{0}}–{{1}} из {{2}}",[data.total?data.offset+1:0,data.offset+data.items.length,data.total])),
-    workButton("Далее",()=>{ReviewUI.offset+=data.limit;loadReview(true);},"secondary",data.offset+data.limit>=data.total));
+    workButton("Далее",()=>goReviewPage(data.offset+data.limit),"secondary",data.offset+data.limit>=data.total));
   if(ReviewUI.detailKey) {
     const item=data.items.find(i=>i.key===ReviewUI.detailKey);
     if (item && ReviewUI.detailVersion !== JSON.stringify([item, activeReview(item)?.id, activeReview(item)?.state, I18N.language, data.editable])) {
@@ -751,7 +872,7 @@ function renderReview() {
     }
     else if(!item)showFinding(null,false);
   }
-  syncPageCheck();renderReviewSelection();
+  syncPageCheck(owners);renderReviewSelection();
 }
 function renderReviewSelection() {
   const data=ReviewUI.data, panel=$("#review-selection"), quick=$("#review-quick-actions");
@@ -807,12 +928,8 @@ function renderReviewSelection() {
   quick.replaceChildren();
   const selectAll = $("#review-select-all");
   selectAll.replaceChildren();
-  if(!ReviewUI.snapshot && data.total>selected)selectAll.append(workButton(tr("Выбрать все {{0}} по фильтру",[data.total]),async()=>{
-    const version = ReviewUI.selectionVersion;
-    const snap = await api("/api/v1/ui/review/selection", {method:"POST", body:reviewFilters()});
-    if (location.hash !== "#review" || version !== ReviewUI.selectionVersion) return;
-    clearPicking();ReviewUI.snapshot=snap;renderReview();
-  }));
+  if(!ReviewUI.snapshot && data.total>selected)
+    selectAll.append(workButton(tr("Выбрать все {{0}} по фильтру",[data.total]),selectAllByFilter));
   if(selected)selectionHead.append(workButton("Снять выбор",()=>{clearPicking();renderReview(); $("#review-select-page").focus({preventScroll:true});}));
   const eligible = item => pendingFinding(item) && item.proposal && !item.proposal.declined &&
     (!ReviewUI.jobId || item.proposal.job === ReviewUI.jobId);
@@ -823,11 +940,10 @@ function renderReviewSelection() {
       const selection = await selectedPayload();
       const matches = [];
       for (let offset = 0; offset < data.total; offset += 250) {
-        const params = new URLSearchParams({...reviewFilters(), offset, limit:250});
-        if (selection.snapshot) params.set("snapshot", selection.snapshot);
+        const params = new URLSearchParams({...reviewFilters(),status:"selection",snapshot:selection.snapshot,offset,limit:250});
         const page = await api("/api/v1/ui/review?" + params);
         if (location.hash !== "#review" || version !== ReviewUI.selectionVersion) return;
-        matches.push(...page.items.filter(item => !ReviewUI.excluded.has(item.key) && eligible(item)));
+        matches.push(...page.items.filter(item => !ReviewUI.excluded.has(item.snapshot_key || item.key) && eligible(item)));
         if (offset+page.limit >= page.total) break;
       }
       if (matches.length) confirmReview(matches,operation);
@@ -893,7 +1009,7 @@ function pendingFinding(item) {
   return item.state === "open" || item.state === "pending";
 }
 async function closeSelectedFindings() {
-  if (ReviewUI.busy || !pickedCount()) return;
+  if (ReviewUI.busy || ReviewUI.stale || !pickedCount()) return;
   const version = ReviewUI.selectionVersion;
   const selection = await selectedPayload(null, true);
   if (location.hash !== "#review" || version !== ReviewUI.selectionVersion || ReviewUI.busy) return;
@@ -926,16 +1042,17 @@ async function closeSelectedFindings() {
   }
 }
 async function maskSelectedFindings() {
+  if (ReviewUI.busy || ReviewUI.stale) return;
   const snapshot = ReviewUI.snapshot;
   let items = [...ReviewUI.selected.values()].filter(pendingFinding);
   if (snapshot) {
     const version = ReviewUI.selectionVersion, excluded = new Set(ReviewUI.excluded);
     items = [];
     for (let offset = 0; ; offset += 250) {
-      const params = new URLSearchParams({snapshot:snapshot.snapshot,status:snapshot.grouped?"selection":"all",offset,limit:250});
+      const params = new URLSearchParams({snapshot:snapshot.snapshot,status:"selection",offset,limit:250});
       const page = await api("/api/v1/ui/review?" + params);
       if (location.hash !== "#review" || version !== ReviewUI.selectionVersion || snapshot !== ReviewUI.snapshot) return;
-      items.push(...page.items.filter(item => pendingFinding(item) && !excluded.has(item.key)));
+      items.push(...page.items.filter(item => pendingFinding(item) && !excluded.has(item.snapshot_key || item.key)));
       if (offset + page.items.length >= page.total) break;
     }
   }
@@ -973,7 +1090,7 @@ function setReviewBusy(busy) {
   $("#finding-detail").setAttribute("aria-busy", String(busy));
 }
 async function applyReview(entries, fromCard = false, seen = fromCard ? displayedExcerpt(entries[0].item) : null) {
-  if (ReviewUI.busy) return;
+  if (ReviewUI.busy || ReviewUI.stale || !ReviewUI.data) return;
   const page = ReviewUI.data, first = entries[0];
   const navigation = findingNavigation;
   const advance = fromCard && entries.length === 1 && ReviewUI.detailKey === first.item.key;
@@ -990,14 +1107,15 @@ async function applyReview(entries, fromCard = false, seen = fromCard ? displaye
     try {
       const result = item.path_group && entry.action==="mask" ? await api("/api/v1/ui/review/path-prefix",{method:"POST",body:{keys:entry.keys || item.occurrence_keys,prefix:entry.prefix || item.path_group.prefix,scope:item.scope}}) : await api(`/api/v1/ui/review/${item.origin}/${encodeURIComponent(item.id)}/${entry.action}`, {
         method:"POST", body:{kind:entry.kind, scope:entry.scope, proposal_id:entry.proposal_id, whole_path:entry.whole_path,
-          occurrences:item.occurrence_keys, seen_excerpt:seen}});
+          occurrences:item.occurrence_keys, expected_excerpt:item.excerpt_id, seen_excerpt:seen}});
       checked += result.dataset?.checked || 0;
       drafts += result.dataset?.drafts || 0;
       if (result.dataset?.error) captureError = true;
       if (result.state === "conflict") throw new Error(reviewError("existing_rule"));
       if (result.already_covered) covered++; else applied++;
-      ReviewUI.selected.delete(item.key); ReviewUI.drafts.delete(item.key);
-      if (snapshot && snapshot === ReviewUI.snapshot) ReviewUI.excluded.add(item.key);
+      ReviewUI.drafts.delete(item.key);
+      const acted = result.closed_keys || (entry.action==="decline-proposal" ? [item.key] : entry.keys || reviewMembers(item));
+      reconcileReviewPick(item,acted,snapshot);
     } catch (error) { failures.push(reviewFailure(item, error)); }
     const processed = applied + covered + failures.length;
     if (processed < entries.length && performance.now() - lastProgress >= 1000) {
@@ -1047,6 +1165,7 @@ async function applyReview(entries, fromCard = false, seen = fromCard ? displaye
     next = updated.items[target - updated.offset];
   }
   if (next && next.key !== key && location.hash === "#review") {
+    revealReviewRow(next.key);
     showFinding(next,false);
     $("#finding-detail h2").focus({preventScroll:true});
     document.getElementById("finding-"+next.key)?.scrollIntoView({block:"nearest"});
@@ -1056,7 +1175,7 @@ async function applyReview(entries, fromCard = false, seen = fromCard ? displaye
   }
 }
 async function requestReview(item, scenario) {
-  if(ReviewUI.busy)return;
+  if(ReviewUI.busy || ReviewUI.stale)return;
   if(!ReviewUI.data?.sources.some(s=>s.provider!=="none")){showTab("settings");return;}
   setReviewBusy(true);renderReviewSelection();
   try {
@@ -1085,62 +1204,79 @@ async function requestReview(item, scenario) {
     $("#finding-detail .decision-summary h3")?.focus({preventScroll:true});
 }
 function lockReviewResults(locked) {
-  for (const id of ["review-pagination", "review-list", "review-selection", "review-quick-actions", "review-select-all"]) $("#" + id).inert = locked;
-  $("#review-select-page").disabled = locked || !ReviewUI.data?.items.length;
+  for (const id of ["review-pagination","review-list","review-selection","review-quick-actions","review-select-all"]) $("#" + id).inert=locked;
+  for (const name of ["#review-select-page","#review-groups"]) $(name).disabled=locked || !ReviewUI.data?.items.length;
+}
+function reviewLoadState(message) {
+  const state=$("#review-load-state");
+  state.textContent=message ? tr(message) : ""; state.hidden=!message;
 }
 async function loadReview(options) {
   clearTimeout(ReviewUI.filterTimer);
-  const preferenceVersion = captureVersion;
-  const request=++ReviewUI.request;
-  const background = options?.background === true;
+  const preferenceVersion=captureVersion, request=++ReviewUI.request;
+  const filters=reviewFilters(), size=$("#review-size").value;
+  const signature=JSON.stringify({...filters,snapshot:ReviewUI.filterSet||null,offset:ReviewUI.offset,limit:size});
+  const same=!!ReviewUI.data && ReviewUI.signature===signature;
+  const background=options?.background===true && same;
   for (const button of document.querySelectorAll("[data-review-view]"))
-    button.setAttribute("aria-pressed", String(button.dataset.reviewView === ReviewUI.view));
-  $("#review-advice-filter").hidden = ReviewUI.view !== "pending";
-  if (!background) lockReviewResults(true);
-  $("#review-list").setAttribute("aria-busy", "true");
+    button.setAttribute("aria-pressed",String(button.dataset.reviewView===ReviewUI.view));
+  $("#review-advice-filter").hidden=ReviewUI.view!=="pending";
+  if (!background) {
+    lockReviewResults(true); $("#finding-detail").inert=true;
+    reviewLoadState(same?"Обновляем находки…":"Загружаем находки…");
+    if (!same) {
+      if (ReviewUI.detailKey) showFinding(null,false);
+      ReviewUI.data=null; ReviewUI.windowStart=0;
+      $("#review-list").replaceChildren();$("#review-pagination").replaceChildren();
+      $("#review-match-count").textContent="";
+      $("#review-selection").hidden=true;$("#review-quick-actions").hidden=true;
+    }
+  }
+  $("#review-list").setAttribute("aria-busy","true");
   try {
-    const params=new URLSearchParams({...reviewFilters(),stable:true,offset:ReviewUI.offset,limit:$("#review-size").value});
+    const params=new URLSearchParams({...filters,stable:true,offset:ReviewUI.offset,limit:size});
+    if(ReviewUI.snapshot) params.set("selection_snapshot",ReviewUI.snapshot.snapshot);
     const data=await api("/api/v1/ui/review?"+params);
-    if(request!==ReviewUI.request)return;
-    if (!data.items.length && data.total && data.offset >= data.total) {
-      ReviewUI.offset = Math.floor((data.total-1)/data.limit)*data.limit;
+    if(request!==ReviewUI.request) return;
+    if (!data.items.length && data.total && data.offset>=data.total) {
+      ReviewUI.offset=Math.floor((data.total-1)/data.limit)*data.limit;
       return loadReview();
     }
-    ReviewUI.activeJobs = new Map();
-    for (const job of data.jobs) for (const key of job.page_keys || []) {
-      if (!ReviewUI.activeJobs.has(key)) ReviewUI.activeJobs.set(key,job);
+    ReviewUI.activeJobs=new Map();
+    for (const job of data.jobs) for(const key of job.page_keys||[]) {
+      if(!ReviewUI.activeJobs.has(key))ReviewUI.activeJobs.set(key,job);
     }
-    if (preferenceVersion === captureVersion) syncCapturePreference(data.capture_review, data.editable);
-    ReviewUI.data=data;ReviewUI.offset=data.offset;ReviewUI.browseSet=data.snapshot;
-    for(const item of data.items)if(ReviewUI.selected.has(item.key))ReviewUI.selected.set(item.key,item);
+    if (preferenceVersion===captureVersion) syncCapturePreference(data.capture_review,data.editable);
+    ReviewUI.data=data;ReviewUI.offset=data.offset;ReviewUI.browseSet=data.snapshot;ReviewUI.signature=signature;
+    ReviewUI.stale=false;reviewLoadState("");
     $("#review-badge").textContent=data.pending||"";$("#review-badge").hidden=!data.pending;
-    const focus = background ? document.activeElement : null;
-    const rowId = focus?.closest("#review-list tr")?.querySelector(".finding-value")?.id;
-    renderReview();
-    lockReviewResults(false);
-    $("#finding-detail").inert = ReviewUI.busy;
-    if (rowId) {
-      const value = document.getElementById(rowId);
+    const focus=background ? document.activeElement : null;
+    const rowId=focus?.closest("#review-list tr")?.querySelector(".finding-value")?.id;
+    lockReviewResults(false);renderReview();
+    $("#finding-detail").inert=ReviewUI.busy;
+    if(rowId) {
+      const value=document.getElementById(rowId);
       (focus.matches("input") ? value?.closest("tr")?.querySelector("input") : value)?.focus({preventScroll:true});
     }
     $("#review-result .review-load-error")?.remove();
     return data;
-  }catch(e){
-    if (request === ReviewUI.request) {
-      const result = $("#review-result");
-      result.querySelector(".review-load-error")?.remove();
-      result.append(h("span", {class:"review-load-error"},
-        reviewError(e.messageKey || e.message), workButton("Повторить", () => loadReview())));
-      // Keep stale rows inspectable, but do not act on an old bulk selection
-      // under a different filter or repeat a completed decision.
-      if (ReviewUI.data && !background) {
-        $("#review-list").inert = false;
-        for (const input of $("#review-list").querySelectorAll('input[type="checkbox"]')) input.disabled = true;
-        $("#finding-detail").inert = true;
-      }
+  } catch(e) {
+    if(request!==ReviewUI.request)return;
+    if(ReviewUI.snapshot && (e.messageKey||e.message)==="selection_expired") {
+      clearPicking();return loadReview();
     }
+    ReviewUI.stale=true;lockReviewResults(true);$("#finding-detail").inert=true;
+    reviewLoadState(same?"Обновить не удалось. Показаны последние загруженные находки.":"Не удалось загрузить находки.");
+    const result=$("#review-result");
+    result.querySelector(".review-load-error")?.remove();
+    result.append(h("span",{class:"review-load-error"},reviewError(e.messageKey||e.message),workButton("Повторить",()=>loadReview())));
+    if(same && ReviewUI.data) {
+      $("#review-list").inert=false;
+      for (const control of $("#review-list").querySelectorAll('input[type="checkbox"], .review-window button')) control.disabled=true;
+    }
+  } finally {
+    if(request===ReviewUI.request) $("#review-list").setAttribute("aria-busy","false");
   }
-  finally{if(request===ReviewUI.request)$("#review-list").setAttribute("aria-busy", "false");}
 }
 function localizeReviewKinds() {
   const input = $("#review-kind"), selected = input.value;
@@ -1153,7 +1289,7 @@ function changedFilter(event) {
   if (event?.type !== "input") return loadReview();
   clearTimeout(ReviewUI.filterTimer);
   ++ReviewUI.request;
-  lockReviewResults(true);
+  lockReviewResults(true);$("#finding-detail").inert=true;reviewLoadState("Загружаем находки…");
   $("#review-list").setAttribute("aria-busy", "true");
   ReviewUI.filterTimer = setTimeout(loadReview, 250);
 }
@@ -1182,13 +1318,12 @@ $("#review-refresh").onclick=()=>{ReviewUI.browseSet=null;loadReview();};
 $("#review-size").value=localStorage.getItem("kaponir-page-size")||"100";
 $("#review-size").onchange=e=>{localStorage.setItem("kaponir-page-size",e.target.value);ReviewUI.offset=0;loadReview();};
 $("#review-select-page").onchange=event=>{
+  if (ReviewUI.stale || !ReviewUI.data) return;
   ++ReviewUI.selectionVersion;
-  for(const item of ReviewUI.data?.items||[]) {
-    if(ReviewUI.snapshot){if(event.target.checked)ReviewUI.excluded.delete(item.key);else ReviewUI.excluded.add(item.key);}
-    else if(event.target.checked)ReviewUI.selected.set(item.key,item);else ReviewUI.selected.delete(item.key);
-  }
-  if(ReviewUI.snapshot && pickedCount()===0)clearPicking();
+  const owners=explicitReviewMembership();
+  for (const item of ReviewUI.data.items) updateReviewPick(item,event.target.checked,owners);
+  if(ReviewUI.snapshot && !pickedCount())clearPicking();
   renderReview();
 };
-$("#review-groups").onclick=e=>{ReviewUI.groups=!ReviewUI.groups;e.currentTarget.setAttribute("aria-pressed",String(ReviewUI.groups));renderReview();};
+$("#review-groups").onclick=e=>{if(ReviewUI.stale)return;ReviewUI.groups=!ReviewUI.groups;e.currentTarget.setAttribute("aria-pressed",String(ReviewUI.groups));renderReview();};
 TABS.review=loadReview;

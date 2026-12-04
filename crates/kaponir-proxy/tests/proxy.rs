@@ -6,6 +6,8 @@
 mod chat_commands;
 #[path = "proxy/mock_provider.rs"]
 mod mock_provider;
+#[path = "proxy/responses.rs"]
+mod responses;
 
 use axum::Router;
 use axum::extract::{Json, State as Axs};
@@ -2272,4 +2274,56 @@ async fn helm_files_and_tool_steps_are_masked_at_the_provider_and_visible_in_the
         assert_eq!(res.status(), 422);
     }
     assert_eq!(seen.lock().unwrap().len(), 10);
+}
+
+#[tokio::test]
+async fn opencode_title_cache_fill_counts_before_later_session_hit() {
+    async fn provider() -> Json<Value> {
+        Json(
+            json!({"choices":[{"message":{"role":"assistant","content":"Local session title"},"finish_reason":"stop"}]}),
+        )
+    }
+    let upstream = spawn(Router::new().route("/v1/chat/completions", post(provider))).await;
+    let base = spawn(kaponir_proxy::router(state(&upstream, None))).await;
+    let headers = [("x-opencode-session-id", "title-cache-fixture")];
+    let title = json!({"model":"test","messages":[{
+        "role":"user","content":"Here is the first message of the conversation:\n\n<message>\nA fixture question\n</message>\n\nReply with only the title."
+    }]});
+    let later =
+        json!({"model":"test","messages":[{"role":"user","content":"Local session title"}]});
+    for (n, req) in [&title, &later].into_iter().enumerate() {
+        let response = post_json(format!("{base}/v1/chat/completions"), req, &headers).await;
+        assert!(response.status().is_success());
+        response.bytes().await.unwrap();
+        let snapshot = traffic_snapshot(&base, n as u64 + 1).await;
+        let event = &snapshot["traffic"]["events"][0];
+        let cache = &event["usage"]["mask_cache"];
+        assert_eq!(cache["measured_requests"], 1);
+        assert_eq!(cache["bypassed"], 0);
+        if n == 0 {
+            assert_eq!(event["request_kind"], "session_title");
+            assert_eq!(cache["misses"], 2);
+            assert_eq!(cache["hits"], 0);
+            assert_eq!(
+                snapshot["traffic"]["session_titles"][event["session_id"].as_str().unwrap()],
+                "Local session title"
+            );
+        } else {
+            assert_eq!(cache["hits"], 1);
+            assert_eq!(cache["misses"], 0);
+            let total = &snapshot["traffic"]["total"]["usage"]["mask_cache"];
+            assert_eq!(
+                *total,
+                json!({"hits":1,"misses":2,"bypassed":0,"measured_requests":2})
+            );
+            let hour = &snapshot["traffic"]["hours"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["usage"]["mask_cache"];
+            if snapshot["traffic"]["hours"].as_array().unwrap().len() == 1 {
+                assert_eq!(hour, total);
+            }
+        }
+    }
 }

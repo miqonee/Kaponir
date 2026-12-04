@@ -296,3 +296,85 @@ fn disabled_directory_pack_stays_installed_and_failed_enable_preserves_config() 
     assert_eq!(std::fs::read(home.config_path()).unwrap(), before);
     assert!(!has_pack(&control.build_engine().unwrap()));
 }
+
+#[test]
+fn settings_v1_omits_stop_phrases_and_keeps_the_destination_policy() {
+    const KEY: &str = "proxy:stop-phrases:v1";
+    let source = Temp::new();
+    let target = Temp::new();
+    let baseline = source.0.export_settings(false).unwrap();
+    let policy = |text| {
+        serde_json::to_vec(&json!({"revision":1,"rules":[{
+            "id":"a".repeat(32),"name":"Local fixture policy","phrase":text
+        }]}))
+        .unwrap()
+    };
+    source
+        .vault()
+        .set_private_setting(KEY, &policy("quiet\ngarden"))
+        .unwrap();
+    let existing = policy("separate local note");
+    target.vault().set_private_setting(KEY, &existing).unwrap();
+    for include_secrets in [false, true] {
+        let bundle = source.0.export_settings(include_secrets).unwrap();
+        assert!(bundle.get("stop_phrase_rules_omitted").is_none());
+        assert!(!bundle.to_string().contains("quiet"));
+        assert!(!bundle.to_string().contains("Local fixture policy"));
+        if !include_secrets {
+            assert_eq!(bundle, baseline);
+        }
+        target.0.import_settings(bundle).unwrap();
+        assert_eq!(
+            target.vault().private_setting(KEY).unwrap().unwrap(),
+            existing
+        );
+    }
+    let path = source.0.dir.join("transfer.json");
+    let export = Command::new(env!("CARGO_BIN_EXE_kaponir"))
+        .arg("--home")
+        .arg(&source.0.dir)
+        .args(["config", "export", "--output"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(export.status.success(), "{export:?}");
+    assert!(
+        String::from_utf8_lossy(&export.stderr)
+            .contains("Stop phrases omitted from the settings file: 1 rule(s)")
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap(),
+        baseline
+    );
+    for omitted in [None, Some(0), Some(3)] {
+        let mut incoming = baseline.clone();
+        if let Some(count) = omitted {
+            incoming["stop_phrase_rules_omitted"] = json!(count);
+        }
+        std::fs::write(&path, serde_json::to_vec(&incoming).unwrap()).unwrap();
+        let import = Command::new(env!("CARGO_BIN_EXE_kaponir"))
+            .arg("--home")
+            .arg(&target.0.dir)
+            .args(["config", "import"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(import.status.success(), "{import:?}");
+        let warning = String::from_utf8_lossy(&import.stderr);
+        assert!(warning.contains("Local stop phrases were not changed"));
+        assert_eq!(
+            warning.contains("The settings file omitted"),
+            omitted == Some(3)
+        );
+        if omitted == Some(3) {
+            assert!(
+                warning
+                    .contains("The settings file omitted 3 stop-phrase rule(s) from the source.")
+            );
+        }
+        assert_eq!(
+            target.vault().private_setting(KEY).unwrap().unwrap(),
+            existing
+        );
+    }
+}

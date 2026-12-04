@@ -180,29 +180,15 @@ impl Examples {
 
 pub(crate) struct ExampleIndex {
     by_value: HashSet<String>,
-    by_finding: HashMap<String, String>,
-}
-
-impl ExampleIndex {
-    pub(crate) fn status(&self, id: &str) -> Option<&String> {
-        self.by_finding.get(id)
-    }
 }
 pub(crate) fn example_index(v: &SqliteVault) -> anyhow::Result<ExampleIndex> {
     let mut by_value = HashSet::new();
-    let mut by_finding = HashMap::new();
     for row in example_rows(v)? {
         if let Some(value) = row["value"].as_str() {
             by_value.insert(value.to_owned());
         }
-        if let (Some(id), Some(status)) = (row["id"].as_str(), row["status"].as_str()) {
-            by_finding.insert(id.to_owned(), status.to_owned());
-        }
     }
-    Ok(ExampleIndex {
-        by_value,
-        by_finding,
-    })
+    Ok(ExampleIndex { by_value })
 }
 const MODULE: &str = "dataset:module";
 const CAPTURE: &str = "dataset:capture-review";

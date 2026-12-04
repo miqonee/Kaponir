@@ -284,6 +284,38 @@ def check_manual_mask(page, base, api):
     ]
     assert api('/api/v1/rules') == rules_before
 
+    for method, amount, second in [('explicit','725 USD','735 USD'),('filter','825 USD','835 USD')]:
+        prefix = f'card-count-{method}-'
+        def seed(value, label):
+            api('/api/v1/ui/discover', {
+                'documents':[{'name':prefix+label+'.txt','text':'Цена: '+value}], 'remember': True,
+            })
+        seed(amount,'first')
+        seed(amount,'second')
+        seed(second,'other')
+        review.locator('#review-query').fill(prefix)
+        if method=='filter':
+            review.get_by_role('button',name='Выбрать все 2 по фильтру').click()
+            expect(toolbar).to_contain_text('Выбрано: 2')
+        else:
+            for value in [amount,second]:
+                review.get_by_role('checkbox',name='Выбрать значение: '+value,exact=True).check()
+        seed(amount,'late')
+        seed('945 USD','unselected')
+        review.locator('#review-refresh').click()
+        group_pick=review.get_by_role('checkbox',name='Выбрать значение: '+amount,exact=True)
+        expect(group_pick).to_have_js_property('indeterminate',True)
+        if method=='filter':
+            outside=review.get_by_role('checkbox',name='Выбрать значение: 945 USD',exact=True)
+            expect(outside).to_be_disabled()
+            expect(outside).not_to_be_checked()
+        review.get_by_role('button',name=amount,exact=True).click()
+        detail.get_by_role('button',name='Отклонить находку',exact=True).click()
+        expect(toolbar).to_contain_text('Выбрано: 1')
+        pending=api('/api/v1/ui/review?q='+prefix)['items']
+        assert {row['value'] for row in pending}=={second,'945 USD'}, pending
+        toolbar.get_by_role('button',name='Снять выбор').click()
+
     many = ['zorgmanualpage' + chr(97 + i // 26) + chr(97 + i % 26) for i in range(251)]
     for start in range(0, len(many), 100):
         paths = '\n'.join('/srv/' + name + '/config.toml' for name in many[start:start + 100])
@@ -291,7 +323,7 @@ def check_manual_mask(page, base, api):
     review.locator('#review-query').fill('zorgmanualpage')
     review.get_by_role('button', name='Выбрать все 251 по фильтру').click()
     # A live list refresh must not cancel the user's multi-page selection.
-    bulk_read = re.compile(r'/api/v1/ui/review\?snapshot=[^&]+&status=all&offset=0&limit=250$')
+    bulk_read = re.compile(r'/api/v1/ui/review\?snapshot=[^&]+&status=selection&offset=0&limit=250$')
     held = []
     page.route(bulk_read, lambda route: held.append(route))
     with page.expect_request(bulk_read):
