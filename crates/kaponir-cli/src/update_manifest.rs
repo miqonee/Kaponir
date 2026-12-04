@@ -517,7 +517,8 @@ fn lower_hex<const N: usize>(text: &str) -> Result<[u8; N]> {
 
     ensure!(text.len() == N * 2, "incorrect hex length");
     let mut bytes = [0; N];
-    for (out, pair) in bytes.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+    let (pairs, _) = text.as_bytes().as_chunks::<2>();
+    for (out, pair) in bytes.iter_mut().zip(pairs) {
         *out = nibble(pair[0])? * 16 + nibble(pair[1])?;
     }
     Ok(bytes)
