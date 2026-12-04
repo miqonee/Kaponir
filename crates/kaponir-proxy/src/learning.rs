@@ -5275,8 +5275,10 @@ mod tests {
 
     #[test]
     fn helper_changes_only_local_cache_identity_when_enabled() {
-        let mut a = AnalysisSettings::default();
-        a.provider = "local".into();
+        let mut a = AnalysisSettings {
+            provider: "local".into(),
+            ..Default::default()
+        };
         let c = CategorizationSettings::default();
         let fingerprint = |v: &AnalysisSettings| scenario_fingerprint(v, &c, "doc", "");
         let off = fingerprint(&a);
