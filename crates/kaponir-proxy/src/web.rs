@@ -446,7 +446,7 @@ async fn info(State(st): State<Shared>, headers: HeaderMap) -> ApiResult {
         .collect();
     let m = engine.metrics();
     Ok(Json(json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": kaponir_core::PRODUCT_VERSION,
         "owner": st.owner(),
         "prefix": engine.codec().prefix(),
         "packs": packs,

@@ -20,6 +20,8 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - run: python3 -B tests/community_compose_update_test.py -q
+      - run: python3 -B tests/community_compose_activate_test.py -q
       - run: python3 scripts/check_docs.py
       - run: python3 scripts/check_learning_corpus.py
       - name: JavaScript syntax
@@ -28,6 +30,7 @@ jobs:
             node --check "$script"
           done
       - run: cargo build --locked --release -p kaponir-cli
+      - run: python3 -B tests/community_release_identity_check.py target/release/kaponir
       - name: OCR proxy regression
         run: |
           sudo apt-get update

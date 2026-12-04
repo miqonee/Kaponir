@@ -13,10 +13,14 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod update;
+mod update_binary;
+mod update_manifest;
+
 #[derive(Parser)]
 #[command(
     name = "kaponir",
-    version,
+    version = update::CLI_VERSION,
     about = "Reversible anonymizer: mask secrets and infrastructure names, restore them later"
 )]
 struct Cli {
@@ -29,6 +33,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Check or install trusted Community releases.
+    Update(update::UpdateArgs),
     /// Отдельный worker: serve, run, submit, status, download, pause/resume/cancel.
     #[command(disable_help_flag = true)]
     Worker {
@@ -479,6 +485,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
         None => kaponir_cli::home_dir()?,
     });
     match cli.cmd {
+        Cmd::Update(args) => {
+            update::run(args)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Worker { args } => kaponir_cli::worker::run(&home, &args),
         Cmd::Ocr {
             action: OcrCmd::Setup { python },

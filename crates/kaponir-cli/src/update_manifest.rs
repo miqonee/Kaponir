@@ -1,0 +1,723 @@
+//! Operator-invoked discovery of signed Community releases. Release notes are
+//! display-only; the pinned Ed25519 key is the sole authority for artifacts.
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use reqwest::{Client, Response, Url};
+use ring::{digest, signature};
+use serde::Deserialize;
+
+const LATEST_URL: &str = "https://api.github.com/repos/miqonee/Kaponir/releases/latest";
+const DOWNLOAD_BASE: &str = "https://github.com/miqonee/Kaponir/releases/download";
+const MANIFEST_NAME: &str = "kaponir-update.json";
+const SIGNATURE_NAME: &str = "kaponir-update.json.sig";
+const API_LIMIT: usize = 1024 * 1024;
+const MANIFEST_LIMIT: usize = 64 * 1024;
+pub(crate) const MAX_BINARY_BYTES: u64 = 128 * 1024 * 1024;
+const SIGNATURE_BYTES: usize = 64;
+const DISPLAY_CHARS: usize = 24_000;
+
+#[derive(Debug)]
+pub struct AvailableUpdate {
+    pub manifest: Manifest,
+    /// Sanitized, **unsigned** GitHub release notes. Do not execute or render as HTML.
+    pub changelog: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    schema: u32,
+    pub version: String,
+    pub git_sha: String,
+    pub data_compat: u32,
+    pub binaries: Vec<BinaryAsset>,
+    pub images: Images,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BinaryAsset {
+    pub os: String,
+    pub arch: String,
+    url: String,
+    sha256: String,
+    size: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Images {
+    pub proxy: String,
+    pub worker: String,
+}
+
+#[derive(Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+    body: Option<String>,
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Deserialize)]
+struct GitHubAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+/// Never derive the verification key from the release itself.
+pub fn parse_trust_key(key_hex: &str) -> Result<[u8; 32]> {
+    lower_hex::<32>(key_hex).context("invalid trusted Ed25519 public key")
+}
+
+pub async fn discover(key: &[u8; 32], installed: &str) -> Result<Option<AvailableUpdate>> {
+    let installed = parse_version(installed).context("invalid installed version")?;
+    let client = client()?;
+    let release_bytes = bounded_body(
+        get(&client, Url::parse(LATEST_URL)?, false, true).await?,
+        API_LIMIT,
+    )
+    .await?;
+    let release: GitHubRelease =
+        serde_json::from_slice(&release_bytes).context("invalid GitHub release response")?;
+    let Some(tag_version) = newer_release(&release, &installed)? else {
+        return Ok(None);
+    };
+    let manifest_url = metadata_url(&release, MANIFEST_NAME)?;
+    let signature_url = metadata_url(&release, SIGNATURE_NAME)?;
+    let manifest_bytes = bounded_body(
+        get(&client, manifest_url, true, false).await?,
+        MANIFEST_LIMIT,
+    )
+    .await?;
+    let sig = bounded_body(
+        get(&client, signature_url, true, false).await?,
+        SIGNATURE_BYTES,
+    )
+    .await?;
+    let manifest = verify_manifest(key, &manifest_bytes, &sig, &tag_version)?;
+    Ok(Some(AvailableUpdate {
+        manifest,
+        changelog: display_notes(release.body.as_deref().unwrap_or_default()),
+    }))
+}
+
+/// The already installed artifact must be authorized by the same pinned trust
+/// key as its replacement. A compiled version or OCI label is not proof.
+pub async fn installed_release(key: &[u8; 32], version: &str) -> Result<Manifest> {
+    let canonical = parse_version(version).context("invalid installed release version")?;
+    let client = client()?;
+    let base = format!("{DOWNLOAD_BASE}/v{version}");
+    let bytes = bounded_body(
+        get(
+            &client,
+            Url::parse(&format!("{base}/{MANIFEST_NAME}"))?,
+            true,
+            false,
+        )
+        .await?,
+        MANIFEST_LIMIT,
+    )
+    .await?;
+    let sig = bounded_body(
+        get(
+            &client,
+            Url::parse(&format!("{base}/{SIGNATURE_NAME}"))?,
+            true,
+            false,
+        )
+        .await?,
+        SIGNATURE_BYTES,
+    )
+    .await?;
+    verify_manifest(key, &bytes, &sig, &canonical)
+}
+
+#[cfg(target_os = "linux")]
+pub fn verify_binary_file(asset: &BinaryAsset, file: &mut std::fs::File) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    ensure!(
+        (1..=MAX_BINARY_BYTES).contains(&asset.size) && file.metadata()?.len() == asset.size,
+        "binary size does not match the signed release"
+    );
+    file.seek(SeekFrom::Start(0))?;
+    let expected = lower_hex::<32>(&asset.sha256).context("invalid binary checksum")?;
+    let mut state = BinaryVerifier::new(expected, asset.size);
+    let mut bytes = file.take(asset.size + 1);
+    let mut chunk = [0; 32 * 1024];
+    loop {
+        let count = bytes.read(&mut chunk)?;
+        if count == 0 {
+            break;
+        }
+        state.accept(&chunk[..count])?;
+    }
+    state.finish()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn test_asset(bytes: &[u8]) -> BinaryAsset {
+    BinaryAsset {
+        os: "linux".into(),
+        arch: "fixture".into(),
+        url: String::new(),
+        sha256: digest::digest(&digest::SHA256, bytes)
+            .as_ref()
+            .iter()
+            .map(|&b| format!("{b:02x}"))
+            .collect(),
+        size: bytes.len() as u64,
+    }
+}
+
+pub async fn download_binary(asset: &BinaryAsset, destination: &Path) -> Result<()> {
+    // All callers get this value from a verified Manifest through discover().
+    // Check bounds again to keep transport safe if code paths change later.
+    ensure!(
+        (1..=MAX_BINARY_BYTES).contains(&asset.size),
+        "invalid binary size"
+    );
+    let expected = lower_hex::<32>(&asset.sha256).context("invalid binary checksum")?;
+    let url = Url::parse(&asset.url)?;
+    ensure!(
+        is_https_host(&url, "github.com")
+            && url.query().is_none()
+            && url
+                .path()
+                .starts_with("/miqonee/Kaponir/releases/download/"),
+        "unexpected binary asset URL"
+    );
+    let client = client()?;
+    let mut response = get(&client, url, true, false).await?;
+    if let Some(size) = response.content_length() {
+        ensure!(
+            size == asset.size,
+            "binary Content-Length differs from signed size"
+        );
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // An unverified download is never executable.
+        options.mode(0o600);
+    }
+    let mut out = options
+        .open(destination)
+        .context("could not create the binary staging file")?;
+    let result = async {
+        let mut state = BinaryVerifier::new(expected, asset.size);
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(reqwest::Error::without_url)?
+        {
+            state.accept(&chunk)?;
+            out.write_all(&chunk)
+                .context("could not write binary staging file")?;
+        }
+        state.finish()?;
+        out.sync_all()
+            .context("could not sync binary staging file")?;
+        Ok(())
+    }
+    .await;
+    drop(out);
+    if result.is_err() {
+        // Destination is in a caller-owned private staging directory.
+        let _ = std::fs::remove_file(destination);
+    }
+    result
+}
+
+struct BinaryVerifier {
+    hash: digest::Context,
+    expected: [u8; 32],
+    size: u64,
+    received: u64,
+}
+
+impl BinaryVerifier {
+    fn new(expected: [u8; 32], size: u64) -> Self {
+        Self {
+            hash: digest::Context::new(&digest::SHA256),
+            expected,
+            size,
+            received: 0,
+        }
+    }
+
+    fn accept(&mut self, data: &[u8]) -> Result<()> {
+        self.received = self
+            .received
+            .checked_add(data.len() as u64)
+            .context("binary size overflow")?;
+        ensure!(self.received <= self.size, "binary exceeds signed size");
+        self.hash.update(data);
+        Ok(())
+    }
+
+    fn finish(self) -> Result<()> {
+        ensure!(
+            self.received == self.size,
+            "binary is shorter than signed size"
+        );
+        ensure!(
+            self.hash.finish().as_ref() == self.expected,
+            "binary SHA-256 mismatch"
+        );
+        Ok(())
+    }
+}
+
+fn client() -> Result<Client> {
+    Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(120))
+        .user_agent("kaponir-community-updater")
+        .build()
+        .context("cannot initialize release client")
+}
+
+async fn get(client: &Client, url: Url, asset: bool, api: bool) -> Result<Response> {
+    let allowed_origin = if asset {
+        is_https_host(&url, "github.com")
+            && url.query().is_none()
+            && url
+                .path()
+                .starts_with("/miqonee/Kaponir/releases/download/")
+    } else {
+        api && url.as_str() == LATEST_URL
+    };
+    ensure!(allowed_origin, "unexpected GitHub update URL");
+    let mut req = client
+        .get(url)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity");
+    if api {
+        req = req
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+    }
+    let mut res = req.send().await.map_err(reqwest::Error::without_url)?;
+    if res.status().is_redirection() {
+        ensure!(asset, "redirect from the GitHub release API refused");
+        let target = res
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .context("release asset redirect missing Location")?
+            .to_str()
+            .context("invalid release asset Location")?;
+        let target = cdn_target(target)?;
+        res = client
+            .get(target)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+    }
+    if let Some(message) = update_http_error(res.status().as_u16(), api) {
+        bail!("{message}");
+    }
+    if let Some(encoding) = res.headers().get(reqwest::header::CONTENT_ENCODING) {
+        ensure!(
+            encoding.as_bytes().eq_ignore_ascii_case(b"identity"),
+            "unexpected update response encoding"
+        );
+    }
+    Ok(res)
+}
+
+fn update_http_error(status: u16, release_lookup: bool) -> Option<String> {
+    match (status, release_lookup) {
+        (200, _) => None,
+        (404, true) => Some(
+            "no accessible stable Community release (GitHub HTTP 404); nothing was installed"
+                .into(),
+        ),
+        _ => Some(format!("GitHub update request failed (HTTP {status})")),
+    }
+}
+
+fn cdn_target(target: &str) -> Result<Url> {
+    let url = Url::parse(target).context("invalid absolute release asset redirect")?;
+    ensure!(
+        is_https_host(&url, "release-assets.githubusercontent.com")
+            && url.path().starts_with("/github-production-release-asset"),
+        "unexpected release asset redirect target"
+    );
+    Ok(url)
+}
+
+fn is_https_host(url: &Url, host: &str) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some(host)
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+}
+
+async fn bounded_body(mut response: Response, max: usize) -> Result<Vec<u8>> {
+    if let Some(size) = response.content_length() {
+        ensure!(size <= max as u64, "update response exceeds size limit");
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
+        ensure!(
+            chunk.len() <= max - out.len(),
+            "update response exceeds size limit"
+        );
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+fn metadata_url(release: &GitHubRelease, name: &str) -> Result<Url> {
+    let mut matches = release.assets.iter().filter(|a| a.name == name);
+    let asset = matches
+        .next()
+        .with_context(|| format!("release is missing {name}"))?;
+    ensure!(matches.next().is_none(), "multiple {name} assets");
+    let expected = format!("{DOWNLOAD_BASE}/{}/{name}", release.tag_name);
+    ensure!(
+        asset.browser_download_url == expected,
+        "unexpected metadata asset URL"
+    );
+    Ok(Url::parse(&expected)?)
+}
+
+fn newer_release(release: &GitHubRelease, installed: &[u64; 3]) -> Result<Option<[u64; 3]>> {
+    ensure!(
+        !release.draft && !release.prerelease,
+        "refusing draft or prerelease"
+    );
+    let tag = release
+        .tag_name
+        .strip_prefix('v')
+        .context("release tag must start with v")?;
+    let version = parse_version(tag).context("invalid stable release tag")?;
+    Ok((version > *installed).then_some(version))
+}
+
+pub fn parse_version(text: &str) -> Result<[u64; 3]> {
+    let mut parts = text.split('.');
+    let mut version = [0; 3];
+    for component in &mut version {
+        let part = parts.next().context("expected stable X.Y.Z version")?;
+        ensure!(
+            !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && (part.len() == 1 || !part.starts_with('0')),
+            "expected canonical stable X.Y.Z version"
+        );
+        *component = part.parse().context("version component exceeds range")?;
+    }
+    ensure!(parts.next().is_none(), "expected stable X.Y.Z version");
+    Ok(version)
+}
+
+fn verify_manifest(
+    key: &[u8; 32],
+    bytes: &[u8],
+    sig: &[u8],
+    tag_version: &[u64; 3],
+) -> Result<Manifest> {
+    ensure!(bytes.len() <= MANIFEST_LIMIT, "manifest exceeds size limit");
+    ensure!(
+        sig.len() == SIGNATURE_BYTES,
+        "invalid manifest signature length"
+    );
+    signature::UnparsedPublicKey::new(&signature::ED25519, key)
+        .verify(bytes, sig)
+        .map_err(|_| anyhow::anyhow!("manifest signature verification failed"))?;
+    let manifest: Manifest =
+        serde_json::from_slice(bytes).context("invalid signed update manifest")?;
+    ensure!(manifest.schema == 1, "unsupported update manifest schema");
+    ensure!(
+        parse_version(&manifest.version)? == *tag_version,
+        "manifest version does not match release tag"
+    );
+    lower_hex::<20>(&manifest.git_sha).context("invalid manifest commit SHA")?;
+    ensure!(
+        manifest.data_compat > 0,
+        "invalid manifest data compatibility"
+    );
+    ensure!(
+        (1..=2).contains(&manifest.binaries.len()),
+        "invalid Linux binary asset count"
+    );
+
+    let mut targets = BTreeSet::new();
+    for asset in &manifest.binaries {
+        ensure!(
+            asset.os == "linux" && matches!(asset.arch.as_str(), "amd64" | "arm64"),
+            "unsupported binary target in manifest"
+        );
+        ensure!(
+            targets.insert(asset.arch.as_str()),
+            "duplicate binary target in manifest"
+        );
+        let expected = format!(
+            "{DOWNLOAD_BASE}/v{}/kaponir-linux-{}",
+            manifest.version, asset.arch
+        );
+        ensure!(
+            asset.url == expected,
+            "unexpected binary asset URL in manifest"
+        );
+        lower_hex::<32>(&asset.sha256).context("invalid binary checksum")?;
+        ensure!(
+            (1..=MAX_BINARY_BYTES).contains(&asset.size),
+            "invalid binary size"
+        );
+    }
+
+    verify_image(
+        &manifest.images.proxy,
+        "ghcr.io/miqonee/kaponir-proxy@sha256:",
+    )?;
+    verify_image(
+        &manifest.images.worker,
+        "ghcr.io/miqonee/kaponir-worker@sha256:",
+    )?;
+    Ok(manifest)
+}
+
+fn verify_image(value: &str, expected_prefix: &str) -> Result<()> {
+    let digest = value
+        .strip_prefix(expected_prefix)
+        .context("unexpected OCI image repository")?;
+    lower_hex::<32>(digest).context("invalid OCI image digest")?;
+    Ok(())
+}
+
+fn lower_hex<const N: usize>(text: &str) -> Result<[u8; N]> {
+    fn nibble(byte: u8) -> Result<u8> {
+        Ok(match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            _ => bail!("expected lowercase hexadecimal"),
+        })
+    }
+
+    ensure!(text.len() == N * 2, "incorrect hex length");
+    let mut bytes = [0; N];
+    for (out, pair) in bytes.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+        *out = nibble(pair[0])? * 16 + nibble(pair[1])?;
+    }
+    Ok(bytes)
+}
+
+fn display_notes(text: &str) -> String {
+    text.chars()
+        .filter(|&ch| {
+            ch == '\n'
+                || (!ch.is_control()
+                    && !matches!(ch,
+                        '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}'
+                        | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                    ))
+        })
+        .take(DISPLAY_CHARS)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    #[test]
+    fn old_manifest_without_a_valid_signature_cannot_be_authorized() {
+        let bytes = serde_json::to_vec(&fixture()).unwrap();
+        assert!(verify_manifest(&[0; 32], &bytes, &[0; 64], &[1, 2, 3]).is_err());
+        assert!(verify_manifest(&[0; 32], &bytes, &[], &[1, 2, 3]).is_err());
+    }
+
+    #[test]
+    fn missing_latest_release_is_distinct_from_a_missing_asset_or_access_denial() {
+        assert_eq!(update_http_error(200, true), None);
+        assert_eq!(
+            update_http_error(404, true).as_deref(),
+            Some("no accessible stable Community release (GitHub HTTP 404); nothing was installed")
+        );
+        assert_eq!(
+            update_http_error(404, false).as_deref(),
+            Some("GitHub update request failed (HTTP 404)")
+        );
+        assert_eq!(
+            update_http_error(403, true).as_deref(),
+            Some("GitHub update request failed (HTTP 403)")
+        );
+    }
+
+    #[test]
+    fn malformed_trust_key_is_rejected_by_the_local_parser() {
+        assert_eq!(parse_trust_key(&"ab".repeat(32)).unwrap(), [0xab; 32]);
+        for invalid in ["", &"ab".repeat(31), &"AB".repeat(32), &"gg".repeat(32)] {
+            assert!(parse_trust_key(invalid).is_err());
+        }
+    }
+    use serde_json::json;
+
+    fn fixture() -> serde_json::Value {
+        json!({
+            "schema": 1,
+            "version": "1.2.3",
+            "git_sha": "a".repeat(40),
+            "data_compat": 1,
+            "binaries": [{
+                "os": "linux",
+                "arch": "amd64",
+                "url": format!("{DOWNLOAD_BASE}/v1.2.3/kaponir-linux-amd64"),
+                "sha256": "b".repeat(64),
+                "size": 3,
+            }],
+            "images": {
+                "proxy": format!("ghcr.io/miqonee/kaponir-proxy@sha256:{}", "c".repeat(64)),
+                "worker": format!("ghcr.io/miqonee/kaponir-worker@sha256:{}", "d".repeat(64)),
+            }
+        })
+    }
+
+    fn sign(value: &serde_json::Value) -> ([u8; 32], Vec<u8>, Vec<u8>) {
+        let bytes = serde_json::to_vec(value).unwrap();
+        let signer = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let pubkey = signer.public_key().as_ref().try_into().unwrap();
+        let sig = signer.sign(&bytes).as_ref().to_vec();
+        (pubkey, bytes, sig)
+    }
+
+    fn verify(value: &serde_json::Value) -> Result<Manifest> {
+        let (key, bytes, sig) = sign(value);
+        verify_manifest(&key, &bytes, &sig, &[1, 2, 3])
+    }
+
+    #[test]
+    fn exact_signature_and_trusted_key_are_required() {
+        let (key, mut bytes, sig) = sign(&fixture());
+        let tag = [1, 2, 3];
+        assert!(verify_manifest(&key, &bytes, &sig, &tag).is_ok());
+        assert!(verify_manifest(&[3; 32], &bytes, &sig, &tag).is_err());
+        assert!(verify_manifest(&key, &bytes, &sig[..63], &tag).is_err());
+        bytes.push(b' ');
+        assert!(verify_manifest(&key, &bytes, &sig, &tag).is_err());
+    }
+
+    #[test]
+    fn invalid_but_validly_signed_metadata_is_refused() {
+        for version in [
+            "1.2.2",
+            "1.2.4",
+            "1.2.3-rc.1",
+            "1.2.3+build",
+            "v1.2.3",
+            "01.2.3",
+        ] {
+            let mut value = fixture();
+            value["version"] = json!(version);
+            assert!(verify(&value).is_err(), "{version}");
+        }
+        for (field, invalid) in [
+            (
+                "url",
+                json!(format!("{DOWNLOAD_BASE}/v1.2.3/kaponir-linux-amd64?other")),
+            ),
+            (
+                "url",
+                json!("https://github.com.evil.example/kaponir-linux-amd64"),
+            ),
+            ("size", json!(MAX_BINARY_BYTES + 1)),
+            ("size", json!(0)),
+            ("os", json!("windows")),
+            ("arch", json!("x86_64")),
+            ("sha256", json!("B".repeat(64))),
+        ] {
+            let mut value = fixture();
+            value["binaries"][0][field] = invalid;
+            assert!(verify(&value).is_err(), "{field}");
+        }
+        let mut value = fixture();
+        value["images"]["proxy"] = json!("ghcr.io/miqonee/kaponir-proxy:latest");
+        assert!(verify(&value).is_err());
+        let mut value = fixture();
+        value["binaries"] = json!([value["binaries"][0].clone(), value["binaries"][0].clone()]);
+        assert!(verify(&value).is_err());
+    }
+
+    #[test]
+    fn no_equal_or_rollback_release_is_discovered() {
+        let mut release = GitHubRelease {
+            tag_name: "v1.2.3".into(),
+            draft: false,
+            prerelease: false,
+            body: None,
+            assets: vec![],
+        };
+        assert_eq!(newer_release(&release, &[1, 2, 4]).unwrap(), None);
+        assert_eq!(newer_release(&release, &[1, 2, 3]).unwrap(), None);
+        assert_eq!(
+            newer_release(&release, &[1, 2, 2]).unwrap(),
+            Some([1, 2, 3])
+        );
+        release.prerelease = true;
+        assert!(newer_release(&release, &[1, 2, 2]).is_err());
+    }
+
+    #[test]
+    fn only_expected_release_asset_redirect_and_sanitized_notes() {
+        assert!(
+            cdn_target(
+                "https://release-assets.githubusercontent.com/github-production-release-asset/a?x=1"
+            )
+            .is_ok()
+        );
+        for url in [
+            "https://release-assets.githubusercontent.com.evil.example/github-production-release-asset/a",
+            "http://release-assets.githubusercontent.com/github-production-release-asset/a",
+            "https://x@release-assets.githubusercontent.com/github-production-release-asset/a",
+            "https://release-assets.githubusercontent.com:8443/github-production-release-asset/a",
+            "https://release-assets.githubusercontent.com/unexpected/a",
+            "//release-assets.githubusercontent.com/github-production-release-asset/a",
+        ] {
+            assert!(cdn_target(url).is_err(), "{url}");
+        }
+        assert_eq!(
+            display_notes("line\u{001b}[0m\r\n\u{202e}next"),
+            "line[0m\nnext"
+        );
+    }
+
+    #[test]
+    fn streamed_binary_must_match_size_and_digest() {
+        let good = digest::digest(&digest::SHA256, b"abc");
+        let expected: [u8; 32] = good.as_ref().try_into().unwrap();
+        let mut state = BinaryVerifier::new(expected, 3);
+        assert!(state.accept(b"a").is_ok());
+        assert!(state.accept(b"bc").is_ok());
+        assert!(state.finish().is_ok());
+        let mut state = BinaryVerifier::new(expected, 3);
+        assert!(state.accept(b"abcd").is_err());
+        let mut state = BinaryVerifier::new(expected, 3);
+        assert!(state.accept(b"ab").is_ok());
+        assert!(state.finish().is_err());
+        let mut state = BinaryVerifier::new(expected, 3);
+        assert!(state.accept(b"abd").is_ok());
+        assert!(state.finish().is_err());
+    }
+}

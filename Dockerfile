@@ -1,6 +1,8 @@
 # syntax=docker/dockerfile:1
 ARG KAPONIR_BUILD=source
 FROM rust:1-slim-trixie AS source
+ARG KAPONIR_RELEASE_VERSION=
+ARG KAPONIR_UPDATE_COMPAT_EPOCH=
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
@@ -25,7 +27,7 @@ RUN pip install --no-cache-dir -r /tmp/requirements-worker.txt \
 FROM ocr-runtime AS proxy
 COPY --from=selected /out/kaponir /usr/local/bin/kaponir
 COPY deploy/entrypoint.sh /usr/local/bin/kaponir-entrypoint
-ENV KAPONIR_HOME=/data
+ENV KAPONIR_IN_CONTAINER=1 KAPONIR_HOME=/data
 EXPOSE 8787
 ENTRYPOINT ["kaponir-entrypoint"]
 CMD ["serve", "--listen", "0.0.0.0:8787"]
@@ -33,7 +35,7 @@ CMD ["serve", "--listen", "0.0.0.0:8787"]
 FROM ocr-runtime AS worker
 RUN apt-get update && apt-get install -y --no-install-recommends fonts-dejavu-core && rm -rf /var/lib/apt/lists/*
 COPY --from=selected /out/kaponir /usr/local/bin/kaponir
-ENV KAPONIR_HOME=/data KAPONIR_INPUT_ROOT=/inputs KAPONIR_MODEL_DIR=/models KAPONIR_WORKER_LISTEN=0.0.0.0:8788
+ENV KAPONIR_IN_CONTAINER=1 KAPONIR_HOME=/data KAPONIR_INPUT_ROOT=/inputs KAPONIR_MODEL_DIR=/models KAPONIR_WORKER_LISTEN=0.0.0.0:8788
 EXPOSE 8788
 ENTRYPOINT ["kaponir", "worker"]
 CMD ["serve"]

@@ -1,5 +1,7 @@
 # Kaponir
 
+[Community updates](docs/UPDATE.md)
+
 **English · [Русский](README.ru.md)**
 
 Local processing · Rust · [Apache-2.0](LICENSE)
