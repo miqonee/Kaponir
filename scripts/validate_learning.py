@@ -429,7 +429,12 @@ def main():
                 assert finding(value,'history')['state'] in ('active','masked')
                 assert not finding(value,'pending')
                 assert value not in api('/api/v1/anonymize',{'text':value,'session':'automatic'})['text']
-            reviewed_domain=wait_for(lambda: finding('reviewzone.example','history'))
+            # The rule and its history row may be visible before the recommendation is stored.
+            def reviewed_domain_with_recommendation():
+                row = finding('reviewzone.example', 'history')
+                return row if 'recommendation' in row else None
+
+            reviewed_domain = wait_for(reviewed_domain_with_recommendation)
             assert reviewed_domain['recommendation']['action']=='mask', reviewed_domain
             inspect_domain('reviewzone.example')
             assert not finding('reviewzone.example','pending')
