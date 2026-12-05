@@ -49,6 +49,7 @@
 <a href="#admin" data-tab="admin"><svg aria-hidden="true"><use href="#i-settings"></use></svg><span data-i18n="Администрирование">Администрирование</span></a>
 </nav>
 <div class="sidebar-preferences">
+<div class="sidebar-version"><button type="button" id="sidebar-update" hidden disabled></button></div>
 <fieldset class="choice-switch language-switch" id="language-switch"><legend class="sr-only" data-i18n="Язык интерфейса">Язык интерфейса</legend><label lang="ru" title="Русский"><input aria-label="Русский" class="sr-only" name="interface-language" type="radio" value="ru"/><span aria-hidden="true">RU</span></label><label lang="en" title="English"><input aria-label="English" class="sr-only" name="interface-language" type="radio" value="en"/><span aria-hidden="true">EN</span></label></fieldset>
 <fieldset class="choice-switch theme-switch" id="theme-switch"><legend class="sr-only" data-i18n="Тема интерфейса">Тема интерфейса</legend><label data-i18n-title="Автоматическая тема" title="Автоматическая тема"><input aria-label="Автоматическая тема" class="sr-only" data-i18n-aria-label="Автоматическая тема" name="interface-theme" type="radio" value="auto"/><span aria-hidden="true"><svg><use href="#i-theme-auto"></use></svg></span></label><label data-i18n-title="Светлая тема" title="Светлая тема"><input aria-label="Светлая тема" class="sr-only" data-i18n-aria-label="Светлая тема" name="interface-theme" type="radio" value="light"/><span aria-hidden="true"><svg><use href="#i-sun"></use></svg></span></label><label data-i18n-title="Тёмная тема" title="Тёмная тема"><input aria-label="Тёмная тема" class="sr-only" data-i18n-aria-label="Тёмная тема" name="interface-theme" type="radio" value="dark"/><span aria-hidden="true"><svg><use href="#i-moon"></use></svg></span></label></fieldset>
 </div>
@@ -138,6 +139,27 @@
 </div></div></div>
 </details></section><!-- /dataset -->
 <section class="tab" hidden id="tab-admin">
+  <article class="panel settings-card update-card" aria-labelledby="update-heading">
+    <div class="panel-title"><h2 id="update-heading" data-i18n="Обновления Community">Обновления Community</h2></div>
+    <dl class="update-versions">
+      <div><dt data-i18n="Установленная версия">Установленная версия</dt><dd id="update-installed">—</dd></div>
+      <div><dt data-i18n="Доступная версия">Доступная версия</dt><dd id="update-latest">—</dd></div>
+      <div><dt data-i18n="Последняя успешная проверка">Последняя успешная проверка</dt><dd id="update-last">—</dd></div>
+    </dl>
+    <label class="check"><input type="checkbox" id="update-enabled" disabled><span data-i18n="Разрешить обновления через веб-интерфейс">Разрешить обновления через веб-интерфейс</span></label>
+    <label class="field"><span data-i18n="Автоматическая проверка релизов">Автоматическая проверка релизов</span>
+      <select id="update-mode" disabled>
+        <option value="hourly" data-i18n="При запуске и каждый час">При запуске и каждый час</option>
+        <option value="startup" data-i18n="Только при запуске">Только при запуске</option>
+        <option value="manual" data-i18n="Выключена (проверять вручную)">Выключена (проверять вручную)</option>
+      </select>
+    </label>
+    <div class="toolbar"><button class="secondary" type="button" id="update-check" data-i18n="Проверить релиз">Проверить релиз</button>
+      <button class="primary" type="button" id="update-install" hidden></button>
+      <progress id="update-progress" aria-labelledby="update-heading" hidden></progress></div>
+    <p id="update-message" role="status"></p>
+    <a id="update-guide" href="https://github.com/miqonee/Kaponir/blob/main/docs/UPDATE.md" target="_blank" rel="noopener noreferrer" data-i18n="Инструкция по обновлению" hidden>Инструкция по обновлению</a>
+  </article>
   <article class="panel settings-card">
     <div class="panel-title">
       <h2 id="admin-module-label" data-i18n="Модуль датасета">Модуль датасета</h2>

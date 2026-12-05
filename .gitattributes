@@ -1,0 +1,2 @@
+deploy/community-trust/* -text
+deploy/community-trust/*.sig binary

@@ -1,0 +1,472 @@
+"""End-to-end Community updates on a disposable non-root Linux host.
+
+Requires Cargo, OpenSSL, a C compiler, libnss-wrapper, and local port 443.
+Only the child under test resolves GitHub to our HTTPS fixture. Its trust root
+is the disposable Ed25519 key embedded in both test builds.
+"""
+
+import argparse
+import contextlib
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import socket
+import ssl
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.request
+from urllib.error import HTTPError
+
+ROOT = Path(__file__).resolve().parents[1]
+BASE = "https://github.com/miqonee/Kaponir/releases/download"
+API = "/repos/miqonee/Kaponir/releases/latest"
+ARCH = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
+OLD, NEW, BROKEN = "12.0.1", "12.0.2", "12.0.3"
+
+
+def cmd(*args, **kw):
+    return subprocess.run(args, check=True, capture_output=True, **kw).stdout
+
+
+def until(check, seconds=60):
+    deadline = time.monotonic() + seconds
+    last = None
+    while time.monotonic() < deadline:
+        try:
+            last = check()
+            if last:
+                return last
+        except (OSError, ValueError) as e:
+            last = e
+        time.sleep(0.15)
+    raise AssertionError(f"update timed out: {last}")
+
+
+class Releases:
+    def __init__(self, directory):
+        self.dir = directory
+        self.latest = NEW
+        self.offline = False
+        self.bad_signature = False
+        self.checks = 0
+        self.assets = {}
+        self.signed = {}
+        self.epochs = {}
+        self.key = directory / "test-signing.pem"
+        cmd("openssl", "genpkey", "-algorithm", "Ed25519", "-out", self.key)
+        public = cmd("openssl", "pkey", "-in", self.key, "-pubout", "-outform", "DER")[
+            -32:
+        ].hex()
+        self.trust_key = directory / "fixture-public.hex"
+        self.trust_key.write_text(public, encoding="ascii")
+        self.trust_key.chmod(0o600)
+
+    def add(self, version, binary, epoch=1, images=None):
+        self.assets[version] = binary
+        asset = "kaponir-linux-" + ARCH
+        doc = {
+            "schema": 1,
+            "version": version,
+            "git_sha": "a" * 40,
+            "data_compat": epoch,
+            "images": images
+            or {
+                k: "ghcr.io/miqonee/kaponir-" + k + "@sha256:" + ("a" * 64)
+                for k in ("proxy", "worker")
+            },
+            "binaries": [
+                {
+                    "os": "linux",
+                    "arch": ARCH,
+                    "url": f"{BASE}/v{version}/{asset}",
+                    "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+                    "size": binary.stat().st_size,
+                }
+            ],
+        }
+        path = self.dir / (version + ".json")
+        path.write_text(json.dumps(doc))
+        signature = cmd(
+            "openssl", "pkeyutl", "-sign", "-rawin", "-inkey", self.key, "-in", path
+        )
+        self.signed[version] = (path.read_bytes(), signature)
+
+    def respond(self, path):
+        if path == API:
+            self.checks += 1
+            if self.offline:
+                return 503, b"offline"
+            tag = "v" + self.latest
+            return 200, json.dumps(
+                {
+                    "tag_name": tag,
+                    "draft": False,
+                    "prerelease": False,
+                    "assets": [
+                        {"name": name, "browser_download_url": f"{BASE}/{tag}/{name}"}
+                        for name in ("kaponir-update.json", "kaponir-update.json.sig")
+                    ],
+                }
+            ).encode()
+        prefix = "/miqonee/Kaponir/releases/download/v"
+        if path.startswith(prefix):
+            ver, name = path[len(prefix) :].split("/")
+            if ver in self.signed:
+                if name == "kaponir-update.json":
+                    return 200, self.signed[ver][0]
+                if name == "kaponir-update.json.sig":
+                    return 200, bytes(
+                        64
+                    ) if self.bad_signature and ver == self.latest else self.signed[
+                        ver
+                    ][1]
+                if name == "kaponir-linux-" + ARCH:
+                    return 200, self.assets[ver].read_bytes()
+        return 404, b"missing"
+
+    @contextlib.contextmanager
+    def serve(self):
+        cert, key = self.dir / "tls.pem", self.dir / "tls.key"
+        cmd(
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            self.dir / "ca.key",
+            "-out",
+            self.dir / "ca.pem",
+            "-days",
+            "2",
+            "-subj",
+            "/CN=Community fixture CA",
+        )
+        cmd(
+            "openssl",
+            "req",
+            "-new",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            key,
+            "-out",
+            self.dir / "tls.csr",
+            "-subj",
+            "/CN=github.com",
+        )
+        ext = self.dir / "tls.ext"
+        ext.write_text(
+            "basicConstraints=CA:FALSE\nsubjectAltName=DNS:github.com,DNS:api.github.com\nextendedKeyUsage=serverAuth\n"
+        )
+        cmd(
+            "openssl",
+            "x509",
+            "-req",
+            "-in",
+            self.dir / "tls.csr",
+            "-CA",
+            self.dir / "ca.pem",
+            "-CAkey",
+            self.dir / "ca.key",
+            "-CAcreateserial",
+            "-out",
+            cert,
+            "-days",
+            "2",
+            "-extfile",
+            ext,
+        )
+        fixture = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                status, body = fixture.respond(self.path)
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 443), Handler)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+
+def build(releases):
+    for version in (OLD, NEW):
+        env = dict(
+            os.environ,
+            KAPONIR_RELEASE_VERSION=version,
+            KAPONIR_UPDATE_COMPAT_EPOCH="1",
+            CARGO_PROFILE_DEV_DEBUG="0",
+        )
+        metadata = json.loads(
+            cmd(
+                "cargo",
+                "metadata",
+                "--locked",
+                "--no-deps",
+                "--format-version",
+                "1",
+                cwd=ROOT,
+                env=env,
+            )
+        )
+        subprocess.run(
+            ["cargo", "build", "--locked", "-p", "kaponir-cli"],
+            cwd=ROOT,
+            env=env,
+            check=True,
+        )
+        binary = releases.dir / ("kaponir-" + version)
+        shutil.copyfile(Path(metadata["target_directory"]) / "debug/kaponir", binary)
+        releases.add(version, binary)
+    # A correctly signed, runnable ELF that passes --version but fails to start the service.
+    source = releases.dir / "failure.c"
+    source.write_text(
+        '#include <stdio.h>\n#include <string.h>\nint main(int n,char **a){if(n==2&&!strcmp(a[1],"--version")){puts("kaponir '
+        + BROKEN
+        + '");return 0;}return 1;}\n'
+    )
+    cmd("cc", source, "-o", releases.dir / "bad")
+    releases.add(BROKEN, releases.dir / "bad")
+
+
+def scenario(releases, library, browser):
+    directory = releases.dir
+    home = directory / "data"
+    binary = directory / "kaponir"
+    shutil.copyfile(releases.assets[OLD], binary)
+    binary.chmod(0o700)
+    hosts = directory / "hosts"
+    hosts.write_text("127.0.0.1 localhost github.com api.github.com\n")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("KAPONIR_")}
+    env.update(
+        LD_PRELOAD=library,
+        NSS_WRAPPER_HOSTS=str(hosts),
+        SSL_CERT_FILE=str(directory / "ca.pem"),
+        KAPONIR_API_TOKEN="fixture-ui-token",
+        KAPONIR_UPDATE_TRUST_KEY=str(releases.trust_key),
+        KAPONIR_HOME=str(home),
+    )
+    cmd(binary, "init", "--without-dataset", env=env)
+    original = b"password: Cedar-47!Plum\n"
+    masked = cmd(binary, "mask", env=env, input=original)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    root = f"http://127.0.0.1:{port}"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def request(method="GET", path="", body=None, token="fixture-ui-token"):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(
+            root + "/api/v1/ui/updates" + path,
+            data=data,
+            method=method,
+            headers={
+                "Authorization": "Bearer " + token,
+                "Content-Type": "application/json",
+            },
+        )
+        with opener.open(req, timeout=3) as r:
+            return json.load(r)
+
+    def check():
+        request("POST", "/check", {})
+        return until(lambda: s if not (s := request())["checking"] else False)
+
+    def ready():
+        s = request()
+        assert not s["error"], s
+        return s if s["can_install"] else None
+
+    def finished(phase):
+        s = request()
+        return s if (s.get("operation") or {}).get("phase") == phase else None
+
+    with (directory / "server.log").open("w+") as log:
+
+        def start_service():
+            return subprocess.Popen(
+                [binary, "ui", "--no-open", "--listen", f"127.0.0.1:{port}"],
+                env=env,
+                stdout=log,
+                stderr=log,
+            )
+
+        proc = start_service()
+        try:
+            until(ready)
+            assert releases.checks == 1
+            try:
+                request("POST", "/install", {"version": NEW}, token="incorrect")
+            except HTTPError as e:
+                assert e.code == 401
+            else:
+                raise AssertionError("unauthenticated install accepted")
+            releases.bad_signature = True
+            assert not check()["can_install"]
+            releases.bad_signature = False
+            releases.add(NEW, releases.assets[NEW], epoch=2)
+            assert check()["reason"] == "migration"
+            releases.add(NEW, releases.assets[NEW])
+            releases.offline = True
+            offline = check()
+            assert (
+                offline["error"]
+                and offline["last_success"]
+                and not offline["can_install"]
+            )
+            releases.offline = False
+            disabled = request("PUT", "", {"enabled": False})
+            assert disabled["mode"] == "hourly" and not disabled["can_install"]
+            before = releases.checks
+            proc.terminate()
+            proc.wait(timeout=40)
+            proc = start_service()
+            persisted = until(request)
+            assert not persisted["enabled"] and persisted["mode"] == "hourly"
+            assert not persisted["checking"] and persisted["reason"] == "disabled"
+            for path, body in (("/check", {}), ("/install", {"version": NEW})):
+                try:
+                    request("POST", path, body)
+                except HTTPError as e:
+                    assert e.code == 409
+                else:
+                    raise AssertionError(f"disabled update accepted {path}")
+            assert releases.checks == before
+            request("PUT", "", {"mode": "manual", "enabled": True})
+            assert check()["can_install"]
+            if browser:
+                from playwright.sync_api import expect, sync_playwright
+
+                releases.latest = OLD
+                assert not check()["can_install"]
+                with sync_playwright() as pw:
+                    chromium = pw.chromium.launch(
+                        executable_path=os.environ.get("CHROMIUM_PATH")
+                    )
+                    page = chromium.new_page(
+                        viewport={"width": 1280, "height": 850}, locale="ru"
+                    )
+                    page.goto(root + "/ui/#admin")
+                    page.locator("#auth-token").fill("fixture-ui-token")
+                    page.locator(
+                        "#auth-dialog button[type=submit], #auth-token-dialog button[type=submit], #auth-form button[type=submit]"
+                    ).first.click()
+                    expect(page.locator("#update-installed")).to_have_text("v" + OLD)
+                    sidebar = page.locator("#sidebar-update")
+                    expect(sidebar).to_have_accessible_name(
+                        "v" + OLD + " — проверить обновления"
+                    )
+                    expect(sidebar).to_have_text("v" + OLD)
+                    expect(page.locator("#update-mode")).to_have_value("manual")
+                    page.locator("#update-enabled").uncheck()
+                    expect(sidebar).to_be_disabled()
+                    expect(sidebar).to_have_text("v" + OLD)
+                    expect(page.locator("#update-check")).to_be_disabled()
+                    expect(page.locator("#update-mode")).to_be_disabled()
+                    page.reload()
+                    expect(page.locator("#update-enabled")).not_to_be_checked()
+                    expect(sidebar).to_be_disabled()
+                    page.locator("#update-enabled").check()
+                    expect(sidebar).to_be_enabled()
+                    before = releases.checks
+                    sidebar.click()
+                    expect(page.locator("#toast")).to_have_text(
+                        "Установлена актуальная версия."
+                    )
+                    assert releases.checks == before + 1
+                    assert sidebar.bounding_box()["y"] + sidebar.bounding_box()[
+                        "height"
+                    ] <= min(
+                        page.locator(s).bounding_box()["y"]
+                        for s in ("#language-switch", "#theme-switch")
+                    )
+                    page.set_viewport_size({"width": 390, "height": 844})
+                    page.locator("#menu-toggle").click()
+                    expect(sidebar).to_be_in_viewport()
+                    releases.latest = NEW
+                    sidebar.click()
+                    expect(sidebar).to_have_text("Обновить до v" + NEW, timeout=15000)
+                    assert page.evaluate(
+                        "document.documentElement.scrollWidth <= innerWidth"
+                    )
+                    page.locator('#language-switch label[lang="en"]').click()
+                    expect(sidebar).to_have_text("Update to v" + NEW)
+                    sidebar.click()
+                    expect(page.locator("#update-installed")).to_have_text(
+                        "v" + NEW, timeout=65000
+                    )
+                    chromium.close()
+            else:
+                accepted = request("POST", "/install", {"version": NEW})["operation"]
+                assert (
+                    request("POST", "/install", {"version": NEW})["operation"]["id"]
+                    == accepted["id"]
+                )
+            assert until(lambda: finished("succeeded"))["installed"] == NEW
+            assert request()["mode"] == "manual"
+            assert cmd(binary, "restore", env=env, input=masked) == original
+            releases.latest = BROKEN
+            assert check()["can_install"]
+            request("POST", "/install", {"version": BROKEN})
+            assert until(lambda: finished("rolled_back"))["installed"] == NEW
+            assert cmd(binary, "restore", env=env, input=masked) == original
+        except BaseException:
+            log.flush()
+            log.seek(0)
+            print(log.read()[-3000:], file=sys.stderr)
+            raise
+        finally:
+            proc.terminate()
+            proc.wait(timeout=40)
+
+
+if __name__ == "__main__":
+    import sys
+
+    p = argparse.ArgumentParser()
+    p.add_argument("--browser", action="store_true")
+    p.add_argument(
+        "--compose",
+        action="store_true",
+        help="also run both real Compose layouts using a disposable local registry",
+    )
+    p.add_argument("--nss-wrapper", default="libnss_wrapper.so")
+    args = p.parse_args()
+    with tempfile.TemporaryDirectory(
+        dir=Path.home(), prefix=".kaponir-update-test-"
+    ) as work:
+        releases = Releases(Path(work))
+        build(releases)
+        with releases.serve():
+            scenario(releases, args.nss_wrapper, args.browser)
+            if args.compose:
+                from community_compose_web_test import run
+
+                run(releases, args.nss_wrapper, OLD, NEW, ROOT, until)
+    print(
+        "PASS signed Web UI upgrade, persistent settings, data recovery and automatic rollback"
+    )

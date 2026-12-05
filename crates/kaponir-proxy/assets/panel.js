@@ -2044,6 +2044,7 @@ $("#language-switch").addEventListener("change", async (e) => {
   if (!e.target.checked) return;
   captureWizard();
   I18N.setLanguage(e.target.value);
+  CommunityUpdates.render();
   relocalizeConstants();
   localizeReviewKinds();
   I18N.apply();

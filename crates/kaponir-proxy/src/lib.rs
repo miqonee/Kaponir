@@ -30,6 +30,7 @@ mod state;
 mod stop_phrases;
 pub mod system_prompt;
 mod traffic;
+pub mod updates;
 mod walk;
 mod web;
 mod worker;
@@ -278,23 +279,35 @@ pub async fn serve(state: Shared, listen: &str) -> anyhow::Result<()> {
 
 /// Как `serve`, но на уже открытом сокете: вызывающий знает, что порт занят им.
 pub async fn serve_on(state: Shared, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
+    serve_until(state, listener, std::future::pending()).await
+}
+
+pub async fn serve_until(
+    state: Shared,
+    listener: tokio::net::TcpListener,
+    restart: impl Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
     axum::serve(listener, router(state))
-        .with_graceful_shutdown(async {
-            #[cfg(unix)]
-            {
-                if let Ok(mut terminate) =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                {
-                    tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
-                } else {
-                    let _ = tokio::signal::ctrl_c().await;
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = tokio::signal::ctrl_c().await;
-            }
+        .with_graceful_shutdown(async move {
+            tokio::select! { _ = restart => {}, _ = termination() => {} }
         })
         .await?;
     Ok(())
+}
+
+async fn termination() {
+    #[cfg(unix)]
+    {
+        if let Ok(mut terminate) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
+        } else {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

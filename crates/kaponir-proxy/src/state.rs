@@ -210,6 +210,7 @@ pub struct State {
     pub(crate) http: reqwest::Client,
     /// Управление правилами из Web UI; без него UI работает только на чтение.
     pub(crate) control: Option<Box<dyn Control>>,
+    pub(crate) updates: Option<Arc<dyn crate::updates::UpdateManager>>,
     pub(crate) worker_manager: Option<Arc<dyn crate::WorkerManager>>,
     owner: String,
     inner: Arc<Mutex<Inner>>,
@@ -297,6 +298,7 @@ impl State {
             http,
             control: None,
             worker_manager: None,
+            updates: None,
             owner,
             inner,
         };
@@ -343,6 +345,11 @@ impl State {
             eprintln!("kaponir: learning settings migration: {e}");
         }
         self.refresh_suppressed();
+        self
+    }
+
+    pub fn with_updates(mut self, updates: Arc<dyn crate::updates::UpdateManager>) -> Self {
+        self.updates = Some(updates);
         self
     }
 

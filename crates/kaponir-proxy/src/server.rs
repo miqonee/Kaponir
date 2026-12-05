@@ -60,6 +60,7 @@ pub fn router(state: Shared) -> Router {
         .route("/metrics", get(crate::metrics::prometheus))
         .route("/healthz", get(|| async { "ok" }))
         .merge(crate::web::routes())
+        .merge(crate::updates::routes())
         .merge(crate::stop_phrases::routes())
         .merge(crate::worker::routes())
         .merge(crate::learning::routes())

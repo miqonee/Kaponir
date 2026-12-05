@@ -1,6 +1,8 @@
 name: Quality and release checks
 on:
   push:
+    branches: ['**']
+  workflow_call:
   pull_request:
   workflow_dispatch:
 permissions:
@@ -60,12 +62,14 @@ jobs:
             artifacts/model-transition
             artifacts/models
             artifacts/review
+          overwrite: true
           if-no-files-found: ignore
       - run: python3 scripts/release_check.py target/release/kaponir --output dist
       - uses: actions/upload-artifact@v4
         with:
           name: kaponir-linux-${{ github.sha }}
           path: dist/*
+          overwrite: true
           if-no-files-found: error
   portability:
     runs-on: macos-latest
@@ -80,4 +84,27 @@ jobs:
         with:
           name: kaponir-macos-${{ github.sha }}
           path: dist/*
+          overwrite: true
           if-no-files-found: error
+  community-update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Signed Linux and Compose updates through the web console
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libnss-wrapper python3-venv
+          python3 -m venv "$RUNNER_TEMP/update-browser"
+          "$RUNNER_TEMP/update-browser/bin/pip" install playwright
+          "$RUNNER_TEMP/update-browser/bin/playwright" install --with-deps chromium
+          previous=$(sysctl -n net.ipv4.ip_unprivileged_port_start)
+          if ((previous > 443)); then
+            sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443
+            trap 'sudo sysctl -w net.ipv4.ip_unprivileged_port_start="$previous"' EXIT
+          fi
+          "$RUNNER_TEMP/update-browser/bin/python" -B tests/community_web_update_test.py --browser --compose

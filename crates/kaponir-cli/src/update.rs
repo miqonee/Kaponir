@@ -9,16 +9,18 @@ use std::path::{Path, PathBuf};
 
 pub const CLI_VERSION: &str = kaponir_core::PRODUCT_VERSION;
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[command(group(clap::ArgGroup::new("update-action").args(["apply", "stage", "rollback"])))]
 pub struct UpdateArgs {
     /// Local, independently provisioned Ed25519 public key (64 hex characters).
-    #[arg(
-        long,
-        required_unless_present = "rollback",
-        conflicts_with = "rollback"
-    )]
+    #[arg(long, conflicts_with = "rollback")]
     trust_key: Option<PathBuf>,
+    /// Use this exact stable version instead of discovering the latest release.
+    #[arg(long, conflicts_with = "rollback")]
+    target_version: Option<String>,
+    /// Print the verified manifest for --target-version.
+    #[arg(long, requires = "target_version", conflicts_with_all = ["apply", "stage", "rollback"])]
+    show_manifest: bool,
     /// Replace the current standalone Linux executable or recreate an enrolled Compose project.
     #[arg(long)]
     apply: bool,
@@ -42,7 +44,7 @@ pub struct UpdateArgs {
     with_worker: bool,
 }
 
-fn inside_container() -> bool {
+pub(crate) fn inside_container() -> bool {
     std::env::var_os("KAPONIR_IN_CONTAINER").is_some()
         || Path::new("/.dockerenv").exists()
         || Path::new("/run/.containerenv").exists()
@@ -91,6 +93,14 @@ fn trust_key(path: &Path) -> Result<String> {
 #[cfg(not(target_os = "linux"))]
 fn trust_key(_: &Path) -> Result<String> {
     bail!("Community CLI update trust policy is supported on Linux only")
+}
+
+pub(crate) fn verification_key(path: Option<&Path>) -> Result<[u8; 32]> {
+    let configured = std::env::var_os("KAPONIR_UPDATE_TRUST_KEY").map(PathBuf::from);
+    if let Some(path) = path.or(configured.as_deref()) {
+        return update_manifest::parse_trust_key(&trust_key(path)?);
+    }
+    update_manifest::parse_trust_key(update_manifest::COMMUNITY_PUBLIC_KEY.trim())
 }
 
 fn standalone_epoch(version: Option<&str>, epoch: Option<&str>) -> Result<u32> {
@@ -249,11 +259,7 @@ pub fn run(args: UpdateArgs) -> Result<()> {
     } else {
         None
     };
-    let key = update_manifest::parse_trust_key(&trust_key(
-        args.trust_key
-            .as_deref()
-            .context("independent local trust key is required")?,
-    )?)?;
+    let key = verification_key(args.trust_key.as_deref())?;
     #[cfg(target_os = "linux")]
     let install_target = if installed_epoch.is_some() {
         let target = std::env::current_exe()?;
@@ -277,7 +283,27 @@ pub fn run(args: UpdateArgs) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let Some(update) = runtime.block_on(update_manifest::discover(&key, installed))? else {
+    let update = if let Some(version) = &args.target_version {
+        let target = update_manifest::parse_version(version)?;
+        if args.apply {
+            let current = args.compose_current_version.as_deref().unwrap_or(installed);
+            ensure!(
+                target > update_manifest::parse_version(current)?,
+                "expected a newer release"
+            );
+        }
+        let manifest = runtime.block_on(update_manifest::installed_release(&key, version))?;
+        if args.show_manifest {
+            println!("{}", serde_json::to_string(&manifest)?);
+            return Ok(());
+        }
+        update_manifest::AvailableUpdate {
+            manifest,
+            changelog: String::new(),
+        }
+    } else if let Some(update) = runtime.block_on(update_manifest::discover(&key, installed))? {
+        update
+    } else {
         println!("No newer stable Community release.");
         return Ok(());
     };
@@ -368,32 +394,14 @@ pub fn run(args: UpdateArgs) -> Result<()> {
     {
         let target = install_target.context("missing standalone update target")?;
         let compiled_epoch = installed_epoch.context("missing installed build's data epoch")?;
-        let arch = match std::env::consts::ARCH {
-            "x86_64" => "amd64",
-            "aarch64" => "arm64",
-            _ => bail!("standalone update is unavailable on this architecture"),
-        };
-        let asset = m
-            .binaries
-            .iter()
-            .find(|item| item.os == "linux" && item.arch == arch)
-            .context("release has no signed standalone binary for this platform")?;
-        let signed_base = verified_standalone_base(
-            runtime.block_on(update_manifest::installed_release(&key, installed)),
+        runtime.block_on(install_binary(
+            &key,
+            installed,
             compiled_epoch,
-            m.data_compat,
-        )?;
-        let installed_asset = signed_base
-            .binaries
-            .iter()
-            .find(|item| item.os == "linux" && item.arch == arch)
-            .context("installed release has no signed standalone binary for this platform")?;
-        update_binary::verify_installed(&target, installed_asset)?;
-        let scratch = Scratch::new()?;
-        let path = scratch.0.join("kaponir");
-        runtime.block_on(update_manifest::download_binary(asset, &path))?;
-        verify_then_smoke(&path, asset, || smoke_verified_binary(&path, &m.version))?;
-        update_binary::install(&path, &target, installed_asset, asset)?;
+            m,
+            &target,
+            |_, _| Ok(()),
+        ))?;
         println!(
             "Executable installed. User data unchanged; restart any running Kaponir process yourself."
         );
@@ -403,6 +411,48 @@ pub fn run(args: UpdateArgs) -> Result<()> {
     bail!(
         "standalone update is available on Linux only; install with your platform's package manager"
     )
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn host_asset(m: &update_manifest::Manifest) -> Result<&update_manifest::BinaryAsset> {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        _ => bail!("standalone update is unavailable on this architecture"),
+    };
+    m.binaries
+        .iter()
+        .find(|item| item.os == "linux" && item.arch == arch)
+        .context("release has no signed standalone binary for this platform")
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn install_binary(
+    key: &[u8; 32],
+    installed: &str,
+    compiled_epoch: u32,
+    m: &update_manifest::Manifest,
+    target: &Path,
+    before_replace: impl FnOnce(
+        &update_manifest::BinaryAsset,
+        &update_manifest::BinaryAsset,
+    ) -> Result<()>,
+) -> Result<()> {
+    let asset = host_asset(m)?;
+    let signed_base = verified_standalone_base(
+        update_manifest::installed_release(key, installed).await,
+        compiled_epoch,
+        m.data_compat,
+    )?;
+    let installed_asset = host_asset(&signed_base)?;
+    update_binary::verify_installed(target, installed_asset)?;
+    let scratch = Scratch::new()?;
+    let path = scratch.0.join("kaponir");
+    update_manifest::download_binary(asset, &path).await?;
+    verify_then_smoke(&path, asset, || smoke_verified_binary(&path, &m.version))?;
+    before_replace(installed_asset, asset)?;
+    update_binary::install(&path, target, installed_asset, asset)?;
+    Ok(())
 }
 
 #[cfg(test)]

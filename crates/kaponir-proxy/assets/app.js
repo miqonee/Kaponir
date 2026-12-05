@@ -234,6 +234,7 @@ async function loadInfo() {
   const updated = await api('/api/v1/ui/info');
   if (request !== infoRequest) return;
   info = updated;
+  if (typeof CommunityUpdates !== 'undefined') CommunityUpdates.start(info.version);
   const s = info.stats || {};
   $('#who').textContent = tr("{{0}} · vault: {{1}} · префикс {{2}}", [info.owner, s.entries ?? 0, info.prefix]);
   const badge = $('#review-badge');
