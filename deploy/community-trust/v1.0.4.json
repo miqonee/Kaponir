@@ -1,0 +1,26 @@
+{
+  "binaries": [
+    {
+      "arch": "amd64",
+      "os": "linux",
+      "sha256": "938ea062174b47443a1c2721d4d20147820677268f7002db68f9997cc4ca5c89",
+      "size": 33295112,
+      "url": "https://github.com/miqonee/Kaponir/releases/download/v1.0.4/kaponir-linux-amd64"
+    },
+    {
+      "arch": "arm64",
+      "os": "linux",
+      "sha256": "dba7302c69f03623b07f86ab9cf9bf4924e43e3dec3c9609cdbdddef25b2dac7",
+      "size": 30704008,
+      "url": "https://github.com/miqonee/Kaponir/releases/download/v1.0.4/kaponir-linux-arm64"
+    }
+  ],
+  "data_compat": 1,
+  "git_sha": "c2211771f4a105d65cefd8537e37670d4e951eba",
+  "images": {
+    "proxy": "ghcr.io/miqonee/kaponir-proxy@sha256:165dd65e4d77e14e7f3d7978b2575f00446082306d31e024f011f5bc6e065999",
+    "worker": "ghcr.io/miqonee/kaponir-worker@sha256:8a870b97b71d7c4c8602eecd1ab331e99e2033dc3e675840c464ddb1370ac4e3"
+  },
+  "schema": 1,
+  "version": "1.0.4"
+}

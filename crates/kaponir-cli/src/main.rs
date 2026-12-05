@@ -14,8 +14,15 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 mod update;
+mod update_agent;
 mod update_binary;
 mod update_manifest;
+mod update_service;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod update_supervisor;
 
 #[derive(Parser)]
 #[command(
@@ -35,6 +42,11 @@ struct Cli {
 enum Cmd {
     /// Check or install trusted Community releases.
     Update(update::UpdateArgs),
+    /// Connect a managed Docker Compose project to updates in the web console.
+    UpdateAgent {
+        #[command(subcommand)]
+        action: update_agent::Action,
+    },
     /// Отдельный worker: serve, run, submit, status, download, pause/resume/cancel.
     #[command(disable_help_flag = true)]
     Worker {
@@ -487,6 +499,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
     match cli.cmd {
         Cmd::Update(args) => {
             update::run(args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::UpdateAgent { action } => {
+            update_agent::run(&home, action)?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Worker { args } => kaponir_cli::worker::run(&home, &args),
@@ -1469,7 +1485,7 @@ fn pack(home: &Home, action: PackCmd) -> Result<ExitCode> {
 
 fn serve(home: &Home, a: ServeArgs, open: bool) -> Result<ExitCode> {
     use std::net::ToSocketAddrs;
-    let (mut cfg, engine) = engine(home)?;
+    let mut cfg = home.load_config()?;
     let s = &mut cfg.serve;
     if let Some(l) = a.listen {
         s.listen = l;
@@ -1506,6 +1522,36 @@ fn serve(home: &Home, a: ServeArgs, open: bool) -> Result<ExitCode> {
             s.listen
         );
     }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let supervised = {
+        let exe = std::env::current_exe()?;
+        let supported = kaponir_core::OFFICIAL_RELEASE_VERSION.is_some()
+            && !update::inside_container()
+            && addrs.iter().all(|addr| addr.port() != 0)
+            && update_binary::preflight(&exe).is_ok();
+        if supported && std::env::var_os(update_supervisor::CHILD).is_none() {
+            let url = format!("http://{}/api/v1/ui/info", ui_host(&s.listen));
+            let supervisor = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            return supervisor.block_on(update_supervisor::run(
+                &home.dir,
+                &exe,
+                url,
+                s.api_token.as_deref(),
+            ));
+        }
+        supported
+    };
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    let supervised = false;
+    let engine = home.build_engine(&cfg)?;
     let vault = open_vault(home)?;
     home.initialize_dataset(&vault, true)?;
     let ttl = i64::from(cfg.journal_ttl_days) * 86_400;
@@ -1550,20 +1596,32 @@ fn serve(home: &Home, a: ServeArgs, open: bool) -> Result<ExitCode> {
             Err(e) => eprintln!("kaponir: local worker: {e}"),
         }
     }
-    let state = std::sync::Arc::new(state);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(&listen)
             .await
-            .with_context(|| format!("listen `{listen}`"))?;
-        if open {
+            .with_context(|| format!("listen {listen}"))?;
+        let (updates, restart) = update_service::Service::new(home.dir.clone(), supervised)?;
+        let state = std::sync::Arc::new(state.with_updates(updates));
+        if open && std::env::var_os("KAPONIR_SERVE_RESTARTED").is_none() {
             open_browser(&ui);
         }
-        kaponir_proxy::serve_on(state, listener).await
-    })?;
-    Ok(ExitCode::SUCCESS)
+        let mut shutdown = restart.clone();
+        kaponir_proxy::serve_until(state, listener, async move {
+            let _ = shutdown.wait_for(|v| *v).await;
+        })
+        .await?;
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if *restart.borrow() {
+            return Ok(ExitCode::from(update_supervisor::RESTART));
+        }
+        Ok(ExitCode::SUCCESS)
+    })
 }
 
 /// Адрес для браузера: `0.0.0.0`/`::` → loopback.

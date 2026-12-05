@@ -1,25 +1,14 @@
-name: Prepare Community release candidate
+name: Publish Community release
 
-# Builds and stages packages, never signs or publishes a GitHub Release.
-# Protect main and Community version tags; configure required reviewers and restrict
-# the community-release-packages environment to main before running this workflow.
 on:
-  workflow_dispatch:
-    inputs:
-      version:
-        description: Stable version without v; its existing tag must point to this main commit.
-        required: true
-        type: string
-      data_compat:
-        description: Explicit compatibility epoch, matching the reviewed data schema.
-        required: true
-        type: string
+  push:
+    tags: ['v*']
 
 permissions:
   contents: read
 
 concurrency:
-  group: community-release-${{ inputs.version }}
+  group: community-release-${{ github.ref }}
   cancel-in-progress: false
 
 defaults:
@@ -28,42 +17,44 @@ defaults:
 
 jobs:
   verify-source:
-    if: github.repository == 'miqonee/Kaponir' && github.ref == 'refs/heads/main'
+    if: github.repository == 'miqonee/Kaponir' && github.event.created && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    env:
-      VERSION: ${{ inputs.version }}
-      DATA_COMPAT: ${{ inputs.data_compat }}
-      REF_PROTECTED: ${{ github.ref_protected }}
+    outputs:
+      version: ${{ steps.source.outputs.version }}
+      epoch: ${{ steps.source.outputs.epoch }}
+      sha: ${{ steps.source.outputs.sha }}
+      published: ${{ steps.source.outputs.published }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: |
-          if [[ "$REF_PROTECTED" != true ]]; then
-            echo 'Refusing to prepare a release from an unprotected main branch.' >&2
-            exit 1
-          fi
-          python3 - <<'PY'
-          import os, re
-          version = os.environ["VERSION"]
-          epoch = os.environ["DATA_COMPAT"]
-          if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version) or any(
-              len(part) > 20 or int(part) >= 2**64 for part in version.split(".")
-          ):
-              raise SystemExit("expected stable version without v")
-          if not re.fullmatch(r"[1-9][0-9]{0,9}", epoch) or int(epoch) >= 2**32:
-              raise SystemExit("expected positive u32 compatibility epoch")
-          PY
-          test "$(git rev-parse --verify "refs/tags/v${VERSION}^{commit}")" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          python3 -m unittest discover -s scripts -p 'test_community_release_manifest.py'
-          python3 -B tests/community_compose_update_test.py -q
-          python3 -B tests/community_compose_activate_test.py -q
+      - id: source
+        env:
+          TAG: ${{ github.ref_name }}
+          PROTECTED: ${{ github.ref_protected }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$PROTECTED" = true
+          test "$(gh api repos/miqonee/Kaponir/branches/main --jq .protected)" = true
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          export VERSION="${TAG#v}" DATA_COMPAT RELEASE_SHA
+          DATA_COMPAT=$(cat deploy/community-data-compat)
+          RELEASE_SHA=$(git rev-parse HEAD)
+          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$RELEASE_SHA"
+          git merge-base --is-ancestor "$RELEASE_SHA" refs/remotes/origin/main
+          python3 -c 'import os; assert all(int(v) < 2**64 for v in os.environ["VERSION"].split(".")); e=os.environ["DATA_COMPAT"]; assert 0 < int(e) < 2**32 and str(int(e)) == e'
+          published=$(python3 scripts/community-release.py already-published)
+          printf 'version=%s\nepoch=%s\nsha=%s\npublished=%s\n' "$VERSION" "$DATA_COMPAT" "$RELEASE_SHA" "$published" >> "$GITHUB_OUTPUT"
+
+  quality:
+    needs: verify-source
+    if: needs.verify-source.outputs.published == 'false'
+    uses: ./.github/workflows/ci.yml
 
   package:
-    needs: verify-source
+    needs: [verify-source, quality]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     environment: community-release-packages
@@ -79,13 +70,14 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     env:
+      RELEASE_SHA: ${{ needs.verify-source.outputs.sha }}
       ARCH: ${{ matrix.arch }}
-      KAPONIR_RELEASE_VERSION: ${{ inputs.version }}
-      KAPONIR_UPDATE_COMPAT_EPOCH: ${{ inputs.data_compat }}
+      KAPONIR_RELEASE_VERSION: ${{ needs.verify-source.outputs.version }}
+      KAPONIR_UPDATE_COMPAT_EPOCH: ${{ needs.verify-source.outputs.epoch }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.verify-source.outputs.sha }}
           persist-credentials: false
       - name: Test and build standalone binary on the target architecture
         run: |
@@ -112,7 +104,7 @@ jobs:
               --build-arg "KAPONIR_RELEASE_VERSION=$KAPONIR_RELEASE_VERSION" \
               --build-arg "KAPONIR_UPDATE_COMPAT_EPOCH=$KAPONIR_UPDATE_COMPAT_EPOCH" \
               --label "org.opencontainers.image.source=https://github.com/miqonee/Kaponir" \
-              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --label "org.opencontainers.image.revision=$RELEASE_SHA" \
               --label "org.opencontainers.image.version=$KAPONIR_RELEASE_VERSION" \
               --label "io.kaponir.data-compat=$KAPONIR_UPDATE_COMPAT_EPOCH" \
               --provenance=false --sbom=false --metadata-file "$metadata" \
@@ -121,7 +113,7 @@ jobs:
             docker run --rm --platform "linux/$ARCH" --entrypoint /usr/local/bin/kaponir \
               "$image@$digest" --version | grep -Fx "kaponir $KAPONIR_RELEASE_VERSION"
             docker image inspect "$image@$digest" |
-              jq -e --arg version "$KAPONIR_RELEASE_VERSION" --arg revision "$GITHUB_SHA" \
+              jq -e --arg version "$KAPONIR_RELEASE_VERSION" --arg revision "$RELEASE_SHA" \
                 --arg epoch "$KAPONIR_UPDATE_COMPAT_EPOCH" '
                 .[0].Config.Labels as $l
                 | $l["org.opencontainers.image.version"] == $version
@@ -133,13 +125,14 @@ jobs:
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: community-${{ matrix.arch }}-${{ github.run_attempt }}
+          name: community-package-${{ matrix.arch }}
+          overwrite: true
           path: ${{ runner.temp }}/package/*
           if-no-files-found: error
           retention-days: 7
 
   assemble:
-    needs: package
+    needs: [verify-source, package]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: community-release-packages
@@ -147,16 +140,17 @@ jobs:
       contents: read
       packages: write
     env:
-      VERSION: ${{ inputs.version }}
-      DATA_COMPAT: ${{ inputs.data_compat }}
+      RELEASE_SHA: ${{ needs.verify-source.outputs.sha }}
+      VERSION: ${{ needs.verify-source.outputs.version }}
+      DATA_COMPAT: ${{ needs.verify-source.outputs.epoch }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.verify-source.outputs.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: community-*-${{ github.run_attempt }}
+          pattern: community-package-*
           merge-multiple: true
           path: ${{ runner.temp }}/package
       - name: Stage two-platform indexes under unique candidate tags
@@ -187,15 +181,72 @@ jobs:
             printf '%s\n' "$digest" > "$component.index"
           done
           python3 "$GITHUB_WORKSPACE/scripts/community-release-manifest.py" \
-            --version "$VERSION" --git-sha "$GITHUB_SHA" --data-compat "$DATA_COMPAT" \
+            --version "$VERSION" --git-sha "$RELEASE_SHA" --data-compat "$DATA_COMPAT" \
             --artifact-dir . --proxy-digest "$(cat proxy.index)" --worker-digest "$(cat worker.index)" \
             > kaponir-update.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: unsigned-community-${{ inputs.version }}-${{ github.run_attempt }}
+          name: community-unsigned
+          overwrite: true
           path: |
             ${{ runner.temp }}/package/kaponir-linux-amd64
             ${{ runner.temp }}/package/kaponir-linux-arm64
             ${{ runner.temp }}/package/kaponir-update.json
           if-no-files-found: error
           retention-days: 7
+
+  sign:
+    needs: [verify-source, assemble]
+    runs-on: ubuntu-24.04
+    environment: community-release-signing
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ needs.verify-source.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: community-unsigned
+          path: ${{ runner.temp }}/package
+      - name: Verify binaries and sign the original manifest bytes
+        env:
+          VERSION: ${{ needs.verify-source.outputs.version }}
+          RELEASE_SHA: ${{ needs.verify-source.outputs.sha }}
+          DATA_COMPAT: ${{ needs.verify-source.outputs.epoch }}
+          COMMUNITY_SIGNING_KEY: ${{ secrets.COMMUNITY_SIGNING_KEY }}
+          COMMUNITY_SIGNING_PASSPHRASE: ${{ secrets.COMMUNITY_SIGNING_PASSPHRASE }}
+        run: python3 scripts/community-release.py sign "$RUNNER_TEMP/package"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: community-signature
+          path: ${{ runner.temp }}/package/kaponir-update.json.sig
+          overwrite: true
+          if-no-files-found: error
+
+  publish:
+    needs: [verify-source, sign]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ needs.verify-source.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: community-unsigned
+          path: ${{ runner.temp }}/package
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: community-signature
+          path: ${{ runner.temp }}/package
+      - name: Verify uploads and publish the complete release
+        env:
+          VERSION: ${{ needs.verify-source.outputs.version }}
+          RELEASE_SHA: ${{ needs.verify-source.outputs.sha }}
+          DATA_COMPAT: ${{ needs.verify-source.outputs.epoch }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/community-release.py publish "$RUNNER_TEMP/package"

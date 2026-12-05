@@ -1,6 +1,6 @@
 # Kaponir
 
-[Community updates](docs/UPDATE.md)
+Click the version above the sidebar’s language and theme controls to check for a Community update. Adjust or disable checks under **Administration → Community updates**. Maintainers publish by pushing a stable version tag. [Community updates](docs/UPDATE.md)
 
 **English · [Русский](README.ru.md)**
 

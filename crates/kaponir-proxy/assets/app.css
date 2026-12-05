@@ -2119,3 +2119,16 @@ button.inline-decision { display:inline; border:0; border-radius:0; min-height:0
 .finding-choice { display: grid; align-content: start; justify-items: start; gap: .3rem; min-inline-size: 0; }
 .finding-choice .hint { overflow-wrap: anywhere; }
 @media (pointer: coarse) { .finding-choice button { min-block-size: 3rem; } }
+
+.update-card { margin-bottom: 16px; }
+.update-card .field { max-width: 26rem; margin-block: 1rem; }
+.update-versions { display: flex; flex-wrap: wrap; gap: .75rem 2rem; }
+.update-versions dt { font-size: .78rem; color: var(--dim); }
+.update-versions dd { margin: .2rem 0 0; font-variant-numeric: tabular-nums; }
+.update-card progress { width: 4rem; accent-color: var(--accent); }
+.update-card [role=status]:empty { margin: 0; }
+.sidebar-version { flex-basis: 100%; }
+#sidebar-update { min-height: 32px; max-width: 100%; padding: 3px 8px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--sidebar-dim); font-size: .8rem; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+#sidebar-update:hover:enabled { background: var(--sidebar-soft); color: var(--sidebar-text); }
+#sidebar-update.available { background: var(--soft); border-color: var(--line-strong); color: var(--accent); }
+#sidebar-update:disabled { opacity: 1; cursor: default; }

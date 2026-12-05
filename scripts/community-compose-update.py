@@ -32,6 +32,9 @@ MOUNT_CHECK = ('test -s /data/vault.db && test -f /data/vault.db && '
 class Refusal(Exception):
     pass
 
+class RolledBack(Refusal):
+    pass
+
 def need(ok, message):
     if not ok:
         raise Refusal(message)
@@ -823,7 +826,7 @@ def activate(d,e,enroll,version,targets,epoch,git,old_proof):
                 phase('rolled_back');emit_state(txn/'result.json',receipt);marker.unlink();sync_dir(state)
             except BaseException:
                 raise Refusal('STOP: rollback not verified; retained pending.json and private snapshots for manual recovery') from None
-            raise Refusal('update failed; previous release is healthy again; data was not overwritten') from failure
+            raise RolledBack('update failed; previous release is healthy again; data was not overwritten') from failure
         marker.unlink();sync_dir(state)
         return {'status':'activated','project':e['project'],'version':version,'previous':previous,'backups':snaps}
     finally:os.close(fd)
@@ -870,6 +873,8 @@ def main(argv=None):
             result=stage(Docker(e,a.docker_bin),e,a.version,targets,a.pull)
         print(json.dumps(result,sort_keys=True))
     except Refusal as exc:
+        if isinstance(exc, RolledBack):
+            print(json.dumps({'status': 'rolled_back'}))
         print(f"Community Compose update refused: {exc}",file=sys.stderr)
         return 2
     except (OSError,ValueError,TypeError,KeyError,AttributeError,subprocess.SubprocessError):

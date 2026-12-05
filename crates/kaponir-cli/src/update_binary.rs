@@ -8,7 +8,9 @@ use crate::update_manifest::BinaryAsset;
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub use linux::{install, preflight, rollback, verify_downloaded, verify_installed};
+pub use linux::{
+    install, preflight, rollback, rollback_verified, verify_downloaded, verify_installed,
+};
 #[cfg(all(
     target_os = "linux",
     not(any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -99,6 +101,10 @@ mod linux {
 
     impl Installation {
         fn open(target: &Path) -> Result<Self> {
+            Self::open_checked(target, None)
+        }
+
+        fn open_checked(target: &Path, installed: Option<&BinaryAsset>) -> Result<Self> {
             // SAFETY: Linux exposes these zero-argument, side-effect-free UID queries.
             let (uid, real) = unsafe { (libc::geteuid(), libc::getuid()) };
             ensure!(
@@ -140,7 +146,14 @@ mod linux {
                 "Installation directory must be owned and writable only by the current user"
             );
             let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-            let (old, meta) = Self::open_running(&path, uid)?;
+            let (old, meta) = if let Some(asset) = installed {
+                let mut file = open_read(&path.join(TARGET))?;
+                let meta = safe_file(&file, uid)?;
+                verify_signed_executable(&mut file, asset)?;
+                (file, meta)
+            } else {
+                Self::open_running(&path, uid)?
+            };
             Ok(Self {
                 dir,
                 path,
@@ -340,6 +353,26 @@ mod linux {
         verify_signed_executable(&mut staged.file, new_asset)?;
         verify_signed_executable(&mut previous.file, old_asset)?;
         i.commit(previous, PREVIOUS)?;
+        i.commit(staged, TARGET)
+    }
+
+    /// The supervisor can restore a candidate that cannot start. Bind both files
+    /// to the signed assets recorded before the swap and recheck under the same CLI lock.
+    pub fn rollback_verified(
+        target: &Path,
+        candidate: &BinaryAsset,
+        previous: &BinaryAsset,
+    ) -> Result<()> {
+        let i = Installation::open_checked(target, Some(candidate))?;
+        let _lock = i.lock()?;
+        let mut active = open_read(&i.path.join(TARGET))?;
+        safe_file(&active, i.uid)?;
+        verify_signed_executable(&mut active, candidate)?;
+        let mut source = i.previous()?.context("missing previous executable")?;
+        verify_signed_executable(&mut source, previous)?;
+        let meta = source.metadata()?;
+        let mut staged = Stage::copy(&i.path, &mut source, meta.len(), meta.mode())?;
+        verify_signed_executable(&mut staged.file, previous)?;
         i.commit(staged, TARGET)
     }
 

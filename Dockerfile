@@ -8,6 +8,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY packs ./packs
 COPY scripts ./scripts
+COPY deploy/community-trust ./deploy/community-trust
 COPY docs/experiments/privacy-policy-v1.txt ./docs/experiments/privacy-policy-v1.txt
 RUN cargo build --locked --release -j 2 -p kaponir-cli && mkdir /out && cp target/release/kaponir /out/kaponir
 

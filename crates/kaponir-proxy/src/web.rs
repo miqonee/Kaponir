@@ -151,6 +151,15 @@ pub(crate) fn routes() -> Router<Shared> {
                 )
             }),
         )
+        .route(
+            "/ui/updates.js",
+            get(|| async {
+                asset(
+                    include_str!("../assets/updates.js"),
+                    "text/javascript; charset=utf-8",
+                )
+            }),
+        )
         .route("/api/v1/ui/info", get(info))
         .route(
             "/ui/help.js",
@@ -447,6 +456,7 @@ async fn info(State(st): State<Shared>, headers: HeaderMap) -> ApiResult {
     let m = engine.metrics();
     Ok(Json(json!({
         "version": kaponir_core::PRODUCT_VERSION,
+        "update_instance": std::env::var("KAPONIR_UPDATE_INSTANCE").ok(),
         "owner": st.owner(),
         "prefix": engine.codec().prefix(),
         "packs": packs,

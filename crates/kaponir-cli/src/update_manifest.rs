@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Response, Url};
 use ring::{digest, signature};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const LATEST_URL: &str = "https://api.github.com/repos/miqonee/Kaponir/releases/latest";
 const DOWNLOAD_BASE: &str = "https://github.com/miqonee/Kaponir/releases/download";
@@ -27,7 +27,7 @@ pub struct AvailableUpdate {
     pub changelog: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     schema: u32,
@@ -38,7 +38,7 @@ pub struct Manifest {
     pub images: Images,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BinaryAsset {
     pub os: String,
@@ -48,7 +48,7 @@ pub struct BinaryAsset {
     size: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Images {
     pub proxy: String,
@@ -70,13 +70,15 @@ struct GitHubAsset {
     browser_download_url: String,
 }
 
+pub const COMMUNITY_PUBLIC_KEY: &str =
+    include_str!("../../../deploy/community-trust/community-ed25519.hex");
+
 /// Never derive the verification key from the release itself.
 pub fn parse_trust_key(key_hex: &str) -> Result<[u8; 32]> {
     lower_hex::<32>(key_hex).context("invalid trusted Ed25519 public key")
 }
 
-pub async fn discover(key: &[u8; 32], installed: &str) -> Result<Option<AvailableUpdate>> {
-    let installed = parse_version(installed).context("invalid installed version")?;
+async fn latest() -> Result<GitHubRelease> {
     let client = client()?;
     let release_bytes = bounded_body(
         get(&client, Url::parse(LATEST_URL)?, false, true).await?,
@@ -85,6 +87,13 @@ pub async fn discover(key: &[u8; 32], installed: &str) -> Result<Option<Availabl
     .await?;
     let release: GitHubRelease =
         serde_json::from_slice(&release_bytes).context("invalid GitHub release response")?;
+    Ok(release)
+}
+
+pub async fn discover(key: &[u8; 32], installed: &str) -> Result<Option<AvailableUpdate>> {
+    let installed = parse_version(installed).context("invalid installed version")?;
+    let release = latest().await?;
+    let client = client()?;
     let Some(tag_version) = newer_release(&release, &installed)? else {
         return Ok(None);
     };
@@ -607,6 +616,19 @@ mod tests {
     fn verify(value: &serde_json::Value) -> Result<Manifest> {
         let (key, bytes, sig) = sign(value);
         verify_manifest(&key, &bytes, &sig, &[1, 2, 3])
+    }
+
+    #[test]
+    fn bundled_key_verifies_the_published_community_release() {
+        let key = parse_trust_key(COMMUNITY_PUBLIC_KEY.trim()).unwrap();
+        let m = verify_manifest(
+            &key,
+            include_bytes!("../../../deploy/community-trust/v1.0.4.json"),
+            include_bytes!("../../../deploy/community-trust/v1.0.4.sig"),
+            &[1, 0, 4],
+        )
+        .unwrap();
+        assert_eq!(m.version, "1.0.4");
     }
 
     #[test]
