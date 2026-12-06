@@ -6,13 +6,15 @@ enrollment, snapshot and restart code run unchanged.
 """
 
 import contextlib
+import hashlib
 import json
 import os
-from pathlib import Path
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
+import sys
 import urllib.request
 
 
@@ -208,7 +210,7 @@ services:
                 descriptor,
             ]
 
-            def compose(*args):
+            def compose(*args, scope=scope):
                 return (
                     subprocess.check_output([*scope, *args], stderr=subprocess.PIPE)
                     .decode()
@@ -245,7 +247,7 @@ services:
             clean("network", "disconnect", network, server)
             compose("start")
 
-            def request(path="", data=None):
+            def request(path="", data=None, port=port):
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/v1/ui/updates" + path,
                     json.dumps(data).encode() if data is not None else None,
@@ -271,7 +273,8 @@ services:
                                 "test",
                                 "-s",
                                 "/data/worker/jobs.sqlite3",
-                            ]
+                            ],
+                            check=False,
                         ).returncode
                         == 0
                     )
@@ -343,3 +346,280 @@ services:
                 "PASS signed Compose web upgrade, worker=" + str(with_worker),
                 flush=True,
             )
+
+        quick_install(
+            releases,
+            root,
+            work,
+            server,
+            static,
+            env,
+            adapter,
+            cli,
+            cleanup,
+            old,
+            new,
+            until,
+        )
+
+
+def quick_install(
+    releases, root, work, server, static, env, adapter, cli, cleanup, old, new, until
+):
+    from playwright.sync_api import expect, sync_playwright
+
+    home = work / "operator-home"
+    home.mkdir(mode=0o700)
+    directory = home / ".local/share/kaponir-community"
+    project = (
+        "kaponir-community-" + hashlib.sha256(os.fsencode(directory)).hexdigest()[:10]
+    )
+    config = directory / "compose.yaml"
+    scope = [
+        adapter,
+        "--host=unix:///var/run/docker.sock",
+        "compose",
+        "--project-directory",
+        directory,
+        "-p",
+        project,
+        "-f",
+        config,
+    ]
+    cleanup.callback(subprocess.run, [*scope, "down", "--volumes"], capture_output=True)
+
+    # Isolate service registration from the runner's user accounts. The real host
+    # agent, its process lock, Docker engine, published UI and both images run normally.
+    cron_file = work / "user-crontab"
+    (work / "systemctl").write_text("#!/bin/sh\nexit 1\n")
+    (work / "crontab").write_text(
+        "#!/usr/bin/python3\nfrom pathlib import Path\nimport sys\n"
+        f"p=Path({str(cron_file)!r})\n"
+        "if sys.argv[1]=='-': p.write_text(sys.stdin.read())\n"
+        "elif p.exists(): print(p.read_text(),end='')\n"
+        "else: sys.exit('no crontab for test user')\n"
+    )
+    pids = work / "supervisor-pids"
+    real_flock = shutil.which("flock")
+    (work / "flock").write_text(
+        "#!/usr/bin/python3\nimport os,sys\n"
+        f"with open({str(pids)!r},'a') as out: print(os.getpid(),file=out)\n"
+        f"os.execv({real_flock!r},[{real_flock!r},*sys.argv[1:]])\n"
+    )
+    for filename in ("systemctl", "crontab", "flock"):
+        (work / filename).chmod(0o700)
+
+    def stop_agent():
+        if pids.exists():
+            for pid in pids.read_text().splitlines():
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(int(pid), signal.SIGTERM)
+
+    def remove_backups(name):
+        for vol in cli(
+            "volume", "ls", "-q", "--filter", "label=io.kaponir.project=" + name
+        ).splitlines():
+            cli("volume", "rm", vol)
+
+    cleanup.callback(remove_backups, project)
+    cleanup.callback(stop_agent)
+    public = (root / "deploy/community-trust/community-ed25519.hex").read_text().strip()
+    code = (root / "install.py").read_text()
+    assert code.count(public) == 1
+    program = code.replace(public, releases.trust_key.read_text().strip())
+    bypass = "localhost,127.0.0.1,api.github.com,github.com"
+    proc_env = dict(
+        env,
+        HOME=str(home),
+        PATH=str(work) + ":" + env["PATH"],
+        NO_PROXY=bypass,
+        no_proxy=bypass,
+    )
+    command = [sys.executable, "-B", "-"]
+
+    def install():
+        try:
+            subprocess.run(
+                command,
+                input=program,
+                text=True,
+                env=proc_env,
+                cwd=home,
+                check=True,
+                timeout=180,
+            )
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            log = directory / ".kaponir-update-agent/service.log"
+            if log.exists():
+                print(log.read_text()[-2000:])
+            raise
+
+    def publish(version):
+        releases.latest = version
+        latest = static / "repos/miqonee/Kaponir/releases/latest"
+        latest.write_bytes(
+            releases.respond("/repos/miqonee/Kaponir/releases/latest")[1]
+        )
+        cli("cp", latest, server + ":/fixture/repos/miqonee/Kaponir/releases/latest")
+
+    publish(old)
+    with socket.socket() as old_demo:
+        with contextlib.suppress(OSError):
+            old_demo.bind(("127.0.0.1", 8787))
+            old_demo.listen()
+        install()
+    port = json.loads((directory / "compose-installation.json").read_bytes())["port"]
+    assert port != 8787
+    route = f"http://127.0.0.1:{port}/ui/#admin"
+    assert cron_file.read_text().count("update-agent run") == 1
+    credentials = (directory / ".env").read_bytes()
+    token = dict(line.split("=", 1) for line in credentials.decode().splitlines())[
+        "KAPONIR_API_TOKEN"
+    ]
+    network = project + "_default"
+    cli(
+        "network",
+        "connect",
+        "--alias",
+        "github.com",
+        "--alias",
+        "api.github.com",
+        network,
+        server,
+    )
+    cleanup.callback(
+        subprocess.run,
+        [shutil.which("docker"), "network", "disconnect", network, server],
+        capture_output=True,
+    )
+    endpoint = route.split("/ui/")[0] + "/api/v1/ui/updates"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def status(path="", data=None):
+        req = urllib.request.Request(
+            endpoint + path,
+            data=data,
+            headers={
+                "Authorization": "Bearer " + token,
+                "Content-Type": "application/json",
+            },
+        )
+        with opener.open(req, timeout=3) as res:
+            return json.load(res)
+
+    until(lambda: not status()["checking"])
+    status("/check", b"{}")
+    until(lambda: status()["reason"] == "current")
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
+        page = browser.new_page(locale="ru")
+        page.goto(route)
+        page.locator("#auth-token").fill(token)
+        page.locator("#auth-form button[type=submit]").click()
+        expect(page.locator("#update-installed")).to_have_text("v" + old)
+        publish(new)
+        sidebar = page.locator("#sidebar-update")
+        sidebar.click()
+        expect(sidebar).to_have_text("Обновить до v" + new, timeout=20000)
+        sidebar.click()
+        expect(page.locator("#update-installed")).to_have_text(
+            "v" + new, timeout=180000
+        )
+        browser.close()
+    until(lambda: (status().get("operation") or {}).get("phase") == "succeeded", 180)
+    install()
+    pins = json.loads(releases.signed[new][0])["images"]
+    assert all(pin in config.read_text() for pin in pins.values())
+    assert credentials == (directory / ".env").read_bytes()
+    assert cron_file.read_text().count("update-agent run") == 1
+    print(
+        "PASS clean install from stdin, persistent host agent, next release updated by button and idempotent reinstall",
+        flush=True,
+    )
+
+    # Existing official installations keep their Compose name (including a -p override),
+    # port, token and encrypted mappings when the very same command onboards them.
+    legacy = work / "existing-project"
+    legacy.mkdir(mode=0o700)
+    previous = project + "-existing"
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        legacy_port = sock.getsockname()[1]
+    old_proxy = json.loads(releases.signed[old][0])["images"]["proxy"]
+    file = legacy / "docker-compose.yml"
+    file.write_text(
+        f'services:\n  kaponir:\n    image: {old_proxy}\n    ports: ["127.0.0.1:{legacy_port}:8787"]\n'
+        "    environment:\n      KAPONIR_API_TOKEN: ${KAPONIR_API_TOKEN}\n    volumes: [data:/data]\nvolumes:\n  data:\n"
+    )
+    environment = legacy / ".env"
+    environment.write_bytes(credentials)
+    environment.chmod(0o600)
+    active = [
+        adapter,
+        "--host=unix:///var/run/docker.sock",
+        "compose",
+        "--project-directory",
+        legacy,
+        "-p",
+        previous,
+        "--env-file",
+        environment,
+        "-f",
+        file,
+    ]
+    cleanup.callback(
+        subprocess.run, [*active, "down", "--volumes"], capture_output=True
+    )
+    cleanup.callback(remove_backups, previous)
+    subprocess.run([*active, "up", "-d"], check=True, capture_output=True)
+    before = subprocess.check_output(
+        [*active, "ps", "-q", "kaponir"], text=True
+    ).strip()
+    until(
+        lambda: (
+            subprocess.run(
+                [
+                    shutil.which("docker"),
+                    "exec",
+                    before,
+                    "test",
+                    "-s",
+                    "/data/vault.db",
+                ],
+                check=False,
+            ).returncode
+            == 0
+        )
+    )
+    original = b"password: Durable-Old-Cred!\n"
+    encoded = subprocess.check_output(
+        [shutil.which("docker"), "exec", "-i", before, "kaponir", "mask"],
+        input=original,
+    )
+    for _ in range(2):
+        subprocess.run(
+            [sys.executable, "-B", "-"],
+            input=program,
+            text=True,
+            cwd=legacy,
+            env=proc_env,
+            check=True,
+            timeout=180,
+        )
+    after = subprocess.check_output([*active, "ps", "-q", "kaponir"], text=True).strip()
+    assert before != after and pins["proxy"] in file.read_text()
+    assert (
+        subprocess.check_output(
+            [shutil.which("docker"), "exec", "-i", after, "kaponir", "restore"],
+            input=encoded,
+        )
+        == original
+    )
+    assert (
+        credentials == environment.read_bytes()
+        and cron_file.read_text().count("update-agent run") == 2
+    )
+    print(
+        "PASS one-command adoption and repeat run of an existing signed deployment with its vault and port",
+        flush=True,
+    )

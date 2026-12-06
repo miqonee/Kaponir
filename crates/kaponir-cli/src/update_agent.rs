@@ -5,6 +5,18 @@ use std::{io::Read, path::PathBuf, process::Command};
 
 #[derive(Subcommand)]
 pub enum Action {
+    /// Start the signed proxy and worker and connect their persistent host updater.
+    Install {
+        #[arg(long)]
+        directory: PathBuf,
+        /// Connect the running signed project in this descriptor and keep its data.
+        #[arg(long, conflicts_with = "port")]
+        existing_compose: Option<PathBuf>,
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
+        #[arg(long)]
+        docker_bin: Option<PathBuf>,
+    },
     /// Register an existing signed Compose deployment and start its host service.
     Enroll {
         #[arg(long, default_value = "compose.yaml")]
@@ -15,7 +27,7 @@ pub enum Action {
         env_file: Option<PathBuf>,
         #[arg(long, default_value = "/usr/bin/docker")]
         docker_bin: PathBuf,
-        /// Run the agent in this terminal instead of installing a systemd user service.
+        /// Run the agent in this terminal with an external supervisor.
         #[arg(long)]
         foreground: bool,
     },
@@ -56,6 +68,31 @@ pub fn run(home: &Home, action: Action) -> Result<()> {
         .arg(include_str!("../../../scripts/community-compose-update.py"))
         .arg(std::env::current_exe()?);
     match action {
+        Action::Install {
+            directory,
+            existing_compose,
+            port,
+            docker_bin,
+        } => {
+            let version = kaponir_core::OFFICIAL_RELEASE_VERSION.ok_or_else(|| {
+                anyhow::anyhow!("install from an official signed Community release")
+            })?;
+            cmd.arg("install")
+                .arg(directory)
+                .arg("--version")
+                .arg(version)
+                .arg("--template")
+                .arg(include_str!("../../../deploy/community-compose.yaml"));
+            if let Some(file) = existing_compose {
+                cmd.arg("--existing-compose").arg(file);
+            }
+            if let Some(port) = port {
+                cmd.arg("--port").arg(port.to_string());
+            }
+            if let Some(path) = docker_bin {
+                cmd.arg("--docker-bin").arg(path);
+            }
+        }
         Action::Enroll {
             compose_file,
             project_name,

@@ -1,0 +1,143 @@
+import hashlib
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+TRUST = ROOT / "deploy/community-trust"
+spec = importlib.util.spec_from_file_location(
+    "community_installer", ROOT / "install.py"
+)
+install = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(install)
+
+
+class CommunityInstaller(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+
+    def archive(self, target):
+        (target / install.MANIFEST).write_bytes((TRUST / "v1.0.4.json").read_bytes())
+        (target / (install.MANIFEST + ".sig")).write_bytes(
+            (TRUST / "v1.0.4.sig").read_bytes()
+        )
+
+    def test_embedded_key_and_signature_from_public_release(self):
+        self.assertEqual(
+            install.PUBLIC_KEY, (TRUST / "community-ed25519.hex").read_text().strip()
+        )
+        self.archive(self.work)
+        self.assertEqual(
+            install.verify_manifest(self.work, "1.0.4")["version"], "1.0.4"
+        )
+        with self.assertRaisesRegex(ValueError, "identity"):
+            install.verify_manifest(self.work, "1.0.6")
+        file = self.work / install.MANIFEST
+        file.write_bytes(file.read_bytes() + b"\n")
+        with self.assertRaisesRegex(ValueError, "signature"):
+            install.verify_manifest(self.work)
+
+    @patch.object(install.platform, "machine", return_value="aarch64")
+    def test_binary_digest_and_origin_checked_before_execution(self, machine):
+        self.archive(self.work)
+        doc = install.verify_manifest(self.work)
+        asset = install.binary_asset(doc)
+        self.assertEqual(asset["arch"], "arm64")
+        with (
+            patch.object(install, "fetch", return_value=(asset["size"], "b" * 64)),
+            patch.object(subprocess, "check_output") as execute,
+        ):
+            with self.assertRaisesRegex(ValueError, "match the signed release"):
+                install.download_cli(doc, self.work)
+            execute.assert_not_called()
+        asset["url"] = "https://example.org/kaponir"
+        with patch.object(install, "fetch") as fetch:
+            with self.assertRaisesRegex(ValueError, "signed Linux binary"):
+                install.download_cli(doc, self.work)
+            fetch.assert_not_called()
+
+    def test_draft_prerelease_and_invalid_tag(self):
+        for tag, draft, prerelease in (
+            ("v1.0.6", True, False),
+            ("v1.0.6", False, True),
+            ("v1.0/../../x", False, False),
+            (None, False, False),
+        ):
+            with self.subTest(tag=tag, draft=draft, prerelease=prerelease):
+                (self.work / "latest.json").write_text(
+                    json.dumps(
+                        {"tag_name": tag, "draft": draft, "prerelease": prerelease}
+                    )
+                )
+                with (
+                    patch.object(install, "fetch"),
+                    self.assertRaisesRegex(ValueError, "stable"),
+                ):
+                    install.latest(self.work)
+
+    def test_source_project_uses_separate_clean_install(self):
+        f = self.work / "compose.yaml"
+        line = "    image: ghcr.io/miqonee/kaponir-proxy@sha256:" + "a" * 64 + "\n"
+        f.write_text("services:\n  kaponir:\n" + line)
+        self.assertEqual(install.existing_project(self.work), f)
+        f.write_text(f.read_text() + "    build: .\n")
+        self.assertIsNone(install.existing_project(self.work))
+        f.write_text("services:\n  kaponir:\n    image: example.local/kaponir:dev\n")
+        self.assertIsNone(install.existing_project(self.work))
+
+    def test_legacy_release_stops_before_creating_a_docker_project(self):
+        self.archive(self.work)
+        manifest = install.verify_manifest(self.work)
+
+        def legacy(doc, work):
+            fake = work / "kaponir"
+            fake.write_text("#!/bin/sh\nexit 2\n")
+            fake.chmod(0o700)
+            return fake
+
+        base = self.work / "install"
+        previous = os.umask(0o077)
+        self.addCleanup(os.umask, previous)
+        with (
+            patch.object(sys, "argv", ["install.py", "--directory", str(base)]),
+            patch.object(install.shutil, "which", return_value="/usr/bin/test"),
+            patch.object(install, "latest", return_value="1.0.4"),
+            patch.object(install, "signed_manifest", return_value=manifest),
+            patch.object(install, "download_cli", side_effect=legacy),
+            self.assertRaisesRegex(ValueError, "predates"),
+        ):
+            install.main()
+        self.assertEqual([p.name for p in base.iterdir()], [".install.lock"])
+
+    def test_modified_cached_executable_is_rejected_offline(self):
+        bundle = self.work / "bootstrap"
+        bundle.mkdir()
+        self.archive(bundle)
+        binary = bundle / "kaponir"
+        binary.write_bytes(b"replacement")
+        self.assertEqual(
+            install.file_digest(binary), hashlib.sha256(b"replacement").hexdigest()
+        )
+        previous = os.umask(0o077)
+        self.addCleanup(os.umask, previous)
+        with (
+            patch.object(sys, "argv", ["install.py", "--directory", str(self.work)]),
+            patch.object(install.shutil, "which", return_value="/usr/bin/test"),
+            patch.object(install.platform, "machine", return_value="x86_64"),
+            patch.object(install, "fetch") as fetch,
+        ):
+            with self.assertRaisesRegex(ValueError, "differs from the signed release"):
+                install.main()
+            fetch.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
