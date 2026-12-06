@@ -2127,7 +2127,10 @@ button.inline-decision { display:inline; border:0; border-radius:0; min-height:0
 .update-versions dd { margin: .2rem 0 0; font-variant-numeric: tabular-nums; }
 .update-card progress { width: 4rem; accent-color: var(--accent); }
 .update-card [role=status]:empty { margin: 0; }
-.sidebar-version { flex-basis: 100%; }
+.sidebar-version { flex-basis: 100%; display: grid; justify-items: start; }
+#sidebar-update-guide { display: inline-flex; align-items: center; min-height: 28px; padding-inline: 8px; color: var(--accent); font-size: .8rem; text-decoration: underline; text-underline-offset: .15em; }
+.update-versions a[href] { text-decoration: underline; text-underline-offset: .15em; }
+.update-versions a:not([href]) { color: inherit; }
 #sidebar-update { min-height: 32px; max-width: 100%; padding: 3px 8px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--sidebar-dim); font-size: .8rem; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 #sidebar-update:hover:enabled { background: var(--sidebar-soft); color: var(--sidebar-text); }
 #sidebar-update.available { background: var(--soft); border-color: var(--line-strong); color: var(--accent); }

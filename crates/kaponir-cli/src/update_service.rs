@@ -337,6 +337,15 @@ impl Service {
         if !state.settings.policy.enabled {
             return "disabled";
         }
+        // A cached release still has a manual update path after a restart in manual-check mode.
+        // Managed installs must verify the current deployment again before offering installation.
+        if state.reason == "unchecked" && state.settings.latest.is_some() {
+            match self.deployment {
+                Deployment::Source => return "source",
+                Deployment::Manual => return "manual",
+                _ => {}
+            }
+        }
         if self.deployment == Deployment::Compose
             && state.reason == "ready"
             && !state

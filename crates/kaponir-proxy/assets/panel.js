@@ -1536,7 +1536,7 @@ function renderConnection() {
 function renderSettings() {
   $("#settings-info").replaceChildren(
     ...[
-      ["Версия", info.version || "—"],
+      ["Версия", info.version ? installedVersionLabel(info.version, info.official) : "—"],
       [
         "Защита API-токеном",
         tr(info.api_token_required ? "Включена" : "Локальный доступ"),

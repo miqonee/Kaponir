@@ -4,13 +4,19 @@ const CommunityUpdates = (() => {
   const endpoint = '/api/v1/ui/updates';
   const active = new Set(['queued', 'installing', 'restarting']);
   const reasons = {
-    source: 'Для обновления сборки из исходников перейдите на подписанный выпуск.',
+    source: 'Обновите исходники, пересоберите Kaponir и перезапустите его. Чтобы устанавливать будущие обновления кнопкой, перейдите на официальный подписанный релиз.',
     manual: 'Эту установку нужно обновить способом, которым она была установлена.',
     agent: 'Подключите службу обновления на хосте Docker Compose.',
     migration: 'Для этой версии нужна миграция данных.',
     current: 'Установлена актуальная версия.',
     check_failed: 'Не удалось проверить релиз.',
     disabled: 'Обновления через веб-интерфейс выключены.',
+  };
+  const guideSections = {
+    source: 'сборка-из-исходников',
+    manual: 'самостоятельный-бинарник',
+    agent: 'docker-compose',
+    migration: 'обновить-установку',
   };
   const phases = {
     queued: 'Запрос передан службе обновления.',
@@ -31,9 +37,10 @@ const CommunityUpdates = (() => {
     if (!state) return;
     const job = state.operation;
     const running = active.has(job?.phase);
-    const offer = state.enabled && state.can_install && !running && job?.phase !== 'recovery_required';
+    const recovery = job?.phase === 'recovery_required';
+    const offer = state.enabled && state.can_install && !running && !recovery;
     const sidebar = $('#sidebar-update'), install = $('#update-install');
-    const version = 'v' + state.installed;
+    const version = installedVersionLabel(state.installed, state.official);
     const label = tr('Обновить до v{{0}}', [state.latest]);
     let caption = version, name = tr('{{0}} — проверить обновления', [version]);
     if (running) caption = name = tr('Идёт обновление');
@@ -48,8 +55,12 @@ const CommunityUpdates = (() => {
     install.hidden = !offer;
     install.disabled = busy || state.checking;
     text('#update-install', label);
-    text('#update-installed', state.official ? 'v' + state.installed : tr('Сборка из исходников · {{0}}', [state.installed]));
+    text('#update-installed', version);
+    text('#update-latest-label', tr(state.official ? 'Доступная версия' : 'Релиз на GitHub'));
     text('#update-latest', state.latest ? 'v' + state.latest : '—');
+    const release = $('#update-latest');
+    if (state.latest) release.href = 'https://github.com/miqonee/Kaponir/releases/tag/v' + encodeURIComponent(state.latest);
+    else release.removeAttribute('href');
     text('#update-last', state.last_success ? new Date(state.last_success * 1000).toLocaleString(I18N.language) : '—');
     if (!busy) {
       $('#update-mode').value = state.mode;
@@ -59,8 +70,16 @@ const CommunityUpdates = (() => {
     $('#update-mode').disabled = busy || !state.enabled;
     $('#update-progress').hidden = !(state.checking || running);
     $('#update-check').disabled = busy || !state.enabled || state.checking;
-    $('#update-guide').hidden = !['source', 'manual', 'agent', 'migration'].includes(state.reason) &&
-      job?.phase !== 'recovery_required';
+    const section = guideSections[state.reason];
+    const guide = $('#update-guide');
+    guide.hidden = !section && !recovery;
+    guide.hash = recovery ? '' : section || '';
+    const sidebarGuide = $('#sidebar-update-guide');
+    sidebarGuide.hidden = !state.enabled || running || !(recovery || (section && state.latest));
+    if (!sidebarGuide.hidden) {
+      const caption = recovery ? tr('Восстановление обновления') : tr('Как обновить · v{{0}}', [state.latest]);
+      text('#sidebar-update-guide', caption);
+    }
     const messages = [];
     if (job && phases[job.phase]) messages.push(tr(phases[job.phase], [job.version]));
     if (!running && reasons[state.reason]) messages.push(tr(reasons[state.reason]));
@@ -78,8 +97,13 @@ const CommunityUpdates = (() => {
     if (notifyCheck && !state.checking) {
       notifyCheck = false;
       if (!state.enabled) return;
-      const result = state.error ? tr(reasons.check_failed)
-        : state.latest ? tr('Доступна версия v{{0}}.', [state.latest]) : tr(reasons.current);
+      let result = tr(reasons.current);
+      if (state.error) result = tr(reasons.check_failed);
+      else if (state.operation?.phase === 'recovery_required') result = tr(phases.recovery_required);
+      else if (state.latest) {
+        result = tr(state.official ? 'Доступна версия v{{0}}.' : 'Опубликован релиз v{{0}}.', [state.latest]);
+        if (guideSections[state.reason]) result += ' ' + tr(reasons[state.reason]);
+      }
       toast(result, Boolean(state.error));
     }
   }
@@ -125,11 +149,11 @@ const CommunityUpdates = (() => {
   function install() {
     if (state?.can_install) void change('/install', 'POST', {version: state.latest});
   }
-  function start(version) {
+  function start(version, official) {
     if (started) return;
     started = true;
     const sidebar = $('#sidebar-update');
-    text('#sidebar-update', 'v' + version);
+    text('#sidebar-update', installedVersionLabel(version, official));
     sidebar.hidden = false;
     $('#update-check').addEventListener('click', () => change('/check', 'POST', {}));
     $('#update-mode').addEventListener('change', e => change('', 'PUT', {mode: e.target.value}));
