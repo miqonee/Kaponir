@@ -15,6 +15,7 @@ use std::process::ExitCode;
 
 mod update;
 mod update_agent;
+mod update_attestation;
 mod update_binary;
 mod update_manifest;
 mod update_service;

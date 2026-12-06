@@ -45,6 +45,30 @@ class CommunityInstaller(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "signature"):
             install.verify_manifest(self.work)
 
+    def test_future_release_requires_actions_bundle_even_with_valid_historical_signature(
+        self,
+    ):
+        self.archive(self.work)
+        path = self.work / install.MANIFEST
+        value = json.loads(path.read_bytes())
+        value["version"] = "1.0.5"
+        path.write_text(json.dumps(value))
+        with (
+            patch.object(install, "verify_legacy") as legacy,
+            self.assertRaisesRegex(ValueError, "signature"),
+        ):
+            install.verify_manifest(self.work, "1.0.5")
+        legacy.assert_not_called()
+
+    def test_modified_verifier_archive_never_executes(self):
+        (self.work / install.VERIFIER_ARCHIVE).write_bytes(b"invalid archive")
+        with (
+            patch.object(install.subprocess, "run") as run,
+            self.assertRaisesRegex(ValueError, "archive"),
+        ):
+            install.verify_with_github_cli(self.work, "1.0.5", "a" * 40)
+        run.assert_not_called()
+
     @patch.object(install.platform, "machine", return_value="aarch64")
     def test_binary_digest_and_origin_checked_before_execution(self, machine):
         self.archive(self.work)

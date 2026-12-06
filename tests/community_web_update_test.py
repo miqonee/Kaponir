@@ -1,8 +1,9 @@
 """End-to-end Community updates on a disposable non-root Linux host.
 
 Requires Cargo, OpenSSL, a C compiler, libnss-wrapper, and local port 443.
-Only the child under test resolves GitHub to our HTTPS fixture. Its trust root
-is the disposable Ed25519 key embedded in both test builds.
+Only the child under test resolves GitHub to our HTTPS fixture. The release
+suite verifies GitHub-hosted Sigstore attestations from the isolated CI workflow.
+The ordinary test suite also exercises explicitly provisioned Ed25519 clients.
 """
 
 import argparse
@@ -17,6 +18,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
@@ -27,7 +29,10 @@ ROOT = Path(__file__).resolve().parents[1]
 BASE = "https://github.com/miqonee/Kaponir/releases/download"
 API = "/repos/miqonee/Kaponir/releases/latest"
 ARCH = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
-OLD, NEW, BROKEN = "12.0.1", "12.0.2", "12.0.3"
+KEYLESS = os.environ.get("KAPONIR_QA_KEYLESS") == "1"
+OLD, NEW, BROKEN = (
+    ("1.0.5", "1.0.6", "1.0.7") if KEYLESS else ("12.0.1", "12.0.2", "12.0.3")
+)
 
 
 def cmd(*args, **kw):
@@ -58,6 +63,34 @@ class Releases:
         self.assets = {}
         self.signed = {}
         self.epochs = {}
+        self.commit = os.environ["GITHUB_SHA"] if KEYLESS else "a" * 40
+        self.proof_name = (
+            "kaponir-update.json.sigstore.json"
+            if KEYLESS
+            else "kaponir-update.json.sig"
+        )
+        self.installer = b""
+        self.verifier = None
+        if KEYLESS:
+            # The fixture's TLS origin also serves the pinned public gh archive.
+            import runpy
+
+            installer = runpy.run_path(str(ROOT / "install.py"))
+            stem = f"gh_{installer['GH_VERSION']}_linux_{ARCH}"
+            self.verifier_path = (
+                f"/cli/cli/releases/download/v{installer['GH_VERSION']}/{stem}.tar.gz"
+            )
+            self.verifier = directory / "gh.tar.gz"
+            assert (
+                installer["fetch"](
+                    "https://github.com" + self.verifier_path,
+                    self.verifier,
+                    installer["GH_ARCHIVES"][ARCH][0],
+                )
+                == installer["GH_ARCHIVES"][ARCH]
+            )
+            self.trust_key = ROOT / "deploy/community-trust/community-ed25519.hex"
+            return
         self.key = directory / "test-signing.pem"
         cmd("openssl", "genpkey", "-algorithm", "Ed25519", "-out", self.key)
         public = cmd("openssl", "pkey", "-in", self.key, "-pubout", "-outform", "DER")[
@@ -73,7 +106,7 @@ class Releases:
         doc = {
             "schema": 1,
             "version": version,
-            "git_sha": "a" * 40,
+            "git_sha": self.commit,
             "data_compat": epoch,
             "images": images
             or {
@@ -92,12 +125,62 @@ class Releases:
         }
         path = self.dir / (version + ".json")
         path.write_text(json.dumps(doc))
-        signature = cmd(
-            "openssl", "pkeyutl", "-sign", "-rawin", "-inkey", self.key, "-in", path
-        )
+        if KEYLESS:
+            statement = self.dir / "statement.json"
+            statement.write_text(
+                json.dumps(
+                    {
+                        "_type": "https://in-toto.io/Statement/v1",
+                        "subject": [
+                            {
+                                "name": "kaponir-update.json",
+                                "digest": {
+                                    "sha256": hashlib.sha256(
+                                        path.read_bytes()
+                                    ).hexdigest()
+                                },
+                            }
+                        ],
+                        "predicateType": "https://slsa.dev/provenance/v1",
+                        "predicate": {
+                            "buildDefinition": {
+                                "buildType": "https://actions.github.io/buildtypes/workflow/v1"
+                            },
+                            "runDetails": {
+                                "builder": {
+                                    "id": "https://github.com/actions/runner/github-hosted"
+                                }
+                            },
+                        },
+                    }
+                )
+            )
+            output = self.dir / (version + ".sigstore.json")
+            subprocess.run(
+                [
+                    "cosign",
+                    "attest-blob",
+                    "--yes",
+                    "--statement",
+                    statement,
+                    "--bundle",
+                    output,
+                ],
+                check=True,
+                timeout=120,
+            )
+            signature = output.read_bytes()
+        else:
+            signature = cmd(
+                "openssl", "pkeyutl", "-sign", "-rawin", "-inkey", self.key, "-in", path
+            )
         self.signed[version] = (path.read_bytes(), signature)
 
     def respond(self, path):
+        if path == "/miqonee/Kaponir/main/install.py":
+            return 200, self.installer
+        if self.verifier and path == self.verifier_path:
+            return 200, self.verifier.read_bytes()
         if path == API:
             self.checks += 1
             if self.offline:
@@ -110,7 +193,7 @@ class Releases:
                     "prerelease": False,
                     "assets": [
                         {"name": name, "browser_download_url": f"{BASE}/{tag}/{name}"}
-                        for name in ("kaponir-update.json", "kaponir-update.json.sig")
+                        for name in ("kaponir-update.json", self.proof_name)
                     ],
                 }
             ).encode()
@@ -120,7 +203,7 @@ class Releases:
             if ver in self.signed:
                 if name == "kaponir-update.json":
                     return 200, self.signed[ver][0]
-                if name == "kaponir-update.json.sig":
+                if name == self.proof_name:
                     return 200, bytes(
                         64
                     ) if self.bad_signature and ver == self.latest else self.signed[
@@ -165,7 +248,7 @@ class Releases:
         )
         ext = self.dir / "tls.ext"
         ext.write_text(
-            "basicConstraints=CA:FALSE\nsubjectAltName=DNS:github.com,DNS:api.github.com\nextendedKeyUsage=serverAuth\n"
+            "basicConstraints=CA:FALSE\nsubjectAltName=DNS:github.com,DNS:api.github.com,DNS:raw.githubusercontent.com\nextendedKeyUsage=serverAuth\n"
         )
         cmd(
             "openssl",
@@ -212,8 +295,36 @@ class Releases:
             thread.join()
 
 
-def build(releases, include_source):
-    for version in ((OLD, NEW, "") if include_source else (OLD, NEW)):
+def qa_sources(releases):
+    # Each synthetic version needs its own manifest on a single CI ref. Only these
+    # disposable test executables trust the CI workflow. Release binaries always
+    # require community-release.yml on their exact protected version tag.
+    target = releases.dir / "source"
+    target.mkdir()
+    with subprocess.Popen(
+        ["git", "archive", "HEAD"], cwd=ROOT, stdout=subprocess.PIPE
+    ) as git:
+        with tarfile.open(fileobj=git.stdout, mode="r|") as archive:
+            archive.extractall(target, filter="data")
+        assert git.wait() == 0
+    ref = os.environ["GITHUB_REF"]
+    native = target / "crates/kaponir-cli/src/update_attestation.rs"
+    value = native.read_text().replace(
+        'format!("refs/tags/v{version}")', f"String::from({json.dumps(ref)})"
+    )
+    native.write_text(
+        value.replace("workflows/community-release.yml@", "workflows/ci.yml@")
+    )
+    installer = target / "install.py"
+    value = installer.read_text().replace('f"refs/tags/v{version}"', json.dumps(ref))
+    installer.write_text(
+        value.replace("workflows/community-release.yml@", "workflows/ci.yml@")
+    )
+    return target
+
+
+def build(releases, include_source, source):
+    for version in (OLD, NEW, "") if include_source else (OLD, NEW):
         env = dict(
             os.environ,
             KAPONIR_RELEASE_VERSION=version,
@@ -228,13 +339,13 @@ def build(releases, include_source):
                 "--no-deps",
                 "--format-version",
                 "1",
-                cwd=ROOT,
+                cwd=source,
                 env=env,
             )
         )
         subprocess.run(
             ["cargo", "build", "--locked", "-p", "kaponir-cli"],
-            cwd=ROOT,
+            cwd=source,
             env=env,
             check=True,
         )
@@ -268,7 +379,9 @@ def scenario(releases, library, browser):
     shutil.copyfile(releases.assets[OLD], binary)
     binary.chmod(0o700)
     hosts = directory / "hosts"
-    hosts.write_text("127.0.0.1 localhost github.com api.github.com\n")
+    hosts.write_text(
+        "127.0.0.1 localhost github.com api.github.com raw.githubusercontent.com\n"
+    )
     env = {k: v for k, v in os.environ.items() if not k.startswith("KAPONIR_")}
     env.update(
         LD_PRELOAD=library,
@@ -471,16 +584,22 @@ def scenario(releases, library, browser):
                         "Сборка из исходников"
                     )
                     expect(page.locator("#update-latest")).to_have_attribute(
-                        "href", f"https://github.com/miqonee/Kaponir/releases/tag/v{NEW}"
+                        "href",
+                        f"https://github.com/miqonee/Kaponir/releases/tag/v{NEW}",
                     )
-                    assert page.locator("#update-guide").evaluate(
-                        "a => decodeURIComponent(a.hash)"
-                    ) == "#сборка-из-исходников"
+                    assert (
+                        page.locator("#update-guide").evaluate(
+                            "a => decodeURIComponent(a.hash)"
+                        )
+                        == "#сборка-из-исходников"
+                    )
                     expect(page.locator("#update-install")).to_be_hidden()
                     page.locator('#language-switch label[lang="en"]').click()
                     expect(sidebar).to_have_text("Source build")
                     expect(guide).to_have_text("How to update · v" + NEW)
-                    expect(page.locator("#update-message")).to_contain_text("rebuild Kaponir")
+                    expect(page.locator("#update-message")).to_contain_text(
+                        "rebuild Kaponir"
+                    )
                     chromium.close()
                 before = releases.checks
                 proc.terminate()
@@ -521,13 +640,14 @@ if __name__ == "__main__":
         dir=Path.home(), prefix=".kaponir-update-test-"
     ) as work:
         releases = Releases(Path(work))
-        build(releases, include_source=args.browser)
+        source = qa_sources(releases) if KEYLESS else ROOT
+        build(releases, include_source=args.browser, source=source)
         with releases.serve():
             scenario(releases, args.nss_wrapper, args.browser)
             if args.compose:
                 from community_compose_web_test import run
 
-                run(releases, args.nss_wrapper, OLD, NEW, ROOT, until)
+                run(releases, args.nss_wrapper, OLD, NEW, source, until)
     print(
         "PASS signed Web UI upgrade, persistent settings, data recovery and automatic rollback"
     )

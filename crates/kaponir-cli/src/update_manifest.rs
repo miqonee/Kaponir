@@ -1,5 +1,5 @@
 //! Operator-invoked discovery of signed Community releases. Release notes are
-//! display-only; the pinned Ed25519 key is the sole authority for artifacts.
+//! display-only. The attested manifest authorizes the binaries and image digests.
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::Path;
@@ -90,61 +90,93 @@ async fn latest() -> Result<GitHubRelease> {
     Ok(release)
 }
 
-pub async fn discover(key: &[u8; 32], installed: &str) -> Result<Option<AvailableUpdate>> {
+#[derive(Clone, Copy)]
+pub enum ReleaseTrust {
+    GitHub,
+    Ed25519([u8; 32]),
+}
+
+impl ReleaseTrust {
+    fn for_version(self, version: &[u64; 3]) -> Result<Self> {
+        if matches!(self, Self::GitHub) && *version == [1, 0, 4] {
+            return Ok(Self::Ed25519(parse_trust_key(COMMUNITY_PUBLIC_KEY.trim())?));
+        }
+        Ok(self)
+    }
+
+    fn proof_asset(self) -> (&'static str, usize) {
+        match self {
+            Self::GitHub => ("kaponir-update.json.sigstore.json", 256 * 1024),
+            Self::Ed25519(_) => (SIGNATURE_NAME, SIGNATURE_BYTES),
+        }
+    }
+
+    async fn fetch(
+        self,
+        manifest_url: Url,
+        proof_url: Url,
+        version: &[u64; 3],
+    ) -> Result<Manifest> {
+        let client = client()?;
+        let bytes = bounded_body(
+            get(&client, manifest_url, true, false).await?,
+            MANIFEST_LIMIT,
+        )
+        .await?;
+        let proof = bounded_body(
+            get(&client, proof_url, true, false).await?,
+            self.proof_asset().1,
+        )
+        .await?;
+        match self {
+            Self::Ed25519(key) => verify_manifest(&key, &bytes, &proof, version),
+            Self::GitHub => {
+                let manifest = parse_manifest(&bytes, version)?;
+                crate::update_attestation::verify(
+                    &bytes,
+                    &proof,
+                    &manifest.version,
+                    &manifest.git_sha,
+                )
+                .await?;
+                Ok(manifest)
+            }
+        }
+    }
+}
+
+pub async fn discover(trust: &ReleaseTrust, installed: &str) -> Result<Option<AvailableUpdate>> {
     let installed = parse_version(installed).context("invalid installed version")?;
     let release = latest().await?;
-    let client = client()?;
-    let Some(tag_version) = newer_release(&release, &installed)? else {
+    let Some(version) = newer_release(&release, &installed)? else {
         return Ok(None);
     };
-    let manifest_url = metadata_url(&release, MANIFEST_NAME)?;
-    let signature_url = metadata_url(&release, SIGNATURE_NAME)?;
-    let manifest_bytes = bounded_body(
-        get(&client, manifest_url, true, false).await?,
-        MANIFEST_LIMIT,
-    )
-    .await?;
-    let sig = bounded_body(
-        get(&client, signature_url, true, false).await?,
-        SIGNATURE_BYTES,
-    )
-    .await?;
-    let manifest = verify_manifest(key, &manifest_bytes, &sig, &tag_version)?;
+    let policy = trust.for_version(&version)?;
+    let manifest = policy
+        .fetch(
+            metadata_url(&release, MANIFEST_NAME)?,
+            metadata_url(&release, policy.proof_asset().0)?,
+            &version,
+        )
+        .await?;
     Ok(Some(AvailableUpdate {
         manifest,
         changelog: display_notes(release.body.as_deref().unwrap_or_default()),
     }))
 }
 
-/// The already installed artifact must be authorized by the same pinned trust
-/// key as its replacement. A compiled version or OCI label is not proof.
-pub async fn installed_release(key: &[u8; 32], version: &str) -> Result<Manifest> {
+/// An upgrade re-verifies both the installed release and its replacement.
+pub async fn installed_release(trust: &ReleaseTrust, version: &str) -> Result<Manifest> {
     let canonical = parse_version(version).context("invalid installed release version")?;
-    let client = client()?;
     let base = format!("{DOWNLOAD_BASE}/v{version}");
-    let bytes = bounded_body(
-        get(
-            &client,
+    let policy = trust.for_version(&canonical)?;
+    policy
+        .fetch(
             Url::parse(&format!("{base}/{MANIFEST_NAME}"))?,
-            true,
-            false,
+            Url::parse(&format!("{base}/{}", policy.proof_asset().0))?,
+            &canonical,
         )
-        .await?,
-        MANIFEST_LIMIT,
-    )
-    .await?;
-    let sig = bounded_body(
-        get(
-            &client,
-            Url::parse(&format!("{base}/{SIGNATURE_NAME}"))?,
-            true,
-            false,
-        )
-        .await?,
-        SIGNATURE_BYTES,
-    )
-    .await?;
-    verify_manifest(key, &bytes, &sig, &canonical)
+        .await
 }
 
 #[cfg(target_os = "linux")]
@@ -454,6 +486,11 @@ fn verify_manifest(
     signature::UnparsedPublicKey::new(&signature::ED25519, key)
         .verify(bytes, sig)
         .map_err(|_| anyhow::anyhow!("manifest signature verification failed"))?;
+    parse_manifest(bytes, tag_version)
+}
+
+fn parse_manifest(bytes: &[u8], tag_version: &[u64; 3]) -> Result<Manifest> {
+    ensure!(bytes.len() <= MANIFEST_LIMIT, "manifest exceeds size limit");
     let manifest: Manifest =
         serde_json::from_slice(bytes).context("invalid signed update manifest")?;
     ensure!(manifest.schema == 1, "unsupported update manifest schema");
@@ -551,6 +588,23 @@ fn display_notes(text: &str) -> String {
 mod tests {
     use super::*;
     use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    #[test]
+    fn official_releases_require_actions_evidence_after_the_archived_release() {
+        let policy = ReleaseTrust::GitHub;
+        assert_eq!(
+            policy.for_version(&[1, 0, 4]).unwrap().proof_asset().0,
+            SIGNATURE_NAME
+        );
+        assert_eq!(
+            policy.for_version(&[1, 0, 5]).unwrap().proof_asset().0,
+            "kaponir-update.json.sigstore.json"
+        );
+        assert_eq!(
+            policy.for_version(&[2, 0, 0]).unwrap().proof_asset().0,
+            "kaponir-update.json.sigstore.json"
+        );
+    }
 
     #[test]
     fn old_manifest_without_a_valid_signature_cannot_be_authorized() {
