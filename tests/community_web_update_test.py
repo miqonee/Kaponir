@@ -1,8 +1,9 @@
 """End-to-end Community updates on a disposable non-root Linux host.
 
 Requires Cargo, OpenSSL, a C compiler, libnss-wrapper, and local port 443.
-Only the child under test resolves GitHub to our HTTPS fixture. Its trust root
-is the disposable Ed25519 key embedded in both test builds.
+Only the child under test resolves GitHub to our HTTPS fixture. The release
+suite verifies GitHub-hosted Sigstore attestations from the isolated CI workflow.
+The ordinary test suite also exercises explicitly provisioned Ed25519 clients.
 """
 
 import argparse

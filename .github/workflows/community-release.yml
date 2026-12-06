@@ -3,6 +3,7 @@ name: Publish Community release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,7 +18,7 @@ defaults:
 
 jobs:
   verify-source:
-    if: github.repository == 'miqonee/Kaponir' && !github.event.deleted
+    if: github.repository == 'miqonee/Kaponir' && github.ref_type == 'tag' && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -280,12 +281,13 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/miqonee/Kaponir/main/install.py |
             python3 - > "$RUNNER_TEMP/installation.log"
           directory="$HOME/.local/share/kaponir-community"
-          "$directory/bootstrap/kaponir" --version | grep -Fx "kaponir $VERSION"
+          installed=$("$directory/bootstrap/kaponir" --version)
+          export INSTALLED_VERSION="${installed#kaponir }"
           "$directory/bootstrap/kaponir" update --target-version "$VERSION" --show-manifest |
             jq -e --arg version "$VERSION" '.version == $version' >/dev/null
           cd "$directory"
           for service in kaponir worker; do
-            docker compose exec -T "$service" kaponir --version | grep -Fx "kaponir $VERSION"
+            docker compose exec -T "$service" kaponir --version | grep -Fx "kaponir $INSTALLED_VERSION"
           done
           python3 - <<'PYTEST'
           import json, pathlib, urllib.request
@@ -296,6 +298,9 @@ jobs:
           with urllib.request.urlopen(req, timeout=10) as response:
               state = json.load(response)
           import os
-          assert state["installed"] == os.environ["VERSION"], state["installed"]
+          installed = os.environ["INSTALLED_VERSION"]
+          assert state["installed"] == installed, state["installed"]
+          # Concurrent tag runs can publish a newer stable version before a fresh installation starts.
+          assert tuple(map(int, installed.split("."))) >= tuple(map(int, os.environ["VERSION"].split(".")))
           print("Verified published proxy, worker and authenticated web update status.")
           PYTEST
