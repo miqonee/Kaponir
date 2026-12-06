@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import warnings
 
 spec = importlib.util.spec_from_file_location(
@@ -165,6 +166,10 @@ def configure(secret, passphrase):
                     route + "/deployment-branch-policies/" + str(policy["id"]), "DELETE"
                 )
 
+    set_signing_credentials(secret, passphrase)
+
+
+def set_signing_credentials(secret, passphrase):
     def set_secret(name, value):
         subprocess.run(
             [
@@ -186,15 +191,66 @@ def configure(secret, passphrase):
     set_secret("COMMUNITY_SIGNING_KEY", base64.b64encode(secret))
 
 
+def resume_signing(tag, secret, passphrase, public):
+    version = r"(?:0|[1-9][0-9]*)"
+    release.require(
+        re.fullmatch(rf"v{version}\.{version}\.{version}", tag),
+        "expected a stable vX.Y.Z tag",
+    )
+    sha = api("/commits/" + tag)["sha"]
+    runs = api(
+        f"/actions/workflows/community-release.yml/runs?event=push&branch={tag}&per_page=1"
+    )["workflow_runs"]
+    release.require(
+        runs
+        and runs[0]["head_sha"] == sha
+        and runs[0]["head_branch"] == tag
+        and runs[0]["status"] == "completed"
+        and runs[0]["conclusion"] == "failure",
+        f"expected a failed Community release run for {tag}",
+    )
+    run_id = runs[0]["id"]
+    jobs = api(f"/actions/runs/{run_id}/jobs?filter=latest&per_page=100")["jobs"]
+    release.require(
+        any(job["name"] == "sign" and job["conclusion"] == "failure" for job in jobs),
+        "this release did not fail in its signing job",
+    )
+    artifacts = api(f"/actions/runs/{run_id}/artifacts?per_page=100")["artifacts"]
+    reusable = any(
+        item["name"] == "community-unsigned" and not item["expired"]
+        for item in artifacts
+    )
+    # Exercise the same signing and public-key checks as the protected job, using
+    # a non-release message. No decrypted private key is written or exported.
+    with tempfile.TemporaryDirectory() as work:
+        probe = Path(work)
+        (probe / release.MANIFEST).write_bytes(
+            b"Kaponir Community signing credential check\n"
+        )
+        release.sign_with_material(probe, public, secret, passphrase or b"")
+    set_signing_credentials(secret, passphrase)
+    retry = "rerun-failed-jobs" if reusable else "rerun"
+    api(f"/actions/runs/{run_id}/{retry}", "POST")
+    print(
+        f"Verified signing credentials and resumed https://github.com/{REPO}/actions/runs/{run_id}"
+    )
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
         "key_path", type=Path, nargs="?", help="release key file or directory"
     )
-    p.add_argument(
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument(
         "--check",
         action="store_true",
         help="verify the repository public key and the published v1.0.4 signature without accessing local private keys",
+    )
+    mode.add_argument(
+        "--resume",
+        metavar="vX.Y.Z",
+        help="validate the local signing key and passphrase, refresh the signing secrets and retry a failed release",
     )
     args = p.parse_args()
     if not shutil.which("openssl") and os.name == "nt" and shutil.which("git"):
@@ -206,10 +262,11 @@ def main():
         return
     if args.key_path is None:
         p.error("specify the release key file or directory")
-    release.require(
-        api("")["permissions"].get("admin"),
-        "GitHub repository administration access is required",
-    )
+    if not args.resume:
+        release.require(
+            api("")["permissions"].get("admin"),
+            "GitHub repository administration access is required",
+        )
     secret, encrypted = signing_material(args.key_path, public)
     passphrase = None
     if encrypted:
@@ -228,8 +285,11 @@ def main():
                     "the administrator terminal must support hidden password input"
                 ) from None
         release.require(passphrase, "the protected PKCS#8 requires a passphrase")
-    configure(secret, passphrase)
-    print("Community release settings are ready.")
+    if args.resume:
+        resume_signing(args.resume, secret, passphrase, public)
+    else:
+        configure(secret, passphrase)
+        print("Community signing credentials saved to the GitHub environment.")
 
 
 if __name__ == "__main__":

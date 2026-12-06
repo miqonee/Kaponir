@@ -86,14 +86,19 @@ def verify_package(folder, version, sha, epoch):
 
 def sign(folder, key):
     secret = os.environ.pop("COMMUNITY_SIGNING_KEY", "")
-    passphrase = os.environ.pop("COMMUNITY_SIGNING_PASSPHRASE", "").encode() + b"\n"
+    passphrase = os.environ.pop("COMMUNITY_SIGNING_PASSPHRASE", "").encode()
     require(secret, "configure the signing environment first")
+    sign_with_material(folder, key, base64.b64decode(secret, validate=True), passphrase)
+
+
+def sign_with_material(folder, key, der, passphrase):
+    password_input = passphrase + b"\n"
     with tempfile.TemporaryDirectory() as work:
         private = Path(work) / "release.der"
         with private.open("xb") as out:
             if os.name == "posix":
                 os.fchmod(out.fileno(), 0o600)
-            out.write(base64.b64decode(secret, validate=True))
+            out.write(der)
         try:
             pub = openssl(
                 "pkey",
@@ -106,7 +111,7 @@ def sign(folder, key):
                 "-pubout",
                 "-outform",
                 "DER",
-                stdin=passphrase,
+                stdin=password_input,
             )
         except subprocess.CalledProcessError:
             raise ValueError(
@@ -130,7 +135,7 @@ def sign(folder, key):
             folder / MANIFEST,
             "-out",
             folder / SIGNATURE,
-            stdin=passphrase,
+            stdin=password_input,
         )
     verify_signature(key, folder / MANIFEST, folder / SIGNATURE)
 

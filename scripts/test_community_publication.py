@@ -205,3 +205,69 @@ class PublicationTests(unittest.TestCase):
         with patch.dict(os.environ, payload):
             with self.assertRaisesRegex(ValueError, "differ"):
                 release.sign(self.dir, release.public_key())
+
+    def test_resume_checks_credentials_before_writing_secrets_and_reuses_the_tag(self):
+        pem = self.dir / "local.pem"
+        release.openssl("genpkey", "-algorithm", "ED25519", "-out", pem)
+        pub = release.openssl("pkey", "-in", pem, "-pubout", "-outform", "DER")[
+            -32:
+        ].hex()
+        password = b"just a fixture passphrase"
+        der = release.openssl(
+            "pkcs8",
+            "-topk8",
+            "-in",
+            pem,
+            "-outform",
+            "DER",
+            "-v2",
+            "aes-256-cbc",
+            "-passout",
+            "stdin",
+            stdin=password + b"\n",
+        )
+        run = {
+            "id": 345,
+            "head_sha": self.sha,
+            "head_branch": "v1.2.3",
+            "status": "completed",
+            "conclusion": "failure",
+        }
+        job = {"name": "sign", "conclusion": "failure"}
+        artifact = {"name": "community-unsigned", "expired": False}
+        writes = []
+
+        def api(route, method="GET"):
+            if method == "POST":
+                writes.append(route)
+                return None
+            return {
+                "/commits/v1.2.3": {"sha": self.sha},
+                "/actions/workflows/community-release.yml/runs?event=push&branch=v1.2.3&per_page=1": {
+                    "workflow_runs": [run]
+                },
+                "/actions/runs/345/jobs?filter=latest&per_page=100": {"jobs": [job]},
+                "/actions/runs/345/artifacts?per_page=100": {"artifacts": [artifact]},
+            }[route]
+
+        with (
+            patch.object(setup, "api", side_effect=api),
+            patch.object(setup, "set_signing_credentials") as store,
+        ):
+            with self.assertRaisesRegex(ValueError, "credentials"):
+                setup.resume_signing("v1.2.3", der, b"incorrect", pub)
+            with self.assertRaisesRegex(ValueError, "differ"):
+                setup.resume_signing("v1.2.3", der, password, release.public_key())
+            store.assert_not_called()
+            self.assertEqual(writes, [])
+            setup.resume_signing("v1.2.3", der, password, pub)
+            store.assert_called_once_with(der, password)
+            self.assertEqual(writes, ["/actions/runs/345/rerun-failed-jobs"])
+            artifact["expired"] = True
+            setup.resume_signing("v1.2.3", der, password, pub)
+            self.assertEqual(writes[-1], "/actions/runs/345/rerun")
+            store.reset_mock()
+            run["status"] = "in_progress"
+            with self.assertRaisesRegex(ValueError, "failed Community release run"):
+                setup.resume_signing("v1.2.3", der, password, pub)
+            store.assert_not_called()
