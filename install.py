@@ -11,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import urllib.request
 from pathlib import Path
@@ -21,6 +22,21 @@ PUBLIC_KEY = "945515418714be06c5cd74c73ff9b4d85c867e1dc590d0aa7391fbdad2a71379"
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 ARCHES = {"x86_64": "amd64", "aarch64": "arm64"}
 MANIFEST = "kaponir-update.json"
+BUNDLE = MANIFEST + ".sigstore.json"
+GH_VERSION = "2.106.1"
+# Bootstrap trust comes from this installer. Verify GitHub's own CLI archive
+# before running it, including when reusing the archive on a later invocation.
+GH_ARCHIVES = {
+    "amd64": (
+        15191210,
+        "1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d",
+    ),
+    "arm64": (
+        13813233,
+        "b661012cb007e5bb27ddc95946c1a4280d266f93af0c99cae7623b7480b72024",
+    ),
+}
+VERIFIER_ARCHIVE = "github-cli.tar.gz"
 PINNED_PROXY = re.compile(
     rb"(?m)^\s*image:[ \t]*[\"']?ghcr\.io/miqonee/kaponir-proxy@sha256:[0-9a-f]{64}[\"']?[ \t]*(?:#[^\n]*)?$"
 )
@@ -65,22 +81,23 @@ def latest(work):
     return tag[1:]
 
 
+def legacy_release(version):
+    return version == "1.0.4"
+
+
+def proof_file(version):
+    return (MANIFEST + ".sig", 64) if legacy_release(version) else (BUNDLE, 256 << 10)
+
+
 def signed_manifest(version, work):
     require(VERSION.fullmatch(version), "Invalid stable release version.")
     base = f"{DOWNLOADS}/v{version}"
-    for name, limit in ((MANIFEST, 65536), (MANIFEST + ".sig", 64)):
+    for name, limit in ((MANIFEST, 65536), proof_file(version)):
         fetch(f"{base}/{name}", work / name, limit)
     return verify_manifest(work, version)
 
 
-def verify_manifest(work, version=None):
-    message, signature = work / MANIFEST, work / (MANIFEST + ".sig")
-    require(
-        message.is_file()
-        and not message.is_symlink()
-        and message.stat().st_size <= 65536,
-        "Invalid Community release manifest.",
-    )
+def verify_legacy(message, signature):
     require(
         signature.is_file()
         and not signature.is_symlink()
@@ -112,14 +129,125 @@ def verify_manifest(work, version=None):
         verified.returncode == 0,
         "The Community release signature could not be verified.",
     )
+
+
+def verify_attestation(gh, message, proof, version, commit):
+    ref = f"refs/tags/v{version}"
+    identity = (
+        f"https://github.com/{REPO}/.github/workflows/community-release.yml@{ref}"
+    )
+    command = [
+        gh,
+        "attestation",
+        "verify",
+        message,
+        "--bundle",
+        proof,
+        "--repo",
+        REPO,
+        "--hostname",
+        "github.com",
+        "--cert-identity",
+        identity,
+        "--cert-oidc-issuer",
+        "https://token.actions.githubusercontent.com",
+        "--source-ref",
+        ref,
+        "--source-digest",
+        commit,
+        "--deny-self-hosted-runners",
+        "--predicate-type",
+        "https://slsa.dev/provenance/v1",
+        "--format",
+        "json",
+    ]
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("GH_", "GITHUB_"))}
+    env["GH_NO_UPDATE_NOTIFIER"] = "1"
+    result = subprocess.run(command, env=env, capture_output=True, timeout=60)
+    require(
+        result.returncode == 0,
+        "GitHub Actions could not authenticate this release: "
+        + result.stderr.decode(errors="replace").strip()[-1200:],
+    )
+    digest = file_digest(message)
+    for item in json.loads(result.stdout):
+        verified = item["verificationResult"]
+        statement = verified["statement"]
+        if (
+            verified["signature"]["certificate"].get("sourceRepositoryIdentifier")
+            == "1443350996"
+            and statement["_type"] == "https://in-toto.io/Statement/v1"
+            and statement["subject"]
+            == [{"name": MANIFEST, "digest": {"sha256": digest}}]
+        ):
+            return
+    raise ValueError("Unexpected attested repository or manifest.")
+
+
+def verify_with_github_cli(work, version, commit):
+    arch = ARCHES[platform.machine()]
+    size, digest = GH_ARCHIVES[arch]
+    stem = f"gh_{GH_VERSION}_linux_{arch}"
+    archive = work / VERIFIER_ARCHIVE
+    if archive.exists():
+        require(
+            archive.is_file()
+            and not archive.is_symlink()
+            and archive.stat().st_size == size
+            and file_digest(archive) == digest,
+            "Invalid cached GitHub CLI archive.",
+        )
+    else:
+        url = (
+            f"https://github.com/cli/cli/releases/download/v{GH_VERSION}/{stem}.tar.gz"
+        )
+        require(
+            fetch(url, archive, size) == (size, digest),
+            "GitHub CLI archive checksum mismatch.",
+        )
+    with tempfile.TemporaryDirectory() as tmp, tarfile.open(archive, "r:gz") as package:
+        member = package.getmember(stem + "/bin/gh")
+        require(
+            member.isfile() and 0 < member.size <= 96 << 20,
+            "Invalid GitHub CLI executable.",
+        )
+        gh = Path(tmp) / "gh"
+        with package.extractfile(member) as src, gh.open("xb") as out:
+            shutil.copyfileobj(src, out)
+        gh.chmod(0o700)
+        verify_attestation(gh, work / MANIFEST, work / BUNDLE, version, commit)
+
+
+def verify_manifest(work, version=None):
+    message = work / MANIFEST
+    require(
+        message.is_file()
+        and not message.is_symlink()
+        and message.stat().st_size <= 65536,
+        "Invalid Community release manifest.",
+    )
     manifest = json.loads(message.read_bytes())
     require(
         type(manifest["schema"]) is int
         and manifest["schema"] == 1
         and VERSION.fullmatch(manifest["version"])
-        and version in (None, manifest["version"]),
+        and version in (None, manifest["version"])
+        and re.fullmatch(r"[0-9a-f]{40}", manifest["git_sha"]),
         "Unexpected signed release identity.",
     )
+    version = manifest["version"]
+    name, limit = proof_file(version)
+    proof = work / name
+    require(
+        proof.is_file()
+        and not proof.is_symlink()
+        and 0 < proof.stat().st_size <= limit,
+        "Missing or invalid release signature.",
+    )
+    if legacy_release(version):
+        verify_legacy(message, proof)
+    else:
+        verify_with_github_cli(work, version, manifest["git_sha"])
     for role in ("proxy", "worker"):
         require(
             re.fullmatch(
@@ -211,7 +339,6 @@ def main():
         shutil.which("docker"),
         "Start Docker with the Compose v2 plugin and run the same command again.",
     )
-    require(shutil.which("openssl"), "OpenSSL with Ed25519 support is required.")
     if args.port is not None:
         require(0 < args.port < 65536, "Invalid local UI port.")
     os.umask(0o077)
@@ -262,7 +389,6 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX)
         bundle = root / "bootstrap"
         binary = bundle / "kaponir"
-        trust = bundle / "community-ed25519.hex"
         # A rerun always resumes the original installation. The panel owns subsequent upgrades.
         if bundle.exists():
             require(bundle.resolve() == bundle, "Unexpected host CLI directory.")
@@ -273,10 +399,6 @@ def main():
                 and binary.stat().st_size == asset["size"]
                 and file_digest(binary) == asset["sha256"],
                 "Installed host CLI differs from the signed release.",
-            )
-            require(
-                not trust.is_symlink() and trust.read_text().strip() == PUBLIC_KEY,
-                "Unexpected installation trust key.",
             )
         else:
             require(
@@ -306,9 +428,11 @@ def main():
                 )
                 ready = work / "ready"
                 ready.mkdir()
-                for name in (MANIFEST, MANIFEST + ".sig"):
+                files = [MANIFEST, proof_file(version)[0]]
+                if not legacy_release(version):
+                    files.append(VERIFIER_ARCHIVE)
+                for name in files:
                     os.replace(work / name, ready / name)
-                (ready / trust.name).write_text(PUBLIC_KEY + "\n")
                 os.replace(candidate, ready / "kaponir")
                 os.replace(ready, bundle)
         command = [binary, "update-agent", "install", "--directory", root]
@@ -316,9 +440,7 @@ def main():
             command.extend(["--existing-compose", existing])
         if args.port is not None:
             command.extend(["--port", str(args.port)])
-        env = dict(os.environ)
-        env["KAPONIR_UPDATE_TRUST_KEY"] = str(trust)
-        subprocess.run(command, check=True, env=env)
+        subprocess.run(command, check=True)
 
 
 def file_digest(path):

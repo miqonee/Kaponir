@@ -78,7 +78,8 @@ sys.exit(r.returncode)
         shutil.copyfile(releases.trust_key, context / "fixture-public.hex")
         (context / "Dockerfile").write_text("""FROM python:3.13-slim-trixie AS base
 ARG VERSION
-LABEL org.opencontainers.image.source=https://github.com/miqonee/Kaponir org.opencontainers.image.revision=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa org.opencontainers.image.version=$VERSION io.kaponir.data-compat=1
+ARG REVISION
+LABEL org.opencontainers.image.source=https://github.com/miqonee/Kaponir org.opencontainers.image.revision=$REVISION org.opencontainers.image.version=$VERSION io.kaponir.data-compat=1
 COPY kaponir /usr/local/bin/kaponir
 COPY ca.pem /ca.pem
 COPY fixture-public.hex /fixture-public.hex
@@ -107,6 +108,8 @@ CMD ["serve","--idle"]
                     role,
                     "--build-arg",
                     f"VERSION={version}",
+                    "--build-arg",
+                    f"REVISION={releases.commit}",
                     "-t",
                     tag,
                     context,
@@ -130,7 +133,7 @@ CMD ["serve","--idle"]
             dest = static / "miqonee/Kaponir/releases/download" / ("v" + ver)
             dest.mkdir(parents=True)
             (dest / "kaponir-update.json").write_bytes(releases.signed[ver][0])
-            (dest / "kaponir-update.json.sig").write_bytes(releases.signed[ver][1])
+            (dest / releases.proof_name).write_bytes(releases.signed[ver][1])
         api = static / "repos/miqonee/Kaponir/releases"
         api.mkdir(parents=True)
         (api / "latest").write_bytes(
@@ -154,7 +157,9 @@ CMD ["serve","--idle"]
         host_cli = releases.assets[new]
         host_cli.chmod(0o700)
         hosts = work / "hosts"
-        hosts.write_text("127.0.0.1 localhost github.com api.github.com\n")
+        hosts.write_text(
+            "127.0.0.1 localhost github.com api.github.com raw.githubusercontent.com\n"
+        )
         env = dict(
             os.environ,
             LD_PRELOAD=library,
@@ -423,11 +428,16 @@ def quick_install(
 
     cleanup.callback(remove_backups, project)
     cleanup.callback(stop_agent)
-    public = (root / "deploy/community-trust/community-ed25519.hex").read_text().strip()
-    code = (root / "install.py").read_text()
-    assert code.count(public) == 1
-    program = code.replace(public, releases.trust_key.read_text().strip())
-    bypass = "localhost,127.0.0.1,api.github.com,github.com"
+    program = (root / "install.py").read_text()
+    if not releases.verifier:
+        public = (
+            (root / "deploy/community-trust/community-ed25519.hex").read_text().strip()
+        )
+        program = program.replace(
+            public, releases.trust_key.read_text().strip()
+        ).replace('return version == "1.0.4"', "return True")
+    releases.installer = program.encode()
+    bypass = "localhost,127.0.0.1,api.github.com,github.com,raw.githubusercontent.com"
     proc_env = dict(
         env,
         HOME=str(home),
@@ -435,13 +445,22 @@ def quick_install(
         NO_PROXY=bypass,
         no_proxy=bypass,
     )
-    command = [sys.executable, "-B", "-"]
+    (home / ".curlrc").write_text(
+        'resolve = "raw.githubusercontent.com:443:127.0.0.1"\n'
+    )
+    proc_env["CURL_CA_BUNDLE"] = str(releases.dir / "ca.pem")
+    command = [
+        "bash",
+        "-o",
+        "pipefail",
+        "-c",
+        "curl -fsSL https://raw.githubusercontent.com/miqonee/Kaponir/main/install.py | python3 -",
+    ]
 
     def install():
         try:
             subprocess.run(
                 command,
-                input=program,
                 text=True,
                 env=proc_env,
                 cwd=home,

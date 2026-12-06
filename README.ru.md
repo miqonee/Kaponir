@@ -53,7 +53,7 @@ vault обеспечивают работу CLI, Web UI, LLM-прокси и ф�
 
 ### Установить Community через Docker
 
-На Linux или в терминале Linux под WSL2 на Windows запустите Docker с Compose v2 и один раз выполните команду. На хосте нужны Python 3.8+, OpenSSL 3 и systemd или работающий cron.
+На Linux или в терминале Linux под WSL2 на Windows запустите Docker с Compose v2 и один раз выполните команду. На хосте нужны Python 3.8+ и systemd или работающий cron.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/miqonee/Kaponir/main/install.py | python3 -

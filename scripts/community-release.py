@@ -1,65 +1,24 @@
 """Sign, verify and publish the exact Community release bundle prepared by CI."""
 
 import argparse
-import base64
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-TRUST = ROOT / "deploy/community-trust"
 REPO = "miqonee/Kaponir"
 MANIFEST = "kaponir-update.json"
-SIGNATURE = MANIFEST + ".sig"
+SIGNATURE = MANIFEST + ".sigstore.json"
 ASSETS = (MANIFEST, SIGNATURE, "kaponir-linux-amd64", "kaponir-linux-arm64")
-PUBLIC_PREFIX = bytes.fromhex("302a300506032b6570032100")
 
 
 def require(ok, message):
     if not ok:
         raise ValueError(message)
-
-
-def openssl(*args, stdin=None):
-    return subprocess.run(
-        ["openssl", *args], input=stdin, check=True, capture_output=True
-    ).stdout
-
-
-def verify_signature(key_hex, message, signature):
-    require(
-        bool(re.fullmatch("[a-f0-9]{64}", key_hex)),
-        "expected a 32-byte Ed25519 public key in lowercase hex",
-    )
-    require(signature.stat().st_size == 64, "expected a 64-byte raw Ed25519 signature")
-    with tempfile.TemporaryDirectory() as work:
-        key = Path(work) / "public.der"
-        key.write_bytes(PUBLIC_PREFIX + bytes.fromhex(key_hex))
-        openssl(
-            "pkeyutl",
-            "-verify",
-            "-rawin",
-            "-pubin",
-            "-keyform",
-            "DER",
-            "-inkey",
-            key,
-            "-in",
-            message,
-            "-sigfile",
-            signature,
-        )
-
-
-def public_key():
-    key = (TRUST / "community-ed25519.hex").read_text(encoding="ascii").strip()
-    verify_signature(key, TRUST / "v1.0.4.json", TRUST / "v1.0.4.sig")
-    return key
 
 
 def verify_package(folder, version, sha, epoch):
@@ -84,55 +43,16 @@ def verify_package(folder, version, sha, epoch):
     return manifest
 
 
-def sign(folder, key):
-    secret = os.environ.pop("COMMUNITY_SIGNING_KEY", "")
-    passphrase = os.environ.pop("COMMUNITY_SIGNING_PASSPHRASE", "").encode() + b"\n"
-    require(secret, "configure the signing environment first")
-    with tempfile.TemporaryDirectory() as work:
-        private = Path(work) / "release.der"
-        with private.open("xb") as out:
-            if os.name == "posix":
-                os.fchmod(out.fileno(), 0o600)
-            out.write(base64.b64decode(secret, validate=True))
-        try:
-            pub = openssl(
-                "pkey",
-                "-inform",
-                "DER",
-                "-in",
-                private,
-                "-passin",
-                "stdin",
-                "-pubout",
-                "-outform",
-                "DER",
-                stdin=passphrase,
-            )
-        except subprocess.CalledProcessError:
-            raise ValueError(
-                "cannot open the signing key with the configured environment credentials"
-            ) from None
-        require(
-            pub == PUBLIC_PREFIX + bytes.fromhex(key),
-            "signing secret and verified public key differ",
-        )
-        openssl(
-            "pkeyutl",
-            "-sign",
-            "-rawin",
-            "-keyform",
-            "DER",
-            "-inkey",
-            private,
-            "-passin",
-            "stdin",
-            "-in",
-            folder / MANIFEST,
-            "-out",
-            folder / SIGNATURE,
-            stdin=passphrase,
-        )
-    verify_signature(key, folder / MANIFEST, folder / SIGNATURE)
+def verify_attestation(folder, version, sha):
+    # Use exactly the bootstrap installer's policy for release read-back.
+    spec = importlib.util.spec_from_file_location(
+        "community_installer", ROOT / "install.py"
+    )
+    installer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(installer)
+    installer.verify_attestation(
+        "gh", folder / MANIFEST, folder / SIGNATURE, version, sha
+    )
 
 
 def gh(*args):
@@ -164,7 +84,7 @@ def digest(path):
         return "sha256:" + hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def verify_public(tag, key, sha, epoch):
+def verify_public(tag, sha, epoch):
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
         for name in ASSETS:
@@ -180,14 +100,14 @@ def verify_public(tag, key, sha, epoch):
                 folder,
             )
         verify_package(folder, tag[1:], sha, epoch)
-        verify_signature(key, folder / MANIFEST, folder / SIGNATURE)
+        verify_attestation(folder, tag[1:], sha)
 
 
-def publish(folder, tag, sha, epoch, key):
+def publish(folder, tag, sha, epoch):
     marker = f"<!-- kaponir-community {sha} -->"
     current = release(tag)
     if current and not current["draft"]:
-        verify_public(tag, key, sha, epoch)
+        verify_public(tag, sha, epoch)
         return
     if not current:
         notes = json.loads(
@@ -263,14 +183,10 @@ def publish(folder, tag, sha, epoch, key):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "action", choices=("verify-root", "already-published", "sign", "publish")
+        "action", choices=("already-published", "verify-package", "publish")
     )
     parser.add_argument("directory", nargs="?", type=Path)
     args = parser.parse_args()
-    key = public_key()
-    if args.action == "verify-root":
-        print(key)
-        return
     version, sha, epoch = (
         os.environ[k] for k in ("VERSION", "RELEASE_SHA", "DATA_COMPAT")
     )
@@ -279,22 +195,24 @@ def main():
         current = release(tag)
         published = bool(current and not current["draft"])
         if published:
-            verify_public(tag, key, sha, epoch)
+            verify_public(tag, sha, epoch)
         print("true" if published else "false")
         return
     folder = args.directory
     manifest = verify_package(folder, version, sha, epoch)
-    if args.action == "sign":
-        sign(folder, key)
-    else:
-        verify_signature(key, folder / MANIFEST, folder / SIGNATURE)
+    if args.action == "publish":
+        current_sha = (
+            gh("api", f"repos/{REPO}/commits/{tag}", "--jq", ".sha").decode().strip()
+        )
+        require(current_sha == sha, "release tag changed since this build started")
+        verify_attestation(folder, tag[1:], sha)
         for ref in manifest["images"].values():
             subprocess.run(
                 ["docker", "buildx", "imagetools", "inspect", ref],
                 check=True,
                 stdout=subprocess.DEVNULL,
             )
-        publish(folder, tag, sha, epoch, key)
+        publish(folder, tag, sha, epoch)
 
 
 if __name__ == "__main__":

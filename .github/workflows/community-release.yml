@@ -17,7 +17,7 @@ defaults:
 
 jobs:
   verify-source:
-    if: github.repository == 'miqonee/Kaponir' && github.event.created && !github.event.deleted
+    if: github.repository == 'miqonee/Kaponir' && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -52,6 +52,11 @@ jobs:
     needs: verify-source
     if: needs.verify-source.outputs.published == 'false'
     uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      keyless_acceptance: true
 
   package:
     needs: [verify-source, quality]
@@ -198,7 +203,10 @@ jobs:
   sign:
     needs: [verify-source, assemble]
     runs-on: ubuntu-24.04
-    environment: community-release-signing
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -209,18 +217,25 @@ jobs:
         with:
           name: community-unsigned
           path: ${{ runner.temp }}/package
-      - name: Verify binaries and sign the original manifest bytes
+      - name: Verify the assembled release
         env:
           VERSION: ${{ needs.verify-source.outputs.version }}
           RELEASE_SHA: ${{ needs.verify-source.outputs.sha }}
           DATA_COMPAT: ${{ needs.verify-source.outputs.epoch }}
-          COMMUNITY_SIGNING_KEY: ${{ secrets.COMMUNITY_SIGNING_KEY }}
-          COMMUNITY_SIGNING_PASSPHRASE: ${{ secrets.COMMUNITY_SIGNING_PASSPHRASE }}
-        run: python3 scripts/community-release.py sign "$RUNNER_TEMP/package"
+        run: python3 scripts/community-release.py verify-package "$RUNNER_TEMP/package"
+      - id: attest
+        name: Attest the release manifest with GitHub Actions
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/package/kaponir-update.json
+      - name: Include the detached verification bundle
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: cp "$BUNDLE" "$RUNNER_TEMP/package/kaponir-update.json.sigstore.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: community-signature
-          path: ${{ runner.temp }}/package/kaponir-update.json.sig
+          path: ${{ runner.temp }}/package/kaponir-update.json.sigstore.json
           overwrite: true
           if-no-files-found: error
 
@@ -250,3 +265,37 @@ jobs:
           DATA_COMPAT: ${{ needs.verify-source.outputs.epoch }}
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/community-release.py publish "$RUNNER_TEMP/package"
+
+  clean-install:
+    needs: [verify-source, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.verify-source.outputs.version }}
+    steps:
+      - name: Install the published release on a fresh Docker host
+        run: |
+          set -o pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL https://raw.githubusercontent.com/miqonee/Kaponir/main/install.py |
+            python3 - > "$RUNNER_TEMP/installation.log"
+          directory="$HOME/.local/share/kaponir-community"
+          "$directory/bootstrap/kaponir" --version | grep -Fx "kaponir $VERSION"
+          "$directory/bootstrap/kaponir" update --target-version "$VERSION" --show-manifest |
+            jq -e --arg version "$VERSION" '.version == $version' >/dev/null
+          cd "$directory"
+          for service in kaponir worker; do
+            docker compose exec -T "$service" kaponir --version | grep -Fx "kaponir $VERSION"
+          done
+          python3 - <<'PYTEST'
+          import json, pathlib, urllib.request
+          cfg = json.loads(pathlib.Path("compose-installation.json").read_bytes())
+          env = dict(line.split("=", 1) for line in pathlib.Path(".env").read_text().splitlines() if "=" in line)
+          url = f"http://127.0.0.1:{cfg['port']}/api/v1/ui/updates"
+          req = urllib.request.Request(url, headers={"Authorization": "Bearer " + env["KAPONIR_API_TOKEN"]})
+          with urllib.request.urlopen(req, timeout=10) as response:
+              state = json.load(response)
+          import os
+          assert state["installed"] == os.environ["VERSION"], state["installed"]
+          print("Verified published proxy, worker and authenticated web update status.")
+          PYTEST

@@ -3,8 +3,17 @@ on:
   push:
     branches: ['**']
   workflow_call:
+    inputs:
+      keyless_acceptance:
+        type: boolean
+        default: false
   pull_request:
   workflow_dispatch:
+    inputs:
+      keyless_acceptance:
+        description: Exercise two GitHub Actions signed builds on an isolated host
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -90,10 +99,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - &update_checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Signed Linux and Compose updates through the web console
+      - &update_test
+        name: Signed Linux and Compose updates through the web console
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
@@ -108,3 +119,19 @@ jobs:
             trap 'sudo sysctl -w net.ipv4.ip_unprivileged_port_start="$previous"' EXIT
           fi
           "$RUNNER_TEMP/update-browser/bin/python" -B tests/community_web_update_test.py --browser --compose
+
+  keyless-update:
+    if: inputs.keyless_acceptance && github.repository == 'miqonee/Kaponir' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      KAPONIR_QA_KEYLESS: '1'
+    steps:
+      - *update_checkout
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+      - *update_test

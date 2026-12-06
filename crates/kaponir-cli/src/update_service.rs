@@ -298,7 +298,7 @@ impl Service {
         }));
     }
     async fn discover(&self) -> Result<(Option<String>, &'static str)> {
-        let key = update::verification_key(None)?;
+        let key = update::verification_trust(None)?;
         let current = RELEASE.unwrap_or("0.0.0");
         let Some(new) = releases::discover(&key, current).await? else {
             return Ok((None, "current"));
@@ -382,7 +382,7 @@ impl Service {
 
     #[cfg(target_os = "linux")]
     async fn install_standalone(&self, op: &Operation, exe: &Path) -> Result<()> {
-        let key = update::verification_key(None)?;
+        let key = update::verification_trust(None)?;
         let next = releases::installed_release(&key, &op.version).await?;
         ensure!(
             releases::parse_version(&next.version)? > releases::parse_version(&op.previous)?,

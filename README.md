@@ -52,7 +52,7 @@ It complements rules; it does not find entities missed by detectors. [How S1 wor
 
 ### Install Community with Docker
 
-On Linux, or in a WSL2 Linux terminal on Windows, start Docker with Compose v2 and run this once. The host needs Python 3.8+, OpenSSL 3 and systemd or a running cron service.
+On Linux, or in a WSL2 Linux terminal on Windows, start Docker with Compose v2 and run this once. The host needs Python 3.8+ and systemd or a running cron service.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/miqonee/Kaponir/main/install.py | python3 -

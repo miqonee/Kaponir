@@ -95,12 +95,17 @@ fn trust_key(_: &Path) -> Result<String> {
     bail!("Community CLI update trust policy is supported on Linux only")
 }
 
-pub(crate) fn verification_key(path: Option<&Path>) -> Result<[u8; 32]> {
+pub(crate) fn verification_trust(path: Option<&Path>) -> Result<update_manifest::ReleaseTrust> {
     let configured = std::env::var_os("KAPONIR_UPDATE_TRUST_KEY").map(PathBuf::from);
     if let Some(path) = path.or(configured.as_deref()) {
-        return update_manifest::parse_trust_key(&trust_key(path)?);
+        let key = trust_key(path)?;
+        if key != update_manifest::COMMUNITY_PUBLIC_KEY.trim() {
+            return Ok(update_manifest::ReleaseTrust::Ed25519(
+                update_manifest::parse_trust_key(&key)?,
+            ));
+        }
     }
-    update_manifest::parse_trust_key(update_manifest::COMMUNITY_PUBLIC_KEY.trim())
+    Ok(update_manifest::ReleaseTrust::GitHub)
 }
 
 fn standalone_epoch(version: Option<&str>, epoch: Option<&str>) -> Result<u32> {
@@ -259,7 +264,7 @@ pub fn run(args: UpdateArgs) -> Result<()> {
     } else {
         None
     };
-    let key = verification_key(args.trust_key.as_deref())?;
+    let key = verification_trust(args.trust_key.as_deref())?;
     #[cfg(target_os = "linux")]
     let install_target = if installed_epoch.is_some() {
         let target = std::env::current_exe()?;
@@ -428,7 +433,7 @@ pub(crate) fn host_asset(m: &update_manifest::Manifest) -> Result<&update_manife
 
 #[cfg(target_os = "linux")]
 pub(crate) async fn install_binary(
-    key: &[u8; 32],
+    key: &update_manifest::ReleaseTrust,
     installed: &str,
     compiled_epoch: u32,
     m: &update_manifest::Manifest,
