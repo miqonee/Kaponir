@@ -50,6 +50,20 @@ It complements rules; it does not find entities missed by detectors. [How S1 wor
 
 ## Quick start
 
+### Install Community with Docker
+
+On Linux, or in a WSL2 Linux terminal on Windows, start Docker with Compose v2 and run this once. The host needs Python 3.8+, OpenSSL 3 and systemd or a running cron service.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/miqonee/Kaponir/main/install.py | python3 -
+```
+
+Open the local address printed by the installer and sign in with the displayed token. The signed release includes the proxy and OCR worker. When the next release is published, click **Update to vX.Y.Z** above the theme and language controls. Click the installed version to check immediately, or change the hourly check under **Administration → Community updates**. [Update guide](docs/UPDATE.md)
+
+Already running official digest-pinned images? Run the same command from the directory containing the active Compose file. It connects that project and preserves its data, port and credentials. A locally built demo gets a separate clean installation.
+
+### Try the CLI from source
+
 You need a stable Rust toolchain with Cargo. No external model or provider account is needed
 for the first mask → restore check. Linux x64 is the primary verified platform.
 
@@ -277,7 +291,7 @@ For streaming, use `/api/v1/deanonymize/stream` with `session` and `stream` iden
 fragment, the `done` flag, and optional `json_escape`. See the [architecture](docs/DESIGN.md#9-прокси-для-агентов-этап-2-kaponir-proxy-kaponir-serve)
 for the contract and boundaries.
 
-### 6. Run with Docker Compose
+### 6. Build the source checkout with Docker Compose
 
 ```bash
 cp deploy/compose.env.example .env

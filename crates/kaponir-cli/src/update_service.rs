@@ -137,6 +137,12 @@ struct State {
     error: Option<String>,
     heartbeat: Option<Instant>,
 }
+impl State {
+    fn agent_connected(&self) -> bool {
+        self.heartbeat
+            .is_some_and(|time| time.elapsed() < AGENT_TTL)
+    }
+}
 pub(crate) struct Service {
     home: PathBuf,
     deployment: Deployment,
@@ -348,9 +354,7 @@ impl Service {
         }
         if self.deployment == Deployment::Compose
             && state.reason == "ready"
-            && !state
-                .heartbeat
-                .is_some_and(|time| time.elapsed() < AGENT_TTL)
+            && !state.agent_connected()
         {
             "agent"
         } else {
@@ -362,6 +366,7 @@ impl Service {
         Ok(json!({
             "installed": RELEASE.unwrap_or(kaponir_core::PRODUCT_VERSION),
             "official": RELEASE.is_some(),
+            "agent_connected": state.agent_connected(),
             "mode": state.settings.policy.mode,
             "enabled": state.settings.policy.enabled,
             "latest": state.settings.latest,

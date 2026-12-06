@@ -5,14 +5,18 @@ import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import secrets
+import shlex
+import shutil
+import socket
 import subprocess
 import sys
 import time
 import urllib.request
+from pathlib import Path
 from urllib.error import URLError
+from urllib.parse import urlsplit
 
 import community_compose as compose
 
@@ -46,26 +50,139 @@ def service_arg(value):
     )
 
 
+def manager():
+    systemctl = shutil.which("systemctl")
+    if systemctl:
+        scope = (
+            []
+            if os.geteuid() == 0 and Path("/run/systemd/system").is_dir()
+            else ["--user"]
+        )
+        ctl = [systemctl, *scope]
+        try:
+            if (
+                subprocess.run(
+                    [*ctl, "show-environment"],
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                ).returncode
+                == 0
+            ):
+                return ctl
+        except subprocess.TimeoutExpired:
+            pass
+    compose.need(
+        shutil.which("crontab") and shutil.which("flock"),
+        "enable systemd on this Docker host (in WSL2, enable systemd in the Linux distribution), or start cron",
+    )
+    return None
+
+
 def start_service(binary, directory):
-    unit_dir = Path.home() / ".config/systemd/user"
-    unit_dir.mkdir(parents=True, exist_ok=True)
     name = (
         "kaponir-update-"
         + hashlib.sha256(os.fsencode(directory)).hexdigest()[:12]
         + ".service"
     )
-    command = " ".join(
-        service_arg(x)
-        for x in (binary, "update-agent", "run", "--directory", directory)
+    args = [str(binary), "update-agent", "run", "--directory", str(directory)]
+    ctl = manager()
+    if ctl is None:
+        # The same non-blocking lock covers immediate startup and the cron watchdog.
+        command = [
+            shutil.which("flock"),
+            "-n",
+            "-E",
+            "0",
+            str(directory / "watchdog.lock"),
+            *args,
+        ]
+        log = directory / "service.log"
+        cron = shutil.which("crontab")
+        job = shlex.join(command) + " >>" + shlex.quote(str(log)) + " 2>&1"
+        compose.need(not any(ord(c) < 32 for c in job), "invalid service path")
+        marker = " # " + name
+        line = "* * * * * " + job.replace("%", r"\%") + marker
+        lock_dir = Path.home() / ".local/share/kaponir-services"
+        lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        private_directory(lock_dir)
+        with (lock_dir / "cron.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            existing = subprocess.run(
+                [cron, "-l"],
+                env=dict(os.environ, LC_ALL="C"),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            compose.need(
+                existing.returncode == 0
+                or (
+                    existing.returncode == 1
+                    and "no crontab for" in existing.stderr.lower()
+                ),
+                "cannot read the user's crontab",
+            )
+            entries = existing.stdout.splitlines()
+            if [entry for entry in entries if entry.endswith(marker)] != [line]:
+                updated = [entry for entry in entries if not entry.endswith(marker)] + [
+                    line
+                ]
+                subprocess.run(
+                    [cron, "-"], input="\n".join(updated) + "\n", text=True, check=True
+                )
+        with log.open("ab") as output:
+            subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=output,
+                start_new_session=True,
+                close_fds=True,
+            )
+        return
+    user = "--user" in ctl
+    if user:
+        loginctl = shutil.which("loginctl")
+        linger = False
+        if loginctl:
+            try:
+                linger = (
+                    subprocess.run(
+                        [
+                            loginctl,
+                            "--no-ask-password",
+                            "enable-linger",
+                            str(os.geteuid()),
+                        ],
+                        capture_output=True,
+                        timeout=15,
+                        check=False,
+                    ).returncode
+                    == 0
+                )
+            except subprocess.TimeoutExpired:
+                pass
+        if not linger:
+            print(
+                "This host starts user services at login. For updates before login, enable systemd linger for this account.",
+                file=sys.stderr,
+            )
+    unit_dir = (
+        Path.home() / ".config/systemd/user" if user else Path("/etc/systemd/system")
     )
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    command = " ".join(service_arg(x) for x in args)
     unit = (
         "[Unit]\nDescription=Kaponir Community Compose updates\n[Service]\n"
         f"ExecStart={command}\nRestart=on-failure\nRestartSec=10\nUMask=0077\n"
-        "[Install]\nWantedBy=default.target\n"
+        "[Install]\nWantedBy="
+        + ("default.target" if user else "multi-user.target")
+        + "\n"
     )
     compose.write_atom(unit_dir / name, unit.encode())
-    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-    subprocess.run(["systemctl", "--user", "enable", "--now", name], check=True)
+    subprocess.run([*ctl, "daemon-reload"], check=True)
+    subprocess.run([*ctl, "enable", "--now", name], check=True)
     print("Connected host update service", name)
 
 
@@ -129,26 +246,252 @@ def poll(url, token, version, report):
         return compose.strict_json(payload)["job"]
 
 
-def enroll(binary, args):
+def ui_port(requested):
+    for port in [requested] if requested is not None else [8787, 18787, 0]:
+        compose.need(0 <= port <= 65535, "invalid UI port")
+        with socket.socket() as probe:
+            try:
+                probe.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return probe.getsockname()[1]
+    raise compose.Refusal("the requested UI port is already in use")
+
+
+def connected(origin, token):
+    url = origin + "/api/v1/ui/updates"
+    request = urllib.request.Request(url, headers={"Authorization": "Bearer " + token})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        try:
+            with opener.open(request, timeout=3) as response:
+                if json.loads(response.read(64 * 1024)).get("agent_connected") is True:
+                    return
+        except (OSError, ValueError):
+            pass
+        time.sleep(1)
+    raise compose.Refusal(
+        "the web console is running but its host update agent has not connected; rerun the installer"
+    )
+
+
+def install(binary, args):
+    directory = Path(args.directory).absolute()
+    private_directory(directory)
+    manager()
+    docker_bin = args.docker_bin or shutil.which("docker")
+    compose.need(docker_bin, "Docker with the Compose v2 plugin is required")
+    docker_bin = str(Path(docker_bin).resolve(strict=True))
+    if args.existing_compose:
+        return connect_existing(binary, args.existing_compose, docker_bin, args.version)
+    config = directory / "compose.yaml"
+    env = directory / ".env"
+    project = (
+        "kaponir-community-" + hashlib.sha256(os.fsencode(directory)).hexdigest()[:10]
+    )
+    e = {
+        "directory": str(directory),
+        "compose_file": str(config),
+        "env_file": str(env),
+        "project": project,
+    }
+    docker = compose.Docker(e, docker_bin)
+    docker.cli("compose", "version", purpose="Check Docker Compose v2")
+    docker.cli(
+        "info",
+        "--format",
+        "{{.ServerVersion}}",
+        purpose="Connect to the local Docker engine",
+    )
+    receipt = directory / "compose-installation.json"
+    agent = directory / ".kaponir-update-agent"
+    with (directory / ".compose-install.lock").open("a") as setup_lock:
+        fcntl.flock(setup_lock, fcntl.LOCK_EX)
+        if receipt.exists():
+            state = read_json(receipt)
+            compose.need(
+                args.port in (None, state["port"]),
+                "this installation already has a different UI port",
+            )
+        else:
+            compose.need(
+                not any(p.exists() for p in (config, env, agent))
+                and not docker.project_inventory().strip()
+                and not docker.cli(
+                    "volume",
+                    "ls",
+                    "-q",
+                    "--filter",
+                    "label=com.docker.compose.project=" + project,
+                    purpose="Check for an existing data volume",
+                ).strip(),
+                "another project or its data already exists here; choose a fresh --directory",
+            )
+            state = {
+                "port": ui_port(args.port),
+                "version": args.version,
+                "complete": False,
+            }
+            save(receipt, state)
+        port = state["port"]
+        if state["complete"]:
+            # Use exactly the same transaction lock as a web-triggered Compose activation.
+            enrollment = agent / "project.json"
+            tx = compose.safe_state_dir(enrollment)
+            with (tx / "lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                compose.need(
+                    not (tx / "pending.json").exists(),
+                    "resolve the pending update before restarting this project",
+                )
+                live = compose.load_enrollment(str(enrollment))
+                compose.need(
+                    all(live[k] == v for k, v in e.items()),
+                    "registered project location changed",
+                )
+                docker._run(
+                    docker.compose_base
+                    + ["up", "-d", "--wait", "--no-recreate", "kaponir", "worker"],
+                    "Start the registered Community services",
+                    timeout=600,
+                )
+            start_service(binary, agent)
+        else:
+            manifest = compose.strict_json(
+                subprocess.check_output(
+                    [
+                        binary,
+                        "update",
+                        "--target-version",
+                        state["version"],
+                        "--show-manifest",
+                    ]
+                )
+            )
+            descriptor = args.template.replace("__PROJECT__", project).replace(
+                "__PORT__", str(port)
+            )
+            descriptor = descriptor.replace(
+                "__PROXY__", compose.image("kaponir", manifest["images"]["proxy"])
+            )
+            descriptor = descriptor.replace(
+                "__WORKER__", compose.image("worker", manifest["images"]["worker"])
+            ).encode()
+            if config.exists():
+                compose.need(
+                    compose.private_read(config, "Compose file") == descriptor,
+                    "installation descriptor changed",
+                )
+            else:
+                compose.write_atom(config, descriptor)
+            if not env.exists():
+                tokens = "".join(
+                    f"{key}={secrets.token_hex(32)}\n"
+                    for key in ("KAPONIR_API_TOKEN", "KAPONIR_WORKER_TOKEN")
+                )
+                compose.write_atom(env, tokens.encode())
+            (directory / "documents").mkdir(mode=0o700, exist_ok=True)
+            print("Starting the signed proxy and worker…", flush=True)
+            docker._run(
+                docker.compose_base + ["up", "-d", "--wait", "kaponir", "worker"],
+                "Start the signed Community images",
+                timeout=1800,
+            )
+            enroll(
+                binary,
+                argparse.Namespace(
+                    compose_file=config,
+                    env_file=env,
+                    project_name=project,
+                    docker_bin=docker_bin,
+                    foreground=False,
+                ),
+            )
+            state["complete"] = True
+            save(receipt, state)
+        fields = dict(
+            line.split("=", 1)
+            for line in compose.private_read(env, "env file", secret=True)
+            .decode()
+            .splitlines()
+            if line and not line.startswith("#") and "=" in line
+        )
+        token = fields["KAPONIR_API_TOKEN"]
+        connected(f"http://127.0.0.1:{port}", token)
+    print(f"Kaponir Community   http://127.0.0.1:{port}/ui/")
+    if sys.stdout.isatty():
+        print(f"Login token   {token}")
+    else:
+        print(f"Login token   KAPONIR_API_TOKEN in {env}")
+
+
+def connect_existing(binary, descriptor, docker_bin, baseline):
+    config = compose.absolute(os.path.abspath(descriptor), "Compose descriptor")
+    wd = config.parent
+    docker = compose.Docker(
+        {
+            "directory": str(wd),
+            "compose_file": str(config),
+            "env_file": str(wd / ".env"),
+            "project": "kaponir",
+        },
+        docker_bin,
+    )
+    found = compose.ids(
+        docker.cli(
+            "ps",
+            "--quiet",
+            "--no-trunc",
+            "--filter",
+            "label=com.docker.compose.service=kaponir",
+            "--filter",
+            "label=com.docker.compose.project.working_dir=" + str(wd),
+            purpose="Identify the existing local proxy",
+        )
+    )
+    compose.need(
+        len(found) == 1,
+        "expected one running Community proxy in the current project directory",
+    )
+    row = compose.inspect_one(docker, ("container", "inspect"), next(iter(found)))
+    project = row["Config"]["Labels"]["com.docker.compose.project"]
+    token = dict(v.split("=", 1) for v in row["Config"]["Env"] if "=" in v).get(
+        "KAPONIR_API_TOKEN"
+    )
+    compose.need(token, "the existing proxy must have an admin API token")
+    options = argparse.Namespace(
+        compose_file=config,
+        env_file=wd / ".env",
+        project_name=project,
+        docker_bin=docker_bin,
+        foreground=False,
+    )
+    origin = enroll(binary, options, baseline)
+    connected(origin, token)
+    print(f"Kaponir Community   {origin}/ui/   (use your existing login token)")
+
+
+def verified_project(binary, args):
     project_file = compose.absolute(os.path.abspath(args.compose_file), "compose file")
     wd = project_file.parent
     env_file = compose.absolute(
         os.path.abspath(args.env_file or wd / ".env"), "env file"
     )
     compose.need(env_file.parent == wd, "env file must be inside the project")
-    e = dict(
-        schema=1,
-        directory=str(wd),
-        compose_file=str(project_file),
-        env_file=str(env_file),
-        compose_sha256=hashlib.sha256(
+    e = {
+        "schema": 1,
+        "directory": str(wd),
+        "compose_file": str(project_file),
+        "env_file": str(env_file),
+        "compose_sha256": hashlib.sha256(
             compose.private_read(project_file, "compose file")
         ).hexdigest(),
-        env_sha256=hashlib.sha256(
+        "env_sha256": hashlib.sha256(
             compose.private_read(env_file, "env file", True)
         ).hexdigest(),
-        project=args.project_name or "kaponir",
-    )
+        "project": args.project_name or "kaponir",
+    }
     compose.owner_directory(wd, "project")
     d = compose.Docker(e, args.docker_bin)
     discover = [
@@ -173,7 +516,7 @@ def enroll(binary, args):
     data = compose.mount_for(model["services"]["kaponir"])
     e["data_volume"] = model["volumes"][data]["name"]
     d = compose.Docker(e, args.docker_bin)
-    cid, version, _ = local_proxy(d, e)
+    cid, version, poll_url = local_proxy(d, e)
     manifest = compose.strict_json(
         subprocess.check_output(
             [binary, "update", "--target-version", version, "--show-manifest"]
@@ -205,7 +548,32 @@ def enroll(binary, args):
             read_json(path) == e, "existing enrollment differs from running project"
         )
     save(path, e)
+    return d, path, cid, version, poll_url, e
+
+
+def enroll(binary, args, baseline=None):
+    d, path, cid, version, poll_url, e = verified_project(binary, args)
+    directory = path.parent
     config = directory / "agent.json"
+    # A pre-updater signed project moves to the baseline once through the usual
+    # snapshot/rollback transaction. An already paired project updates from its UI.
+    if (
+        baseline
+        and not config.exists()
+        and tuple(map(int, version.split("."))) < tuple(map(int, baseline.split(".")))
+    ):
+        print(
+            f"Updating the existing signed project from v{version} to v{baseline}…",
+            flush=True,
+        )
+        outcome = apply(binary, path, e, args.docker_bin, baseline, version)
+        compose.need(
+            outcome == "installed", f"could not update the existing project ({outcome})"
+        )
+        d, path, cid, version, poll_url, e = verified_project(binary, args)
+        compose.need(
+            version == baseline, "existing project did not reach the requested release"
+        )
     settings = (
         read_json(config) if config.exists() else {"token": secrets.token_hex(32)}
     )
@@ -220,6 +588,7 @@ def enroll(binary, args):
         run(binary, directory)
     else:
         start_service(binary, directory)
+    return "http://" + urlsplit(poll_url).netloc
 
 
 def validate_job(job, current):
@@ -251,7 +620,7 @@ def apply(binary, path, e, docker_bin, version, current):
     ]
     if e["worker_enabled"]:
         args.append("--with-worker")
-    result = subprocess.run(args, capture_output=True)
+    result = subprocess.run(args, capture_output=True, check=False)
     if result.returncode == 0:
         return "installed"
     if (compose.safe_state_dir(path) / "pending.json").exists():
@@ -337,6 +706,13 @@ def main():
     binary = sys.argv.pop(1)
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="action", required=True)
+    setup = sub.add_parser("install")
+    setup.add_argument("directory")
+    setup.add_argument("--version", required=True)
+    setup.add_argument("--template", required=True)
+    setup.add_argument("--existing-compose")
+    setup.add_argument("--port", type=int)
+    setup.add_argument("--docker-bin")
     connect = sub.add_parser("enroll")
     connect.add_argument("compose_file")
     connect.add_argument("--docker-bin", required=True)
@@ -345,7 +721,9 @@ def main():
     connect.add_argument("--foreground", action="store_true")
     sub.add_parser("run").add_argument("directory")
     args = p.parse_args()
-    if args.action == "enroll":
+    if args.action == "install":
+        install(binary, args)
+    elif args.action == "enroll":
         enroll(binary, args)
     else:
         run(binary, args.directory)

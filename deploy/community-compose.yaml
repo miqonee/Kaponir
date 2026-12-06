@@ -1,0 +1,40 @@
+# The signed CLI fills in the project name, literal image digests and local port.
+name: __PROJECT__
+services:
+  kaponir:
+    image: __PROXY__
+    ports: ["127.0.0.1:__PORT__:8787"]
+    environment:
+      KAPONIR_API_TOKEN: ${KAPONIR_API_TOKEN:?}
+      KAPONIR_WORKER_TOKEN: ${KAPONIR_WORKER_TOKEN:?}
+      KAPONIR_WORKER_URL: http://worker:8788
+      NO_PROXY: "localhost,127.0.0.1,::1,kaponir,worker"
+    volumes: [data:/data]
+    restart: unless-stopped
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/healthz', timeout=3).close()"]
+      interval: 5s
+      timeout: 4s
+      retries: 30
+  worker:
+    image: __WORKER__
+    command: ["serve", "--idle"]
+    depends_on: [kaponir]
+    environment:
+      KAPONIR_API_TOKEN: ${KAPONIR_API_TOKEN:?}
+      KAPONIR_WORKER_TOKEN: ${KAPONIR_WORKER_TOKEN:?}
+      KAPONIR_WORKER_API_URL: http://kaponir:8787
+      NO_PROXY: "localhost,127.0.0.1,::1,kaponir,worker"
+    volumes: [data:/data, models:/models, "./documents:/inputs:ro"]
+    restart: unless-stopped
+    cpus: 2
+    mem_limit: 8g
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import os,urllib.request; q=urllib.request.Request('http://127.0.0.1:8788/health',headers={'Authorization':'Bearer '+os.environ['KAPONIR_WORKER_TOKEN']}); urllib.request.urlopen(q,timeout=3).close()"]
+      interval: 5s
+      timeout: 4s
+      retries: 30
+volumes:
+  data:
+  models:
