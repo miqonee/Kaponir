@@ -456,6 +456,7 @@ async fn info(State(st): State<Shared>, headers: HeaderMap) -> ApiResult {
     let m = engine.metrics();
     Ok(Json(json!({
         "version": kaponir_core::PRODUCT_VERSION,
+        "official": kaponir_core::OFFICIAL_RELEASE_VERSION.is_some(),
         "update_instance": std::env::var("KAPONIR_UPDATE_INSTANCE").ok(),
         "owner": st.owner(),
         "prefix": engine.codec().prefix(),

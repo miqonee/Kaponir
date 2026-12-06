@@ -212,12 +212,12 @@ class Releases:
             thread.join()
 
 
-def build(releases):
-    for version in (OLD, NEW):
+def build(releases, include_source):
+    for version in ((OLD, NEW, "") if include_source else (OLD, NEW)):
         env = dict(
             os.environ,
             KAPONIR_RELEASE_VERSION=version,
-            KAPONIR_UPDATE_COMPAT_EPOCH="1",
+            KAPONIR_UPDATE_COMPAT_EPOCH="1" if version else "",
             CARGO_PROFILE_DEV_DEBUG="0",
         )
         metadata = json.loads(
@@ -238,9 +238,10 @@ def build(releases):
             env=env,
             check=True,
         )
-        binary = releases.dir / ("kaponir-" + version)
-        shutil.copyfile(Path(metadata["target_directory"]) / "debug/kaponir", binary)
-        releases.add(version, binary)
+        binary = releases.dir / ("kaponir-" + (version or "source"))
+        shutil.copy(Path(metadata["target_directory"]) / "debug/kaponir", binary)
+        if version:
+            releases.add(version, binary)
     # A correctly signed, runnable ELF that passes --version but fails to start the service.
     source = releases.dir / "failure.c"
     source.write_text(
@@ -250,6 +251,14 @@ def build(releases):
     )
     cmd("cc", source, "-o", releases.dir / "bad")
     releases.add(BROKEN, releases.dir / "bad")
+
+
+def open_console(chromium, root, tab):
+    page = chromium.new_page(viewport={"width": 1280, "height": 850}, locale="ru")
+    page.goto(root + "/ui/#" + tab)
+    page.locator("#auth-token").fill("fixture-ui-token")
+    page.locator("#auth-form button[type=submit]").click()
+    return page
 
 
 def scenario(releases, library, browser):
@@ -367,14 +376,7 @@ def scenario(releases, library, browser):
                     chromium = pw.chromium.launch(
                         executable_path=os.environ.get("CHROMIUM_PATH")
                     )
-                    page = chromium.new_page(
-                        viewport={"width": 1280, "height": 850}, locale="ru"
-                    )
-                    page.goto(root + "/ui/#admin")
-                    page.locator("#auth-token").fill("fixture-ui-token")
-                    page.locator(
-                        "#auth-dialog button[type=submit], #auth-token-dialog button[type=submit], #auth-form button[type=submit]"
-                    ).first.click()
+                    page = open_console(chromium, root, "admin")
                     expect(page.locator("#update-installed")).to_have_text("v" + OLD)
                     sidebar = page.locator("#sidebar-update")
                     expect(sidebar).to_have_accessible_name(
@@ -410,6 +412,7 @@ def scenario(releases, library, browser):
                     releases.latest = NEW
                     sidebar.click()
                     expect(sidebar).to_have_text("Обновить до v" + NEW, timeout=15000)
+                    expect(page.locator("#sidebar-update-guide")).to_be_hidden()
                     assert page.evaluate(
                         "document.documentElement.scrollWidth <= innerWidth"
                     )
@@ -434,6 +437,64 @@ def scenario(releases, library, browser):
             request("POST", "/install", {"version": BROKEN})
             assert until(lambda: finished("rolled_back"))["installed"] == NEW
             assert cmd(binary, "restore", env=env, input=masked) == original
+
+            if browser:
+                proc.terminate()
+                proc.wait(timeout=40)
+                binary = directory / "kaponir-source"
+                source_home = directory / "source-data"
+                env["KAPONIR_HOME"] = str(source_home)
+                cmd(binary, "init", "--without-dataset", env=env)
+                (source_home / "community-update-settings.json").write_text(
+                    '{"mode":"manual"}'
+                )
+                releases.latest = NEW
+                proc = start_service()
+                assert not until(request)["official"]
+                with sync_playwright() as pw:
+                    chromium = pw.chromium.launch(
+                        executable_path=os.environ.get("CHROMIUM_PATH")
+                    )
+                    page = open_console(chromium, root, "overview")
+                    sidebar = page.locator("#sidebar-update")
+                    guide = page.locator("#sidebar-update-guide")
+                    expect(sidebar).to_have_text("Сборка из исходников")
+                    expect(guide).to_be_hidden()
+                    sidebar.click()
+                    expect(guide).to_have_accessible_name(
+                        "Как обновить · v" + NEW, timeout=15000
+                    )
+                    expect(page.locator("#toast")).to_contain_text("Обновите исходники")
+                    guide.press("Enter")
+                    expect(page).to_have_url(root + "/ui/#admin")
+                    expect(page.locator("#update-installed")).to_have_text(
+                        "Сборка из исходников"
+                    )
+                    expect(page.locator("#update-latest")).to_have_attribute(
+                        "href", f"https://github.com/miqonee/Kaponir/releases/tag/v{NEW}"
+                    )
+                    assert page.locator("#update-guide").evaluate(
+                        "a => decodeURIComponent(a.hash)"
+                    ) == "#сборка-из-исходников"
+                    expect(page.locator("#update-install")).to_be_hidden()
+                    page.locator('#language-switch label[lang="en"]').click()
+                    expect(sidebar).to_have_text("Source build")
+                    expect(guide).to_have_text("How to update · v" + NEW)
+                    expect(page.locator("#update-message")).to_contain_text("rebuild Kaponir")
+                    chromium.close()
+                before = releases.checks
+                proc.terminate()
+                proc.wait(timeout=40)
+                proc = start_service()
+                cached = until(request)
+                assert cached["reason"] == "source" and cached["latest"] == NEW
+                assert not cached["can_install"] and releases.checks == before
+                try:
+                    request("POST", "/install", {"version": NEW})
+                except HTTPError as e:
+                    assert e.code == 409
+                else:
+                    raise AssertionError("source build accepted an automatic install")
         except BaseException:
             log.flush()
             log.seek(0)
@@ -460,7 +521,7 @@ if __name__ == "__main__":
         dir=Path.home(), prefix=".kaponir-update-test-"
     ) as work:
         releases = Releases(Path(work))
-        build(releases)
+        build(releases, include_source=args.browser)
         with releases.serve():
             scenario(releases, args.nss_wrapper, args.browser)
             if args.compose:

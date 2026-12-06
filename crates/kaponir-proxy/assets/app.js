@@ -228,13 +228,17 @@ async function copy(text) {
 
 let info = { editable: false, packs: [], stats: {} };
 
+function installedVersionLabel(version, official) {
+  return official ? 'v' + version : tr('Сборка из исходников');
+}
+
 let infoRequest = 0;
 async function loadInfo() {
   const request = ++infoRequest;
   const updated = await api('/api/v1/ui/info');
   if (request !== infoRequest) return;
   info = updated;
-  if (typeof CommunityUpdates !== 'undefined') CommunityUpdates.start(info.version);
+  if (typeof CommunityUpdates !== 'undefined') CommunityUpdates.start(info.version, info.official);
   const s = info.stats || {};
   $('#who').textContent = tr("{{0}} · vault: {{1}} · префикс {{2}}", [info.owner, s.entries ?? 0, info.prefix]);
   const badge = $('#review-badge');
