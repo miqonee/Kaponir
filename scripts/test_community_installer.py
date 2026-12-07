@@ -88,24 +88,30 @@ class CommunityInstaller(unittest.TestCase):
                 install.download_cli(doc, self.work)
             fetch.assert_not_called()
 
-    def test_draft_prerelease_and_invalid_tag(self):
-        for tag, draft, prerelease in (
-            ("v1.0.6", True, False),
-            ("v1.0.6", False, True),
-            ("v1.0/../../x", False, False),
-            (None, False, False),
-        ):
-            with self.subTest(tag=tag, draft=draft, prerelease=prerelease):
-                (self.work / "latest.json").write_text(
-                    json.dumps(
-                        {"tag_name": tag, "draft": draft, "prerelease": prerelease}
-                    )
-                )
+    def test_latest_uses_the_public_stable_tag_for_this_repository(self):
+        base = f"https://github.com/{install.REPO}/releases"
+        with patch.object(install.urllib.request, "urlopen") as fetch:
+            response = fetch.return_value.__enter__.return_value
+            response.geturl.return_value = base + "/tag/v1.0.5"
+            self.assertEqual(install.latest(), "1.0.5")
+            request = fetch.call_args.args[0]
+            self.assertEqual(
+                (request.method, request.full_url), ("HEAD", base + "/latest")
+            )
+            for url in (
+                base + "/drafts/123",
+                base + "/tag/v1.0.6-rc.1",
+                base + "/tag/v1.0.5?other",
+                base + "/tag/v1.0/../../x",
+                "https://github.com/another/repository/releases/tag/v1.0.5",
+                "http://github.com/miqonee/Kaponir/releases/tag/v1.0.5",
+            ):
                 with (
-                    patch.object(install, "fetch"),
+                    self.subTest(url=url),
                     self.assertRaisesRegex(ValueError, "stable"),
                 ):
-                    install.latest(self.work)
+                    response.geturl.return_value = url
+                    install.latest()
 
     def test_source_project_uses_separate_clean_install(self):
         f = self.work / "compose.yaml"

@@ -65,20 +65,23 @@ def fetch(url, path, limit):
     return size, digest.hexdigest()
 
 
-def latest(work):
-    meta = work / "latest.json"
-    fetch(f"https://api.github.com/repos/{REPO}/releases/latest", meta, 2 << 20)
-    release = json.loads(meta.read_bytes())
-    tag = release["tag_name"]
+def latest():
+    # The public latest-release link selects the stable tag without REST API quota.
+    base = f"https://github.com/{REPO}/releases"
+    req = urllib.request.Request(
+        base + "/latest",
+        method="HEAD",
+        headers={"User-Agent": "Kaponir-Community-installer"},
+    )
+    with urllib.request.urlopen(req, timeout=45) as response:
+        url = response.geturl()
+    prefix = base + "/tag/v"
+    version = url.removeprefix(prefix)
     require(
-        release["draft"] is False
-        and release["prerelease"] is False
-        and isinstance(tag, str)
-        and tag.startswith("v")
-        and VERSION.fullmatch(tag[1:]),
+        url.startswith(prefix) and VERSION.fullmatch(version),
         "Expected a stable Community release.",
     )
-    return tag[1:]
+    return version
 
 
 def legacy_release(version):
@@ -412,7 +415,7 @@ def main():
                 dir=root, prefix=".bootstrap-"
             ) as temporary:
                 work = Path(temporary)
-                version = latest(work)
+                version = latest()
                 print(f"Checking signed Kaponir Community v{version}…", flush=True)
                 manifest = signed_manifest(version, work)
                 candidate = download_cli(manifest, work)

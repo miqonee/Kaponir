@@ -30,42 +30,84 @@ class PublicationTests(unittest.TestCase):
         for name in release.ASSETS:
             (self.dir / name).write_bytes(name.encode())
         self.draft = dict(
-            id=123, tag_name="v1.2.3", body=self.marker, draft=True, assets=[]
+            id=123,
+            tag_name="v1.2.3",
+            target_commitish=self.sha,
+            body=self.marker,
+            draft=True,
+            prerelease=False,
+            assets=[],
         )
         self.uploads = []
+        self.route = f"repos/{release.REPO}/releases"
 
     def cli(self, *args):
-        if args[:2] == ("release", "upload"):
-            name = args[3].name
+        if args == ("api", self.route + "/123"):
+            return json.dumps(self.draft).encode()
+        if args[:3] == ("api", "--method", "POST"):
+            file = args[-1]
+            name = file.name
+            self.assertEqual(
+                args[3],
+                f"https://uploads.github.com/{self.route}/123/assets?name={name}",
+            )
+            self.assertIn(f"Content-Length: {file.stat().st_size}", args)
+            self.assertNotIn(name, [a["name"] for a in self.draft["assets"]])
             self.uploads.append(name)
-            self.draft["assets"] = [
-                a for a in self.draft["assets"] if a["name"] != name
-            ]
             self.draft["assets"].append(
                 {
                     "name": name,
-                    "size": (self.dir / name).stat().st_size,
-                    "digest": release.digest(self.dir / name),
+                    "id": len(self.uploads),
+                    "state": "uploaded",
+                    "size": file.stat().st_size,
+                    "digest": release.digest(file),
                 }
             )
+        elif args[:3] == ("api", "--method", "DELETE"):
+            self.draft["assets"].remove(
+                next(
+                    a
+                    for a in self.draft["assets"]
+                    if args[3] == f"{self.route}/assets/{a['id']}"
+                )
+            )
         elif "PATCH" in args:
-            assert len(self.draft["assets"]) == len(release.ASSETS)
+            self.assertEqual(args[3], self.route + "/123")
+            self.assertEqual(len(self.draft["assets"]), len(release.ASSETS))
             self.draft["draft"] = False
+        elif args[:2] == ("api", self.route + "/generate-notes"):
+            return b'{"body":"notes"}'
+        elif args[:2] == ("api", self.route):
+            return json.dumps(self.draft).encode()
         else:
             raise AssertionError(args)
 
-    def publish(self):
+    def publish(self, lookup=None, cli=None):
         with (
-            patch.object(release, "gh", side_effect=self.cli),
+            patch.object(release, "gh", side_effect=cli or self.cli),
             patch.object(
-                release, "release", side_effect=lambda _: copy.deepcopy(self.draft)
-            ),
+                release, "release", side_effect=lookup or [copy.deepcopy(self.draft)]
+            ) as discover,
         ):
             release.publish(self.dir, "v1.2.3", self.sha, 1)
+            discover.assert_called_once_with("v1.2.3")
+
+    def test_new_draft_uses_creation_id_even_when_tag_lookup_is_stale(self):
+        self.publish(lookup=[None])
+        self.assertEqual(self.uploads, list(release.ASSETS))
+        self.assertFalse(self.draft["draft"])
 
     def test_resumes_owned_draft_and_only_publishes_after_full_readback(self):
-        self.cli("release", "upload", "v1.2.3", self.dir / release.MANIFEST)
-        self.uploads.clear()
+        self.draft["assets"] = [
+            dict(
+                id=10,
+                name=release.MANIFEST,
+                state="uploaded",
+                size=(self.dir / release.MANIFEST).stat().st_size,
+                digest=release.digest(self.dir / release.MANIFEST),
+            ),
+            dict(id=11, name=release.SIGNATURE, state="starter", size=0, digest=None),
+        ]
         self.publish()
         self.assertFalse(self.draft["draft"])
         self.assertEqual(set(self.uploads), set(release.ASSETS) - {release.MANIFEST})
@@ -79,14 +121,15 @@ class PublicationTests(unittest.TestCase):
             self.publish()
         self.assertFalse(self.uploads)
         self.draft["body"] = self.marker
-        with (
-            patch.object(
-                release, "release", side_effect=lambda _: copy.deepcopy(self.draft)
-            ),
-            patch.object(release, "gh", return_value=b""),
-        ):
-            with self.assertRaisesRegex(ValueError, "uploaded assets"):
-                release.publish(self.dir, "v1.2.3", self.sha, 1)
+
+        def corrupt_upload(*args):
+            result = self.cli(*args)
+            if args[:3] == ("api", "--method", "POST"):
+                self.draft["assets"][-1]["digest"] = "wrong"
+            return result
+
+        with self.assertRaisesRegex(ValueError, "uploaded assets"):
+            self.publish(cli=corrupt_upload)
         self.assertTrue(self.draft["draft"])
 
     def test_draft_discovery_after_rest_tag_404(self):

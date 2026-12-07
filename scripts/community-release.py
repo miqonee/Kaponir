@@ -103,6 +103,23 @@ def verify_public(tag, sha, epoch):
         verify_attestation(folder, tag[1:], sha)
 
 
+def draft_assets(release_id, tag, sha):
+    # The tag and list endpoints can lag just after GitHub creates a draft.
+    draft = json.loads(gh("api", f"repos/{REPO}/releases/{release_id}"))
+    require(
+        draft["id"] == release_id
+        and draft["tag_name"] == tag
+        and draft["target_commitish"] == sha
+        and draft["draft"]
+        and not draft["prerelease"]
+        and f"<!-- kaponir-community {sha} -->" in (draft["body"] or ""),
+        "expected the workflow-owned draft for this tag and revision",
+    )
+    assets = {item["name"]: item for item in draft["assets"]}
+    require(set(assets) <= set(ASSETS), "unexpected assets in the release draft")
+    return assets
+
+
 def publish(folder, tag, sha, epoch):
     marker = f"<!-- kaponir-community {sha} -->"
     current = release(tag)
@@ -136,35 +153,38 @@ def publish(folder, tag, sha, epoch):
                 "draft=true",
             )
         )
-    require(
-        current["draft"] and marker in (current["body"] or ""),
-        "an existing draft belongs to another release process",
-    )
-    existing = {item["name"]: item for item in current["assets"]}
-    require(set(existing) <= set(ASSETS), "unexpected assets in the release draft")
+    release_id = current["id"]
+    expected = {
+        name: ("uploaded", (folder / name).stat().st_size, digest(folder / name))
+        for name in ASSETS
+    }
     for name in ASSETS:
-        if name in existing and existing[name].get("digest") == digest(folder / name):
-            continue
-        # Only this workflow-owned, unpublished draft can be resumed.
-        fresh = release(tag)
-        require(
-            fresh and fresh["id"] == current["id"] and fresh["draft"],
-            "draft changed while uploading",
+        asset = draft_assets(release_id, tag, sha).get(name)
+        if asset:
+            if (asset["state"], asset["size"], asset.get("digest")) == expected[name]:
+                continue
+            gh(
+                "api",
+                "--method",
+                "DELETE",
+                f"repos/{REPO}/releases/assets/{asset['id']}",
+            )
+        gh(
+            "api",
+            "--method",
+            "POST",
+            f"https://uploads.github.com/repos/{REPO}/releases/{release_id}/assets?name={name}",
+            "-H",
+            "Content-Type: application/octet-stream",
+            "-H",
+            f"Content-Length: {expected[name][1]}",
+            "--input",
+            folder / name,
         )
-        gh("release", "upload", tag, folder / name, "--repo", REPO, "--clobber")
-    complete = release(tag)
+    uploaded = draft_assets(release_id, tag, sha)
     require(
-        complete and complete["id"] == current["id"] and complete["draft"],
-        "expected the same draft",
-    )
-    uploaded = {item["name"]: item for item in complete["assets"]}
-    require(
-        set(uploaded) == set(ASSETS)
-        and all(
-            uploaded[n]["size"] == (folder / n).stat().st_size
-            and uploaded[n].get("digest") == digest(folder / n)
-            for n in ASSETS
-        ),
+        {n: (a["state"], a["size"], a.get("digest")) for n, a in uploaded.items()}
+        == expected,
         "uploaded assets failed verification",
     )
     # GitHub selects latest by release version and creation date, including out-of-order release jobs.
@@ -172,7 +192,7 @@ def publish(folder, tag, sha, epoch):
         "api",
         "--method",
         "PATCH",
-        f"repos/{REPO}/releases/{complete['id']}",
+        f"repos/{REPO}/releases/{release_id}",
         "-F",
         "draft=false",
         "-f",
