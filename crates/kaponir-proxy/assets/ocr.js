@@ -41,13 +41,28 @@ const ocrInstallErrors = {
 function ocrError(failure, fallback = "") {
   if (failure?.code === "boundaries" && failure.field)
     return tr("Не удалось определить границы значения {{0}}. Отправка остановлена.", [failure.field]);
+  if (failure?.code === "timeout") {
+    const scoped = {
+      worker: "Истёк тайм-аут распознавания растра на worker.",
+      queue: "Не удалось дождаться места в очереди. Повторите запрос позже.",
+      photo: "Истёк тайм-аут одного фото. Проверьте лимит для фото в настройках OCR.",
+      pdf: "Истёк тайм-аут всего PDF. Проверьте лимит для документа в настройках OCR.",
+      request: "Истёк общий предел времени обработки вложений. Отправьте меньше файлов.",
+    };
+    if (scoped[failure.timeout_scope]) return tr(scoped[failure.timeout_scope]);
+  }
   return failure?.code ? tr(ocrErrors[failure.code] || fallback) : fallback;
 }
 
 function currentOcrDraft() {
   const controls = imageSettings.elements;
   const saved = imageConfig.settings;
+  const migrating = $("#ocr-use-file-timeouts").checked;
+  const keepLegacy = saved.timeout_ms != null && !migrating;
   return Object.fromEntries(Object.entries(saved).map(([key, value]) => {
+    if (key === "timeout_ms") return [key, migrating ? null : value];
+    if (key === "photo_timeout_ms") return [key, keepLegacy ? value : Math.round(controls.photo_seconds.valueAsNumber * 1000)];
+    if (key === "pdf_timeout_ms") return [key, keepLegacy ? value : Math.round(controls.pdf_seconds.valueAsNumber * 1000)];
     if (key === "approved_recipient") return [key, $("#ocr-consent").checked ? draftRecipient() : ""];
     const control = controls.namedItem(key);
     return [key, typeof value === "boolean" ? control.checked :
@@ -155,6 +170,9 @@ function updateOcrForm() {
   $("#ocr-consent-label").textContent = tr("Разрешить передачу исходных пикселей на {{0}}", [recipient]);
   $("#ocr-retention").hidden = !controls.save_originals.checked;
   $("#ocr-check").disabled = !vision || !controls.connection_id.value || !controls.model.value.trim();
+  const legacy = saved.timeout_ms != null && !$("#ocr-use-file-timeouts").checked;
+  controls.photo_seconds.disabled = controls.pdf_seconds.disabled = legacy;
+  $("#ocr-timeout-help").hidden = legacy;
   const draft = currentOcrDraft();
   const changed = Object.keys(saved).some(key => draft[key] !== saved[key]);
   const authorizedRecipient = (!worker && !recipient) || (!!recipient && draft.approved_recipient === recipient);
@@ -175,6 +193,14 @@ function renderOcrSettings(data) {
   const controls = imageSettings.elements;
   $("#ocr-connection").replaceChildren(h("option", {value:""},tr("Выберите подключение")),
     ...data.connections.map(connection => h("option", {value:connection.id}, connection.name)));
+  controls.photo_seconds.value = data.settings.photo_timeout_ms / 1000;
+  controls.pdf_seconds.value = data.settings.pdf_timeout_ms / 1000;
+  $("#ocr-use-file-timeouts").checked = false;
+  const old = data.settings.timeout_ms;
+  $("#ocr-old-timeout").hidden = old == null;
+  $("#ocr-old-timeout-note").textContent = old == null ? "" :
+    tr("Сохранён прежний лимит на всю пачку: {{0}} с без PDF, {{1}} с при наличии PDF. Чтобы изменить это, выберите отдельные тайм-ауты и сохраните настройки.",
+      [old / 1000, Math.min(60, old * 2 / 1000)]);
   for (const [key, value] of Object.entries(data.settings)) {
     const control = controls.namedItem(key);
     if (!control) continue;
@@ -586,7 +612,9 @@ function ocrAttachmentCards(audit, event, filter = () => true) {
   const status = audit.stage === "blocked" ? h("div",{class:"event-error-banner",role:"status"},
     h("strong",{},tr("Поставщику ничего не отправлено")), " ",
     failed && audit.attachments.length > 1
-      ? (failed.pdf ? pdfPageLabel(failed) : tr("Изображение {{0}}",[audit.failure.attachment+1])) + " · " : "",
+      ? (audit.failure.timeout_scope === "pdf" ? tr("Вложение {{0}} (PDF)", [
+          audit.attachments.slice(0, audit.failure.attachment + 1).filter(a => !a.pdf || a.pdf.number <= 1).length
+        ]) : failed.pdf ? pdfPageLabel(failed) : tr("Изображение {{0}}",[audit.failure.attachment+1])) + " · " : "",
     ocrError(audit.failure,event.error?.message || "")) : null;
   const list = h("ul",{class:"ocr-attachments","aria-label":tr("Вложения изображения")});
   for (const [index,attachment] of attachments.entries()) {

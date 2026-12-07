@@ -54,6 +54,30 @@ impl Drop for Temp {
 }
 
 #[test]
+fn panel_auth_preference_stays_with_destination() {
+    let local = Temp::new();
+    local.seed();
+    let remote = Temp::new();
+    let mut config = local.0.load_config().unwrap();
+    config.serve.ui_token_required = false;
+    std::fs::write(local.0.config_path(), toml::to_string(&config).unwrap()).unwrap();
+
+    let mut bundle = local.0.export_settings(false).unwrap();
+    assert_eq!(bundle["config"]["serve"]["ui_token_required"], true);
+    bundle["config"]["serve"]["ui_token_required"] = json!(false);
+    remote.0.import_settings(bundle).unwrap();
+    assert!(remote.0.load_config().unwrap().serve.ui_token_required);
+
+    let bundle = remote.0.export_settings(false).unwrap();
+    local.0.import_settings(bundle).unwrap();
+    assert!(!local.0.load_config().unwrap().serve.ui_token_required);
+    let mut bundle = remote.0.export_settings(false).unwrap();
+    bundle["config"]["serve"]["listen"] = json!("0.0.0.0:8787");
+    assert!(local.0.import_settings(bundle).is_err());
+    assert!(!local.0.load_config().unwrap().serve.ui_token_required);
+}
+
+#[test]
 fn full_transfer_round_trip_and_cli_format() {
     let source = Temp::new();
     source.seed();

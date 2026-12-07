@@ -41,6 +41,8 @@ impl Home {
         let mut config = self.load_config()?;
         self.initialize_dataset(&vault, false)?;
         config.serve.dataset_enabled = kaponir_proxy::dataset::status(&vault)?.enabled;
+        // The panel opt-out is a local deployment decision, not portable.
+        config.serve.ui_token_required = true;
         if !include_secrets {
             config.serve.api_token = None;
         }
@@ -98,6 +100,7 @@ impl Home {
         let previous = self.load_config()?;
         // The destination installation owns its modules, including for older bundles.
         bundle.config.serve.dataset_enabled = self.configured_dataset()?;
+        bundle.config.serve.ui_token_required = previous.serve.ui_token_required;
         // Absence means preserve, never implicitly erase a local credential.
         if bundle.config.serve.api_token.is_none() {
             bundle.config.serve.api_token = previous.serve.api_token;
@@ -152,6 +155,11 @@ impl Home {
         ensure!(
             access_key || addresses.iter().all(|a| a.ip().is_loopback()),
             "non-loopback listen requires an API token"
+        );
+        ensure!(
+            bundle.config.serve.ui_token_required
+                || (access_key && addresses.iter().all(|a| a.ip().is_loopback())),
+            "local panel without login requires loopback and an API token"
         );
         let mut files = vec![(self.config_path(), toml::to_string_pretty(&bundle.config)?)];
         for set in &rules {

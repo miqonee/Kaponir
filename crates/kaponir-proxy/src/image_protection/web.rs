@@ -195,6 +195,7 @@ async fn save(
     Json(settings): Json<Settings>,
 ) -> ResultResponse {
     authorized(&st, &headers, true)?;
+    let settings = settings.resolve_timeouts();
     if !settings.checked() {
         return Err(error(
             StatusCode::BAD_REQUEST,
@@ -243,7 +244,7 @@ async fn check(
     }
     let settings = st.images.settings();
     let started = Instant::now();
-    let result = tokio::time::timeout(settings.timeout(), async {
+    let result = tokio::time::timeout(settings.file_timeout(false), async {
         let _ticket = super::Ticket::acquire(st.images.queue.clone(), &settings).await?;
         ocr::verify(&st, &provider, &selection.model).await
     })
@@ -303,10 +304,11 @@ async fn preview(State(st): State<Shared>, headers: HeaderMap, bytes: Bytes) -> 
     if bytes.len() > settings.max_bytes() {
         return Err(Failure::new(Code::Limits).api());
     }
-    let timeout = settings.request_timeout(is_pdf);
+    let timeout = settings.request_timeout(usize::from(!is_pdf), usize::from(is_pdf));
     let started = Instant::now();
-    let (mut output, timings) = tokio::time::timeout(
+    let (mut output, timings) = super::bounded(
         timeout,
+        super::TimeoutScope::Request,
         process(
             &st,
             settings,
@@ -320,7 +322,6 @@ async fn preview(State(st): State<Shared>, headers: HeaderMap, bytes: Bytes) -> 
         ),
     )
     .await
-    .unwrap_or_else(|_| Err(Failure::new(Code::Timeout)))
     .map_err(|e| e.api())?;
     let mut item = output.pop().expect("one preview attachment");
     let mut reply = json!({"elapsed_ms":elapsed(started), "timings":timings});

@@ -221,10 +221,16 @@
       <label class="field" id="ocr-languages-field" for="ocr-languages" hidden><span data-i18n="Языки внешнего OCR">Языки внешнего OCR</span><input name="languages" id="ocr-languages" required pattern="[A-Za-z0-9_]+([+][A-Za-z0-9_]+)*" maxlength="80" spellcheck="false"/></label>
       <label class="field"><span data-i18n="Лимит запроса, МиБ">Лимит запроса, МиБ</span><input name="max_mib" type="number" required min="1" max="24"/></label>
       <label class="field"><span data-i18n="Лимит запроса, Мп">Лимит запроса, Мп</span><input name="max_megapixels" type="number" required min="1" max="32"/></label>
-      <label class="field"><span data-i18n="Тайм-аут, мс">Тайм-аут, мс</span><input name="timeout_ms" type="number" required min="250" max="60000"/></label>
+      <label class="field" for="ocr-photo-seconds"><span data-i18n="На одно фото, с">На одно фото, с</span><input id="ocr-photo-seconds" name="photo_seconds" type="number" required min="0.25" max="60" step="0.001" aria-describedby="ocr-timeout-help"/></label>
+      <label class="field" for="ocr-pdf-seconds"><span data-i18n="На весь PDF, с">На весь PDF, с</span><input id="ocr-pdf-seconds" name="pdf_seconds" type="number" required min="0.25" max="180" step="0.001" aria-describedby="ocr-timeout-help"/></label>
       <label class="field"><span data-i18n="Параллельные запросы">Параллельные запросы</span><input name="parallelism" type="number" required min="1" max="4"/></label>
       <label class="field"><span data-i18n="Мест в очереди">Мест в очереди</span><input name="queue_limit" type="number" required min="0" max="32"/></label>
       <label class="field" id="ocr-retention" hidden><span data-i18n="Хранить оригиналы, ч">Хранить оригиналы, ч</span><input name="original_hours" type="number" required min="1" max="168"/></label>
+    </div>
+    <p id="ocr-timeout-help" class="hint" data-i18n="Каждое фото получает свой тайм-аут. Все страницы одного PDF делят один тайм-аут. Очередь ждёт до 20 секунд; предел всего запроса не превышает 5 минут.">Каждое фото получает свой тайм-аут. Все страницы одного PDF делят один тайм-аут. Очередь ждёт до 20 секунд; предел всего запроса не превышает 5 минут.</p>
+    <div id="ocr-old-timeout" hidden>
+      <p class="hint" id="ocr-old-timeout-note"></p>
+      <label class="check" for="ocr-use-file-timeouts"><input type="checkbox" id="ocr-use-file-timeouts" aria-describedby="ocr-old-timeout-note"/><span data-i18n="Перейти на отдельные тайм-ауты">Перейти на отдельные тайм-ауты</span></label>
     </div>
     <label class="check"><input type="checkbox" name="save_originals"/><span data-i18n="Сохранять оригиналы для аудита">Сохранять оригиналы для аудита</span></label>
   </details>
@@ -239,7 +245,13 @@
 </section>
 <section class="tab" hidden id="tab-proxy">
 <div class="settings-grid">
-<article class="panel settings-card"><h2 data-i18n="Доступ к прокси">Доступ к прокси</h2><div id="settings-info"></div><button class="secondary" id="proxy-access" data-i18n="Настроить доступ">Настроить доступ</button></article>
+<article class="panel settings-card"><h2 data-i18n="Доступ к прокси">Доступ к прокси</h2><div id="settings-info"></div><button class="secondary" id="proxy-access" data-i18n="Настроить доступ">Настроить доступ</button>
+<details class="auth-help">
+  <summary data-i18n="Как открывать панель без токена?">Как открывать панель без токена?</summary>
+  <p class="hint"><span data-i18n="Только для бинарника, запущенного напрямую на loopback, без Docker и reverse proxy.">Только для бинарника, запущенного напрямую на loopback, без Docker и reverse proxy.</span>
+  <span data-i18n="В config.toml добавьте в секцию [serve]">В config.toml добавьте в секцию [serve]</span> <code>ui_token_required = false</code>.
+  <span data-i18n="Сохраните токен API и перезапустите Kaponir.">Сохраните токен API и перезапустите Kaponir.</span></p>
+</details></article>
 <form class="panel settings-card" id="stop-phrases-form" method="post" aria-labelledby="stop-phrases-title">
 <h2 id="stop-phrases-title" data-i18n="Стоп-фразы">Стоп-фразы</h2>
 <p class="hint" data-i18n="Фраза ищется в отдельном текстовом поле без учёта регистра и повторяющихся пробелов. Вложения и ответы модели не проверяются.">Фраза ищется в отдельном текстовом поле без учёта регистра и повторяющихся пробелов. Вложения и ответы модели не проверяются.</p>
@@ -257,7 +269,7 @@
 </div>
 <p class="form-status" id="system-prompt-status" role="status"></p>
 </form>
-<article class="panel settings-card"><h2 data-i18n="Перенос настроек">Перенос настроек</h2><p data-i18n="Один JSON для CLI и веба: параметры, правила и подключения. Это не резервная копия хранилища.">Один JSON для CLI и веба: параметры, правила и подключения. Это не резервная копия хранилища.</p><p class="hint" data-i18n="Стоп-фразы не входят в файл настроек. Импорт не изменяет локальные стоп-фразы.">Стоп-фразы не входят в файл настроек. Импорт не изменяет локальные стоп-фразы.</p><label><input id="config-secrets" type="checkbox"/> <span data-i18n="Включить API-ключи (файл не зашифрован)">Включить API-ключи (файл не зашифрован)</span></label><div class="form-actions"><button class="secondary" data-i18n="Экспортировать настройки" id="config-export">Экспортировать настройки</button></div><label class="field"><span data-i18n="Файл настроек JSON">Файл настроек JSON</span><input accept=".json,application/json" id="config-file" type="file"/></label><label class="field"><span data-i18n="Содержимое JSON">Содержимое JSON</span><textarea id="config-json" rows="8" spellcheck="false"></textarea></label><p class="hint" data-i18n="Импорт заменяет параметры, правила и список подключений. Отсутствующие ключи сохраняются только для прежнего адреса. Без ключа новое подключение отключается. После импорта перезапустите сервер.">Импорт заменяет параметры, правила и список подключений. Отсутствующие ключи сохраняются только для прежнего адреса. Без ключа новое подключение отключается. После импорта перезапустите сервер.</p><button class="primary" data-i18n="Применить настройки" id="config-import">Применить настройки</button><p id="config-status" role="status"></p></article><details class="panel settings-card"><summary data-i18n="Открытый проект">Открытый проект</summary><p data-i18n="Интерфейс доступен на русском и английском. Переводы хранятся отдельно от кода и могут дополняться сообществом.">Интерфейс доступен на русском и английском. Переводы хранятся отдельно от кода и могут дополняться сообществом.</p><div class="hint" id="who"></div></details></div></section>
+<article class="panel settings-card"><h2 data-i18n="Перенос настроек">Перенос настроек</h2><p class="hint" id="config-token-required" hidden data-i18n="Для импорта и экспорта всё равно нужен токен API.">Для импорта и экспорта всё равно нужен токен API.</p><p data-i18n="Один JSON для CLI и веба: параметры, правила и подключения. Это не резервная копия хранилища.">Один JSON для CLI и веба: параметры, правила и подключения. Это не резервная копия хранилища.</p><p class="hint" data-i18n="Стоп-фразы не входят в файл настроек. Импорт не изменяет локальные стоп-фразы.">Стоп-фразы не входят в файл настроек. Импорт не изменяет локальные стоп-фразы.</p><label><input id="config-secrets" type="checkbox"/> <span data-i18n="Включить API-ключи (файл не зашифрован)">Включить API-ключи (файл не зашифрован)</span></label><div class="form-actions"><button class="secondary" data-i18n="Экспортировать настройки" id="config-export">Экспортировать настройки</button></div><label class="field"><span data-i18n="Файл настроек JSON">Файл настроек JSON</span><input accept=".json,application/json" id="config-file" type="file"/></label><label class="field"><span data-i18n="Содержимое JSON">Содержимое JSON</span><textarea id="config-json" rows="8" spellcheck="false"></textarea></label><p class="hint" data-i18n="Импорт заменяет параметры, правила и список подключений. Отсутствующие ключи сохраняются только для прежнего адреса. Без ключа новое подключение отключается. После импорта перезапустите сервер.">Импорт заменяет параметры, правила и список подключений. Отсутствующие ключи сохраняются только для прежнего адреса. Без ключа новое подключение отключается. После импорта перезапустите сервер.</p><button class="primary" data-i18n="Применить настройки" id="config-import">Применить настройки</button><p id="config-status" role="status"></p></article><details class="panel settings-card"><summary data-i18n="Открытый проект">Открытый проект</summary><p data-i18n="Интерфейс доступен на русском и английском. Переводы хранятся отдельно от кода и могут дополняться сообществом.">Интерфейс доступен на русском и английском. Переводы хранятся отдельно от кода и могут дополняться сообществом.</p><div class="hint" id="who"></div></details></div></section>
 <section class="tab" hidden="" id="tab-setup"><div class="wizard-shell"><aside class="wizard-aside"><span class="brand-symbol"><svg><use href="#i-shield"></use></svg></span><h2 data-i18n="Защита, настроенная под вас">Защита, настроенная под вас</h2><p data-i18n="Выберите сценарий работы и добавьте важные названия. Базовая защита уже включена.">Выберите сценарий работы и добавьте важные названия. Базовая защита уже включена.</p><div class="quiet-note" data-i18n="Настройки можно изменить позже. Пропуск шага ничего не удаляет.">Настройки можно изменить позже. Пропуск шага ничего не удаляет.</div></aside><div class="wizard"><div class="wizard-progress" id="wizard-progress"></div><form id="setup-form"><div id="wizard-body"></div><div class="wizard-actions"><button class="text-button" data-i18n="Пропустить" id="wizard-skip" type="button">Пропустить</button><span class="grow"></span><button data-i18n="Назад" id="wizard-back" type="button">Назад</button><button class="primary" data-i18n="Продолжить" id="wizard-next" type="submit">Продолжить</button></div></form></div></div></section>
 <section class="tab" hidden="" id="tab-metrics"><p class="hint" data-i18n="Экспорт Prometheus: /metrics">Экспорт Prometheus: /metrics</p><div class="toolbar"><button data-i18n="Обновить" id="metrics-refresh">Обновить</button></div><p class="hint" data-i18n="Счётчики с запуска сервера, включая предпросмотры. Сохраняются при изменении правил; обнуляются при перезапуске.">Счётчики с запуска сервера, включая предпросмотры. Сохраняются при изменении правил; обнуляются при перезапуске.</p><p id="metrics-status" role="status"></p><div class="table-wrap panel" id="metrics-content"></div><h3 data-i18n="Последние сбои S1">Последние сбои S1</h3><p class="hint" data-i18n="До 64 событий без исходных данных. При сбое сохраняется решение локальной политики.">До 64 событий без исходных данных. При сбое сохраняется решение локальной политики.</p><div class="table-wrap panel" id="metrics-events"></div></section>
 <nav class="section-tabs lab-navigation" id="lab-navigation" hidden aria-label="Лаборатория" data-i18n-aria-label="Лаборатория">
@@ -614,11 +626,19 @@
 <dialog class="inspector-dialog" id="inspector-dialog"></dialog>
 <dialog class="inspector-dialog" id="session-dialog" aria-labelledby="session-title"></dialog>
 <dialog class="inspector-dialog ocr-image-dialog" id="ocr-image-dialog" aria-labelledby="ocr-image-title"></dialog>
-<dialog id="auth">
+<dialog id="auth" aria-labelledby="auth-title">
 <form id="auth-form" method="dialog">
-<h3 data-i18n="Нужен токен доступа">Нужен токен доступа</h3>
-<p class="hint"><span data-i18n="Сервер запущен с">Сервер запущен с</span><code>api_token</code><span data-i18n=". Токен хранится только в этой вкладке.">. Токен хранится только в этой вкладке.</span></p>
-<input aria-label="Токен доступа" autocomplete="off" data-i18n-aria-label="Токен доступа" id="auth-token" required="" type="password"/>
+<h3 id="auth-title" data-i18n="Нужен токен доступа">Нужен токен доступа</h3>
+<p class="hint" data-i18n="Панель запоминает токен только в этой вкладке.">Панель запоминает токен только в этой вкладке.</p>
+<input aria-label="Токен доступа" autocomplete="off" data-i18n-aria-label="Токен доступа" id="auth-token" required type="password"/>
+<details class="auth-help">
+  <summary data-i18n="Забыли токен?">Забыли токен?</summary>
+  <ul class="hint">
+    <li><strong data-i18n="Установка одной командой">Установка одной командой</strong>: <code>KAPONIR_API_TOKEN</code> <span data-i18n="по умолчанию в файле">по умолчанию в файле</span> <code>~/.local/share/kaponir-community/.env</code>.</li>
+    <li><strong>Docker Compose</strong>: <code>KAPONIR_API_TOKEN</code> <span data-i18n="в окружении или .env проекта.">в окружении или .env проекта.</span></li>
+    <li><strong data-i18n="Запуск бинарника">Запуск бинарника</strong>: <code>KAPONIR_API_TOKEN</code> <span data-i18n="при запуске или">при запуске или</span> <code>serve.api_token</code> <span data-i18n="в файле">в файле</span> <code>config.toml</code>.</li>
+  </ul>
+</details>
 <div class="form-actions"><button class="primary" data-i18n="Войти" type="submit">Войти</button></div>
 </form>
 </dialog>

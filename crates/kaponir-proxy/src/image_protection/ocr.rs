@@ -420,10 +420,11 @@ impl Backend {
         st: &Shared,
         settings: &Settings,
         png: Vec<u8>,
-        width: u32,
-        height: u32,
+        dimensions: (u32, u32),
         page_threads: Option<usize>,
+        deadline: tokio::time::Instant,
     ) -> Result<Reading, Failure> {
+        let (width, height) = dimensions;
         let character_boxes = settings.url_mask == UrlMask::Partial;
         let profile = settings.profile;
         match self {
@@ -437,10 +438,18 @@ impl Backend {
                 profile,
             ),
             Self::Worker(recipient) => {
+                // The worker accepts 250..60_000 ms per raster. The proxy's
+                // deadline (shared by every page of this PDF) still cuts off
+                // and cancels this call if less than the worker minimum remains.
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let worker_ms = remaining.as_millis().clamp(250, 60_000) as u64;
+                let worker_ms = settings
+                    .timeout_ms
+                    .map_or(worker_ms, |legacy| legacy.min(worker_ms));
                 let request = worker_request(st.http.post(recipient))
                     .header(header::CONTENT_TYPE, "image/png")
                     .header("x-ocr-languages", &settings.languages)
-                    .header("x-ocr-timeout-ms", settings.timeout_ms);
+                    .header("x-ocr-timeout-ms", worker_ms);
                 let request = if character_boxes {
                     request.header("x-ocr-character-boxes", "1")
                 } else {
@@ -456,7 +465,7 @@ impl Backend {
                     return Err(Failure::new(match response.status().as_u16() {
                         429 => Code::QueueFull,
                         413 => Code::Limits,
-                        504 => Code::Timeout,
+                        504 => return Err(Failure::timeout(super::TimeoutScope::Worker)),
                         422 if response
                             .headers()
                             .get("x-kaponir-ocr-engine")

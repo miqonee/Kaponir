@@ -239,6 +239,9 @@ async function loadInfo() {
   if (request !== infoRequest) return;
   info = updated;
   if (typeof CommunityUpdates !== 'undefined') CommunityUpdates.start(info.version, info.official);
+  const localPanel = info.api_token_required && info.ui_token_required === false;
+  for (const button of [$('#access-settings'), $('#proxy-access')]) button.hidden = localPanel;
+  $('#config-token-required').hidden = !localPanel;
   const s = info.stats || {};
   $('#who').textContent = tr("{{0}} · vault: {{1}} · префикс {{2}}", [info.owner, s.entries ?? 0, info.prefix]);
   const badge = $('#review-badge');
@@ -457,7 +460,7 @@ function persistentMaskButton(scope, value, kind, run) {
 }
 
 async function addRule(scope, rule, quiet = false) {
-  await api('/api/v1/rules', { method: 'POST', body: { scope, rule } });
+  await api('/api/v1/ui/rules', { method: 'POST', body: { scope, rule } });
   if (!quiet) toast(tr("Правило добавлено: {{0}}", [SCOPE_TITLES[scope].toLowerCase()]));
   await afterRulesChanged();
 }
@@ -1342,7 +1345,7 @@ rf.addEventListener('submit', async (event) => {
   $('#rf-error').textContent = '';
   try {
     if (edit) {
-      await api(`/api/v1/rules/${scope}/${edit.index}`, {
+      await api(`/api/v1/ui/rules/${scope}/${edit.index}`, {
         method:'PATCH', body:{
           revision:edit.revision,
           pattern:{type:F.ptype.value, text:F.pattern.value},
@@ -1370,7 +1373,7 @@ rf.addEventListener('submit', async (event) => {
       }
       toast(tr("Домен добавлен в группу «{{0}}»", [SCOPE_TITLES[scope]]));
     } else {
-      await api('/api/v1/rules', {method:'POST', body:{scope, rule}});
+      await api('/api/v1/ui/rules', {method:'POST', body:{scope, rule}});
       if (editorIsCurrent()) {
         ruleEditor.close();
         showRuleSection(rule.kind.toUpperCase() === 'DOM' ? 'domains' : 'rules');
@@ -1569,7 +1572,7 @@ $('#rules-export').onclick = async (event) => {
   const button = event.currentTarget;
   button.disabled = true;
   try {
-    const sets = await api('/api/v1/rules');
+    const sets = await api('/api/v1/ui/rules');
     const rules = Object.fromEntries(sets.map(({scope, file}) => [scope, file]));
     downloadJson(JSON.stringify({format:'kaponir-rules', version:1, rules}, null, 2) + '\n', 'kaponir-rules.json');
     toast(tr("Файл со всеми правилами готов"));
@@ -1604,7 +1607,7 @@ ruleDelete.querySelector('form').addEventListener('submit', async (event) => {
     if (memory) {
       await api('/api/v1/ui/rules/audit/memory', {method:'DELETE', body:{ids:[index],revision}});
     } else {
-      await api('/api/v1/rules/' + scope + '/' + index + '?revision=' + encodeURIComponent(revision), {method:'DELETE'});
+      await api('/api/v1/ui/rules/' + scope + '/' + index + '?revision=' + encodeURIComponent(revision), {method:'DELETE'});
     }
     ruleDelete.close();
     if (!memory) await afterRulesChanged();
@@ -1728,7 +1731,7 @@ async function loadRules() {
   }
   let sets;
   try {
-    sets = await api('/api/v1/rules');
+    sets = await api('/api/v1/ui/rules');
   } catch (error) {
     if (request !== rulesLoad) return;
     notice.textContent = error.message;
@@ -1784,7 +1787,7 @@ function validateDomain(input, domain, set, original = null) {
 
 function writeDomains(set, domains) {
   const query = set.revision ? '?revision=' + encodeURIComponent(set.revision) : '';
-  return api('/api/v1/rules/' + set.scope + '/domains' + query, {method:'PUT', body:{domains}});
+  return api('/api/v1/ui/rules/' + set.scope + '/domains' + query, {method:'PUT', body:{domains}});
 }
 
 function domainPanel(set, previous) {
@@ -2017,7 +2020,7 @@ async function loadMetrics() {
   const button = $('#metrics-refresh');
   button.disabled = true;
   try {
-    const m = await api('/api/v1/metrics');
+    const m = await api('/api/v1/ui/metrics');
     const e = m.engine;
     const rows = [[tr("Операция"), tr("Вызовы"), tr("Ошибки"), tr("Среднее время, мс"), "P50, мс", "P95, мс", "P99, мс"]];
     for (const [name, op] of [[tr("HTTP до заголовков ответа"), m.http], [tr("Маскирование"), e.mask], [tr("Восстановление фрагментов"), e.restore], [tr("Батчи S1"), e.s1]]) {

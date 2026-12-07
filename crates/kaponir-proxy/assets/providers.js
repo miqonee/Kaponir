@@ -10,7 +10,7 @@ function chooseProvider(id){const current=providerProfile(),newKey=PROVIDERS.kin
 async function loadProviders(){
   if(!PROVIDERS.loaded){
     $('#connection-cards').replaceChildren(h('p',{role:'status'},tr('Загрузка поставщиков…')));
-    try{const data=await api('/api/v1/connections');PROVIDERS.connections=data.connections;for(const kind of ['openai','anthropic'])PROVIDERS.active[kind]=data.connections.find(p=>p.kind===kind)?.id||null;PROVIDERS.loaded=true;}
+    try{const data=await api('/api/v1/ui/connections');PROVIDERS.connections=data.connections;for(const kind of ['openai','anthropic'])PROVIDERS.active[kind]=data.connections.find(p=>p.kind===kind)?.id||null;PROVIDERS.loaded=true;}
     catch(error){$('#connection-cards').replaceChildren(h('div',{class:'panel connection-card'},h('p',{role:'alert'},error.message),h('button',{onclick:loadProviders},tr('Повторить'))));return;}
   }
   renderProviderConnection();
@@ -89,14 +89,14 @@ async function providerAction(action){
   P.busy=true;P.result=null;renderProviderConnection();
   try{
     if(action==='refresh'){
-      const result=await api('/api/v1/connections/'+p.id+'/models/refresh',{method:'POST'});
+      const result=await api('/api/v1/ui/connections/'+p.id+'/models/refresh',{method:'POST'});
       P.connections[P.connections.findIndex(c=>c.id===p.id)]=result;P.models[k]=result.models;
       // Keep edits in the form; only the automatic model snapshot changes.
       d.model_text=result.models.join('\n');P.result={error:!!result.models_error,messageKey:result.models_error||'Список моделей обновлён'};
     }else if(action==='delete'){
-      await api('/api/v1/connections/'+p.id,{method:'DELETE'});P.connections=P.connections.filter(c=>c.id!==p.id);delete P.drafts[k];delete P.models[k];delete P.selected[k];delete P.routes[k];P.active[kind]=P.connections.find(c=>c.kind===kind)?.id||null;P.removing=false;P.result={messageKey:'Подключение удалено'};
+      await api('/api/v1/ui/connections/'+p.id,{method:'DELETE'});P.connections=P.connections.filter(c=>c.id!==p.id);delete P.drafts[k];delete P.models[k];delete P.selected[k];delete P.routes[k];P.active[kind]=P.connections.find(c=>c.kind===kind)?.id||null;P.removing=false;P.result={messageKey:'Подключение удалено'};
     }else{
-      const result=await api(action==='test'?'/api/v1/connections/test':'/api/v1/connections'+(p?'/'+p.id:''),{method:action==='test'||!p?'POST':'PUT',body});
+      const result=await api(action==='test'?'/api/v1/ui/connections/test':'/api/v1/ui/connections'+(p?'/'+p.id:''),{method:action==='test'||!p?'POST':'PUT',body});
       if(action==='test'){P.models[k]=result.models;d.model_text=result.models.join('\n');d.all_models=false;P.result={messageKey:result.models.length?'Соединение проверено. Модели получены.':'Соединение проверено. Список моделей пуст.',more:result.has_more};}
       else{const index=P.connections.findIndex(c=>c.id===result.id);if(index>=0)P.connections[index]=result;else P.connections.push(result);P.active[kind]=result.id;const next=providerKey();P.drafts[next]=profileDraft(result);P.models[next]=result.models;if(next!==k){P.selected[next]=P.selected[k];delete P.drafts[k];delete P.models[k];delete P.selected[k];}P.result={error:!!result.models_error,messageKey:result.models_error?'Подключение сохранено, но модели не загрузились. Проверьте доступ или задайте список вручную.':'Сохранено. Новые запросы используют этого поставщика.'};}
     }

@@ -222,6 +222,8 @@ pub struct ProxyConfig {
     pub system_hint: bool,
     /// Токен доступа: `Authorization: Bearer` для `/api/v1/*`, заголовок `x-kaponir-token` для прокси.
     pub api_token: Option<String>,
+    /// Permit panel access without its token on a direct loopback listener only.
+    pub ui_token_required: bool,
     /// Сессия без запросов дольше этого выгружается из памяти (в vault остаётся до TTL журнала).
     pub session_idle_hours: u64,
     /// Position-aware Windows audit records in JSON message content.
@@ -243,6 +245,7 @@ impl Default for ProxyConfig {
             openai_upstream: "https://api.openai.com".into(),
             system_hint: false,
             api_token: None,
+            ui_token_required: true,
             session_idle_hours: 12,
             windows_audit_records: false,
             public_occurrences: None,
@@ -287,11 +290,26 @@ pub async fn serve_until(
     listener: tokio::net::TcpListener,
     restart: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(async move {
-            tokio::select! { _ = restart => {}, _ = termination() => {} }
-        })
-        .await?;
+    use std::net::SocketAddr;
+    let local_addr = listener.local_addr()?;
+    anyhow::ensure!(
+        state.cfg.ui_token_required || local_addr.ip().is_loopback(),
+        "disabling the panel token requires a loopback listener"
+    );
+    anyhow::ensure!(
+        state.cfg.ui_token_required || state.cfg.api_token.as_ref().is_some_and(|t| !t.is_empty()),
+        "keep api_token configured when disabling the panel login"
+    );
+    axum::serve(
+        listener,
+        router(state)
+            .layer(axum::Extension(server::ListeningAddr(local_addr)))
+            .into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        tokio::select! { _ = restart => {}, _ = termination() => {} }
+    })
+    .await?;
     Ok(())
 }
 

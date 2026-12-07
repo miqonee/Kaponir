@@ -585,6 +585,11 @@ dialog { width: min(420px, 92vw); padding: 20px; border: 1px solid var(--line); 
 dialog::backdrop { background: rgb(8 9 20 / 55%); backdrop-filter: blur(3px); }
 dialog h3 { margin: 0 0 6px; }
 dialog input { width: 100%; margin-top: 8px; }
+.auth-help { margin-block: 12px; font-size: .875rem; }
+.auth-help summary { cursor: pointer; color: var(--text); padding-block: 4px; }
+.auth-help summary:focus-visible { outline-offset: 3px; }
+.auth-help ul { padding-inline-start: 20px; overflow-wrap: anywhere; }
+.auth-help li + li { margin-block-start: 6px; }
 .toast { position: fixed; bottom: 24px; left: 50%; z-index: 60; max-width: calc(100vw - 32px); padding: 10px 17px; transform: translateX(-50%); border-radius: 11px; background: var(--text); color: var(--panel); box-shadow: var(--shadow-lg); font-size: 13px; }
 .toast.err { background: var(--danger); color: #fff; }
 
