@@ -422,7 +422,7 @@ impl Backend {
         png: Vec<u8>,
         dimensions: (u32, u32),
         page_threads: Option<usize>,
-        deadline: tokio::time::Instant,
+        raster_budget: super::RasterBudget,
     ) -> Result<Reading, Failure> {
         let (width, height) = dimensions;
         let character_boxes = settings.url_mask == UrlMask::Partial;
@@ -438,18 +438,10 @@ impl Backend {
                 profile,
             ),
             Self::Worker(recipient) => {
-                // The worker accepts 250..60_000 ms per raster. The proxy's
-                // deadline (shared by every page of this PDF) still cuts off
-                // and cancels this call if less than the worker minimum remains.
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                let worker_ms = remaining.as_millis().clamp(250, 60_000) as u64;
-                let worker_ms = settings
-                    .timeout_ms
-                    .map_or(worker_ms, |legacy| legacy.min(worker_ms));
                 let request = worker_request(st.http.post(recipient))
                     .header(header::CONTENT_TYPE, "image/png")
                     .header("x-ocr-languages", &settings.languages)
-                    .header("x-ocr-timeout-ms", worker_ms);
+                    .header("x-ocr-timeout-ms", raster_budget.worker_timeout_ms());
                 let request = if character_boxes {
                     request.header("x-ocr-character-boxes", "1")
                 } else {

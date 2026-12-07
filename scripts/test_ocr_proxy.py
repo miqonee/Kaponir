@@ -485,7 +485,9 @@ def controlled_tsv(sample, replacements=None, joined=False, omit_lines=()):
     return "\n".join(lines) + "\n"
 
 
-def run_controlled(binary, chat, sample, wrap, yaml, repeated):
+@contextmanager
+def controlled_ocr():
+    """Replace only recognition, leaving the stock PDF interpreter intact."""
     with tempfile.TemporaryDirectory(prefix="kaponir-tsv-") as location:
         bin_path, tsv_path = Path(location, "ocr-fixture"), Path(location, "selected.tsv")
         delay = Path(location, "delay")
@@ -496,6 +498,9 @@ from pathlib import Path
 import struct
 import sys
 import time
+
+if sys.argv[1:2] == ["-I"]:
+    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 
 source = Path(os.environ["KAPONIR_TEST_TSV"])
 delay = source.with_name("delay")
@@ -515,6 +520,11 @@ while header := sys.stdin.buffer.read(4):
 """)
         bin_path.chmod(0o700)
         env = {"KAPONIR_OCR_PYTHON": str(bin_path), "KAPONIR_TEST_TSV": str(tsv_path)}
+        yield env, tsv_path, delay, running
+
+
+def run_controlled(binary, chat, sample, wrap, yaml, repeated):
+    with controlled_ocr() as (env, tsv_path, delay, running):
         with proxy(binary, chat.url, env=env) as p:
             call = [user_message(openai_image(sample))]
             unavailable = p.settings(profile="ru_en")
@@ -1118,9 +1128,10 @@ def exercise_attachment_deadlines(binary, chat, sample):
             p.start()
             saved = p.settings()["settings"]
             assert (saved["timeout_ms"], saved["photo_timeout_ms"], saved["pdf_timeout_ms"]) == (1200,1200,2400)
-            plan(0, 0)
-            assert request(p, [user_message(doc)]).status == 200
-            assert len(worker.budgets) == 2 and max(worker.budgets) <= 1200
+            plan(0, 0, 0)
+            assert request(p, [user_message(photo, doc)]).status == 200
+            # The raw timeout remains exact for both a photo and each PDF page.
+            assert worker.budgets == [1200, 1200, 1200], worker.budgets
             plan(.75, .75)
             detail = blocked(p, chat, [user_message(photo, photo)], {"timeout"}, 504)
             assert detail["timeout_scope"] == "request", detail
@@ -1140,6 +1151,60 @@ def exercise_attachment_deadlines(binary, chat, sample):
         worker.shutdown()
         worker.server_close()
         thread.join()
+
+
+def exercise_legacy_deadlines(binary, chat, sample, previous_binary=None):
+    """The old batch clock must win for a mixed photo/PDF request."""
+    timeout_ms = 3000
+    original_pdf = BytesIO()
+    # A blank page exercises PDFium and rebuilding without a second OCR delay.
+    Image.new("RGB", (72, 72), "white").save(original_pdf, format="PDF", resolution=144)
+    photo = openai_image(sample)
+    doc = {"type": "file", "file": {"filename": "blank.pdf",
+            "file_data": "data:application/pdf;base64," + base64_image(original_pdf.getvalue())}}
+    mixed = [user_message(photo, doc)]
+
+    def accepted_mixed(p):
+        before = len(chat.records)
+        response = request(p, mixed)
+        assert response.status == 200, response.body[:450]
+        assert len(chat.records) == before + 1
+        payload = chat.records[-1][2]
+        [png] = binary_parts(payload)
+        assert_pixels(png, sample)
+        file_data = payload["messages"][-1]["content"][-1]["file"]["file_data"]
+        assert file_data.startswith("data:application/pdf;base64,")
+        rebuilt = base64.b64decode(file_data.split(",", 1)[1])
+        assert rebuilt.startswith(b"%PDF-") and rebuilt != original_pdf.getvalue()
+
+    with controlled_ocr() as (env, tsv_path, delay, _):
+        tsv_path.write_text(controlled_tsv(sample))
+        # Larger than the old photo-only request budget, comfortably below
+        # the doubled mixed-request budget. Only the standalone photo sleeps.
+        delay.write_text("3.45")
+        with proxy(previous_binary or binary, chat.url, env=env) as p:
+            url = "/api/v1/ui/ocr/settings"
+            legacy = {key: value for key, value in p.settings()["settings"].items()
+                      if key not in {"photo_timeout_ms", "pdf_timeout_ms"}}
+            legacy.update(timeout_ms=timeout_ms, enabled=True, mode="local", node="proxy")
+            assert p.call(url, legacy, "PUT").status == 200
+            if previous_binary:
+                assert "photo_timeout_ms" not in p.settings()["settings"]
+                accepted_mixed(p)
+            p.stop()
+            p.binary = binary
+            p.start()
+            assert p.settings()["settings"]["timeout_ms"] == timeout_ms
+
+            # Before opt-in this succeeds, whether the photo comes from before
+            # or after the upgrade; a photo-only request still times out.
+            accepted_mixed(p)
+            detail = blocked(p, chat, [user_message(photo)], {"timeout"}, 504)
+            assert detail["timeout_scope"] == "request", detail
+
+            p.settings(timeout_ms=None, photo_timeout_ms=timeout_ms, pdf_timeout_ms=6000)
+            detail = blocked(p, chat, mixed, {"timeout"}, 504)
+            assert detail["timeout_scope"] == "photo" and detail["attachment"] == 0, detail
 
 
 def run_tests(binary):
@@ -1349,6 +1414,7 @@ def run_tests(binary):
             assert request(old, [user_message(openai_image(sample))]).status == 200
         exercise_worker(binary, chat, sample)
         exercise_attachment_deadlines(binary, chat, sample)
+        exercise_legacy_deadlines(binary, chat, sample)
         out["per_file_deadlines"] = "passed"
         exercise_managed_worker(binary, chat, sample)
         exercise_russian_english(binary, chat)
@@ -1492,6 +1558,8 @@ def run_benchmark(binary, runs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/kaponir")
+    parser.add_argument("--previous-binary", type=Path,
+                        help="use this v1.0.7 binary to write the vault for --timeouts-only")
     browser_modes = parser.add_mutually_exclusive_group()
     browser_modes.add_argument("--timeouts-only", action="store_true", help="check per-file deadlines with a delayed worker and real PDFium")
     browser_modes.add_argument("--browser-fixture", action="store_true", help="start the proxy and a recording upstream for Playwright")
@@ -1500,11 +1568,15 @@ def main():
     args = parser.parse_args()
     if Image is None:
         parser.error("install Pillow to generate test fixtures")
+    if args.previous_binary and not args.timeouts_only:
+        parser.error("--previous-binary requires --timeouts-only")
     binary = str(args.binary.resolve())
     if args.timeouts_only:
         chat = Recorder()
         try:
             exercise_attachment_deadlines(binary, chat, helm())
+            exercise_legacy_deadlines(binary, chat, helm(),
+                                      str(args.previous_binary.resolve()) if args.previous_binary else None)
             print("Per-photo, whole-PDF, queue, migration and fail-closed tests passed.")
         finally:
             chat.close()

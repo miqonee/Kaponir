@@ -31,7 +31,7 @@ def serve_assets(route, with_cache):
     if path == "/api/v1/ui/info":
         return route.fulfill(json={"editable": True, "owner": "fixture", "prefix": "ANON",
                                    "stats": {"journal_open": 3}, "provider_configured": True})
-    if path == "/api/v1/metrics":
+    if path == "/api/v1/ui/metrics":
         timings = {"mask_us": 17_000, "classifier_us": 3_000, "restore_us": 100_000, "upstream_us": 700_000}
         def hour(timestamp, requests, counters=None):
             usage = {**USAGE}

@@ -26,7 +26,7 @@ use crate::{
     Shared,
     traffic::{EventInspector, Span, now_ms},
 };
-use deadlines::{TimeoutScope, bounded};
+use deadlines::{FileBudget, RasterBudget, TimeoutScope, bounded};
 pub use raster::Rect;
 pub(crate) use web::routes;
 
@@ -772,7 +772,7 @@ impl PageProtection<'_> {
         page: InputPage,
         page_threads: Option<usize>,
         report_stages: bool,
-        deadline: tokio::time::Instant,
+        raster_budget: RasterBudget,
     ) -> Result<(ProcessedPage, PageTimings), Failure> {
         let InputPage {
             raster: Raster {
@@ -820,7 +820,7 @@ impl PageProtection<'_> {
                     input,
                     (w, h),
                     page_threads,
-                    deadline,
+                    raster_budget,
                 )
                 .await?;
             timings.ocr = Some(ocr_started..Instant::now());
@@ -890,7 +890,30 @@ impl Processed {
 struct Prepared {
     source: Decoded,
     attachment: Attachment,
-    budget_left: Duration,
+    budget: FileBudget,
+}
+
+struct DecodeLimits {
+    remaining_bytes: usize,
+    remaining_pixels: u64,
+    save_originals: bool,
+}
+
+impl DecodeLimits {
+    fn decode(&mut self, image: InputImage, pdf: bool) -> Result<Decoded, Failure> {
+        if pdf {
+            return image
+                .decode(&mut self.remaining_bytes, Code::InvalidPdf)
+                .map(Decoded::Pdf);
+        }
+        let bytes = image.decode(&mut self.remaining_bytes, Code::InvalidImage)?;
+        let source = raster::open(&bytes, &mut self.remaining_pixels)?;
+        let mime = source.mime;
+        Ok(Decoded::Image(Raster {
+            pixels: source.decode()?,
+            original: self.save_originals.then_some((bytes, mime)),
+        }))
+    }
 }
 
 async fn decode(
@@ -901,40 +924,59 @@ async fn decode(
 ) -> Result<Vec<Prepared>, Failure> {
     // Keep batch preflight: reject invalid inline encodings, excessive input
     // bytes/pixels and unreadable raster files before sending the first raster.
-    let mut remaining_bytes = settings.max_bytes();
-    let mut remaining_pixels = settings.max_pixels();
-    let save_originals = settings.save_originals;
-    let mut prepared = Vec::with_capacity(images.len());
-    for (i, (image, attachment)) in images.into_iter().zip(metadata).enumerate() {
+    let mut limits = DecodeLimits {
+        remaining_bytes: settings.max_bytes(),
+        remaining_pixels: settings.max_pixels(),
+        save_originals: settings.save_originals,
+    };
+    let inputs = images.into_iter().zip(metadata).enumerate();
+    if let Some(worker_ms) = settings.timeout_ms {
+        // As before, preflight is one blocking job, covered only by the
+        // enclosing request deadline, with cancellation between attachments.
+        return work
+            .cpu(move |cancelled| {
+                inputs
+                    .map(|(i, (image, attachment))| {
+                        if cancelled.load(Relaxed) {
+                            return Err(Failure::new(Code::Cancelled).at(i));
+                        }
+                        let source = limits
+                            .decode(image, attachment.pdf.is_some())
+                            .map_err(|e| e.at(i))?;
+                        Ok(Prepared {
+                            source,
+                            attachment,
+                            budget: FileBudget::Legacy { worker_ms },
+                        })
+                    })
+                    .collect()
+            })
+            .await;
+    }
+    let mut prepared = Vec::with_capacity(inputs.len());
+    for (i, (image, attachment)) in inputs {
         let pdf = attachment.pdf.is_some();
         let scope = if pdf {
             TimeoutScope::Pdf
         } else {
             TimeoutScope::Photo
         };
-        let budget = settings.file_timeout(pdf);
+        let budget = settings.separate_file_timeout(pdf);
         let started = Instant::now();
         let decoded = work.cpu(move |_| {
-            let source = if pdf {
-                Decoded::Pdf(image.decode(&mut remaining_bytes, Code::InvalidPdf)?)
-            } else {
-                let bytes = image.decode(&mut remaining_bytes, Code::InvalidImage)?;
-                let source = raster::open(&bytes, &mut remaining_pixels)?;
-                let mime = source.mime;
-                Decoded::Image(Raster {
-                    pixels: source.decode()?,
-                    original: save_originals.then_some((bytes, mime)),
-                })
-            };
-            Ok((source, remaining_bytes, remaining_pixels))
+            let source = limits.decode(image, pdf)?;
+            Ok((source, limits))
         });
-        let (source, bytes, pixels) = bounded(budget, scope, decoded).await.map_err(|e| e.at(i))?;
-        remaining_bytes = bytes;
-        remaining_pixels = pixels;
+        let (source, updated_limits) =
+            bounded(budget, scope, decoded).await.map_err(|e| e.at(i))?;
+        limits = updated_limits;
         prepared.push(Prepared {
             source,
             attachment,
-            budget_left: budget.saturating_sub(started.elapsed()),
+            budget: FileBudget::Separate {
+                remaining: budget.saturating_sub(started.elapsed()),
+                scope,
+            },
         });
     }
     Ok(prepared)
@@ -1005,26 +1047,25 @@ async fn process(
     };
     for prepared in images {
         let first = batch.current;
-        let pdf = prepared.attachment.pdf.is_some();
-        let scope = if pdf {
-            TimeoutScope::Pdf
-        } else {
-            TimeoutScope::Photo
-        };
-        let remaining = prepared.budget_left;
-        let deadline = tokio::time::Instant::now() + remaining;
-        let file = batch.protect_file(&protection, &work, parallel_threads, prepared, deadline);
-        let processed = bounded(remaining, scope, file).await.map_err(|mut e| {
-            // A worker 504 identifies a page as well as its parent file.
-            if e.code == Code::Timeout && e.timeout_scope.is_none() {
-                e.timeout_scope = Some(scope);
-            }
-            if e.attachment.is_none() {
-                e.at(first)
-            } else {
-                e
-            }
-        })?;
+        let processed = prepared
+            .budget
+            .run(|raster_budget| {
+                batch.protect_file(
+                    &protection,
+                    &work,
+                    parallel_threads,
+                    prepared,
+                    raster_budget,
+                )
+            })
+            .await
+            .map_err(|e| {
+                if e.attachment.is_none() {
+                    e.at(first)
+                } else {
+                    e
+                }
+            })?;
         output.push(processed);
     }
     Ok((output, batch.timings))
@@ -1037,7 +1078,7 @@ impl Batch {
         work: &Work,
         parallel_threads: Option<usize>,
         prepared: Prepared,
-        deadline: tokio::time::Instant,
+        raster_budget: RasterBudget,
     ) -> Result<Processed, Failure> {
         let Prepared {
             source: image,
@@ -1135,13 +1176,13 @@ impl Batch {
                 let (first, second) = tokio::try_join!(
                     async {
                         protection
-                            .redact(work, page, threads, false, deadline)
+                            .redact(work, page, threads, false, raster_budget)
                             .await
                             .map_err(|e| e.at(i))
                     },
                     async {
                         protection
-                            .redact(&second_work, next_page, threads, false, deadline)
+                            .redact(&second_work, next_page, threads, false, raster_budget)
                             .await
                             .map_err(|e| e.at(i + 1))
                     },
@@ -1149,7 +1190,7 @@ impl Batch {
                 (first, Some(second))
             } else {
                 let first = protection
-                    .redact(work, page, threads, true, deadline)
+                    .redact(work, page, threads, true, raster_budget)
                     .await
                     .map_err(|e| e.at(i))?;
                 (first, None)

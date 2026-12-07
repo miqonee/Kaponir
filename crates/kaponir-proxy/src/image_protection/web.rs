@@ -244,7 +244,7 @@ async fn check(
     }
     let settings = st.images.settings();
     let started = Instant::now();
-    let result = tokio::time::timeout(settings.file_timeout(false), async {
+    let result = tokio::time::timeout(settings.vision_check_timeout(), async {
         let _ticket = super::Ticket::acquire(st.images.queue.clone(), &settings).await?;
         ocr::verify(&st, &provider, &selection.model).await
     })
