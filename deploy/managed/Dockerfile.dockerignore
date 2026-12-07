@@ -1,0 +1,8 @@
+**
+!compose.community.yaml
+!deploy
+!deploy/managed
+!deploy/managed/agent.py
+!scripts
+!scripts/community-compose-update.py
+!scripts/community-update-agent.py

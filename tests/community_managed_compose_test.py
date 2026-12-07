@@ -1,0 +1,99 @@
+"""Exercise the default checkout, public release signatures, and the real sidebar."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+import urllib.request
+import uuid
+
+from playwright.sync_api import expect, sync_playwright
+
+
+ROOT = Path(__file__).resolve().parents[1]
+# The last public baseline before 1.0.7. The agent must independently verify it.
+BASE = "1.0.5"
+PINS = (
+    "KAPONIR_PIN_PROXY=ghcr.io/miqonee/kaponir-proxy@sha256:4eb5196d2b22d0277f3e11ec244a70067fe7e388b7076c1c8bae629f4e40c667\n"
+    "KAPONIR_PIN_WORKER=ghcr.io/miqonee/kaponir-worker@sha256:efa9066f81e7b8d64c7178ab367f6742441aca3158ae8afd208bdc49a82d615e\n"
+)
+
+
+def run():
+    project = "kaponir-ci-" + uuid.uuid4().hex[:10]
+    with tempfile.TemporaryDirectory() as tmp:
+        checkout = Path(tmp)
+        for f in ("compose.yaml", "compose.community.yaml", "scripts/community-compose-update.py",
+                  "scripts/community-update-agent.py"):
+            (checkout / f).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / f, checkout / f)
+        shutil.copytree(ROOT / "deploy/managed", checkout / "deploy/managed",
+                        ignore=shutil.ignore_patterns(".env", "__pycache__"))
+        public_pins = checkout / "deploy/managed/pins/.env"
+
+        def dc(*args, capture=False):
+            return subprocess.check_output(["docker", "compose", "-p", project, *args], cwd=checkout,
+                                           text=True, stderr=subprocess.PIPE if capture else None).strip()
+
+        def token():
+            return dc("exec", "-T", "kaponir", "cat", "/data/compose-api-token", capture=True)
+
+        def status():
+            url = "http://127.0.0.1:8787/api/v1/ui/updates"
+            req = urllib.request.Request(url, headers={"Authorization": "Bearer " + credential})
+            with urllib.request.urlopen(req, timeout=5) as response:
+                return json.load(response)
+
+        try:
+            # A fresh checkout has no .env, credentials or updater state.
+            dc("up", "-d", "--wait", "--wait-timeout", "240")
+            credential = token()
+            assert len(credential) == 64 and status()["agent_connected"]
+            print("PASS default Compose paired automatically on first boot", flush=True)
+            dc("down", "-v")
+            public_pins.write_text(PINS)
+            dc("up", "-d", "--wait", "--wait-timeout", "240")
+            credential = token()
+            assert status()["agent_connected"] and status()["installed"] == BASE
+            with sync_playwright() as pw:
+                browser = pw.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
+                page = browser.new_page(locale="ru")
+                page.goto("http://127.0.0.1:8787/ui/#admin")
+                page.locator("#auth-token").fill(credential)
+                page.locator("#auth-form button[type=submit]").click()
+                sidebar = page.locator("#sidebar-update")
+                # Startup performs the first release check itself.
+                expect(sidebar).to_contain_text("Обновить до v", timeout=90000)
+                version = sidebar.inner_text().split(" v")[-1]
+                sidebar.click()
+                expect(page.locator("#update-installed")).to_have_text("v" + version, timeout=300000)
+                browser.close()
+            for _ in range(60):
+                s = status()
+                if s.get("agent_connected") and (s.get("operation") or {}).get("phase") == "succeeded":
+                    break
+                time.sleep(2)
+            else:
+                raise AssertionError("missing successful transaction and agent heartbeat")
+            assert public_pins.read_text() != PINS
+            resolved = json.loads(dc("config", "--format", "json"))
+            for service in ("kaponir", "worker"):
+                ref = resolved["services"][service]["image"]
+                assert ref in public_pins.read_text()
+                assert dc("exec", "-T", service, "kaponir", "--version") == "kaponir " + version
+            dc("down")
+            dc("up", "-d", "--wait", "--wait-timeout", "240")
+            assert token() == credential and status()["installed"] == version and status()["agent_connected"]
+            print(f"PASS signed sidebar update from v{BASE} to v{version}, both services and cold restart", flush=True)
+        finally:
+            # This disposable project owns all its test-only volumes and containers.
+            subprocess.run(["docker", "compose", "-p", project, "logs", "--tail", "30", "update-agent"],
+                           cwd=checkout, check=False)
+            dc("down", "-v", "--remove-orphans")
+
+
+if __name__ == "__main__":
+    run()

@@ -199,16 +199,14 @@ def local_proxy(docker, enrollment):
     compose.need(
         labels.get("com.docker.compose.project") == enrollment["project"]
         and labels.get("com.docker.compose.service") == "kaponir"
-        and labels.get("com.docker.compose.project.working_dir")
-        == enrollment["directory"]
-        and compose.registered_descriptor(
-            labels.get("com.docker.compose.project.config_files"), enrollment
-        ),
+        and compose.registered_project(labels, enrollment),
         "unexpected running Compose proxy",
     )
     ref = compose.image("kaponir", row["Config"]["Image"])
     version, _, _, image_id = compose.metadata(docker, "kaponir", ref)
     compose.need(image_id == row["Image"], "running proxy image differs from pin")
+    if getattr(docker, "compose_launcher", False):
+        return cid, version, docker.poll_url(row)
     bindings = row["NetworkSettings"]["Ports"].get("8787/tcp") or []
     local = next((b for b in bindings if b.get("HostIp") in ("127.0.0.1", "::1")), None)
     compose.need(
@@ -633,7 +631,7 @@ def apply(binary, path, e, docker_bin, version, current):
     return "failed"
 
 
-def run(binary, directory):
+def run(binary, directory, *, open_project=None, apply_update=apply, heartbeat=None):
     directory = compose.absolute(os.path.abspath(directory), "agent directory")
     private_directory(directory)
     path, receipt = directory / "project.json", directory / "request.json"
@@ -646,7 +644,10 @@ def run(binary, directory):
     while True:
         try:
             e = compose.load_enrollment(str(path))
-            d = compose.Docker(e, settings["docker_bin"])
+            if open_project:
+                e, d = open_project(e)
+            else:
+                d = compose.Docker(e, settings["docker_bin"])
             _, current, url = local_proxy(d, e)
             previous = read_json(receipt) if receipt.exists() else None
             report = None
@@ -662,13 +663,15 @@ def run(binary, directory):
                     )
                 report = {"id": previous["id"], "outcome": outcome}
             job = poll(url, settings["token"], current, report)
+            if heartbeat:
+                heartbeat()
             if previous:
                 receipt.unlink()
             if job:
                 validate_job(job, current)
                 request = {"id": job["id"], "version": job["version"], "outcome": None}
                 save(receipt, request)
-                request["outcome"] = apply(
+                request["outcome"] = apply_update(
                     binary, path, e, settings["docker_bin"], job["version"], current
                 )
                 save(receipt, request)

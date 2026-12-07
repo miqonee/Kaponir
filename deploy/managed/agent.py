@@ -1,0 +1,289 @@
+"""Pair and update the two official services in our own Docker Compose project."""
+
+import contextlib
+import fcntl
+import hashlib
+import ipaddress
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import stat
+import subprocess
+import sys
+import time
+
+import community_compose as compose
+import host_agent as host
+
+ROOT = Path("/state/project")
+DIRECTORY = ROOT / ".kaponir-update-agent"
+ENROLLMENT = DIRECTORY / "project.json"
+PINS = Path("/pins/.env")
+TEMPLATE = Path("/opt/kaponir/application.yaml")
+BINARY = "/usr/local/bin/kaponir"
+ROLES = {"kaponir": "PROXY", "worker": "WORKER"}
+PIN_EXPR = re.compile(rb"\$\{KAPONIR_PIN_(PROXY|WORKER):-([^}]+)\}")
+LABEL = "com.docker.compose."
+need = compose.need
+
+
+def pins_bytes(refs):
+    return "".join(
+        f"KAPONIR_PIN_{name}={compose.image(role, refs[role])}\n"
+        for role, name in ROLES.items()
+    ).encode("ascii")
+
+
+def read_pins():
+    try:
+        fd = os.open(PINS, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        need(stat.S_ISREG(os.fstat(fd).st_mode), "invalid Compose pins file")
+        data = stream.read(513)
+    need(len(data) <= 512, "unexpected Compose pins file")
+    return data
+
+
+def baseline_refs():
+    defaults = {name.decode(): ref.decode() for name, ref in PIN_EXPR.findall(TEMPLATE.read_bytes())}
+    return {role: compose.image(role, defaults[key]) for role, key in ROLES.items()}
+
+
+def descriptor(template, refs):
+    for role, key in ROLES.items():
+        expr = [m for m in PIN_EXPR.finditer(template) if m[1].decode() == key]
+        need(len(expr) == 1, "invalid embedded service definition")
+        template = template.replace(expr[0][0], compose.image(role, refs[role]).encode())
+    return template
+
+
+def release(version):
+    need(len(version) <= 40 and compose.VERSION.fullmatch(version), "invalid release version")
+    result = subprocess.run([BINARY, "update", "--target-version", version, "--show-manifest"],
+                            capture_output=True, timeout=120, check=False)
+    need(result.returncode == 0, f"could not verify GitHub release v{version}")
+    manifest = compose.strict_json(result.stdout)
+    need(manifest["version"] == version, "signed release version mismatch")
+    refs = {role: compose.image(role, manifest["images"][name.lower()])
+            for role, name in ROLES.items()}
+    return version, manifest["data_compat"], manifest["git_sha"], refs
+
+
+class Enrollment(dict):
+    """Local Docker observations, kept outside the persistent enrollment format."""
+
+
+class ManagedDocker(compose.Docker):
+    compose_launcher = True
+
+    def __init__(self, enrollment, controller):
+        super().__init__(enrollment)
+        self.controller = controller
+        self.published = None
+        self.env.update({k: os.environ[k] for k in (
+            "KAPONIR_API_TOKEN", "KAPONIR_WORKER_TOKEN", "KAPONIR_PORT", "KAPONIR_DATASET_ENABLED",
+            "KAPONIR_WORKER_CPUS", "KAPONIR_WORKER_MEMORY") if k in os.environ})
+        for name in ("no_proxy", "NO_PROXY"):
+            self.env[name] = os.environ.get("KAPONIR_PARENT_" + name, "")
+        self.env["KAPONIR_INPUT_DIR"] = enrollment.input_source
+
+    def project_inventory(self):
+        inventory = compose.ids(super().project_inventory())
+        need(self.controller["Id"] in inventory, "update agent no longer belongs to this project")
+        inventory.remove(self.controller["Id"])
+        return "\n".join(sorted(inventory)).encode()
+
+    def verify_outer(self, role, service, row):
+        # Compose releases hash different serializations of the same service.
+        # Check the Engine settings directly when the outer client's hash differs.
+        cfg = row["Config"]
+        engine = row["HostConfig"]
+        ports = {f"{p['target']}/{p['protocol']}": [
+            {"HostIp": p["host_ip"], "HostPort": p["published"]}] for p in service.get("ports", [])}
+        network = self.e["project"] + "_default"
+        need(cfg.get("Entrypoint") == service["entrypoint"] and cfg.get("Cmd") == service["command"]
+             and cfg["Image"] == service["image"] and not cfg.get("User")
+             and not cfg.get("Healthcheck") and not cfg.get("WorkingDir")
+             and not cfg.get("Tty") and not cfg.get("OpenStdin")
+             and set(row["NetworkSettings"]["Networks"]) == {network}
+             and engine["NetworkMode"] == network and (engine.get("PortBindings") or {}) == ports
+             and engine["RestartPolicy"]["Name"] == service["restart"]
+             and engine["Memory"] == int(service["mem_limit"])
+             and engine["NanoCpus"] == round(float(service.get("cpus", 0)) * 1e9)
+             and engine.get("IpcMode") in ("", "private")
+             and not any(engine.get(k) for k in ("Privileged", "CapAdd", "CapDrop", "Devices",
+                 "DeviceRequests", "SecurityOpt", "VolumesFrom", "PidMode", "UTSMode",
+                 "ExtraHosts", "Tmpfs", "ReadonlyRootfs", "Sysctls", "PublishAllPorts")),
+             f"{role}: runtime differs from the shipped Compose service")
+
+    def poll_url(self, row):
+        name = self.e["project"] + "_default"
+        network = row["NetworkSettings"]["Networks"][name]
+        own = self.controller["NetworkSettings"]["Networks"][name]["NetworkID"]
+        need(own and network["NetworkID"] == own, "proxy uses a different Docker network")
+        ip = ipaddress.ip_address(network["IPAddress"] or network["GlobalIPv6Address"])
+        addr = f"[{ip}]" if ip.version == 6 else str(ip)
+        return f"http://{addr}:8787/api/v1/update-agent/poll"
+
+    @contextlib.contextmanager
+    def pin_transaction(self, old, new):
+        fd = os.open(PINS.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.before = read_pins()
+            initial = pins_bytes(baseline_refs())
+            current = initial if self.before is None else self.before
+            need(current in (pins_bytes(old), pins_bytes(new)), "checkout pins changed independently")
+            yield
+        finally:
+            os.close(fd)
+
+    def publish_pins(self, refs):
+        need(read_pins() == self.before, "checkout pins changed during update")
+        self.published = pins_bytes(refs)
+        compose.write_atom(PINS, self.published, 0o644)
+
+    def restore_pins(self):
+        if self.published is None or read_pins() == self.before:
+            return
+        need(read_pins() == self.published, "checkout pins changed during rollback")
+        if self.before is None:
+            PINS.unlink()
+            compose.sync_dir(PINS.parent)
+        else:
+            compose.write_atom(PINS, self.before, 0o644)
+
+
+def identity():
+    hostname = socket.gethostname()
+    need(re.fullmatch("[0-9a-f]{12,64}", hostname), "expected Docker-assigned hostname")
+    bootstrap = {"project": "bootstrap", "directory": str(ROOT),
+                 "env_file": str(ROOT / ".env"), "compose_file": str(ROOT / "compose.yaml")}
+    row = compose.inspect_one(compose.Docker(bootstrap), ("container", "inspect"), hostname)
+    labels = row["Config"]["Labels"]
+    need(compose.ID.fullmatch(row["Id"]) and row["Id"].startswith(hostname)
+         and labels.get(LABEL + "service") == "update-agent"
+         and compose.PROJECT.fullmatch(labels.get(LABEL + "project", "")),
+         "cannot identify own Compose project")
+    return row
+
+
+def open_project(stored, own):
+    e = Enrollment(stored)
+    labels = own["Config"]["Labels"]
+    need(e["project"] == labels[LABEL + "project"], "state volume belongs to another project")
+    e.outer_origin = (labels[LABEL + "project.working_dir"], labels[LABEL + "project.config_files"])
+    need(all(e.outer_origin), "missing Compose project origin")
+    mounts = [m for m in own["Mounts"] if m["Destination"] == "/inputs"]
+    need(len(mounts) == 1 and mounts[0]["Type"] == "bind" and not mounts[0]["RW"],
+         "expected the shared read-only input directory")
+    e.input_source = mounts[0]["Source"]
+    need(os.path.isabs(e.input_source) and all(ord(c) >= 32 for c in e.input_source),
+         "invalid input directory")
+    docker = ManagedDocker(e, own)
+    e.verify_outer = docker.verify_outer
+    return e, docker
+
+
+def enroll(own):
+    labels = own["Config"]["Labels"]
+    project = labels[LABEL + "project"]
+    spec, env = ROOT / "compose.yaml", ROOT / ".env"
+    base = dict(schema=1, project=project, directory=str(ROOT), compose_file=str(spec),
+                env_file=str(env), worker_enabled=True, data_volume=project + "_kaponir-data")
+    e, d = open_project(base, own)
+    if ENROLLMENT.exists():
+        stored = host.read_json(ENROLLMENT)
+        need(all(stored[k] == v for k, v in base.items()), "managed project identity changed")
+        if (compose.safe_state_dir(ENROLLMENT) / "pending.json").exists():
+            # Existing request/transaction receipts report interrupted operations.
+            return
+
+    cid, version, epoch, git, proxy_ref = discover_proxy(d)
+    # The distributor pinned the initial images in the read-only controller image.
+    # A new checkout can pair offline. Any other initial digest needs a verified release.
+    refs = baseline_refs()
+    if proxy_ref != refs["kaponir"]:
+        _, epoch, git, refs = release(version)
+    content = descriptor(TEMPLATE.read_bytes(), refs)
+    if not spec.exists() or compose.private_read(spec, "application") != content:
+        compose.write_atom(spec, content)
+    if not env.exists():
+        compose.write_atom(env, b"")
+    e.update(compose_sha256=hashlib.sha256(content).hexdigest(),
+             env_sha256=hashlib.sha256(compose.private_read(env, "environment", True)).hexdigest())
+    before = compose.preflight(d, e, refs)
+    rows = compose.project_snapshot(d, e, refs, refs, refs)
+    cfg = before["_cfg"]
+    compose.standard_runtime(d, cfg, rows)
+    compose.match_running(e, cfg, compose.freeze(d, e, cfg, refs)[1], rows)
+    for role, (_, row) in rows.items():
+        need(compose.metadata(d, role, refs[role]) == (version, epoch, git, row["Image"]),
+             "running application differs from its signed release")
+    compose.physical_volumes(d, e, rows)
+    need(rows["kaponir"][0] == cid, "proxy changed during enrollment")
+    host.save(ENROLLMENT, e)
+    settings_file = DIRECTORY / "agent.json"
+    if not settings_file.exists():
+        host.save(settings_file, {"docker_bin": str(compose.DOCKER), "token": secrets.token_hex(32)})
+    token = host.read_json(settings_file)["token"]
+    d._run(["exec", "-i", cid, BINARY, "update-agent", "pair"],
+           "Pair update service", payload=token.encode())
+
+
+def discover_proxy(d):
+    candidates = compose.ids(d.cli("ps", "--quiet", "--no-trunc", "--filter",
+        "label=" + LABEL + "project=" + d.e["project"], "--filter",
+        "label=" + LABEL + "service=kaponir", purpose="Find this project's running proxy"))
+    need(len(candidates) == 1, "waiting for the project proxy")
+    cid, = candidates
+    row = compose.inspect_one(d, ("container", "inspect"), cid)
+    need(compose.registered_project(row["Config"]["Labels"], d.e), "unknown proxy origin")
+    ref = row["Config"]["Image"]
+    version, epoch, git, image_id = compose.metadata(d, "kaponir", ref)
+    need(image_id == row["Image"], "proxy image identity mismatch")
+    return cid, version, epoch, git, ref
+
+
+def update(own, path, current, requested):
+    try:
+        e, d = open_project(compose.load_enrollment(str(path)), own)
+        old = release(current)
+        _, epoch, git, refs = release(requested)
+        with d.pin_transaction(old[3], refs):
+            compose.activate(d, e, path, requested, refs, epoch, git, old)
+        return "installed"
+    except compose.RolledBack:
+        return "rolled_back"
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError, compose.Refusal) as error:
+        print("Update stopped:", str(error) if isinstance(error, compose.Refusal) else type(error).__name__,
+              file=sys.stderr, flush=True)
+        return "recovery_required" if (compose.safe_state_dir(path) / "pending.json").exists() else "failed"
+
+
+def main():
+    host.private_directory(ROOT)
+    host.private_directory(DIRECTORY)
+    last_error = None
+    while True:
+        try:
+            own = identity()
+            enroll(own)
+            break
+        except (OSError, KeyError, ValueError, compose.Refusal, subprocess.SubprocessError) as error:
+            msg = str(error) if isinstance(error, compose.Refusal) else type(error).__name__
+            if msg != last_error:
+                print("Waiting to connect:", msg, flush=True)
+                last_error = msg
+            time.sleep(5)
+    host.run(BINARY, DIRECTORY, open_project=lambda e: open_project(e, own),
+             apply_update=lambda binary, path, e, docker_bin, new, old: update(own, path, old, new),
+             heartbeat=lambda: Path("/tmp/connected").touch())
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,58 @@
+# Both services use the same atomic first-run credentials, also across restarts.
+x-launch: &launch
+  - python3
+  - -c
+  - |
+    import os, secrets, sys, tempfile
+    from pathlib import Path
+    os.umask(0o077)
+    for key, name in (('KAPONIR_API_TOKEN', 'compose-api-token'), ('KAPONIR_WORKER_TOKEN', 'compose-worker-token')):
+        path = Path('/data') / name
+        if not path.exists():
+            with tempfile.NamedTemporaryFile(dir='/data', mode='w', delete=False) as f:
+                print(os.environ.get(key) or secrets.token_hex(32), file=f)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.link(f.name, path)
+            except FileExistsError:
+                pass
+            finally:
+                os.unlink(f.name)
+        os.environ[key] = os.environ.get(key) or path.read_text().strip()
+    os.execvp(sys.argv[1], sys.argv[1:])
+x-env: &env
+  KAPONIR_API_TOKEN: ${KAPONIR_API_TOKEN:-}
+  KAPONIR_WORKER_TOKEN: ${KAPONIR_WORKER_TOKEN:-${KAPONIR_API_TOKEN:-}}
+  KAPONIR_DATASET_ENABLED: ${KAPONIR_DATASET_ENABLED:-}
+  NO_PROXY: &no-proxy "localhost,127.0.0.1,::1,kaponir,worker${NO_PROXY:+,${NO_PROXY}}${no_proxy:+,${no_proxy}}"
+  no_proxy: *no-proxy
+services:
+  kaponir:
+    image: ${KAPONIR_PIN_PROXY:-ghcr.io/miqonee/kaponir-proxy@sha256:5b5ba7d7e7fbae5427a6397e8ef481e9e57367674965a58f06803d9eeb7b0369}
+    entrypoint: *launch
+    command: ["kaponir-entrypoint", "serve", "--listen", "0.0.0.0:8787"]
+    environment:
+      <<: *env
+      KAPONIR_WORKER_URL: http://worker:8788
+      KAPONIR_VAULT_KEY:
+      KAPONIR_VAULT_KEY_FILE:
+    ports: ["127.0.0.1:${KAPONIR_PORT:-8787}:8787"]
+    volumes: [kaponir-data:/data]
+    restart: unless-stopped
+    mem_limit: 1g
+  worker:
+    image: ${KAPONIR_PIN_WORKER:-ghcr.io/miqonee/kaponir-worker@sha256:0fc3589736aaa5601735fe6eb576d1021a7fd0e0625cdb224db5a9720f4092b6}
+    entrypoint: *launch
+    command: ["kaponir", "worker", "serve", "--idle"]
+    environment:
+      <<: *env
+      KAPONIR_WORKER_API_URL: http://kaponir:8787
+    volumes: [kaponir-data:/data, kaponir-models:/models, "${KAPONIR_INPUT_DIR:-./documents}:/inputs:ro"]
+    depends_on: [kaponir]
+    restart: unless-stopped
+    cpus: "${KAPONIR_WORKER_CPUS:-2.0}"
+    mem_limit: "${KAPONIR_WORKER_MEMORY:-8g}"
+volumes:
+  kaponir-data:
+  kaponir-models:

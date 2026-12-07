@@ -187,6 +187,14 @@ def registered_descriptor(label, enrollment):
     # normalize the sentinel into an absolute path. Nothing reads that path.
     return label in {enrollment["compose_file"], "-", str(Path(enrollment["directory"])/"-")}
 
+def registered_project(labels, enrollment):
+    directory = labels.get("com.docker.compose.project.working_dir")
+    descriptor = labels.get("com.docker.compose.project.config_files")
+    if directory == enrollment["directory"] and registered_descriptor(descriptor, enrollment):
+        return True
+    # Only the embedded Compose agent supplies the outer project's identity.
+    return (directory, descriptor) == getattr(enrollment, "outer_origin", ())
+
 def preflight(docker, e, targets):
     cfg = render(docker)
     need(type(cfg) is dict and cfg.get("name")==e["project"], "rendered project name mismatch")
@@ -232,8 +240,7 @@ def preflight(docker, e, targets):
         labels=row.get("Config",{}).get("Labels") or {}
         role=labels.get("com.docker.compose.service")
         need(labels.get("com.docker.compose.project")==e["project"] and
-             registered_descriptor(labels.get("com.docker.compose.project.config_files"),e) and
-             labels.get("com.docker.compose.project.working_dir")==e["directory"] and
+             registered_project(labels,e) and
              role in targets and role not in observed and
              labels.get("com.docker.compose.oneoff","false").lower()=="false" and
              row.get("Config",{}).get("Image")==from_image[role] and row.get("State",{}).get("Running") is True,
@@ -379,7 +386,11 @@ HEALTH = r"""
 import json,os,sys,urllib.request
 role=sys.argv[1]; proxy=role=='kaponir'
 url='http://127.0.0.1:'+('8787/healthz' if proxy else '8788/health')
-headers={} if proxy else {'Authorization':'Bearer '+(os.environ.get('KAPONIR_WORKER_TOKEN') or os.environ.get('KAPONIR_API_TOKEN') or '')}
+token = os.environ.get('KAPONIR_WORKER_TOKEN') or os.environ.get('KAPONIR_API_TOKEN')
+if not proxy and not token:
+    with open('/data/compose-worker-token') as f:
+        token = f.read().strip()
+headers={} if proxy else {'Authorization':'Bearer '+token}
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs):return None
 opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
@@ -427,8 +438,7 @@ def project_snapshot(d,e,roles,old,new,allow_missing=False):
         lab=row['Config'].get('Labels') or {}
         role=lab.get('com.docker.compose.service')
         need(role in roles and role not in result and lab.get('com.docker.compose.project')==e['project']
-             and lab.get('com.docker.compose.project.working_dir')==e['directory']
-             and registered_descriptor(lab.get('com.docker.compose.project.config_files'),e)
+             and registered_project(lab,e)
              and lab.get('com.docker.compose.oneoff','false').lower()=='false'
              and row['Config'].get('Image') in (old[role],new[role]),
              'unexpected managed container identity; no further changes')
@@ -456,10 +466,16 @@ def standard_runtime(d,cfg,current):
     entries={'kaponir':['kaponir-entrypoint'],'worker':['kaponir','worker']}
     for role,(_,row) in current.items():
         rendered=cfg['services'][role]
-        need(rendered.get('entrypoint') is None and (rendered.get('command') is None or rendered['command'] in commands[role]),
-             'nonstandard entrypoint or command; manual update required')
-        need(row['Config'].get('Entrypoint')==entries[role] and row['Config'].get('Cmd') in commands[role],
-             'running service did not use a supported entrypoint/command')
+        if getattr(d, 'compose_launcher', False):
+            # The agent renders its embedded application template with verified image pins.
+            need(rendered.get('entrypoint') == row['Config'].get('Entrypoint') and
+                 rendered.get('command') == row['Config'].get('Cmd'),
+                 'running application launcher differs from the managed Compose definition')
+        else:
+            need(rendered.get('entrypoint') is None and (rendered.get('command') is None or rendered['command'] in commands[role]),
+                 'nonstandard entrypoint or command; manual update required')
+            need(row['Config'].get('Entrypoint')==entries[role] and row['Config'].get('Cmd') in commands[role],
+                 'running service did not use a supported entrypoint/command')
         env={}
         for value in row['Config'].get('Env',[]):
             name,_,raw=value.partition('=')
@@ -528,7 +544,12 @@ def rewritten(data,old,new):
     return value
 
 def render(d):
-    return strict_json(d.compose('config','--format','json',purpose='Render project'))
+    cfg = strict_json(d.compose('config','--format','json',purpose='Render project'))
+    if getattr(d, 'compose_launcher', False):
+        # Compose preserves our YAML anchors as unused top-level extension fields.
+        for key in ('x-env', 'x-launch'):
+            cfg.pop(key, None)
+    return cfg
 
 # Keep the runtime contract deliberately small. The ordinary upstream profile
 # resolves to these keys. Fields that could make Compose reread mutable files
@@ -585,8 +606,15 @@ def match_running(e,cfg,hashes,rows):
     for role,(cid,row) in rows.items():
         service=cfg['services'][role]
         actual=row['Config'].get('Labels') or {}
-        need(actual.get(CONFIG_HASH)==hashes[role],'effective Compose configuration differs from the running service')
-        env=dict(s.split('=',1) for s in row['Config'].get('Env',[]))
+        if actual.get(CONFIG_HASH) != hashes[role]:
+            verify_outer = getattr(e, 'verify_outer', None)
+            need(verify_outer and (actual.get('com.docker.compose.project.working_dir'),
+                 actual.get('com.docker.compose.project.config_files')) == e.outer_origin,
+                 'effective Compose configuration differs from the running service')
+            verify_outer(role, service, row)
+        # Engine represents explicitly unset environment variables as bare names.
+        env = {key: value if sep else None for key, sep, value in
+               (s.partition('=') for s in row['Config'].get('Env', []))}
         for key,value in (service.get('environment') or {}).items():
             # Official config renderer doubles literal dollars for roundtrip.
             resolved=value.replace('$$','$') if isinstance(value,str) else value
@@ -604,7 +632,7 @@ def match_running(e,cfg,hashes,rows):
                 need(live.get('Name')==cfg['volumes'][src].get('name'),'effective named volume differs')
             else:
                 need(typ=='bind' and role=='worker' and m['target']=='/inputs' and not mode and
-                     live.get('Source')==src and absolute(src,'read-only worker input').is_dir(),
+                     live.get('Source')==src and (src == getattr(e,'input_source',None) or absolute(src,'read-only worker input').is_dir()),
                      'only the matching read-only worker input bind mount is supported')
 
 def with_images(cfg, new):
@@ -802,6 +830,8 @@ def activate(d,e,enroll,version,targets,epoch,git,old_proof):
             need(render(d)==candidate_cfg,'enrolled Compose file does not match verified frozen deployment')
             emit_state(path,new_e)
             need(load_enrollment(str(path))==new_e,'new enrollment failed verification')
+            if getattr(d, 'compose_launcher', False):
+                d.publish_pins(targets)
             phase('activated');emit_state(txn/'result.json',receipt)
         except BaseException as failure:
             # Roll back executable pins only, never overwrite post-upgrade data from a snapshot.
@@ -823,6 +853,8 @@ def activate(d,e,enroll,version,targets,epoch,git,old_proof):
                             confirm_volumes(d,e,vols,project_snapshot(d,e,targets,old,targets))
                             d.cli('container','start',rows[role][0],purpose='Restart original enrolled container',timeout=45)
                 health(d,e,old,targets,old,old_meta,vols,cfg,baseline)
+                if getattr(d, 'compose_launcher', False):
+                    d.restore_pins()
                 phase('rolled_back');emit_state(txn/'result.json',receipt);marker.unlink();sync_dir(state)
             except BaseException:
                 raise Refusal('STOP: rollback not verified; retained pending.json and private snapshots for manual recovery') from None

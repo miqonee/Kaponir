@@ -1,50 +1,40 @@
-x-internal-no-proxy: &internal-no-proxy "localhost,127.0.0.1,::1,kaponir,worker${NO_PROXY:+,${NO_PROXY}}${no_proxy:+,${no_proxy}}"
-
+# The included app uses project-local, verified image pins after its first update.
+include:
+  - path: ./deploy/managed/project.yaml
+    project_directory: ./deploy/managed/pins
 services:
-  kaponir:
+  update-agent:
     build:
       context: .
-      target: proxy
-      args:
-        KAPONIR_BUILD: ${KAPONIR_BUILD:-source}
-    ports:
-      - "127.0.0.1:${KAPONIR_PORT:-8787}:8787"
-    environment:
-      KAPONIR_API_TOKEN: ${KAPONIR_API_TOKEN:?Set KAPONIR_API_TOKEN}
-      KAPONIR_VAULT_KEY:
-      KAPONIR_VAULT_KEY_FILE:
-      KAPONIR_WORKER_URL: http://worker:8788
-      KAPONIR_DATASET_ENABLED: ${KAPONIR_DATASET_ENABLED:-}
-      KAPONIR_WORKER_TOKEN: ${KAPONIR_WORKER_TOKEN:-${KAPONIR_API_TOKEN}}
-      NO_PROXY: *internal-no-proxy
-      no_proxy: *internal-no-proxy
-    volumes:
-      - kaponir-data:/data
+      dockerfile: deploy/managed/Dockerfile
     restart: unless-stopped
-    mem_limit: 1g
-  worker:
-    command: ["serve", "--idle"]
-    build:
-      context: .
-      target: worker
-      args:
-        KAPONIR_BUILD: ${KAPONIR_BUILD:-source}
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [DAC_OVERRIDE]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
     environment:
-      KAPONIR_WORKER_TOKEN: ${KAPONIR_WORKER_TOKEN:-${KAPONIR_API_TOKEN}}
-      KAPONIR_API_TOKEN: ${KAPONIR_API_TOKEN:?Set KAPONIR_API_TOKEN}
-      KAPONIR_WORKER_API_URL: http://kaponir:8787
+      KAPONIR_PORT: ${KAPONIR_PORT:-8787}
+      KAPONIR_API_TOKEN: ${KAPONIR_API_TOKEN:-}
+      KAPONIR_WORKER_TOKEN: ${KAPONIR_WORKER_TOKEN:-}
       KAPONIR_DATASET_ENABLED: ${KAPONIR_DATASET_ENABLED:-}
-      NO_PROXY: *internal-no-proxy
-      no_proxy: *internal-no-proxy
+      KAPONIR_WORKER_CPUS: ${KAPONIR_WORKER_CPUS:-2.0}
+      KAPONIR_WORKER_MEMORY: ${KAPONIR_WORKER_MEMORY:-8g}
+      KAPONIR_PARENT_NO_PROXY: ${NO_PROXY:-}
+      KAPONIR_PARENT_no_proxy: ${no_proxy:-}
     volumes:
-      - kaponir-data:/data
-      - kaponir-models:/models
+      - type: bind
+        source: ${KAPONIR_DOCKER_SOCKET:-/var/run/docker.sock}
+        target: /var/run/docker.sock
+        bind: {create_host_path: false}
+      - ./deploy/managed/pins:/pins
+      - updater-state:/state
       - ${KAPONIR_INPUT_DIR:-./documents}:/inputs:ro
-    depends_on:
-      - kaponir
-    restart: unless-stopped
-    cpus: "${KAPONIR_WORKER_CPUS:-2.0}"
-    mem_limit: "${KAPONIR_WORKER_MEMORY:-8g}"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import os,time; assert time.time()-os.stat('/tmp/connected').st_mtime < 45"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 2m
 volumes:
-  kaponir-data:
-  kaponir-models:
+  updater-state:
