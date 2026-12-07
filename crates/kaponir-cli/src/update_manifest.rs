@@ -11,6 +11,8 @@ use ring::{digest, signature};
 use serde::{Deserialize, Serialize};
 
 const LATEST_URL: &str = "https://api.github.com/repos/miqonee/Kaponir/releases/latest";
+const LATEST_PAGE: &str = "https://github.com/miqonee/Kaponir/releases/latest";
+const TAG_PREFIX: &str = "https://github.com/miqonee/Kaponir/releases/tag/v";
 const DOWNLOAD_BASE: &str = "https://github.com/miqonee/Kaponir/releases/download";
 const MANIFEST_NAME: &str = "kaponir-update.json";
 const SIGNATURE_NAME: &str = "kaponir-update.json.sig";
@@ -78,16 +80,43 @@ pub fn parse_trust_key(key_hex: &str) -> Result<[u8; 32]> {
     lower_hex::<32>(key_hex).context("invalid trusted Ed25519 public key")
 }
 
-async fn latest() -> Result<GitHubRelease> {
-    let client = client()?;
-    let release_bytes = bounded_body(
-        get(&client, Url::parse(LATEST_URL)?, false, true).await?,
-        API_LIMIT,
-    )
-    .await?;
+async fn latest_metadata(client: &Client) -> Result<Option<GitHubRelease>> {
+    let response = client
+        .get(LATEST_URL)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?;
+    if matches!(response.status().as_u16(), 403 | 429) {
+        return Ok(None);
+    }
+    let release_bytes = bounded_body(check_response(response, true)?, API_LIMIT).await?;
     let release: GitHubRelease =
         serde_json::from_slice(&release_bytes).context("invalid GitHub release response")?;
-    Ok(release)
+    Ok(Some(release))
+}
+
+async fn latest_public_version(client: &Client) -> Result<String> {
+    let response = client
+        .head(LATEST_PAGE)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?;
+    ensure!(
+        response.status().is_redirection(),
+        "GitHub did not redirect to a stable release"
+    );
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .context("missing latest release redirect")?
+        .to_str()?;
+    let version = location
+        .strip_prefix(TAG_PREFIX)
+        .context("unexpected latest release redirect")?;
+    Ok(version.to_owned())
 }
 
 #[derive(Clone, Copy)]
@@ -118,16 +147,9 @@ impl ReleaseTrust {
         version: &[u64; 3],
     ) -> Result<Manifest> {
         let client = client()?;
-        let bytes = bounded_body(
-            get(&client, manifest_url, true, false).await?,
-            MANIFEST_LIMIT,
-        )
-        .await?;
-        let proof = bounded_body(
-            get(&client, proof_url, true, false).await?,
-            self.proof_asset().1,
-        )
-        .await?;
+        let bytes = bounded_body(get_asset(&client, manifest_url).await?, MANIFEST_LIMIT).await?;
+        let proof =
+            bounded_body(get_asset(&client, proof_url).await?, self.proof_asset().1).await?;
         match self {
             Self::Ed25519(key) => verify_manifest(&key, &bytes, &proof, version),
             Self::GitHub => {
@@ -147,7 +169,18 @@ impl ReleaseTrust {
 
 pub async fn discover(trust: &ReleaseTrust, installed: &str) -> Result<Option<AvailableUpdate>> {
     let installed = parse_version(installed).context("invalid installed version")?;
-    let release = latest().await?;
+    let client = client()?;
+    let Some(release) = latest_metadata(&client).await? else {
+        // GitHub's public latest link still resolves when the shared REST quota is exhausted.
+        let version = latest_public_version(&client).await?;
+        if parse_version(&version).context("invalid stable release tag")? <= installed {
+            return Ok(None);
+        }
+        return Ok(Some(AvailableUpdate {
+            manifest: installed_release(trust, &version).await?,
+            changelog: String::new(),
+        }));
+    };
     let Some(version) = newer_release(&release, &installed)? else {
         return Ok(None);
     };
@@ -235,7 +268,7 @@ pub async fn download_binary(asset: &BinaryAsset, destination: &Path) -> Result<
         "unexpected binary asset URL"
     );
     let client = client()?;
-    let mut response = get(&client, url, true, false).await?;
+    let mut response = get_asset(&client, url).await?;
     if let Some(size) = response.content_length() {
         ensure!(
             size == asset.size,
@@ -331,28 +364,22 @@ fn client() -> Result<Client> {
         .context("cannot initialize release client")
 }
 
-async fn get(client: &Client, url: Url, asset: bool, api: bool) -> Result<Response> {
-    let allowed_origin = if asset {
+async fn get_asset(client: &Client, url: Url) -> Result<Response> {
+    ensure!(
         is_https_host(&url, "github.com")
             && url.query().is_none()
             && url
                 .path()
-                .starts_with("/miqonee/Kaponir/releases/download/")
-    } else {
-        api && url.as_str() == LATEST_URL
-    };
-    ensure!(allowed_origin, "unexpected GitHub update URL");
-    let mut req = client
+                .starts_with("/miqonee/Kaponir/releases/download/"),
+        "unexpected GitHub update URL"
+    );
+    let mut res = client
         .get(url)
-        .header(reqwest::header::ACCEPT_ENCODING, "identity");
-    if api {
-        req = req
-            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28");
-    }
-    let mut res = req.send().await.map_err(reqwest::Error::without_url)?;
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?;
     if res.status().is_redirection() {
-        ensure!(asset, "redirect from the GitHub release API refused");
         let target = res
             .headers()
             .get(reqwest::header::LOCATION)
@@ -367,7 +394,11 @@ async fn get(client: &Client, url: Url, asset: bool, api: bool) -> Result<Respon
             .await
             .map_err(reqwest::Error::without_url)?;
     }
-    if let Some(message) = update_http_error(res.status().as_u16(), api) {
+    check_response(res, false)
+}
+
+fn check_response(res: Response, release_lookup: bool) -> Result<Response> {
+    if let Some(message) = update_http_error(res.status().as_u16(), release_lookup) {
         bail!("{message}");
     }
     if let Some(encoding) = res.headers().get(reqwest::header::CONTENT_ENCODING) {

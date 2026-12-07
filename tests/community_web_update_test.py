@@ -58,6 +58,7 @@ class Releases:
         self.dir = directory
         self.latest = NEW
         self.offline = False
+        self.rate_limited = False
         self.bad_signature = False
         self.checks = 0
         self.assets = {}
@@ -185,6 +186,8 @@ class Releases:
             self.checks += 1
             if self.offline:
                 return 503, b"offline"
+            if self.rate_limited:
+                return 429, b"rate limit exceeded"
             tag = "v" + self.latest
             return 200, json.dumps(
                 {
@@ -271,7 +274,23 @@ class Releases:
         fixture = self
 
         class Handler(BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                if self.path == "/miqonee/Kaponir/releases/latest":
+                    self.send_response(302)
+                    self.send_header(
+                        "Location",
+                        f"https://github.com/miqonee/Kaponir/releases/tag/v{fixture.latest}",
+                    )
+                elif self.path == f"/miqonee/Kaponir/releases/tag/v{fixture.latest}":
+                    self.send_response(200)
+                else:
+                    self.send_response(404)
+                self.end_headers()
+
             def do_GET(self):
+                if self.path == f"/miqonee/Kaponir/releases/tag/v{fixture.latest}":
+                    self.do_HEAD()
+                    return
                 status, body = fixture.respond(self.path)
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(body)))
@@ -461,6 +480,12 @@ def scenario(releases, library, browser):
                 and not offline["can_install"]
             )
             releases.offline = False
+            releases.rate_limited = True
+            assert check()["can_install"]
+            releases.bad_signature = True
+            assert not check()["can_install"]
+            releases.bad_signature = False
+            releases.rate_limited = False
             disabled = request("PUT", "", {"enabled": False})
             assert disabled["mode"] == "hourly" and not disabled["can_install"]
             before = releases.checks
