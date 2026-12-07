@@ -93,6 +93,11 @@ def run():
             subprocess.run(["docker", "compose", "-p", project, "logs", "--tail", "30", "update-agent"],
                            cwd=checkout, check=False)
             dc("down", "-v", "--remove-orphans")
+            backups = subprocess.check_output(["docker", "volume", "ls", "-q", "--filter",
+                "label=io.kaponir.project=" + project, "--filter", "label=io.kaponir.update-backup"],
+                text=True).splitlines()
+            if backups:
+                subprocess.run(["docker", "volume", "rm", *backups], check=True)
 
 
 if __name__ == "__main__":

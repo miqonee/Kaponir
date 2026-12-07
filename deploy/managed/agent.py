@@ -196,17 +196,22 @@ def enroll(own):
     base = dict(schema=1, project=project, directory=str(ROOT), compose_file=str(spec),
                 env_file=str(env), worker_enabled=True, data_volume=project + "_kaponir-data")
     e, d = open_project(base, own)
+    refs = baseline_refs()
     if ENROLLMENT.exists():
         stored = host.read_json(ENROLLMENT)
         need(all(stored[k] == v for k, v in base.items()), "managed project identity changed")
         if (compose.safe_state_dir(ENROLLMENT) / "pending.json").exists():
             # Existing request/transaction receipts report interrupted operations.
             return
+        # Only this controller writes the private enrollment, after authenticating
+        # the images. A restart can reuse those pins while GitHub is unreachable.
+        compose.load_enrollment(str(ENROLLMENT))
+        registered = compose.render(d)["services"]
+        refs = {role: compose.image(role, registered[role]["image"]) for role in ROLES}
 
     cid, version, epoch, git, proxy_ref = discover_proxy(d)
     # The distributor pinned the initial images in the read-only controller image.
-    # A new checkout can pair offline. Any other initial digest needs a verified release.
-    refs = baseline_refs()
+    # Any image outside the shipped or previously enrolled pins needs a fresh proof.
     if proxy_ref != refs["kaponir"]:
         _, epoch, git, refs = release(version)
     content = descriptor(TEMPLATE.read_bytes(), refs)
