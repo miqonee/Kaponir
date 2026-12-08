@@ -58,7 +58,25 @@ def descriptor(template, refs):
         expr = [m for m in PIN_EXPR.finditer(template) if m[1].decode() == key]
         need(len(expr) == 1, "invalid embedded service definition")
         template = template.replace(expr[0][0], compose.image(role, refs[role]).encode())
-    return template
+    # The public model is portable; the private renderer uses the host-side
+    # source observed by open_project(), not a path inside the controller.
+    mount = b"        source: ./documents\n        target: /inputs\n"
+    need(template.count(mount) == 1, "invalid embedded input mount definition")
+    return template.replace(mount,
+        b"        source: ${KAPONIR_INPUT_DIR:?Missing verified input source}\n"
+        b"        target: /inputs\n", 1)
+
+
+def verify_checkout_pins(refs, registered):
+    # An external redeploy can ignore the pins file or replace the checkout.
+    # Never silently re-enroll a different release after losing that state.
+    current = read_pins()
+    if current is None:
+        need(refs == baseline_refs() and (registered is None or refs == registered),
+             "checkout pins missing or deployment changed; reconcile versions before pairing")
+    else:
+        need(current == pins_bytes(refs),
+             "running images differ from checkout pins; reconcile versions before pairing")
 
 
 def release(version):
@@ -197,6 +215,7 @@ def enroll(own):
                 env_file=str(env), worker_enabled=True, data_volume=project + "_kaponir-data")
     e, d = open_project(base, own)
     refs = baseline_refs()
+    registered_refs = None
     if ENROLLMENT.exists():
         stored = host.read_json(ENROLLMENT)
         need(all(stored[k] == v for k, v in base.items()), "managed project identity changed")
@@ -208,12 +227,14 @@ def enroll(own):
         compose.load_enrollment(str(ENROLLMENT))
         registered = compose.render(d)["services"]
         refs = {role: compose.image(role, registered[role]["image"]) for role in ROLES}
+        registered_refs = refs.copy()
 
     cid, version, epoch, git, proxy_ref = discover_proxy(d)
     # The distributor pinned the initial images in the read-only controller image.
     # Any image outside the shipped or previously enrolled pins needs a fresh proof.
     if proxy_ref != refs["kaponir"]:
         _, epoch, git, refs = release(version)
+    verify_checkout_pins(refs, registered_refs)
     content = descriptor(TEMPLATE.read_bytes(), refs)
     if not spec.exists() or compose.private_read(spec, "application") != content:
         compose.write_atom(spec, content)
