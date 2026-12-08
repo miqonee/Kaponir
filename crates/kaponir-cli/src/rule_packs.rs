@@ -1,7 +1,7 @@
 //! Pack switches used by the WebUI. Each change updates one file and prepares the
 //! replacement engine before publishing the new configuration.
 use super::*;
-use kaponir_core::rules::PublicPack;
+use kaponir_core::rules::{FilenameExceptions, PublicPack};
 use kaponir_proxy::DataPackSetting;
 use std::sync::LazyLock;
 
@@ -98,6 +98,10 @@ impl Home {
 
     pub(super) fn toggle_pack(&self, key: &str, enabled: bool) -> Result<Engine> {
         if let Some(name) = key.strip_prefix("public/") {
+            let mut parts = name.splitn(2, '/');
+            if parts.next() == Some(FilenameExceptions::KEY) {
+                return self.toggle_filename_exception(parts.next(), enabled);
+            }
             let pack =
                 serde_json::from_value::<PublicPack>(name.into()).context("unknown public pack")?;
             return self.toggle_public_pack(pack, enabled);
@@ -132,6 +136,48 @@ impl Home {
             }
         }
         let engine = self.build_engine(&cfg)?;
+        persist_pack_settings(&path, original.as_deref(), &doc.to_string())?;
+        Ok(engine)
+    }
+
+    fn toggle_filename_exception(&self, extension: Option<&str>, enabled: bool) -> Result<Engine> {
+        let path = self.rules_path(Scope::Global);
+        let original = read_pack_settings(&path)?;
+        let mut sets = self.load_rules()?;
+        let cfg = self.load_config()?;
+        let mut settings = FilenameExceptions::from_sets(sets.iter().map(|s| (s.scope, &s.file)));
+        if let Some(ext) = extension {
+            anyhow::ensure!(
+                FilenameExceptions::EXTENSIONS.contains(&ext),
+                "unknown pack"
+            );
+            settings.extensions.retain(|e| e != ext);
+            if enabled {
+                settings.extensions.push(ext.into());
+            }
+        } else {
+            settings.enabled = enabled;
+        }
+        let index = sets
+            .iter()
+            .position(|s| s.scope == Scope::Global)
+            .unwrap_or_else(|| {
+                sets.push(ScopedRules {
+                    scope: Scope::Global,
+                    file: RuleFile::default(),
+                });
+                sets.len() - 1
+            });
+        sets[index].file.filename_exceptions = Some(settings.clone());
+        let mut doc = original
+            .as_deref()
+            .unwrap_or("")
+            .parse::<toml_edit::DocumentMut>()?;
+        let mut table = toml_edit::InlineTable::new();
+        table.insert("enabled", settings.enabled.into());
+        table.insert("extensions", array_of(&settings.extensions)?);
+        doc["filename_exceptions"] = toml_edit::value(table);
+        let engine = self.build_engine_with_rules(&cfg, &sets)?;
         persist_pack_settings(&path, original.as_deref(), &doc.to_string())?;
         Ok(engine)
     }

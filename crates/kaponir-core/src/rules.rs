@@ -333,8 +333,45 @@ impl PublicPack {
     }
 }
 
+/// Local installation policy for generic basename heuristics. This never emits KEEP.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilenameExceptions {
+    pub enabled: bool,
+    /// Lowercase extensions without the leading dot.
+    pub extensions: Vec<String>,
+}
+
+impl FilenameExceptions {
+    pub const KEY: &str = "filename-extensions-v1";
+    pub const EXTENSIONS: &[&str] = &[
+        "js", "php", "css", "md", "sh", "ts", "jsx", "tsx", "html", "py", "rs",
+    ];
+
+    pub fn from_sets<'a>(sets: impl IntoIterator<Item = (Scope, &'a RuleFile)>) -> Self {
+        sets.into_iter()
+            .find_map(|(scope, file)| {
+                (scope == Scope::Global)
+                    .then(|| file.filename_exceptions.clone())
+                    .flatten()
+            })
+            .unwrap_or_default()
+    }
+}
+
+impl Default for FilenameExceptions {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            extensions: Self::EXTENSIONS.iter().map(|ext| (*ext).into()).collect(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RuleFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename_exceptions: Option<FilenameExceptions>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub public_packs: Vec<PublicPack>,
     /// An installation-wide switch may turn off a pack inherited from a shared rule file.
@@ -441,6 +478,17 @@ impl ScopedRules {
 
     pub fn lexicon_except(&self, disabled: &[PublicPack]) -> Lexicon {
         let mut lexicon = self.file.lexicon_except(disabled);
+        if self.scope == Scope::Global
+            && let Some(settings) = self.file.filename_exceptions.as_ref().filter(|s| s.enabled)
+        {
+            lexicon.filename_exception_extensions.extend(
+                settings
+                    .extensions
+                    .iter()
+                    .filter(|ext| FilenameExceptions::EXTENSIONS.contains(&ext.as_str()))
+                    .cloned(),
+            );
+        }
         lexicon.reviewed_directories.extend(
             self.file
                 .rules

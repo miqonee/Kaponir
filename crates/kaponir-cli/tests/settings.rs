@@ -402,3 +402,72 @@ fn settings_v1_omits_stop_phrases_and_keeps_the_destination_policy() {
         );
     }
 }
+
+#[test]
+fn filename_exceptions_are_global_opt_in_and_remember_the_selection() {
+    use kaponir_cli::HomeControl;
+    use kaponir_core::{Input, MaskOptions, MemoryVault};
+    use kaponir_proxy::Control;
+    let tmp = Temp::new();
+    let home = &tmp.0;
+    let control = HomeControl {
+        home: Home::new(home.dir.clone()),
+    };
+    let key = "public/filename-extensions-v1";
+    let before = control.build_engine().unwrap();
+    assert!(before.lexicon().filename_exception_extensions.is_empty());
+    assert!(control.toggle_pack(&format!("{key}/exe"), true).is_err());
+    let off = control.toggle_pack(&format!("{key}/sh"), false).unwrap();
+    assert!(off.lexicon().filename_exception_extensions.is_empty());
+    let with = control.toggle_pack(key, true).unwrap();
+    assert!(with.lexicon().filename_exception_extensions.contains("js"));
+    assert!(!with.lexicon().filename_exception_extensions.contains("sh"));
+
+    let text = "/home/mgoloshanov/src/zyxwidget.js";
+    let mask = |engine: &kaponir_core::Engine, text: &str| {
+        engine
+            .mask(
+                &Input::text(text),
+                &MaskOptions::default(),
+                &mut MemoryVault::new(),
+            )
+            .unwrap()
+            .text
+    };
+    assert!(!mask(&before, text).contains("zyxwidget"));
+    let selected = mask(&with, text);
+    assert!(selected.contains("zyxwidget.js"), "{selected}");
+    assert!(!selected.contains("mgoloshanov"), "{selected}");
+    let script = "/srv/zyxwidget.sh";
+    assert!(!mask(&with, script).contains("zyxwidget"));
+    let host = "https://private-acme.md/zyxwidget.js";
+    assert_eq!(mask(&before, host), mask(&with, host));
+
+    home.add_rule(
+        Scope::Personal,
+        Rule {
+            kind: "PROJ".into(),
+            value: Some("zyxwidget".into()),
+            ..Rule::default()
+        },
+    )
+    .unwrap();
+    let restarted = control.build_engine().unwrap();
+    assert!(!mask(&restarted, text).contains("zyxwidget"));
+    assert_eq!(
+        restarted.lexicon().filename_exception_extensions,
+        with.lexicon().filename_exception_extensions
+    );
+    let secret = "password = synthetic-secret-fixture-849271";
+    assert!(!mask(&with, secret).contains("synthetic-secret-fixture-849271"));
+
+    let off = control.toggle_pack(key, false).unwrap();
+    assert!(off.lexicon().filename_exception_extensions.is_empty());
+    let reenabled = control.toggle_pack(key, true).unwrap();
+    assert!(
+        !reenabled
+            .lexicon()
+            .filename_exception_extensions
+            .contains("sh")
+    );
+}
