@@ -758,6 +758,7 @@ button.btn-reject:hover:not(:disabled) { background: var(--danger); color: #2b08
 .inspector-body { padding: 20px 24px; overflow-y: auto; display: flex; flex-direction: column; gap: 18px; }
 .event-error-banner { padding: 14px 16px; border: 1px solid var(--danger); border-radius: 11px; background: var(--danger-bg); color: var(--danger); font-size: 13px; line-height: 1.55; }
 .event-error-banner strong { display: block; margin-bottom: 4px; font-size: 14px; }
+.stop-phrase-banner p { overflow-wrap: anywhere; }
 .event-error-banner code { background: rgb(0 0 0 / 25%); padding: 2px 6px; border-radius: 5px; }
 .inspector-panes { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 .inspector-pane { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 12px; background: var(--panel-subtle); overflow: hidden; }

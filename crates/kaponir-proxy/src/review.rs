@@ -695,6 +695,9 @@ pub(crate) fn traffic_summary(st: &Shared) -> Value {
 }
 pub(crate) fn event_detail(st: &Shared, mut event: crate::traffic::Event) -> Value {
     event.mark_legacy_images();
+    if let Some(hit) = &mut event.stop_phrase {
+        crate::stop_phrases::fill_legacy_name(st, hit);
+    }
     let background = event
         .inspector
         .as_ref()

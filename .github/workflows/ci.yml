@@ -78,6 +78,7 @@ jobs:
           .venv-browser/bin/python scripts/validate_ocr_timeouts.py target/release/kaponir
           .venv-browser/bin/python scripts/validate_release_notes.py target/release/kaponir
           .venv-browser/bin/python scripts/validate_filename_exceptions.py target/release/kaponir
+          .venv-browser/bin/python scripts/validate_stop_phrases.py --binary target/release/kaponir
       - uses: actions/upload-artifact@v4
         if: always()
         with:

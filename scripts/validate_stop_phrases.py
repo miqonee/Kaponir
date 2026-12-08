@@ -126,7 +126,8 @@ def main():
                 page = browser.new_page(locale="ru")
                 page.goto(base + "/ui/#proxy")
                 page.locator("#stop-phrases-add").click()
-                page.get_by_label("Название правила").fill("Локальная проверка")
+                rule_name = "Локальная проверка <em>ограничение</em>"
+                page.get_by_label("Название правила").fill(rule_name)
                 page.get_by_label("Текст фразы").fill("тихий\nсад")
                 page.get_by_label("Область проверки").select_option("system")
                 expect(page.get_by_role("combobox", name="Действие", exact=True)).to_have_value("deny")
@@ -135,6 +136,7 @@ def main():
                 settings = api(base, "/api/v1/ui/stop-phrases")[2]
                 assert settings["rules"][0]["phrase"] == "тихий\nсад"
                 assert api(base, "/api/v1/ui/stop-phrases", {"revision":0,"rules":[]}, "PUT")[0] == 409
+                denied_ids = []
                 for path, header, kind in [
                     ("/v1/chat/completions", "x-request-id", "completion"),
                     ("/v1/messages", "request-id", "completion"),
@@ -146,11 +148,28 @@ def main():
                     assert status == 403 and error["error"]["code"] == "policy_blocked"
                     assert "application/json" in headers["content-type"]
                     assert headers[header] == error["request_id"]
+                    assert rule_name not in error["error"]["message"]
+                    denied_ids.append(headers[header])
                     detail = api(base, "/api/v1/ui/events/" + headers[header])[2]
                     assert detail["request_kind"] == kind and not detail["sent"]
                     assert detail["stop_phrase"]["field"] == "system"
+                    assert detail["stop_phrase"]["rule_name"] == rule_name
                     assert not detail.get("inspector") and "тихий сад" not in json.dumps(detail, ensure_ascii=False)
                 assert requests == []
+                title_status, title_headers, _ = api(base, "/v1/chat/completions", {
+                    "model": "fixture", "messages": [
+                        {"role": "system", "content": "тихий сад"},
+                        {"role": "user", "content": "Here is the first message of the conversation:\n\n<message>\nGarden schedule.\n</message>\n\nReply with only the title."},
+                    ],
+                })
+                assert title_status == 403 and requests == []
+                title_id = title_headers["x-request-id"]
+                title_event = api(base, f"/api/v1/ui/events/{title_id}")[2]
+                assert title_event["request_kind"] == "session_title"
+                assert title_event["stop_phrase"]["rule_name"] == rule_name and not title_event["sent"]
+                summary = api(base, "/api/v1/ui/events")[2]["events"]
+                blocked = next(row for row in summary if str(row["id"]) == denied_ids[0])
+                assert blocked["stop_phrase"]["action"] == "deny" and "rule_name" not in blocked["stop_phrase"]
                 with page.expect_response("**/api/v1/ui/config/export") as result:
                     page.locator("#config-export").click()
                 assert result.value.headers.get("x-kaponir-stop-phrases-omitted") == "1"
@@ -170,17 +189,37 @@ def main():
                     subprocess.run([old, "--home", target, "config", "import", exported],
                                    check=True, capture_output=True, env=env)
                     print("Old CLI imported the unchanged v1 bundle from a source with an active stop phrase.")
+                page.goto(base + "/ui/#events")
+                row = page.locator(f'#events-table [data-session-key="request-{denied_ids[0]}"]').locator("xpath=ancestor::tbody")
+                page.locator('#events-filter [data-filter="issues"]').click()
+                title_row = page.locator(f'#events-table [data-session-key="request-{title_id}"]').locator("xpath=ancestor::tbody")
+                expect(title_row.get_by_role("button", name="Требуют внимания · 1 из 1", exact=True)).to_be_visible()
+                issue = row.get_by_role("button", name="Требуют внимания · 1 из 1", exact=True)
+                expect(issue).to_be_visible()
+                issue.click()
+                expect(row.locator(".session-children .event-status")).to_have_text("Заблокирован стоп-фразой")
+                row.locator(f'[data-request-id="{denied_ids[0]}"]').click()
+                dialog = page.locator("#inspector-dialog")
+                expect(dialog.locator(".event-error-banner")).to_contain_text(
+                    f"Запрос заблокирован политикой «{rule_name}» и не был отправлен модели.")
+                expect(dialog.locator(".event-error-banner em")).to_have_count(0)
+                expect(dialog.locator(".diagnostic-grid")).to_contain_text("Системный текст")
+                expect(dialog.locator(".diagnostic-grid dt").filter(has_text="HTTP").locator("xpath=following-sibling::dd[1]")).to_have_text("403")
+                expect(dialog).not_to_contain_text("тихий сад")
                 page.close()
             with proxy(binary, home, url, env) as base:
                 page = browser.new_page(locale="en", viewport={"width":390,"height":844})
                 page.goto(base + "/ui/#proxy")
                 expect(page.get_by_label("Phrase text")).to_have_value("тихий\nсад")
+                page.get_by_label("Rule name").fill("Renamed local rule")
                 page.get_by_role("combobox", name="Action", exact=True).select_option("log")
                 page.get_by_role("combobox", name="Scope", exact=True).select_option("all")
                 page.locator("#stop-phrases-save").click()
                 expect(page.locator("#stop-phrases-status")).to_have_text("Settings saved")
                 updated = api(base, "/api/v1/ui/stop-phrases")[2]
                 assert updated["rules"][0]["phrase"] == "тихий\nсад"
+                historic = api(base, f"/api/v1/ui/events/{denied_ids[0]}")[2]
+                assert historic["stop_phrase"]["rule_name"] == rule_name
                 status, _, success = api(base, "/v1/chat/completions", {"model":"fixture","messages":[
                     {"role":"user","content":"тихий сад\npassword: LocalFixture_4827!"}
                 ]})
@@ -191,14 +230,27 @@ def main():
                                                if r.get("stop_phrase", {}).get("action") == "log"), None))
                 detail = api(base, f"/api/v1/ui/events/{entry['id']}")[2]
                 assert detail["sent"] and detail["outcome"] == "ok" and not detail.get("inspector")
+                assert detail["stop_phrase"]["rule_name"] == "Renamed local rule"
                 assert "тихий сад" not in json.dumps(detail, ensure_ascii=False)
                 titles = check_title_receipts(base)
+                page.goto(base + "/ui/#events")
+                page.locator('#events-filter [data-filter="issues"]').click()
+                expect(page.locator(f'#events-table [data-session-key="request-{entry["id"]}"]')).to_have_count(0)
+                row = page.locator(f'#events-table [data-session-key="request-{denied_ids[0]}"]').locator("xpath=ancestor::tbody")
+                row.locator("[data-session-issues]").click()
+                row.locator(f'[data-request-id="{denied_ids[0]}"]').click()
+                expect(page.locator("#inspector-dialog .event-error-banner")).to_contain_text(
+                    f"The request was blocked by policy “{rule_name}” and was not sent to the model.")
+                page.locator("#inspector-dialog").get_by_role("button", name="Close").click()
+                page.goto(base + "/ui/#proxy")
                 page.locator("#stop-phrases-list button").click()
                 page.locator("#stop-phrases-save").click()
                 wait_for(lambda: not api(base, "/api/v1/ui/stop-phrases")[2]["rules"])
             with proxy(binary, home, url, env) as base:
                 persisted = api(base, "/api/v1/metrics")[2]["traffic"]["session_titles"]
                 assert set(persisted.values()) == titles
+                historic = api(base, f"/api/v1/ui/events/{denied_ids[0]}")[2]
+                assert historic["stop_phrase"]["rule_name"] == rule_name
             browser.close()
     finally:
         upstream.shutdown()

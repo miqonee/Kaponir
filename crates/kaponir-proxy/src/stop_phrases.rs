@@ -61,6 +61,8 @@ struct Config {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Hit {
     rule_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rule_name: Option<String>,
     action: Action,
     field: Field,
     revision: u64,
@@ -98,6 +100,17 @@ fn normalize(text: &str) -> String {
 }
 
 impl Policy {
+    fn fill_legacy_name(&self, hit: &mut Hit) {
+        if hit.rule_name.is_none() && self.config.revision == hit.revision {
+            hit.rule_name = self
+                .config
+                .rules
+                .iter()
+                .find(|rule| rule.id == hit.rule_id)
+                .map(|rule| rule.name.clone());
+        }
+    }
+
     fn compile(config: Config) -> Result<Self> {
         ensure!(
             config.rules.len() <= 128,
@@ -180,6 +193,7 @@ impl Policy {
                     let rule = &self.config.rules[group.rules[m.pattern().as_usize()]];
                     hit = Some(Hit {
                         rule_id: rule.id.clone(),
+                        rule_name: Some(rule.name.clone()),
                         action: rule.action,
                         field,
                         revision: self.config.revision,
@@ -288,6 +302,17 @@ pub(crate) fn active_rule_count(st: &Shared) -> usize {
         .len()
 }
 
+/// Legacy receipts cannot be attributed to a renamed or reused rule.
+pub(crate) fn fill_legacy_name(st: &Shared, hit: &mut Hit) {
+    if hit.rule_name.is_some() {
+        return;
+    }
+    st.stop_phrases
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .fill_legacy_name(hit);
+}
+
 pub(crate) fn gate(st: &Shared, span: &Span, body: &Value, api: Api) -> Option<Response> {
     let policy = st
         .stop_phrases
@@ -387,6 +412,33 @@ mod tests {
             field,
             action,
         }
+    }
+    #[test]
+    fn legacy_receipts_only_recover_names_from_the_matching_revision() {
+        let mut hit: Hit = serde_json::from_value(json!({
+            "rule_id":"a".repeat(32), "action":"deny", "field":"message", "revision":7
+        }))
+        .unwrap();
+        let policy = |revision, name: &str| {
+            let mut entry = rule("Never serialized", Field::Message, Action::Deny, 'a');
+            entry.name = name.into();
+            Policy::compile(Config {
+                revision,
+                rules: vec![entry],
+            })
+            .unwrap()
+        };
+        policy(8, "New name").fill_legacy_name(&mut hit);
+        assert_eq!(hit.rule_name, None);
+        policy(7, "Original name").fill_legacy_name(&mut hit);
+        assert_eq!(hit.rule_name.as_deref(), Some("Original name"));
+        policy(8, "New name").fill_legacy_name(&mut hit);
+        assert_eq!(hit.rule_name.as_deref(), Some("Original name"));
+        assert!(
+            !serde_json::to_string(&hit)
+                .unwrap()
+                .contains("Never serialized")
+        );
     }
     #[test]
     fn protocol_role_fields_and_deny_precedence() {
