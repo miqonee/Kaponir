@@ -731,6 +731,9 @@ impl Traffic {
         let mut snapshot = self.snapshot();
         for event in snapshot.events.iter_mut().chain(snapshot.active.iter_mut()) {
             event.inspector = None;
+            if let Some(hit) = &mut event.stop_phrase {
+                hit.rule_name = None;
+            }
             event.usage.masked_items.clear();
             event.usage.restore_marks.clear();
             event.usage.review_items.clear();

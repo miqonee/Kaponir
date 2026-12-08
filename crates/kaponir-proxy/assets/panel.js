@@ -220,9 +220,13 @@ const reviewReasonLabels = {
   detector_uncertain: "Спорное решение детектора", legacy_uncertain: "Спорные решения без сохранённой связи",
   unknown_restore_token: "Неизвестный токен восстановления", restore_access_denied: "Нет доступа к восстановлению",
 };
+function isStopPhraseBlock(event) {
+  return event.stop_phrase?.action === "deny" || event.error?.kind === "policy_blocked";
+}
 function requestNotes(event) {
   const notes = new Set();
-  if (["error", "restore_error", "cancelled"].includes(event.outcome)) notes.add(outcomeLabel(event));
+  if (isStopPhraseBlock(event) || ["error", "restore_error", "cancelled"].includes(event.outcome))
+    notes.add(outcomeLabel(event));
   if (Array.isArray(event.review_reasons)) {
     for (const reason of event.review_reasons) {
       if (reason.state !== "resolved") notes.add(tr(reviewReasonLabels[reason.code] || "Требует проверки"));
@@ -609,6 +613,7 @@ window.addEventListener("kaponir-themechange", () => {
 });
 
 function outcomeLabel(e) {
+  if (isStopPhraseBlock(e)) return tr("Заблокирован стоп-фразой");
   const label = {ok:"Ответ получен", error:"Ошибка запроса", restore_error:"Сбой восстановления ответа",
     cancelled:"Прерван до завершения", in_progress:"Выполняется", needs_review:"Требует проверки"};
   return tr(label[e.outcome] || "Состояние неизвестно") + (e.status >= 400 ? " · HTTP " + e.status : "");
@@ -624,7 +629,7 @@ function toggleGroup(key, expanded, collapsed, selectedIssues) {
 function requestRow(event, prefix) {
   const notes = requestNotes(event), outcome = outcomeLabel(event);
   const format = event.request_kind === "count_tokens" ? tr("Подсчёт токенов") : event.streaming ? "SSE" : "";
-  const open = () => openInspector(event.id, ["error","restore_error","cancelled"].includes(event.outcome) ? "diagnostics" :
+  const open = () => openInspector(event.id, isStopPhraseBlock(event) || ["error","restore_error","cancelled"].includes(event.outcome) ? "diagnostics" :
     notes.length ? "review" : "request");
   const state = h("td", {class:"traffic-status"}, h("span", {class:"event-status " + event.outcome}, outcome));
   const reasons = notes.filter(note => note !== outcome);
@@ -669,7 +674,7 @@ function sessionFamilyRows(entries) {
 function sessionsTable(events, { compact = false, filtered = false, emptyLabel } = {}) {
   const groups = new Map();
   for (const e of events) {
-    if (e.request_kind === "session_title") continue;
+    if (e.request_kind === "session_title" && !isStopPhraseBlock(e)) continue;
     const key = e.session_id || "request-" + e.id;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(e);
@@ -759,7 +764,7 @@ function renderOverviewEvents(events, groups) {
   const chosen = selected ? [selected] : groups;
   const total = chosen.reduce((sum, group) => sum + (errorsOnly ? group.errors : group.requests), 0);
   const retained = matching.filter((event) => event.outcome !== "in_progress").length;
-  const service = matching.filter((event) => event.request_kind === "session_title").length;
+  const service = matching.filter((event) => event.request_kind === "session_title" && !isStopPhraseBlock(event)).length;
 
   const period = selected ? intervalLabel(selected) : $("#period").selectedOptions[0].textContent;
   const description = [period];
@@ -1185,6 +1190,17 @@ function inspectorComparison(insp,usage,response) {
 }
 
 let inspectorGeneration=0;
+function requestErrorBanner(ev) {
+  if (isStopPhraseBlock(ev)) {
+    const name = ev.stop_phrase?.rule_name;
+    return h("div", { class: "event-error-banner stop-phrase-banner" },
+      h("strong", {}, tr("Заблокирован стоп-фразой")),
+      h("p", {}, name ? tr("Запрос заблокирован политикой «{{0}}» и не был отправлен модели.", [name]) :
+        tr("Запрос заблокирован стоп-фразой и не был отправлен модели. Название политики не сохранено.")));
+  }
+  return ev.error ? h("div", { class: "event-error-banner" },
+    h("strong", {}, ev.error.kind), h("p", {}, ev.error.message)) : null;
+}
 async function openInspector(id, initialTab = null, target = null) {
   const generation=++inspectorGeneration;
   const existing=$("#inspector-dialog"), wasOpen=existing.open;
@@ -1214,10 +1230,12 @@ async function openInspector(id, initialTab = null, target = null) {
           h("code", {}, reference.value), h("p", {}, `${kindLabel(reference.kind)} · ${tr("Оценка детектора")}: ${(reference.probability * 100).toFixed(1)}%`),
           h("p", { class: "hint" }, tr(reference.applied === "mask" ? "В этом запросе значение замаскировано по политике." : "В этом запросе значение осталось в тексте.")),
           h("blockquote", { class: "candidate-fragment" }, candidateExcerpt(reference.context, reference.value, reference.context_span))));
-        if (ev.error) nodes.push(h("div", { class: "event-error-banner" }, h("strong", {}, ev.error.kind), h("p", {}, ev.error.message)));
+        const error = requestErrorBanner(ev);
+        if (error) nodes.push(error);
         body.replaceChildren(...(nodes.length ? nodes : [h("p", { class: "hint" }, tr("Причин для проверки не зарегистрировано"))]));
       },
       request: () => {
+        if (isStopPhraseBlock(ev)) { body.replaceChildren(requestErrorBanner(ev)); return; }
         const previous=inspectorPreviousRequest(ev,dashboard?.traffic), usage=ev.usage || {};
         const view=inspectorComparison(insp,usage,false);
         body.replaceChildren(view.el);
@@ -1232,7 +1250,7 @@ async function openInspector(id, initialTab = null, target = null) {
       },
       images: () => body.replaceChildren(ocrAttachmentCards(insp.images,ev) ||
         h("p",{class:"hint"},tr("Данные об обработке изображения отсутствуют"))),
-      response: () => body.replaceChildren(inspectorComparison(insp,ev.usage || {},true).el),
+      response: () => body.replaceChildren(isStopPhraseBlock(ev) ? requestErrorBanner(ev) : inspectorComparison(insp,ev.usage || {},true).el),
       replacements: () => {
         const items = ev.usage?.masked_items || [];
         body.replaceChildren(
@@ -1319,7 +1337,7 @@ async function openInspector(id, initialTab = null, target = null) {
             { class: "diagnostic-grid" },
             ...[
               ["Состояние", outcomeLabel(ev)],
-              ["HTTP", ev.status || "—"],
+              ["HTTP", ev.status || ev.error?.status || "—"],
               [
                 "Операция",
                 ev.request_kind === "session_title" ? tr("Название сессии OpenCode") :
@@ -1335,19 +1353,14 @@ async function openInspector(id, initialTab = null, target = null) {
               ["Токены LLM", number(ev.usage?.total_tokens)],
               ...(ev.stop_phrase ? [
                 ["Стоп-фразы", tr(ev.stop_phrase.action === "deny" ? "Блокировать запрос" : "Только записать")],
+                ...(ev.stop_phrase.action !== "deny" && ev.stop_phrase.rule_name ? [["Название правила", ev.stop_phrase.rule_name]] : []),
+                ["Место срабатывания", tr(({system:"Системный текст", message:"Сообщение", tool:"Текст инструмента"})[ev.stop_phrase.field] || "Состояние неизвестно")],
                 ["ID правила", ev.stop_phrase.rule_id], ["Версия политики", ev.stop_phrase.revision],
               ] : []),
               ["Попытки", (ev.attempts || []).join(" → ") || "—"],
             ].flatMap(([k, v]) => [h("dt", {}, tr(k)), h("dd", {}, v)]),
           ),
-          ev.error
-            ? h(
-                "div",
-                { class: "event-error-banner" },
-                h("strong", {}, ev.error.kind),
-                h("p", {}, ev.error.message),
-              )
-            : h("p", { class: "hint" }, tr("Ошибок не зарегистрировано")),
+          requestErrorBanner(ev) || h("p", { class: "hint" }, tr("Ошибок не зарегистрировано")),
         ),
     };
     function select(key) {
@@ -1401,7 +1414,7 @@ async function openInspector(id, initialTab = null, target = null) {
         body,
       ),
     );
-    select(initialTab || (hasIssue(ev) ? "review" : "request"));
+    select(isStopPhraseBlock(ev) ? "diagnostics" : initialTab || (hasIssue(ev) ? "review" : "request"));
     if (!dlg.open) dlg.showModal();
     const record=Number.isInteger(target) ? body.querySelector('[data-ref-index="'+target+'"]') :
       [...body.querySelectorAll("[data-review-reason]")].find(node=>node.dataset.reviewReason===target);
