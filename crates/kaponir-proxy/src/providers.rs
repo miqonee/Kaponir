@@ -482,6 +482,13 @@ pub(crate) fn routes() -> Router<Shared> {
             post(refresh_connection),
         )
         .route("/api/v1/connections/{id}", put(update).delete(remove))
+        .route("/api/v1/ui/connections", get(connections).post(create))
+        .route("/api/v1/ui/connections/test", post(test_connection))
+        .route(
+            "/api/v1/ui/connections/{id}/models/refresh",
+            post(refresh_connection),
+        )
+        .route("/api/v1/ui/connections/{id}", put(update).delete(remove))
 }
 async fn list(State(st): State<Shared>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
     authorized(&st, &h, true)?;

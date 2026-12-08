@@ -82,7 +82,7 @@ def check_dashboard_filters(browser, base, traffic):
         route.fulfill(response=response, json=metrics)
 
     try:
-        page.route('**/api/v1/metrics', metrics_with_history)
+        page.route('**/api/v1/ui/metrics', metrics_with_history)
         page.goto(base + '/ui/#overview')
         current_bar = page.locator(f'#traffic-bar-hour-{hour}')
         previous_bar = page.locator(f'#traffic-bar-hour-{hour - 1}')
@@ -106,7 +106,7 @@ def check_dashboard_filters(browser, base, traffic):
         expect(summary).to_contain_text('Только ошибки')
         expect(results.locator('[data-request-detail]')).to_have_count(1)
         expect(results.locator('.session-children')).to_contain_text('HTTP 502')
-        with page.expect_response('**/api/v1/metrics'):
+        with page.expect_response('**/api/v1/ui/metrics'):
             current_bar.focus()
         expect(current_bar).to_be_focused()
         expect(current_bar).to_have_attribute('aria-pressed', 'true')

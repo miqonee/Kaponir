@@ -1467,7 +1467,7 @@ async function loadDashboard() {
   if (dashboardPending) return;
   dashboardPending = true;
   try {
-    const [metrics] = await Promise.all([api("/api/v1/metrics"), loadInfo()]);
+    const [metrics] = await Promise.all([api("/api/v1/ui/metrics"), loadInfo()]);
     dashboard = metrics;
     setConnected(true);
     $("#connection-error").hidden = true;
@@ -1541,6 +1541,7 @@ function renderSettings() {
         "Защита API-токеном",
         tr(info.api_token_required ? "Включена" : "Локальный доступ"),
       ],
+      ["Вход в панель", tr((info.ui_token_required ?? info.api_token_required) ? "По токену" : "Локальный доступ")],
       ["Записей в Vault", number(info.stats?.entries)],
       ["Активных правил", number(info.rules_count)],
     ].map(([k, v]) =>

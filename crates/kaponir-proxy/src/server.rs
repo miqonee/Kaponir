@@ -6,8 +6,8 @@
 use crate::traffic::Span;
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Json, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Json, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -15,6 +15,7 @@ use futures_util::{Stream, StreamExt};
 use kaponir_core::{Escape, Format, Input, Scope, StreamRestorer};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, atomic::Ordering::Relaxed};
 
@@ -57,6 +58,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/v1/deanonymize", post(api_deanonymize))
         .route("/api/v1/deanonymize/stream", post(api_deanonymize_stream))
         .route("/api/v1/metrics", get(crate::metrics::snapshot))
+        .route("/api/v1/ui/metrics", get(crate::metrics::snapshot))
         .route("/metrics", get(crate::metrics::prometheus))
         .route("/healthz", get(|| async { "ok" }))
         .merge(crate::web::routes())
@@ -68,6 +70,10 @@ pub fn router(state: Shared) -> Router {
         .merge(crate::providers::routes())
         .merge(crate::image_protection::routes())
         .layer(DefaultBodyLimit::max(64 << 20))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            local_panel_auth,
+        ))
         .layer(middleware::from_fn_with_state(state.clone(), guard_host))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -80,7 +86,7 @@ pub fn router(state: Shared) -> Router {
 async fn observe_request(State(st): State<Shared>, req: Request, next: Next) -> Response {
     let path = req.uri().path();
     let ui_api = path.starts_with("/api/v1/ui/");
-    let observe = path != "/api/v1/metrics"
+    let observe = !matches!(path, "/api/v1/metrics" | "/api/v1/ui/metrics")
         && (path.starts_with("/api/v1/") || path.starts_with("/v1/") || path.starts_with("/p/"));
     let started = std::time::Instant::now();
     let mut response = next.run(req).await;
@@ -104,6 +110,81 @@ async fn observe_request(State(st): State<Shared>, req: Request, next: Next) -> 
         );
     }
     response
+}
+
+// This extension is installed only by serve_until from the actual listener.
+#[derive(Clone, Copy)]
+pub(crate) struct ListeningAddr(pub SocketAddr);
+
+/// The panel has its own route namespace. A direct local browser may use it
+/// without a login prompt only after the owner opts in at startup. Public API
+/// and provider proxy routes never get an internal credential.
+async fn local_panel_auth(State(st): State<Shared>, mut req: Request, next: Next) -> Response {
+    let h = req.headers();
+    if !st.cfg.ui_token_required
+        && req.uri().path().starts_with("/api/v1/ui/")
+        && !panel_requires_bearer(req.method(), req.uri().path())
+        && req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .is_some_and(|peer| peer.0.ip().is_loopback())
+        && req
+            .extensions()
+            .get::<ListeningAddr>()
+            .is_some_and(|local| {
+                local.0.ip().is_loopback() && direct_panel_fetch(h, local.0.port())
+            })
+        && let Some(token) = st.cfg.api_token.as_deref()
+        && let Ok(mut bearer) = HeaderValue::from_str(&format!("Bearer {token}"))
+    {
+        bearer.set_sensitive(true);
+        req.headers_mut().insert(header::AUTHORIZATION, bearer);
+    }
+    next.run(req).await
+}
+
+fn panel_requires_bearer(method: &Method, path: &str) -> bool {
+    // The local panel grant is not permission to export or change the API
+    // token or to select a process environment credential for an S1 backend.
+    path.starts_with("/api/v1/ui/config/")
+        || (*method != Method::GET
+            && matches!(
+                path,
+                "/api/v1/ui/s1" | "/api/v1/ui/categorization" | "/api/v1/ui/categorization/test"
+            ))
+}
+
+fn direct_panel_fetch(h: &HeaderMap, port: u16) -> bool {
+    fn one<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
+        let all = h.get_all(name);
+        let mut v = all.iter();
+        let value = v.next()?.to_str().ok()?;
+        v.next().is_none().then_some(value)
+    }
+
+    if one(h, "sec-fetch-site") != Some("same-origin")
+        || one(h, "sec-fetch-dest") != Some("empty")
+        || h.keys().any(|name| {
+            matches!(name.as_str(), "forwarded" | "via" | "x-real-ip")
+                || name.as_str().starts_with("x-forwarded-")
+        })
+    {
+        return false;
+    }
+    let Some(host) = one(h, "host") else {
+        return false;
+    };
+    let Ok(authority) = host.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    if authority.as_str().contains('@')
+        || !loopback_host(authority.host())
+        || authority.port_u16().unwrap_or(80) != port
+    {
+        return false;
+    }
+    !h.contains_key(header::ORIGIN)
+        || one(h, "origin").is_some_and(|origin| origin == format!("http://{host}"))
 }
 
 /// Защита от DNS rebinding: без токена сервер доверяет только запросам на loopback-имя.

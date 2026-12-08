@@ -1,4 +1,5 @@
 //! Image and PDF protection in the request path. OCR data never enters the text vault or S1.
+mod deadlines;
 mod layout;
 mod ocr;
 mod pdf;
@@ -25,6 +26,7 @@ use crate::{
     Shared,
     traffic::{EventInspector, Span, now_ms},
 };
+use deadlines::{FileBudget, RasterBudget, TimeoutScope, bounded};
 pub use raster::Rect;
 pub(crate) use web::routes;
 
@@ -79,7 +81,11 @@ pub struct Settings {
     pub approved_recipient: String,
     pub max_mib: u32,
     pub max_megapixels: u32,
-    pub timeout_ms: u64,
+    /// Compatibility only: old installations retain their original whole-request limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    pub photo_timeout_ms: Option<u64>,
+    pub pdf_timeout_ms: Option<u64>,
     pub parallelism: usize,
     pub queue_limit: usize,
     pub url_mask: UrlMask,
@@ -99,7 +105,9 @@ impl Default for Settings {
             approved_recipient: String::new(),
             max_mib: 16,
             max_megapixels: 20,
-            timeout_ms: 20_000,
+            timeout_ms: None,
+            photo_timeout_ms: None,
+            pdf_timeout_ms: None,
             parallelism: 2,
             queue_limit: 8,
             url_mask: UrlMask::Full,
@@ -121,7 +129,7 @@ impl Settings {
             && self.approved_recipient.len() <= 2048
             && (1..=24).contains(&self.max_mib)
             && (1..=32).contains(&self.max_megapixels)
-            && (250..=60_000).contains(&self.timeout_ms)
+            && self.valid_timeouts()
             && (1..=4).contains(&self.parallelism)
             && self.queue_limit <= 32
             && (1..=168).contains(&self.original_hours)
@@ -134,16 +142,6 @@ impl Settings {
     }
     fn max_pdf_pixels(&self) -> u64 {
         self.max_pixels() * 2
-    }
-    fn timeout(&self) -> Duration {
-        Duration::from_millis(self.timeout_ms)
-    }
-    fn request_timeout(&self, has_pdf: bool) -> Duration {
-        if has_pdf {
-            (self.timeout() * 2).min(Duration::from_secs(60))
-        } else {
-            self.timeout()
-        }
     }
 }
 
@@ -238,6 +236,8 @@ impl Code {
 pub(crate) struct Failure {
     pub code: Code,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_scope: Option<TimeoutScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub field: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attachment: Option<usize>,
@@ -246,8 +246,15 @@ impl Failure {
     fn new(code: Code) -> Self {
         Self {
             code,
+            timeout_scope: None,
             field: None,
             attachment: None,
+        }
+    }
+    fn timeout(scope: TimeoutScope) -> Self {
+        Self {
+            timeout_scope: Some(scope),
+            ..Self::new(Code::Timeout)
         }
     }
     fn field(key: &str) -> Self {
@@ -267,7 +274,10 @@ impl Failure {
                 "{} ({field}). The request was stopped.",
                 self.code.message()
             ),
-            None => self.code.message().to_owned(),
+            None => self
+                .timeout_scope
+                .map_or_else(|| self.code.message(), TimeoutScope::message)
+                .to_owned(),
         };
         crate::server::error(self.code.status(), message)
             .with_details(serde_json::to_value(self).expect("OCR error metadata"))
@@ -555,7 +565,8 @@ impl Service {
             .private_setting(SETTINGS)?
             .map(|bytes| serde_json::from_slice(&bytes))
             .transpose()?
-            .unwrap_or_else(|| config.clone());
+            .unwrap_or_else(|| config.clone())
+            .resolve_timeouts();
         anyhow::ensure!(settings.checked(), "invalid image protection settings");
         vault.clean_traffic_images(now_ms(), true)?;
         Ok(Self {
@@ -761,6 +772,7 @@ impl PageProtection<'_> {
         page: InputPage,
         page_threads: Option<usize>,
         report_stages: bool,
+        raster_budget: RasterBudget,
     ) -> Result<(ProcessedPage, PageTimings), Failure> {
         let InputPage {
             raster: Raster {
@@ -802,7 +814,14 @@ impl PageProtection<'_> {
             let ocr_started = Instant::now();
             let mut text = self
                 .backend
-                .read(self.st, self.settings, input, w, h, page_threads)
+                .read(
+                    self.st,
+                    self.settings,
+                    input,
+                    (w, h),
+                    page_threads,
+                    raster_budget,
+                )
                 .await?;
             timings.ocr = Some(ocr_started..Instant::now());
             text.native_text = native_text;
@@ -868,44 +887,108 @@ impl Processed {
     }
 }
 
+struct Prepared {
+    source: Decoded,
+    attachment: Attachment,
+    budget: FileBudget,
+}
+
+struct DecodeLimits {
+    remaining_bytes: usize,
+    remaining_pixels: u64,
+    save_originals: bool,
+}
+
+impl DecodeLimits {
+    fn decode(&mut self, image: InputImage, pdf: bool) -> Result<Decoded, Failure> {
+        if pdf {
+            return image
+                .decode(&mut self.remaining_bytes, Code::InvalidPdf)
+                .map(Decoded::Pdf);
+        }
+        let bytes = image.decode(&mut self.remaining_bytes, Code::InvalidImage)?;
+        let source = raster::open(&bytes, &mut self.remaining_pixels)?;
+        let mime = source.mime;
+        Ok(Decoded::Image(Raster {
+            pixels: source.decode()?,
+            original: self.save_originals.then_some((bytes, mime)),
+        }))
+    }
+}
+
 async fn decode(
     work: &Work,
     images: Vec<InputImage>,
     metadata: Vec<Attachment>,
     settings: &Settings,
-) -> Result<Vec<(Decoded, Attachment)>, Failure> {
-    let mut remaining_bytes = settings.max_bytes();
-    let mut remaining_pixels = settings.max_pixels();
-    let save_originals = settings.save_originals;
-    work.cpu(move |cancelled| {
-        images
-            .into_iter()
-            .zip(metadata)
-            .enumerate()
-            .map(|(i, (image, attachment))| {
-                let decoded = || {
-                    if cancelled.load(Relaxed) {
-                        return Err(Failure::new(Code::Cancelled));
-                    }
-                    if attachment.pdf.is_some() {
-                        return image
-                            .decode(&mut remaining_bytes, Code::InvalidPdf)
-                            .map(Decoded::Pdf);
-                    }
-                    let bytes = image.decode(&mut remaining_bytes, Code::InvalidImage)?;
-                    let source = raster::open(&bytes, &mut remaining_pixels)?;
-                    let mime = source.mime;
-                    let pixels = source.decode()?;
-                    Ok(Decoded::Image(Raster {
-                        pixels,
-                        original: save_originals.then_some((bytes, mime)),
-                    }))
-                };
-                Ok((decoded().map_err(|e| e.at(i))?, attachment))
+) -> Result<Vec<Prepared>, Failure> {
+    // Keep batch preflight: reject invalid inline encodings, excessive input
+    // bytes/pixels and unreadable raster files before sending the first raster.
+    let mut limits = DecodeLimits {
+        remaining_bytes: settings.max_bytes(),
+        remaining_pixels: settings.max_pixels(),
+        save_originals: settings.save_originals,
+    };
+    let inputs = images.into_iter().zip(metadata).enumerate();
+    if let Some(worker_ms) = settings.timeout_ms {
+        // As before, preflight is one blocking job, covered only by the
+        // enclosing request deadline, with cancellation between attachments.
+        return work
+            .cpu(move |cancelled| {
+                inputs
+                    .map(|(i, (image, attachment))| {
+                        if cancelled.load(Relaxed) {
+                            return Err(Failure::new(Code::Cancelled).at(i));
+                        }
+                        let source = limits
+                            .decode(image, attachment.pdf.is_some())
+                            .map_err(|e| e.at(i))?;
+                        Ok(Prepared {
+                            source,
+                            attachment,
+                            budget: FileBudget::Legacy { worker_ms },
+                        })
+                    })
+                    .collect()
             })
-            .collect()
-    })
-    .await
+            .await;
+    }
+    let mut prepared = Vec::with_capacity(inputs.len());
+    for (i, (image, attachment)) in inputs {
+        let pdf = attachment.pdf.is_some();
+        let scope = if pdf {
+            TimeoutScope::Pdf
+        } else {
+            TimeoutScope::Photo
+        };
+        let budget = settings.separate_file_timeout(pdf);
+        let started = Instant::now();
+        let decoded = work.cpu(move |_| {
+            let source = limits.decode(image, pdf)?;
+            Ok((source, limits))
+        });
+        let (source, updated_limits) =
+            bounded(budget, scope, decoded).await.map_err(|e| e.at(i))?;
+        limits = updated_limits;
+        prepared.push(Prepared {
+            source,
+            attachment,
+            budget: FileBudget::Separate {
+                remaining: budget.saturating_sub(started.elapsed()),
+                scope,
+            },
+        });
+    }
+    Ok(prepared)
+}
+
+struct Batch {
+    timings: Timings,
+    current: usize,
+    encoded_size: usize,
+    wire_size: usize,
+    remaining_pdf_pages: usize,
+    remaining_pdf_pixels: u64,
 }
 
 async fn process(
@@ -916,7 +999,13 @@ async fn process(
     metadata: Vec<Attachment>,
     started: Instant,
 ) -> Result<(Vec<Processed>, Timings), Failure> {
-    let ticket = Arc::new(Ticket::acquire(st.images.queue.clone(), &settings).await?);
+    let waiting = Ticket::acquire(st.images.queue.clone(), &settings);
+    let ticket = Arc::new(if settings.timeout_ms.is_some() {
+        // The legacy request cap already includes the entire queue wait.
+        waiting.await?
+    } else {
+        bounded(deadlines::QUEUE_TIMEOUT, TimeoutScope::Queue, waiting).await?
+    });
     let mut timings = Timings {
         wait_ms: elapsed(started),
         ..Timings::default()
@@ -948,13 +1037,56 @@ async fn process(
         original_size: Mutex::default(),
     };
     let mut output = Vec::with_capacity(images.len());
-    let mut encoded_size = 0;
-    let mut wire_size = 0;
-    let mut current = 0;
-    let mut remaining_pdf_pages = MAX_PDF_PAGES;
-    let mut remaining_pdf_pixels = settings.max_pdf_pixels();
-    for (image, attachment) in images {
-        let first = current;
+    let mut batch = Batch {
+        timings,
+        current: 0,
+        encoded_size: 0,
+        wire_size: 0,
+        remaining_pdf_pages: MAX_PDF_PAGES,
+        remaining_pdf_pixels: settings.max_pdf_pixels(),
+    };
+    for prepared in images {
+        let first = batch.current;
+        let processed = prepared
+            .budget
+            .run(|raster_budget| {
+                batch.protect_file(
+                    &protection,
+                    &work,
+                    parallel_threads,
+                    prepared,
+                    raster_budget,
+                )
+            })
+            .await
+            .map_err(|e| {
+                if e.attachment.is_none() {
+                    e.at(first)
+                } else {
+                    e
+                }
+            })?;
+        output.push(processed);
+    }
+    Ok((output, batch.timings))
+}
+
+impl Batch {
+    async fn protect_file(
+        &mut self,
+        protection: &PageProtection<'_>,
+        work: &Work,
+        parallel_threads: Option<usize>,
+        prepared: Prepared,
+        raster_budget: RasterBudget,
+    ) -> Result<Processed, Failure> {
+        let Prepared {
+            source: image,
+            attachment,
+            ..
+        } = prepared;
+        let (st, settings, span) = (protection.st, protection.settings, protection.span);
+        let first = self.current;
         let (mut renderer, mut raster, attachments) = match image {
             Decoded::Image(raster) => (None, Some(raster), vec![attachment]),
             Decoded::Pdf(bytes) => {
@@ -965,15 +1097,15 @@ async fn process(
                 let renderer = pdf::Renderer::open(
                     &st.images.local.python(),
                     &bytes,
-                    remaining_pdf_pages,
+                    self.remaining_pdf_pages,
                     settings.max_pixels(),
-                    &mut remaining_pdf_pixels,
+                    &mut self.remaining_pdf_pixels,
                 )
                 .await
                 .map_err(|e| e.at(first))?;
-                timings.decode_ms += elapsed(started);
+                self.timings.decode_ms += elapsed(started);
                 let total = renderer.len();
-                remaining_pdf_pages -= total;
+                self.remaining_pdf_pages -= total;
                 let attachments: Vec<_> = (1..=total)
                     .map(|number| {
                         let mut page = attachment.clone();
@@ -1009,17 +1141,17 @@ async fn process(
             } else {
                 None
             };
-            let i = current;
-            current += if spare.is_some() { 2 } else { 1 };
+            let i = self.current;
+            self.current += if spare.is_some() { 2 } else { 1 };
             if let Some(span) = span {
                 update(span, |audit| {
-                    audit.current = current;
+                    audit.current = self.current;
                     audit.stage = Stage::Reading;
-                    audit.timings = timings;
+                    audit.timings = self.timings;
                 });
             }
             let page = if let Some(renderer) = &mut renderer {
-                InputPage::render(renderer, index, attachment, &mut timings)
+                InputPage::render(renderer, index, attachment, &mut self.timings)
                     .await
                     .map_err(|e| e.at(i))?
             } else {
@@ -1038,19 +1170,19 @@ async fn process(
                 };
                 let (next, attachment) = attachments.next().expect("paired PDF page");
                 let renderer = renderer.as_mut().expect("PDF renderer for paired pages");
-                let next_page = InputPage::render(renderer, next, attachment, &mut timings)
+                let next_page = InputPage::render(renderer, next, attachment, &mut self.timings)
                     .await
                     .map_err(|e| e.at(i + 1))?;
                 let (first, second) = tokio::try_join!(
                     async {
                         protection
-                            .redact(&work, page, threads, false)
+                            .redact(work, page, threads, false, raster_budget)
                             .await
                             .map_err(|e| e.at(i))
                     },
                     async {
                         protection
-                            .redact(&second_work, next_page, threads, false)
+                            .redact(&second_work, next_page, threads, false, raster_budget)
                             .await
                             .map_err(|e| e.at(i + 1))
                     },
@@ -1058,7 +1190,7 @@ async fn process(
                 (first, Some(second))
             } else {
                 let first = protection
-                    .redact(&work, page, threads, true)
+                    .redact(work, page, threads, true, raster_budget)
                     .await
                     .map_err(|e| e.at(i))?;
                 (first, None)
@@ -1067,14 +1199,14 @@ async fn process(
                 .as_ref()
                 .map_or(0, |(_, timings)| first.1.ocr_overlap_ms(timings));
             for (offset, (page, page_timings)) in std::iter::once(first).chain(second).enumerate() {
-                encoded_size += page.png.len();
-                if encoded_size > raster::MAX_PNG_BYTES {
+                self.encoded_size += page.png.len();
+                if self.encoded_size > raster::MAX_PNG_BYTES {
                     return Err(Failure::new(Code::Limits).at(i + offset));
                 }
-                page_timings.record(&mut timings);
+                page_timings.record(&mut self.timings);
                 pages.push(page);
             }
-            timings.ocr_ms = timings.ocr_ms.saturating_sub(overlap);
+            self.timings.ocr_ms = self.timings.ocr_ms.saturating_sub(overlap);
         }
         let pdf = if let Some(renderer) = renderer {
             renderer.finish().await.map_err(|e| e.at(first))?;
@@ -1085,23 +1217,22 @@ async fn process(
             let bytes = pdf::assemble(
                 &st.images.local.python(),
                 pages.iter().map(|page| page.png.as_slice()),
-                raster::MAX_PNG_BYTES - wire_size,
+                raster::MAX_PNG_BYTES - self.wire_size,
             )
             .await
             .map_err(|e| e.at(first))?;
-            timings.encode_ms += elapsed(encoding_started);
+            self.timings.encode_ms += elapsed(encoding_started);
             Some(bytes)
         } else {
             None
         };
         let processed = Processed { pages, pdf };
-        wire_size += processed.payload().len();
-        if wire_size > raster::MAX_PNG_BYTES {
+        self.wire_size += processed.payload().len();
+        if self.wire_size > raster::MAX_PNG_BYTES {
             return Err(Failure::new(Code::Limits).at(first));
         }
-        output.push(processed);
+        Ok(processed)
     }
-    Ok((output, timings))
 }
 
 pub(crate) async fn protect(
@@ -1122,8 +1253,11 @@ pub(crate) async fn protect(
         .take(MAX_IMAGES)
         .map(|b| b.disposition.clone())
         .collect();
-    let timeout =
-        settings.request_timeout(metadata.iter().any(|attachment| attachment.pdf.is_some()));
+    let pdfs = metadata
+        .iter()
+        .filter(|attachment| attachment.pdf.is_some())
+        .count();
+    let timeout = settings.request_timeout(metadata.len() - pdfs, pdfs);
     let audit = Audit {
         attachments: metadata.clone(),
         stage: if settings.enabled {
@@ -1223,10 +1357,7 @@ pub(crate) async fn protect(
         .map_err(|_| Failure::new(Code::Storage))?;
         Ok((output, timings))
     };
-    match tokio::time::timeout(timeout, result)
-        .await
-        .unwrap_or_else(|_| Err(Failure::new(Code::Timeout)))
-    {
+    match bounded(timeout, TimeoutScope::Request, result).await {
         Ok((processed, timings)) => {
             for (block, item) in blocks.iter().zip(&processed) {
                 block.replace(body, item.payload());
@@ -1255,6 +1386,24 @@ pub(crate) async fn protect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn queue_deadline_releases_the_waiter_without_processing_a_file() {
+        let queue = Arc::new(Queue::default());
+        let settings = Settings {
+            parallelism: 1,
+            queue_limit: 1,
+            ..Settings::default()
+        };
+        let active = Ticket::acquire(queue.clone(), &settings).await.unwrap();
+        let queued = Ticket::acquire(queue.clone(), &settings);
+        let result = bounded(Duration::from_millis(5), TimeoutScope::Queue, queued).await;
+        let failure = result.err().expect("the only slot is still held");
+        assert_eq!(failure.timeout_scope, Some(TimeoutScope::Queue));
+        assert_eq!(queue.counts.lock().unwrap().waiting, 0);
+        drop(active);
+        assert!(Ticket::acquire(queue, &settings).await.is_ok());
+    }
 
     #[tokio::test]
     async fn a_pdf_pair_leaves_the_next_free_slot_to_a_queued_request() {

@@ -235,6 +235,12 @@ pub(crate) fn routes() -> Router<Shared> {
         .route("/api/v1/ui/rule-packs", get(pack_catalog).put(toggle_pack))
         .route("/api/v1/ui/rules/preview", post(preview_rule))
         .route("/api/v1/rules", get(rules).post(add_rule))
+        .route("/api/v1/ui/rules", get(rules).post(add_rule))
+        .route(
+            "/api/v1/ui/rules/{scope}/{index}",
+            delete(remove_rule).patch(update_rule_pattern),
+        )
+        .route("/api/v1/ui/rules/{scope}/domains", put(set_domains))
         .route(
             "/api/v1/rules/{scope}/{index}",
             delete(remove_rule).patch(update_rule_pattern),
@@ -471,6 +477,7 @@ async fn info(State(st): State<Shared>, headers: HeaderMap) -> ApiResult {
         "unique_entities": stats.entries,
         "review_pending": review_pending,
         "api_token_required": st.cfg.api_token.is_some(),
+        "ui_token_required": st.cfg.ui_token_required && st.cfg.api_token.is_some(),
         "upstreams": {
             "openai": reqwest::Url::parse(openai.as_ref().map_or(st.cfg.openai_upstream.as_str(), |p| p.base_url.as_str())).ok().and_then(|u| u.host_str().map(str::to_owned)),
             "anthropic": reqwest::Url::parse(anthropic.as_ref().map_or(st.cfg.anthropic_upstream.as_str(), |p| p.base_url.as_str())).ok().and_then(|u| u.host_str().map(str::to_owned)),

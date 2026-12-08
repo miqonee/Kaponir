@@ -1529,6 +1529,142 @@ async fn assets_and_host_guard() {
 }
 
 #[tokio::test]
+async fn optional_token_is_for_the_direct_local_panel_only() {
+    let st = || {
+        Arc::new(
+            State::new(
+                engine(&[], None),
+                SqliteVault::open_in_memory(&[1; 32]).unwrap(),
+                "me",
+                ProxyConfig {
+                    api_token: Some("synthetic-panel-api-token".into()),
+                    ui_token_required: false,
+                    ..ProxyConfig::default()
+                },
+            )
+            .unwrap()
+            .with_control(Box::<MemControl>::default()),
+        )
+    };
+    let nonlocal = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let error = kaponir_proxy::serve_on(st(), nonlocal).await.unwrap_err();
+    assert!(error.to_string().contains("requires a loopback listener"));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(kaponir_proxy::serve_on(st(), listener));
+    let client = reqwest::Client::new();
+    let panel_fetch = |path: &str| {
+        client
+            .get(format!("{base}{path}"))
+            .header("sec-fetch-site", "same-origin")
+            .header("sec-fetch-dest", "empty")
+    };
+    for path in [
+        "/api/v1/ui/info",
+        "/api/v1/ui/rules",
+        "/api/v1/ui/connections",
+        "/api/v1/ui/metrics",
+    ] {
+        let result = panel_fetch(path).send().await.unwrap();
+        assert_eq!(result.status(), 200, "{path}");
+        let body = result.text().await.unwrap();
+        assert!(!body.contains("synthetic-panel-api-token"));
+        if path.ends_with("/info") {
+            let body: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["api_token_required"], true);
+            assert_eq!(body["ui_token_required"], false);
+        }
+    }
+    for path in [
+        "/api/v1/rules",
+        "/api/v1/connections",
+        "/api/v1/metrics",
+        "/v1/models",
+    ] {
+        assert_eq!(
+            panel_fetch(path).send().await.unwrap().status(),
+            401,
+            "{path}"
+        );
+    }
+    let client_api = client
+        .post(format!("{base}/api/v1/anonymize"))
+        .header("sec-fetch-site", "same-origin")
+        .header("sec-fetch-dest", "empty")
+        .json(&json!({"text":"A synthetic payload for an auth check"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(client_api.status(), 401);
+    for (path, body) in [
+        ("/api/v1/ui/config/export", json!({"include_secrets":true})),
+        ("/api/v1/ui/config/import", json!({})),
+    ] {
+        for credential in [None, Some("stale-panel-token")] {
+            let mut req = client
+                .post(format!("{base}{path}"))
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-dest", "empty")
+                .header("origin", &base)
+                .json(&body);
+            if let Some(credential) = credential {
+                req = req.bearer_auth(credential);
+            }
+            assert_eq!(req.send().await.unwrap().status(), 401, "{path}");
+        }
+    }
+    let s1 = client
+        .put(format!("{base}/api/v1/ui/s1"))
+        .header("sec-fetch-site", "same-origin")
+        .header("sec-fetch-dest", "empty")
+        .json(&json!({"settings":kaponir_s1::Settings::default()}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(s1.status(), 401);
+    for (method, path) in [
+        (reqwest::Method::PUT, "/api/v1/ui/categorization"),
+        (reqwest::Method::POST, "/api/v1/ui/categorization/test"),
+    ] {
+        let result = client
+            .request(method, format!("{base}{path}"))
+            .header("sec-fetch-site", "same-origin")
+            .header("sec-fetch-dest", "empty")
+            .json(&json!({"settings":{}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.status(), 401, "{path}");
+    }
+    let path = "/api/v1/ui/info";
+    let wrong_contexts = [
+        client.get(format!("{base}{path}")),
+        client
+            .get(format!("{base}{path}"))
+            .header("sec-fetch-site", "cross-site")
+            .header("sec-fetch-dest", "empty"),
+        panel_fetch(path).header("origin", "http://localhost:9999"),
+        panel_fetch(path).header("host", "localhost:9999"),
+        panel_fetch(path).header("forwarded", "proto=http"),
+    ];
+    for r in wrong_contexts {
+        assert_eq!(r.send().await.unwrap().status(), 401);
+    }
+    assert_eq!(
+        client
+            .get(format!("{base}/api/v1/metrics"))
+            .bearer_auth("synthetic-panel-api-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn metrics_are_authenticated_and_do_not_expose_text() {
     let base = spawn(Some("metrics-secret")).await;
     let client = reqwest::Client::new();

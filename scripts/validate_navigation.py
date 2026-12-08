@@ -31,7 +31,7 @@ def use_sample_traffic(page):
             rows.append(row)
         data['traffic'].update(active=[], events=rows)
         route.fulfill(response=response, json=data)
-    page.route('**/api/v1/metrics', serve)
+    page.route('**/api/v1/ui/metrics', serve)
 
 
 def check_navigation(page, output):

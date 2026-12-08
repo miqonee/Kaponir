@@ -1516,6 +1516,12 @@ fn serve(home: &Home, a: ServeArgs, open: bool) -> Result<ExitCode> {
         .to_socket_addrs()
         .with_context(|| format!("listen `{}`", s.listen))?
         .collect();
+    if !s.ui_token_required && (addrs.is_empty() || !addrs.iter().all(|a| a.ip().is_loopback())) {
+        bail!("serve.ui_token_required=false requires a direct loopback listener");
+    }
+    if !s.ui_token_required && s.api_token.as_ref().is_none_or(String::is_empty) {
+        bail!("serve.ui_token_required=false requires an API token for non-panel routes");
+    }
     if s.api_token.is_none() && !addrs.iter().all(|a| a.ip().is_loopback()) {
         bail!(
             "refusing to listen on {} without a token: the API can restore originals. \

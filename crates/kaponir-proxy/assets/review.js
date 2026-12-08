@@ -725,7 +725,7 @@ function ruleConflict(rule, finding, disabled = false) {
 }
 
 async function editFindingRule(target, finding) {
-  const sets = await api("/api/v1/rules");
+  const sets = await api("/api/v1/ui/rules");
   const set = sets.find(set => set.scope === target.scope);
   const rule = set?.file.rule?.[set.rule_indices.indexOf(target.index)] || set?.file.corp.rule?.[set.domain_indices.indexOf(target.index)];
   if (!rule || rule.disabled || (rule.id || "") !== target.id || rule.value !== target.value ||
