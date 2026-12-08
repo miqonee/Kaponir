@@ -13,6 +13,7 @@ services:
       KAPONIR_API_TOKEN: ${KAPONIR_API_TOKEN:?Set KAPONIR_API_TOKEN}
       KAPONIR_VAULT_KEY:
       KAPONIR_VAULT_KEY_FILE:
+      KAPONIR_PUBLIC_URL: ${KAPONIR_PUBLIC_URL:-}
       KAPONIR_WORKER_URL: http://worker:8788
       KAPONIR_DATASET_ENABLED: ${KAPONIR_DATASET_ENABLED:-}
       KAPONIR_WORKER_TOKEN: ${KAPONIR_WORKER_TOKEN:-${KAPONIR_API_TOKEN}}
@@ -39,7 +40,10 @@ services:
     volumes:
       - kaponir-data:/data
       - kaponir-models:/models
-      - ${KAPONIR_INPUT_DIR:-./documents}:/inputs:ro
+      - type: bind
+        source: ${KAPONIR_INPUT_DIR:-./documents}
+        target: /inputs
+        read_only: true
     depends_on:
       - kaponir
     restart: unless-stopped

@@ -7,6 +7,7 @@ services:
     environment:
       KAPONIR_API_TOKEN: ${KAPONIR_API_TOKEN:?}
       KAPONIR_WORKER_TOKEN: ${KAPONIR_WORKER_TOKEN:?}
+      KAPONIR_PUBLIC_URL: ${KAPONIR_PUBLIC_URL:-}
       KAPONIR_WORKER_URL: http://worker:8788
       NO_PROXY: "localhost,127.0.0.1,::1,kaponir,worker"
     volumes: [data:/data]

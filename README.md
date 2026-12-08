@@ -62,6 +62,8 @@ Open `http://127.0.0.1:8787/ui/`. Retrieve your first login token with `docker c
 
 Compose starts the official proxy, OCR worker and update agent. The next compatible release appears as **Update to vX.Y.Z** above the theme and language controls. Click the installed version to check manually, or change the schedule under **Administration → Community updates**. [Update guide](docs/UPDATE.md)
 
+Behind a reverse proxy, set `KAPONIR_PUBLIC_URL=https://kaponir.example.com` to show that origin in CLI startup links and client examples. This does not change the listener, authentication, TLS, or worker connections. Use a host with an optional port, without a path or credentials.
+
 ### Install without a checkout
 
 On Linux, or in a WSL2 Linux terminal on Windows, start Docker with Compose v2 and run this once. The host needs Python 3.8+ and systemd or a running cron service.

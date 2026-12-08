@@ -15,6 +15,7 @@ services:
     tmpfs: [/tmp]
     environment:
       KAPONIR_PORT: ${KAPONIR_PORT:-8787}
+      KAPONIR_PUBLIC_URL: ${KAPONIR_PUBLIC_URL:-}
       KAPONIR_API_TOKEN: ${KAPONIR_API_TOKEN:-}
       KAPONIR_WORKER_TOKEN: ${KAPONIR_WORKER_TOKEN:-}
       KAPONIR_DATASET_ENABLED: ${KAPONIR_DATASET_ENABLED:-}
@@ -29,7 +30,10 @@ services:
         bind: {create_host_path: false}
       - ./deploy/managed/pins:/pins
       - updater-state:/state
-      - ${KAPONIR_INPUT_DIR:-./documents}:/inputs:ro
+      - type: bind
+        source: ${KAPONIR_INPUT_DIR:-./documents}
+        target: /inputs
+        read_only: true
     healthcheck:
       test: ["CMD", "python3", "-c", "import os,time; assert time.time()-os.stat('/tmp/connected').st_mtime < 45"]
       interval: 10s
