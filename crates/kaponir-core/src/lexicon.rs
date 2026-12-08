@@ -13,6 +13,8 @@ pub struct Lexicon {
     pub public_package_files: HashSet<String>,
     /// Opt-in component-bounded pattern for filenames in Effect’s dist tree.
     pub effect_dist_paths: bool,
+    /// Opt-in exclusions from the generic PATH detector only.
+    pub filename_exception_extensions: HashSet<String>,
     /// Directories whose ordinary filename components have been reviewed as a group.
     pub reviewed_directories: HashSet<String>,
     /// Безопасные слова в нижнем регистре (allowlist для структурных слотов).
@@ -142,6 +144,8 @@ impl Lexicon {
         self.reviewed_directories
             .extend(o.reviewed_directories.iter().cloned());
         self.effect_dist_paths |= o.effect_dist_paths;
+        self.filename_exception_extensions
+            .extend(o.filename_exception_extensions.iter().cloned());
         self.public_package_files
             .extend(o.public_package_files.iter().cloned());
         self.words.extend(o.words.iter().cloned());

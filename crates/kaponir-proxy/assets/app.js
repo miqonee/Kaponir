@@ -1900,6 +1900,7 @@ const PUBLIC_PACKS = {
   'effect-types-v1': ['Файлы типов Effect (старый список)', 'Пропускает опубликованные файлы типов в node_modules/effect/dist/. Домашний каталог и путь проекта проверяются отдельно.'],
   'effect-nested-types-v1': ['Вложенные модули Effect (старый список)', 'Распознаёт файлы типов во вложенных каталогах Effect по точному пути. Можно включить независимо от основного пакета.'],
   'developer-docs-v1': ['Домены документации разработчика', 'Распознаёт домены из списка как публичные. Корпоративное правило домена имеет приоритет. Путь и параметры URL проверяются отдельно.'],
+  'filename-extensions-v1': ['Расширения файлов', 'Пропускает только эвристическое совпадение по имени файла выбранного формата. Содержимое, другие части пути и явные правила проверяются как обычно.'],
   'linux-commands-v1': ['Стандартные команды Linux', 'Фоновый анализ пропускает соседние строки списка известных команд /usr/bin. Отдельная команда или путь в аргументе остаются на проверке.'],
 };
 const DATA_PACK_NAMES = {
@@ -1925,7 +1926,17 @@ function packCard(pack, isPublic, expanded, editable) {
   if (isPublic) {
     const details = h('details', {}, h('summary', {}, tr('Состав пакета · {{0}}', [pack.entries.length])));
     const render = () => {
-      if (details.open && !details.querySelector('ul')) {
+      if (!details.open || details.children.length > 1) return;
+      if (Array.isArray(pack.selected)) {
+        const options = h('fieldset', {class:'pack-extensions'}, h('legend', {}, tr('Форматы файлов')));
+        for (const ext of pack.entries) {
+          const input = h('input', {type:'checkbox', checked:pack.selected.includes(ext),
+            disabled:!editable || packSaving, 'data-pack-extension':ext,
+            onchange:ev => savePack(key, ev.target.checked, ext)});
+          options.append(h('label', {}, input, h('code', {}, '.' + ext)));
+        }
+        details.append(options);
+      } else {
         const prefix = pack.legacy ? 'node_modules/' : '';
         details.append(h('ul', {class:'pack-entries'}, pack.entries.map(entry => h('li', {}, h('code', {}, prefix + entry)))));
       }
@@ -1952,7 +1963,7 @@ async function loadPackCatalog() {
       const expanded = new Set([...list.querySelectorAll('details[open]')].map(el => el.closest('article').dataset.key));
       const focused = document.activeElement;
       const focusKey = focused.closest('.pack-card')?.dataset.key;
-      const focusPart = focused.matches('summary') ? 'summary' : '[role=switch]';
+      const focusPart = focused.matches('summary') ? 'summary' : packControlSelector(focused.dataset.packExtension);
       list.replaceChildren(...packs.map(p => packCard(p, isPublic, expanded.has('public/' + p.id), data.editable)));
       section.hidden = !packs.length;
       if (focusKey && document.activeElement === document.body)
@@ -1962,25 +1973,29 @@ async function loadPackCatalog() {
   } catch (error) {
     if (request !== packsRequest) return;
     status.textContent = error.message;
-    for (const b of $('#rules-packs').querySelectorAll('[role=switch]')) b.disabled = true;
+    for (const b of $('#rules-packs').querySelectorAll('[role=switch], [data-pack-extension]')) b.disabled = true;
     status.append(' ', h('button', {type:'button', class:'text-button', onclick:loadPackCatalog}, tr('Повторить')));
   }
 }
 
-async function savePack(key, enabled) {
+function packControlSelector(extension) {
+  return extension ? '[data-pack-extension="' + CSS.escape(extension) + '"]' : '[role=switch]';
+}
+
+async function savePack(key, enabled, extension) {
   if (packSaving) return;
   packSaving = true;
   const root = $('#rules-packs');
-  for (const b of root.querySelectorAll('[role=switch]')) b.disabled = true;
+  for (const b of root.querySelectorAll('[role=switch], [data-pack-extension]')) b.disabled = true;
   try {
-    await api('/api/v1/ui/rule-packs', {method:'PUT', body:{key,enabled}});
+    await api('/api/v1/ui/rule-packs', {method:'PUT', body:{key:extension ? key + '/' + extension : key, enabled}});
     await afterRulesChanged();
   } catch (error) { fail(error); }
   finally {
     packSaving = false;
     await loadPackCatalog();
     if (!root.hidden && !$('#tab-rules').hidden && document.activeElement === document.body)
-      [...root.querySelectorAll('.pack-card')].find(c => c.dataset.key === key)?.querySelector('[role=switch]')?.focus({preventScroll:true});
+      [...root.querySelectorAll('.pack-card')].find(c => c.dataset.key === key)?.querySelector(packControlSelector(extension))?.focus({preventScroll:true});
   }
 }
 
