@@ -52,6 +52,18 @@ It complements rules; it does not find entities missed by detectors. [How S1 wor
 
 ### Install Community with Docker
 
+From a clone of this repository on Linux or WSL2 with Docker Compose 2.20+, run:
+
+```sh
+docker compose up -d
+```
+
+Open `http://127.0.0.1:8787/ui/`. Retrieve your first login token with `docker compose exec kaponir cat /data/compose-api-token`. If you set `KAPONIR_API_TOKEN`, use that token.
+
+Compose starts the official proxy, OCR worker and update agent. The next compatible release appears as **Update to vX.Y.Z** above the theme and language controls. Click the installed version to check manually, or change the schedule under **Administration → Community updates**. [Update guide](docs/UPDATE.md)
+
+### Install without a checkout
+
 On Linux, or in a WSL2 Linux terminal on Windows, start Docker with Compose v2 and run this once. The host needs Python 3.8+ and systemd or a running cron service.
 
 ```bash
@@ -298,8 +310,8 @@ cp deploy/compose.env.example .env
 # Set two different long tokens and the source directory in .env.
 mkdir -p documents
 
-docker compose up -d --build kaponir                 # proxy only
-docker compose up -d --build                         # proxy + worker management service
+docker compose -f compose.source.yaml up -d --build kaponir                 # proxy only
+docker compose -f compose.source.yaml up -d --build                         # proxy + worker management service
 ```
 
 Open **LLM settings → OCR and images** to test the bundled RapidOCR on the two-key example.

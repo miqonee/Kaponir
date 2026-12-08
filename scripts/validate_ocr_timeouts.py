@@ -25,10 +25,28 @@ def run(binary):
                     page = context.new_page()
                     errors = []
                     page.on("pageerror", lambda error: errors.append(str(error)))
-                    # This test covers OCR; seed the already-authenticated tab, not a deployment credential.
-                    page.add_init_script(f'localStorage.setItem("kaponir-language","{lang}");'
-                                         f'sessionStorage.setItem("kaponir-token","{TOKEN}");')
+                    page.add_init_script(f'localStorage.setItem("kaponir-language","{lang}");')
                     page.goto(app.url + "/ui/#ocr")
+                    auth = page.locator("#auth-form")
+                    help_label = "Забыли токен?" if legacy else "Forgot the token?"
+                    help_toggle = auth.locator("summary").filter(has_text=help_label)
+                    expect(help_toggle).to_be_visible()
+                    help_toggle.press("Enter")
+                    expect(auth.locator(".auth-help")).to_have_attribute("open", "")
+                    expect(auth.locator(".auth-help")).to_contain_text(
+                        "docker compose exec kaponir cat /data/compose-api-token"
+                    )
+                    expect(auth.locator(".auth-help")).to_contain_text(
+                        "~/.local/share/kaponir-community/.env"
+                    )
+                    expect(auth.locator(".auth-help")).to_contain_text(
+                        "токен создан автоматически" if legacy else "automatically generated token"
+                    )
+                    expect(auth.locator(".auth-help")).not_to_contain_text(TOKEN)
+                    assert page.evaluate("(el) => el.scrollWidth <= el.clientWidth", auth.element_handle())
+                    auth.locator("#auth-token").fill(TOKEN)
+                    auth.locator("button[type=submit]").click()
+                    expect(auth).to_be_hidden()
                     opts = page.locator("#ocr-options summary")
                     expect(page.locator("#ocr-photo-seconds")).not_to_have_value("")
                     expect(opts).to_be_visible()
