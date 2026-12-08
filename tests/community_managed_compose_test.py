@@ -24,6 +24,9 @@ PINS = (
 
 def run():
     project = "kaponir-ci-" + uuid.uuid4().hex[:10]
+    # The managed update renderer must preserve this operator-provided origin.
+    public_origin = "https://proxy.example.invalid"
+    environment = {**os.environ, "KAPONIR_PUBLIC_URL": public_origin}
     with tempfile.TemporaryDirectory() as tmp:
         checkout = Path(tmp)
         for f in ("compose.yaml", "compose.community.yaml", "scripts/community-compose-update.py",
@@ -35,7 +38,7 @@ def run():
         public_pins = checkout / "deploy/managed/pins/.env"
 
         def dc(*args, capture=False):
-            return subprocess.check_output(["docker", "compose", "-p", project, *args], cwd=checkout,
+            return subprocess.check_output(["docker", "compose", "-p", project, *args], cwd=checkout, env=environment,
                                            text=True, stderr=subprocess.PIPE if capture else None).strip()
 
         def token():
@@ -52,6 +55,8 @@ def run():
             dc("up", "-d", "--wait", "--wait-timeout", "240")
             credential = token()
             assert len(credential) == 64 and status()["agent_connected"]
+            for service in ("kaponir", "update-agent"):
+                assert dc("exec", "-T", service, "printenv", "KAPONIR_PUBLIC_URL") == public_origin
             print("PASS default Compose paired automatically on first boot", flush=True)
             dc("down", "-v")
             public_pins.write_text(PINS)
@@ -78,6 +83,7 @@ def run():
                 time.sleep(2)
             else:
                 raise AssertionError("missing successful transaction and agent heartbeat")
+            assert dc("exec", "-T", "kaponir", "printenv", "KAPONIR_PUBLIC_URL") == public_origin
             assert public_pins.read_text() != PINS
             resolved = json.loads(dc("config", "--format", "json"))
             for service in ("kaponir", "worker"):
@@ -91,7 +97,7 @@ def run():
         finally:
             # This disposable project owns all its test-only volumes and containers.
             subprocess.run(["docker", "compose", "-p", project, "logs", "--tail", "30", "update-agent"],
-                           cwd=checkout, check=False)
+                           cwd=checkout, env=environment, check=False)
             dc("down", "-v", "--remove-orphans")
             backups = subprocess.check_output(["docker", "volume", "ls", "-q", "--filter",
                 "label=io.kaponir.project=" + project, "--filter", "label=io.kaponir.update-backup"],

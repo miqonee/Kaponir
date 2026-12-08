@@ -13,6 +13,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod advertised_origin;
 mod update;
 mod update_agent;
 mod update_attestation;
@@ -1511,6 +1512,7 @@ fn serve(home: &Home, a: ServeArgs, open: bool) -> Result<ExitCode> {
     {
         s.api_token = Some(t);
     }
+    let advertised = advertised_origin::from_env(&s.listen);
     let addrs: Vec<_> = s
         .listen
         .to_socket_addrs()
@@ -1565,14 +1567,14 @@ fn serve(home: &Home, a: ServeArgs, open: bool) -> Result<ExitCode> {
     vault.purge_journal(ttl)?;
     vault.purge_sessions(ttl)?;
     let listen = cfg.serve.listen.clone();
-    eprintln!("kaponir serve: http://{listen}");
+    eprintln!("kaponir serve: {advertised}");
+    eprintln!("  Listen:       {listen}");
     eprintln!("  anthropic (config) → {}", cfg.serve.anthropic_upstream);
     eprintln!("  openai (config)    → {}", cfg.serve.openai_upstream);
     eprintln!("  Saved providers in the vault override these config defaults.");
-    eprintln!("  Claude Code:  ANTHROPIC_BASE_URL=http://{listen} claude");
-    eprintln!("  OpenAI SDK:   OPENAI_BASE_URL=http://{listen}/v1");
-    let ui = format!("http://{}/ui/", ui_host(&listen));
-    eprintln!("  Web UI:       {ui}");
+    eprintln!("  Claude Code:  ANTHROPIC_BASE_URL={advertised} claude");
+    eprintln!("  OpenAI SDK:   OPENAI_BASE_URL={advertised}/v1");
+    eprintln!("  Web UI:       {advertised}/ui/");
     let control = Box::new(kaponir_cli::HomeControl {
         home: Home::new(home.dir.clone()),
     });
@@ -1613,7 +1615,7 @@ fn serve(home: &Home, a: ServeArgs, open: bool) -> Result<ExitCode> {
         let (updates, restart) = update_service::Service::new(home.dir.clone(), supervised)?;
         let state = std::sync::Arc::new(state.with_updates(updates));
         if open && std::env::var_os("KAPONIR_SERVE_RESTARTED").is_none() {
-            open_browser(&ui);
+            open_browser(&format!("http://{}/ui/", ui_host(&listen)));
         }
         let mut shutdown = restart.clone();
         kaponir_proxy::serve_until(state, listener, async move {

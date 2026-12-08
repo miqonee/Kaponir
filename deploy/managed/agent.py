@@ -85,7 +85,7 @@ class ManagedDocker(compose.Docker):
         self.controller = controller
         self.published = None
         self.env.update({k: os.environ[k] for k in (
-            "KAPONIR_API_TOKEN", "KAPONIR_WORKER_TOKEN", "KAPONIR_PORT", "KAPONIR_DATASET_ENABLED",
+            "KAPONIR_API_TOKEN", "KAPONIR_WORKER_TOKEN", "KAPONIR_PORT", "KAPONIR_PUBLIC_URL", "KAPONIR_DATASET_ENABLED",
             "KAPONIR_WORKER_CPUS", "KAPONIR_WORKER_MEMORY") if k in os.environ})
         for name in ("no_proxy", "NO_PROXY"):
             self.env[name] = os.environ.get("KAPONIR_PARENT_" + name, "")
