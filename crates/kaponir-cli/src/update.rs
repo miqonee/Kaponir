@@ -304,7 +304,7 @@ pub fn run(args: UpdateArgs) -> Result<()> {
         }
         update_manifest::AvailableUpdate {
             manifest,
-            changelog: String::new(),
+            changelog: None,
         }
     } else if let Some(update) = runtime.block_on(update_manifest::discover(&key, installed))? {
         update
@@ -388,8 +388,12 @@ pub fn run(args: UpdateArgs) -> Result<()> {
         RELEASE_VERSION.unwrap_or("development/legacy (unknown release)")
     );
     println!("Available: {} ({})", m.version, m.git_sha);
-    if !update.changelog.is_empty() {
-        println!("Changelog (GitHub text):\n{}", update.changelog);
+    if let Some(notes) = update
+        .changelog
+        .as_deref()
+        .filter(|notes| !notes.is_empty())
+    {
+        println!("Changelog (GitHub text):\n{notes}");
     }
     if !args.apply {
         println!("Check only; nothing was installed.");

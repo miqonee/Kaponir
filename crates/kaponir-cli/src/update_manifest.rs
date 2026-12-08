@@ -9,8 +9,9 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Response, Url};
 use ring::{digest, signature};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-const LATEST_URL: &str = "https://api.github.com/repos/miqonee/Kaponir/releases/latest";
+const RELEASES_API: &str = "https://api.github.com/repos/miqonee/Kaponir/releases";
 const LATEST_PAGE: &str = "https://github.com/miqonee/Kaponir/releases/latest";
 const TAG_PREFIX: &str = "https://github.com/miqonee/Kaponir/releases/tag/v";
 const DOWNLOAD_BASE: &str = "https://github.com/miqonee/Kaponir/releases/download";
@@ -25,8 +26,16 @@ const DISPLAY_CHARS: usize = 24_000;
 #[derive(Debug)]
 pub struct AvailableUpdate {
     pub manifest: Manifest,
-    /// Sanitized, **unsigned** GitHub release notes. Do not execute or render as HTML.
-    pub changelog: String,
+    /// Bounded, **unsigned** GitHub release notes. Do not execute or render as HTML.
+    pub changelog: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct ReleaseDiscovery {
+    pub update: Option<AvailableUpdate>,
+    /// Set only for the exact, currently installed release. An empty body
+    /// means GitHub has a release but no notes, not a failed metadata request.
+    pub installed_notes: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -62,7 +71,10 @@ struct GitHubRelease {
     tag_name: String,
     draft: bool,
     prerelease: bool,
-    body: Option<String>,
+    // Presentation is optional and never participates in release identity
+    // or signature checks. Unexpected body types can't block discovery.
+    #[serde(default)]
+    body: Value,
     assets: Vec<GitHubAsset>,
 }
 
@@ -80,9 +92,14 @@ pub fn parse_trust_key(key_hex: &str) -> Result<[u8; 32]> {
     lower_hex::<32>(key_hex).context("invalid trusted Ed25519 public key")
 }
 
-async fn latest_metadata(client: &Client) -> Result<Option<GitHubRelease>> {
+async fn release_metadata(client: &Client, path: &str) -> Result<Option<GitHubRelease>> {
     let response = client
-        .get(LATEST_URL)
+        .get(format!("{RELEASES_API}/{path}"))
+        .timeout(if path == "latest" {
+            Duration::from_secs(120)
+        } else {
+            Duration::from_secs(8)
+        })
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .header("X-GitHub-Api-Version", "2022-11-28")
@@ -92,7 +109,8 @@ async fn latest_metadata(client: &Client) -> Result<Option<GitHubRelease>> {
     if matches!(response.status().as_u16(), 403 | 429) {
         return Ok(None);
     }
-    let release_bytes = bounded_body(check_response(response, true)?, API_LIMIT).await?;
+    let release_bytes =
+        bounded_body(check_response(response, path == "latest")?, API_LIMIT).await?;
     let release: GitHubRelease =
         serde_json::from_slice(&release_bytes).context("invalid GitHub release response")?;
     Ok(Some(release))
@@ -168,21 +186,50 @@ impl ReleaseTrust {
 }
 
 pub async fn discover(trust: &ReleaseTrust, installed: &str) -> Result<Option<AvailableUpdate>> {
-    let installed = parse_version(installed).context("invalid installed version")?;
+    Ok(discover_release(trust, installed, false).await?.update)
+}
+
+pub(crate) async fn discover_release(
+    trust: &ReleaseTrust,
+    installed: &str,
+    want_installed_notes: bool,
+) -> Result<ReleaseDiscovery> {
+    let installed_version = parse_version(installed).context("invalid installed version")?;
     let client = client()?;
-    let Some(release) = latest_metadata(&client).await? else {
+    let Some(release) = release_metadata(&client, "latest").await? else {
         // GitHub's public latest link still resolves when the shared REST quota is exhausted.
         let version = latest_public_version(&client).await?;
-        if parse_version(&version).context("invalid stable release tag")? <= installed {
-            return Ok(None);
+        if parse_version(&version).context("invalid stable release tag")? <= installed_version {
+            return Ok(ReleaseDiscovery::default());
         }
-        return Ok(Some(AvailableUpdate {
-            manifest: installed_release(trust, &version).await?,
-            changelog: String::new(),
-        }));
+        return Ok(ReleaseDiscovery {
+            update: Some(AvailableUpdate {
+                manifest: installed_release(trust, &version).await?,
+                changelog: None,
+            }),
+            installed_notes: None,
+        });
     };
-    let Some(version) = newer_release(&release, &installed)? else {
-        return Ok(None);
+    let Some(version) = newer_release(&release, &installed_version)? else {
+        let installed_notes = if want_installed_notes {
+            if release.tag_name.strip_prefix('v') == Some(installed) {
+                notes_for_tag(&release, installed)
+            } else {
+                // Latest can point to an earlier release. Never show that
+                // release's notes as if they described this installation.
+                release_metadata(&client, &format!("tags/v{installed}"))
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|exact| notes_for_tag(&exact, installed))
+            }
+        } else {
+            None
+        };
+        return Ok(ReleaseDiscovery {
+            installed_notes,
+            ..ReleaseDiscovery::default()
+        });
     };
     let policy = trust.for_version(&version)?;
     let manifest = policy
@@ -192,10 +239,25 @@ pub async fn discover(trust: &ReleaseTrust, installed: &str) -> Result<Option<Av
             &version,
         )
         .await?;
-    Ok(Some(AvailableUpdate {
-        manifest,
-        changelog: display_notes(release.body.as_deref().unwrap_or_default()),
-    }))
+    let changelog = notes_for_tag(&release, &manifest.version);
+    Ok(ReleaseDiscovery {
+        update: Some(AvailableUpdate {
+            manifest,
+            changelog,
+        }),
+        installed_notes: None,
+    })
+}
+
+fn notes_for_tag(release: &GitHubRelease, version: &str) -> Option<String> {
+    if release.draft || release.prerelease || release.tag_name.strip_prefix('v') != Some(version) {
+        return None;
+    }
+    match &release.body {
+        Value::String(body) => Some(display_notes(body)),
+        Value::Null => Some(String::new()),
+        _ => None,
+    }
 }
 
 /// An upgrade re-verifies both the installed release and its replacement.
@@ -638,6 +700,45 @@ mod tests {
     }
 
     #[test]
+    fn display_notes_match_only_the_exact_published_tag_and_preserve_the_size_limit() {
+        let mut release = GitHubRelease {
+            tag_name: "v1.2.3".into(),
+            draft: false,
+            prerelease: false,
+            body: json!("## Изменения\r\n- <em>обычный текст</em>\u{202e}"),
+            assets: Vec::new(),
+        };
+        assert_eq!(
+            notes_for_tag(&release, "1.2.3").as_deref(),
+            Some("## Изменения\n- <em>обычный текст</em>")
+        );
+        assert_eq!(notes_for_tag(&release, "1.2.4"), None);
+        release.draft = true;
+        assert_eq!(notes_for_tag(&release, "1.2.3"), None);
+        release.draft = false;
+        release.prerelease = true;
+        assert_eq!(notes_for_tag(&release, "1.2.3"), None);
+        release.prerelease = false;
+        release.body = Value::Null;
+        assert_eq!(notes_for_tag(&release, "1.2.3"), Some(String::new()));
+        release.body = json!("я".repeat(DISPLAY_CHARS + 10));
+        assert_eq!(
+            notes_for_tag(&release, "1.2.3").unwrap().chars().count(),
+            DISPLAY_CHARS
+        );
+        let unexpected: GitHubRelease = serde_json::from_value(json!({
+            "tag_name": "v1.2.3", "draft":false, "prerelease":false, "assets":[],
+            "body":{"unexpected":true},
+        }))
+        .unwrap();
+        assert_eq!(
+            newer_release(&unexpected, &[1, 2, 2]).unwrap(),
+            Some([1, 2, 3])
+        );
+        assert_eq!(notes_for_tag(&unexpected, "1.2.3"), None);
+    }
+
+    #[test]
     fn old_manifest_without_a_valid_signature_cannot_be_authorized() {
         let bytes = serde_json::to_vec(&fixture()).unwrap();
         assert!(verify_manifest(&[0; 32], &bytes, &[0; 64], &[1, 2, 3]).is_err());
@@ -774,7 +875,7 @@ mod tests {
             tag_name: "v1.2.3".into(),
             draft: false,
             prerelease: false,
-            body: None,
+            body: Value::Null,
             assets: vec![],
         };
         assert_eq!(newer_release(&release, &[1, 2, 4]).unwrap(), None);
