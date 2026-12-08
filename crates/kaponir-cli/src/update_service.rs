@@ -122,6 +122,64 @@ struct Settings {
     last_check: Option<u64>,
     last_success: Option<u64>,
     last_error: Option<String>,
+    changelog: Option<CachedNotes>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct CachedNotes {
+    version: String,
+    body: String,
+}
+#[derive(Serialize)]
+struct NotesStatus<'a> {
+    version: &'a str,
+    body: Option<&'a str>,
+    cached: bool,
+}
+impl Settings {
+    fn notes_version<'a>(&'a self, installed: Option<&'a str>) -> Option<&'a str> {
+        self.latest
+            .as_deref()
+            .or(installed)
+            .filter(|version| releases::parse_version(version).is_ok())
+    }
+
+    fn remember_notes(&mut self, installed: Option<&str>, body: Option<String>) -> bool {
+        if let Some((version, body)) = self.notes_version(installed).zip(body) {
+            self.changelog = Some(CachedNotes {
+                version: version.to_owned(),
+                body,
+            });
+            true
+        } else {
+            // Keep only the previously fetched copy for this exact release.
+            if let Some(notes) = &self.changelog
+                && self.notes_version(installed) != Some(notes.version.as_str())
+            {
+                self.changelog = None;
+            }
+            false
+        }
+    }
+
+    fn notes<'a>(&'a self, installed: Option<&'a str>, fresh: bool) -> Option<NotesStatus<'a>> {
+        let version = self.notes_version(installed)?;
+        let body = self
+            .changelog
+            .as_ref()
+            .filter(|notes| notes.version == version)
+            .map(|notes| notes.body.as_str());
+        Some(NotesStatus {
+            version,
+            body,
+            cached: body.is_some() && !fresh,
+        })
+    }
+}
+
+struct ReleaseCheck {
+    latest: Option<String>,
+    reason: &'static str,
+    notes: Option<String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Deployment {
@@ -135,6 +193,7 @@ struct State {
     check: Option<tokio::task::JoinHandle<()>>,
     reason: &'static str,
     error: Option<String>,
+    notes_fresh: bool,
     heartbeat: Option<Instant>,
 }
 impl State {
@@ -223,6 +282,7 @@ impl Service {
                 check: None,
                 reason,
                 error: initial_error,
+                notes_fresh: false,
                 heartbeat: None,
             }),
         });
@@ -280,13 +340,15 @@ impl Service {
                 .as_secs();
             st.settings.last_check = Some(now);
             match result {
-                Ok((latest, reason)) => {
-                    st.settings.latest = latest;
+                Ok(check) => {
+                    st.settings.latest = check.latest;
                     st.settings.last_success = Some(now);
-                    st.reason = reason;
+                    st.notes_fresh = st.settings.remember_notes(RELEASE, check.notes);
+                    st.reason = check.reason;
                     st.error = None;
                 }
                 Err(e) => {
+                    st.notes_fresh = false;
                     st.error = Some(format!("{e:#}"));
                     st.reason = "check_failed";
                 }
@@ -297,11 +359,16 @@ impl Service {
             }
         }));
     }
-    async fn discover(&self) -> Result<(Option<String>, &'static str)> {
+    async fn discover(&self) -> Result<ReleaseCheck> {
         let key = update::verification_trust(None)?;
         let current = RELEASE.unwrap_or("0.0.0");
-        let Some(new) = releases::discover(&key, current).await? else {
-            return Ok((None, "current"));
+        let discovery = releases::discover_release(&key, current, RELEASE.is_some()).await?;
+        let Some(new) = discovery.update else {
+            return Ok(ReleaseCheck {
+                latest: None,
+                reason: "current",
+                notes: discovery.installed_notes,
+            });
         };
         let m = new.manifest;
         let reason = match self.deployment {
@@ -337,7 +404,11 @@ impl Service {
                 }
             }
         };
-        Ok((Some(m.version), reason))
+        Ok(ReleaseCheck {
+            latest: Some(m.version),
+            reason,
+            notes: new.changelog,
+        })
     }
     fn reason(&self, state: &State) -> &'static str {
         if !state.settings.policy.enabled {
@@ -370,6 +441,7 @@ impl Service {
             "mode": state.settings.policy.mode,
             "enabled": state.settings.policy.enabled,
             "latest": state.settings.latest,
+            "changelog": state.settings.notes(RELEASE, state.notes_fresh),
             "last_check": state.settings.last_check,
             "last_success": state.settings.last_success,
             "checking": state.check.is_some(),
@@ -449,6 +521,7 @@ impl UpdateManager for Service {
                 }
                 st.reason = "unchecked";
                 st.error = None;
+                st.notes_fresh = false;
             }
         }
         self.snapshot(&st)
@@ -568,6 +641,45 @@ impl UpdateManager for Service {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn notes_cache_survives_old_settings_and_remains_bound_to_the_target_release() {
+        let mut settings: Settings = serde_json::from_value(json!({
+            "mode":"manual", "latest":"1.2.4", "last_success":1733640000,
+        }))
+        .unwrap();
+        let notes = settings.notes(Some("1.2.3"), false).unwrap();
+        assert_eq!(notes.version, "1.2.4");
+        assert_eq!(notes.body, None);
+        assert!(!notes.cached);
+
+        assert!(settings.remember_notes(Some("1.2.3"), Some("Release notes".into())));
+        assert!(!settings.notes(Some("1.2.3"), true).unwrap().cached);
+        let mut settings: Settings =
+            serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
+        assert!(!settings.remember_notes(Some("1.2.3"), None));
+        let notes = settings.notes(Some("1.2.3"), false).unwrap();
+        assert_eq!(notes.body, Some("Release notes"));
+        assert!(notes.cached);
+
+        // Installed the offered version, then restarted without a live check.
+        settings.latest = None;
+        let notes = settings.notes(Some("1.2.4"), false).unwrap();
+        assert_eq!(notes.body, Some("Release notes"));
+        assert!(notes.cached);
+        assert_eq!(settings.notes(Some("1.2.3"), false).unwrap().body, None);
+        assert!(settings.notes(None, false).is_none()); // Not an official build.
+
+        // A failed notes fetch for a new tag must not reuse the previous text.
+        settings.latest = Some("1.2.5".into());
+        assert!(!settings.remember_notes(Some("1.2.4"), None));
+        let notes = settings.notes(Some("1.2.4"), false).unwrap();
+        assert_eq!(notes.version, "1.2.5");
+        assert_eq!(notes.body, None);
+        assert!(!notes.cached);
+        assert!(settings.remember_notes(Some("1.2.4"), Some(String::new())));
+        assert_eq!(settings.notes(Some("1.2.4"), true).unwrap().body, Some(""));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn disabling_cancels_a_check_and_queued_install_and_preserves_the_schedule() {

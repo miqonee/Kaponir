@@ -28,6 +28,7 @@ from urllib.error import HTTPError
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "https://github.com/miqonee/Kaponir/releases/download"
 API = "/repos/miqonee/Kaponir/releases/latest"
+TAGS_API = "/repos/miqonee/Kaponir/releases/tags/v"
 ARCH = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
 KEYLESS = os.environ.get("KAPONIR_QA_KEYLESS") == "1"
 OLD, NEW, BROKEN = (
@@ -61,6 +62,9 @@ class Releases:
         self.rate_limited = False
         self.bad_signature = False
         self.checks = 0
+        self.tag_checks = []
+        self.notes = {OLD: f"## Installed notes\n- Fixture content for {OLD}",
+                      NEW: f"## Available notes\n- Fixture content for {NEW}"}
         self.assets = {}
         self.signed = {}
         self.epochs = {}
@@ -182,18 +186,26 @@ class Releases:
             return 200, self.installer
         if self.verifier and path == self.verifier_path:
             return 200, self.verifier.read_bytes()
-        if path == API:
-            self.checks += 1
+        if path == API or path.startswith(TAGS_API):
+            if path == API:
+                self.checks += 1
+                version = self.latest
+            else:
+                version = path[len(TAGS_API):]
+                self.tag_checks.append(version)
+                if version not in self.notes:
+                    return 404, b"no release for tag"
             if self.offline:
                 return 503, b"offline"
             if self.rate_limited:
                 return 429, b"rate limit exceeded"
-            tag = "v" + self.latest
+            tag = "v" + version
             return 200, json.dumps(
                 {
                     "tag_name": tag,
                     "draft": False,
                     "prerelease": False,
+                    "body": self.notes.get(version),
                     "assets": [
                         {"name": name, "browser_download_url": f"{BASE}/{tag}/{name}"}
                         for name in ("kaponir-update.json", self.proof_name)
@@ -458,8 +470,12 @@ def scenario(releases, library, browser):
 
         proc = start_service()
         try:
-            until(ready)
+            available = until(ready)
+            assert available["changelog"] == {
+                "version": NEW, "body": releases.notes[NEW], "cached": False,
+            }
             assert releases.checks == 1
+            assert releases.tag_checks == []
             try:
                 request("POST", "/install", {"version": NEW}, token="incorrect")
             except HTTPError as e:
@@ -479,9 +495,11 @@ def scenario(releases, library, browser):
                 and offline["last_success"]
                 and not offline["can_install"]
             )
+            assert offline["changelog"] == {**available["changelog"], "cached": True}
             releases.offline = False
             releases.rate_limited = True
-            assert check()["can_install"]
+            fallback = check()
+            assert fallback["can_install"] and fallback["changelog"] == offline["changelog"]
             releases.bad_signature = True
             assert not check()["can_install"]
             releases.bad_signature = False
@@ -509,13 +527,20 @@ def scenario(releases, library, browser):
                 from playwright.sync_api import expect, sync_playwright
 
                 releases.latest = OLD
-                assert not check()["can_install"]
+                current = check()
+                assert not current["can_install"]
+                assert current["changelog"] == {
+                    "version": OLD, "body": releases.notes[OLD], "cached": False,
+                }
+                assert releases.tag_checks == []
                 with sync_playwright() as pw:
                     chromium = pw.chromium.launch(
                         executable_path=os.environ.get("CHROMIUM_PATH")
                     )
                     page = open_console(chromium, root, "admin")
                     expect(page.locator("#update-installed")).to_have_text("v" + OLD)
+                    expect(page.locator("#update-notes-version")).to_have_text("Установленный релиз · v" + OLD)
+                    expect(page.locator("#update-notes-body")).to_contain_text(f"Fixture content for {OLD}")
                     sidebar = page.locator("#sidebar-update")
                     expect(sidebar).to_have_accessible_name(
                         "v" + OLD + " — проверить обновления"
@@ -550,6 +575,8 @@ def scenario(releases, library, browser):
                     releases.latest = NEW
                     sidebar.click()
                     expect(sidebar).to_have_text("Обновить до v" + NEW, timeout=15000)
+                    expect(page.locator("#update-notes-version")).to_have_text("Доступный релиз · v" + NEW)
+                    expect(page.locator("#update-notes-body")).to_contain_text(f"Fixture content for {NEW}")
                     expect(page.locator("#sidebar-update-guide")).to_be_hidden()
                     assert page.evaluate(
                         "document.documentElement.scrollWidth <= innerWidth"
@@ -568,6 +595,15 @@ def scenario(releases, library, browser):
                     == accepted["id"]
                 )
             assert until(lambda: finished("succeeded"))["installed"] == NEW
+            # If GitHub's Latest selection points backward, fetch the exact
+            # installed tag rather than presenting an older release's notes.
+            releases.latest = OLD
+            installed = check()
+            assert not installed["can_install"] and installed["reason"] == "current"
+            assert installed["changelog"] == {
+                "version": NEW, "body": releases.notes[NEW], "cached": False,
+            }
+            assert releases.tag_checks == [NEW]
             assert request()["mode"] == "manual"
             assert cmd(binary, "restore", env=env, input=masked) == original
             releases.latest = BROKEN

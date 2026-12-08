@@ -144,24 +144,35 @@
 <section class="tab" hidden id="tab-admin">
   <article class="panel settings-card update-card" aria-labelledby="update-heading">
     <div class="panel-title"><h2 id="update-heading" data-i18n="Обновления Community">Обновления Community</h2></div>
-    <dl class="update-versions">
-      <div><dt data-i18n="Установленная версия">Установленная версия</dt><dd id="update-installed">—</dd></div>
-      <div><dt id="update-latest-label">Доступная версия</dt><dd><a id="update-latest" target="_blank" rel="noopener noreferrer">—</a></dd></div>
-      <div><dt data-i18n="Последняя успешная проверка">Последняя успешная проверка</dt><dd id="update-last">—</dd></div>
-    </dl>
-    <label class="check"><input type="checkbox" id="update-enabled" disabled><span data-i18n="Разрешить обновления через веб-интерфейс">Разрешить обновления через веб-интерфейс</span></label>
-    <label class="field"><span data-i18n="Автоматическая проверка релизов">Автоматическая проверка релизов</span>
-      <select id="update-mode" disabled>
-        <option value="hourly" data-i18n="При запуске и каждый час">При запуске и каждый час</option>
-        <option value="startup" data-i18n="Только при запуске">Только при запуске</option>
-        <option value="manual" data-i18n="Выключена (проверять вручную)">Выключена (проверять вручную)</option>
-      </select>
-    </label>
-    <div class="toolbar"><button class="secondary" type="button" id="update-check" data-i18n="Проверить релиз">Проверить релиз</button>
-      <button class="primary" type="button" id="update-install" hidden></button>
-      <progress id="update-progress" aria-labelledby="update-heading" hidden></progress></div>
-    <p id="update-message" role="status"></p>
-    <a id="update-guide" href="https://github.com/miqonee/Kaponir/blob/main/docs/UPDATE.md" target="_blank" rel="noopener noreferrer" data-i18n="Инструкция по обновлению" hidden>Инструкция по обновлению</a>
+    <div class="update-layout">
+      <div class="update-controls">
+        <dl class="update-versions">
+          <div><dt data-i18n="Установленная версия">Установленная версия</dt><dd id="update-installed">—</dd></div>
+          <div><dt id="update-latest-label" data-i18n="Доступная версия">Доступная версия</dt><dd><a id="update-latest" target="_blank" rel="noopener noreferrer">—</a></dd></div>
+          <div class="update-last-check"><dt data-i18n="Последняя успешная проверка">Последняя успешная проверка</dt><dd id="update-last">—</dd></div>
+        </dl>
+        <label class="check"><input type="checkbox" id="update-enabled" disabled><span data-i18n="Разрешить обновления через веб-интерфейс">Разрешить обновления через веб-интерфейс</span></label>
+        <label class="field"><span data-i18n="Автоматическая проверка релизов">Автоматическая проверка релизов</span>
+          <select id="update-mode" disabled>
+            <option value="hourly" data-i18n="При запуске и каждый час">При запуске и каждый час</option>
+            <option value="startup" data-i18n="Только при запуске">Только при запуске</option>
+            <option value="manual" data-i18n="Выключена (проверять вручную)">Выключена (проверять вручную)</option>
+          </select>
+        </label>
+        <div class="toolbar"><button class="secondary" type="button" id="update-check" disabled data-i18n="Проверить релиз">Проверить релиз</button>
+          <button class="primary" type="button" id="update-install" hidden></button>
+          <progress id="update-progress" aria-labelledby="update-heading" hidden></progress></div>
+        <p id="update-message" role="status"></p>
+        <a id="update-guide" href="https://github.com/miqonee/Kaponir/blob/main/docs/UPDATE.md" target="_blank" rel="noopener noreferrer" data-i18n="Инструкция по обновлению" hidden>Инструкция по обновлению</a>
+      </div>
+      <section class="update-notes">
+        <h3 id="update-notes-heading" data-i18n="Что изменилось">Что изменилось</h3>
+        <p id="update-notes-version" class="update-notes-version" hidden></p>
+        <div id="update-notes-body" class="update-notes-body"></div>
+        <p id="update-notes-status" role="status" data-i18n="Заметки появятся после проверки релиза.">Заметки появятся после проверки релиза.</p>
+        <a id="update-notes-link" href="https://github.com/miqonee/Kaponir/releases" target="_blank" rel="noopener noreferrer" data-i18n="Все релизы на GitHub">Все релизы на GitHub</a>
+      </section>
+    </div>
   </article>
   <article class="panel settings-card">
     <div class="panel-title">
