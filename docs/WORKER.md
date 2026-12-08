@@ -62,16 +62,8 @@ kaponir ocr setup
 
 ## 3. Docker Compose
 
-```sh
-cp deploy/compose.env.example .env
-# Заполните токен доступа и при необходимости отдельный токен воркера.
-mkdir -p documents
-docker compose up -d --build
-```
+Из клонированного репозитория выполните `docker compose up -d`. Compose запустит два официальных приложения и службу обновлений. Вход в панель и обновление описаны в [руководстве](UPDATE.md). На новой установке обработку очереди можно включить в **Настройки LLM → Служба и очередь → Запустить обработку**.
 
-Стандартный Compose запускает прокси и управляющий сервис воркера. На новой установке очередь
-выключена; **Настройки LLM → Служба и очередь → Запустить обработку** активирует её без пересборки контейнеров.
-Если отдельный токен воркера не задан, используется токен доступа к прокси.
 Compose добавляет имена `kaponir` и `worker` в `NO_PROXY` для связи между контейнерами.
 
 Для мастер-ключа из HashiCorp Vault задайте прокси `KAPONIR_VAULT_KEY` или укажите путь к
@@ -81,14 +73,14 @@ Compose добавляет имена `kaponir` и `worker` в `NO_PROXY` для
 Образ воркера содержит Pillow, pypdfium2 и RapidOCR с PP-OCRv6 Small и кириллической моделью PP-OCRv5. Qwen и llama-server загружаются
 отдельно по кнопке. Не удаляйте volumes при обычном обновлении.
 
-Для заранее собранного Linux-бинарника нужной архитектуры:
+Для сборки из исходников скопируйте `deploy/compose.env.example` в `.env` и задайте токены. Для заранее собранного Linux-бинарника нужной архитектуры выполните
 
 ```sh
 cargo build --locked --release -p kaponir-cli
-KAPONIR_BUILD=prebuilt docker compose up -d --build
+KAPONIR_BUILD=prebuilt docker compose -f compose.source.yaml up -d --build
 ```
 
-Запуск только прокси остаётся доступен через `docker compose up -d kaponir`.
+Запуск только прокси остаётся доступен через `docker compose -f compose.source.yaml up -d kaponir`.
 
 ## 4. Worker на другом сервере
 

@@ -1,0 +1,2 @@
+# The including Compose project supplies its own optional .env with published image pins.
+include: [../../../compose.community.yaml]

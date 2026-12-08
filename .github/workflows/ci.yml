@@ -20,6 +20,20 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  compose-checkout:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install browser for the Compose sidebar test
+        run: |
+          python3 -m venv "$RUNNER_TEMP/compose-browser"
+          "$RUNNER_TEMP/compose-browser/bin/pip" install playwright
+          "$RUNNER_TEMP/compose-browser/bin/playwright" install --with-deps chromium
+      - name: Start the default Compose project and update both services by button
+        run: '"$RUNNER_TEMP/compose-browser/bin/python" tests/community_managed_compose_test.py'
   quality:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

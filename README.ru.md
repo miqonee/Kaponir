@@ -53,6 +53,18 @@ vault обеспечивают работу CLI, Web UI, LLM-прокси и ф�
 
 ### Установить Community через Docker
 
+Из каталога клонированного репозитория на Linux или в WSL2 с Docker Compose 2.20+ выполните:
+
+```sh
+docker compose up -d
+```
+
+Откройте `http://127.0.0.1:8787/ui/`. Чтобы получить токен первого входа, выполните `docker compose exec kaponir cat /data/compose-api-token`. Если вы уже задали `KAPONIR_API_TOKEN`, используйте свой токен.
+
+Compose запустит официальный прокси, OCR-воркер и службу обновлений. Следующий совместимый релиз появится внизу слева как **Обновить до vX.Y.Z**. Нажмите на текущую версию для проверки вручную. Расписание меняется в **Администрирование → Обновления Community**. [Обновление](docs/UPDATE.md)
+
+### Установка без клонирования репозитория
+
 На Linux или в терминале Linux под WSL2 на Windows запустите Docker с Compose v2 и один раз выполните команду. На хосте нужны Python 3.8+ и systemd или работающий cron.
 
 ```bash
@@ -301,8 +313,8 @@ cp deploy/compose.env.example .env
 # Задайте два разных длинных токена и каталог исходников в .env.
 mkdir -p documents
 
-docker compose up -d --build kaponir                 # только прокси
-docker compose up -d --build                         # прокси + управляющий сервис worker
+docker compose -f compose.source.yaml up -d --build kaponir                 # только прокси
+docker compose -f compose.source.yaml up -d --build                         # прокси + управляющий сервис worker
 ```
 
 В **Настройки LLM → OCR и изображения** можно проверить встроенный RapidOCR на примере с двумя ключами.
