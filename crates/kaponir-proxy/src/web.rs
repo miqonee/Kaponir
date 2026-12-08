@@ -1774,7 +1774,7 @@ async fn pack_catalog(State(st): State<Shared>, headers: HeaderMap) -> ApiResult
         .transpose()
         .map_err(internal)?
         .unwrap_or_default();
-    let public: Vec<_> = kaponir_core::rules::PublicPack::ALL
+    let mut public: Vec<_> = kaponir_core::rules::PublicPack::ALL
         .into_iter()
         .filter_map(|pack| {
             let enabled = pack.enabled(sets.iter().map(|s| (s.scope, &s.file)));
@@ -1792,6 +1792,15 @@ async fn pack_catalog(State(st): State<Shared>, headers: HeaderMap) -> ApiResult
         .map_err(internal)?
         .flatten();
     let editable = catalog.is_some();
+    if editable {
+        use kaponir_core::rules::FilenameExceptions;
+        let settings = FilenameExceptions::from_sets(sets.iter().map(|s| (s.scope, &s.file)));
+        public.push(json!({
+            "id": FilenameExceptions::KEY, "enabled": settings.enabled, "legacy": false,
+            "entries": FilenameExceptions::EXTENSIONS,
+            "selected": settings.extensions,
+        }));
+    }
     let data = catalog.unwrap_or_else(|| {
         st.engine()
             .packs()

@@ -41,6 +41,10 @@ fn boundary_ok(text: &str, start: usize) -> bool {
     }
 }
 
+fn opening_quote(text: &str, start: usize) -> Option<char> {
+    char_before(text, start).filter(|&c| matches!(c, '"' | '\'' | '`'))
+}
+
 // Other recognizers and explicit rules still examine the complete input.
 fn reviewed_directory(lex: &Lexicon, path: &str, separator: char) -> bool {
     !lex.reviewed_directories.is_empty()
@@ -56,6 +60,7 @@ fn segments(
     start: usize,
     end: usize,
     sep: char,
+    quote: Option<char>,
     out: &mut Vec<Candidate>,
 ) {
     let proj = Slot {
@@ -125,7 +130,9 @@ fn segments(
                         .with_evidence("home-dir", 1.0),
                 );
             }
-        } else if let Some((s, e)) = segment_slot(lex, text, a, b) {
+        } else if !(b == end && excluded_basename(lex, text, a, b, quote))
+            && let Some((s, e)) = segment_slot(lex, text, a, b)
+        {
             let mut candidate = Candidate::new(s, e, proj.kind, proj.category, ID, proj.prior)
                 .with_evidence("unknown-part", 0.0);
             // A server/home directory provides evidence beyond an unknown word.
@@ -136,6 +143,34 @@ fn segments(
         }
         prev = Some(seg.to_lowercase());
     }
+}
+
+/// Consider only the terminal, syntactically complete component of a recognized
+/// filesystem path; do not authorize a partial match before a query or suffix.
+fn excluded_basename(
+    lex: &Lexicon,
+    text: &str,
+    start: usize,
+    end: usize,
+    quote: Option<char>,
+) -> bool {
+    let next = text[end..].chars().next();
+    !lex.filename_exception_extensions.is_empty()
+        && quote.map_or_else(
+            || next.is_none_or(|c| c.is_whitespace() || "\"'`)]}>".contains(c)),
+            |c| next == Some(c),
+        )
+        && text[start..end]
+            .rsplit_once('.')
+            .is_some_and(|(stem, ext)| {
+                !stem.is_empty()
+                    // The legacy Windows matcher also consumes slashes. A mixed
+                    // component may include a directory, not just a filename.
+                    && !stem.contains(['/', '\\'])
+                    && lex
+                        .filename_exception_extensions
+                        .contains(&ext.to_ascii_lowercase())
+            })
 }
 
 /// Сегмент пути с неизвестной частью — это имя проекта или файла целиком (`sber-pay-core`,
@@ -335,7 +370,15 @@ impl Recognizer for Paths {
                 continue;
             }
             if !reviewed_directory(lex, raw, '/') {
-                segments(lex, text, m.start(), m.end(), '/', out);
+                segments(
+                    lex,
+                    text,
+                    m.start(),
+                    m.end(),
+                    '/',
+                    opening_quote(text, m.start()),
+                    out,
+                );
             }
             covered.push((m.start(), m.end()));
         }
@@ -353,14 +396,30 @@ impl Recognizer for Paths {
             {
                 continue;
             }
-            segments(lex, text, m.start(), m.end(), '/', out);
+            segments(
+                lex,
+                text,
+                m.start(),
+                m.end(),
+                '/',
+                opening_quote(text, m.start()),
+                out,
+            );
         }
         for m in self.windows.find_iter(text) {
             let s = m.start() + 3;
             if s < m.end()
                 && !(boundary_ok(text, m.start()) && reviewed_directory(lex, m.as_str(), '\\'))
             {
-                segments(lex, text, s, m.end(), '\\', out);
+                segments(
+                    lex,
+                    text,
+                    s,
+                    m.end(),
+                    '\\',
+                    opening_quote(text, m.start()),
+                    out,
+                );
             }
         }
     }
@@ -405,6 +464,87 @@ mod tests {
         out.into_iter()
             .map(|c| (c.kind.clone(), text[c.start..c.end].to_string()))
             .collect()
+    }
+
+    #[test]
+    fn opt_in_extensions_skip_only_final_path_components() {
+        let mut lex = lex();
+        lex.words.extend(
+            ["js", "php", "css", "md", "sh"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        let rec = Paths::new();
+        let paths = [
+            "/home/mgoloshanov/zorg-secret/zyxwidget.JS",
+            "/srv/zorg-secret/zyxwidget.php",
+            "./src/zyxwidget.css",
+            "src/zyxwidget.md",
+            r"C:\Users\mgoloshanov\zyxwidget.sh",
+        ];
+        for (text, ext) in paths.into_iter().zip(["js", "php", "css", "md", "sh"]) {
+            let scan = |lex: &Lexicon| {
+                let mut out = Vec::new();
+                rec.analyze(&Input::text(text), &AnalyzeCtx::new(lex), &mut out);
+                out.into_iter()
+                    .map(|c| (c.kind, text[c.start..c.end].to_owned()))
+                    .collect::<Vec<_>>()
+            };
+            let before = scan(&lex);
+            assert!(
+                before.iter().any(|(_, value)| value == "zyxwidget"),
+                "{text}: {before:?}"
+            );
+            let mut chosen = lex.clone();
+            chosen.filename_exception_extensions.insert(ext.into());
+            let expected = before
+                .into_iter()
+                .filter(|(_, value)| value != "zyxwidget")
+                .collect::<Vec<_>>();
+            assert_eq!(scan(&chosen), expected, "{text}");
+        }
+        lex.filename_exception_extensions.insert("js".into());
+        let quoted = r#"read "/srv/zyxwidget.js""#;
+        let mut out = Vec::new();
+        rec.analyze(&Input::text(quoted), &AnalyzeCtx::new(&lex), &mut out);
+        assert!(!out.iter().any(|c| &quoted[c.start..c.end] == "zyxwidget"));
+        for text in [
+            "/srv/zyxwidget.js/",
+            "/srv/zyxwidget.js/config",
+            "/srv/zyxwidget.js?query",
+            r#"read "/srv/zyxwidget.js partial.txt""#,
+            r#"read "C:\src\zyxwidget.js partial.txt""#,
+        ] {
+            let mut out = Vec::new();
+            rec.analyze(&Input::text(text), &AnalyzeCtx::new(&lex), &mut out);
+            assert!(
+                out.iter().any(|c| &text[c.start..c.end] == "zyxwidget"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn filename_exceptions_never_hide_the_same_value_in_a_directory() {
+        let mut lex = lex();
+        lex.words.insert("js".into());
+        lex.filename_exception_extensions.insert("js".into());
+        let rec = Paths::new();
+        for text in [
+            "/srv/zyxwidget.js then /srv/zyxwidget/src",
+            "/srv/zyxwidget/src then /srv/zyxwidget.js",
+            r"C:\src\zyxwidget/other.js",
+        ] {
+            let mut out = Vec::new();
+            rec.analyze(&Input::text(text), &AnalyzeCtx::new(&lex), &mut out);
+            assert_eq!(
+                out.iter()
+                    .filter(|c| text[c.start..c.end].contains("zyxwidget"))
+                    .count(),
+                1,
+                "{text}: {out:?}"
+            );
+        }
     }
 
     #[test]

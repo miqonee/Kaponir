@@ -349,6 +349,14 @@ kaponir review keep --shape 'x-x'
 kaponir review template '{env:prod|stage}-{SVC}-{hash}'
 ```
 
+### Filename exceptions
+
+In **Rules → Rule packs → Exceptions → File extensions**, the master switch is off
+by default. Select formats under the pack details; the selection survives switching
+the pack off. The exception skips only the heuristic for the basename of a recognized
+filesystem path. It does not exempt file contents, parent directories, domains, secrets,
+or explicit rules, and does not remove existing findings.
+
 ### Language and domain packs
 
 The built-in packs are `lang-en`, `lang-ru`, `domain-tech`, `domain-web`, and `region-ru`. They add
