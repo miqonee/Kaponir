@@ -75,7 +75,14 @@ class MountContract(unittest.TestCase):
             self.assertTrue(m["read_only"])
         socket = self.mounts(model, "update-agent")["/var/run/docker.sock"]
         self.assertEqual(socket["source"], "/var/run/docker.sock")
-        self.assertFalse(socket["bind"]["create_host_path"])
+        # Compose omits false-valued fields from its normalized JSON output.
+        self.assertIs(socket.get("bind", {}).get("create_host_path", False), False)
+        # Also require the explicit setting before normalization so a missing
+        # option cannot accidentally pass the check above.
+        raw = self.config("-f", "compose.yaml", raw=True)
+        raw_socket = next(m for m in raw["services"]["update-agent"]["volumes"]
+                          if isinstance(m, dict) and m["target"] == "/var/run/docker.sock")
+        self.assertIs(raw_socket["bind"]["create_host_path"], False)
         for role in ("worker", "kaponir"):
             self.assertNotIn("/var/run/docker.sock", self.mounts(model, role))
         self.assertEqual(set(model["volumes"]), {"kaponir-data", "kaponir-models", "updater-state"})
