@@ -26,6 +26,7 @@ BINARY = "/usr/local/bin/kaponir"
 ROLES = {"kaponir": "PROXY", "worker": "WORKER"}
 PIN_EXPR = re.compile(rb"\$\{KAPONIR_PIN_(PROXY|WORKER):-([^}]+)\}")
 LABEL = "com.docker.compose."
+VOLUME_ROLES = {"kaponir-data": "/data", "kaponir-models": "/models"}
 need = compose.need
 
 
@@ -53,7 +54,44 @@ def baseline_refs():
     return {role: compose.image(role, defaults[key]) for role, key in ROLES.items()}
 
 
-def descriptor(template, refs):
+def discover_volume_keys(d, project):
+    """Recognize only the canonical logical key or its exact project prefix."""
+    need(compose.PROJECT.fullmatch(project), "invalid project name")
+    keys = {}
+    for logical in VOLUME_ROLES:
+        name = project + "_" + logical
+        row = compose.inspect_one(d, ("volume", "inspect"), name)
+        labels = row.get("Labels") or {}
+        key = labels.get(LABEL + "volume")
+        need(row.get("Name") == name, f"{logical}: physical volume name differs")
+        need(row.get("Driver") == "local" and not row.get("Options"),
+             f"{logical}: automatic backup requires a local volume without driver options")
+        need(labels.get(LABEL + "project") == project,
+             f"{logical}: volume belongs to a different Compose project")
+        need(key in (logical, name), f"{logical}: unsupported Compose volume key")
+        keys[logical] = key
+    return keys
+
+
+def descriptor(template, refs, volume_keys=None, project=None):
+    if volume_keys is not None:
+        need(isinstance(project, str) and compose.PROJECT.fullmatch(project)
+             and set(volume_keys) == set(VOLUME_ROLES), "invalid volume mapping")
+        for logical, target in VOLUME_ROLES.items():
+            name = project + "_" + logical
+            key = volume_keys[logical]
+            need(key in (logical, name), "unexpected volume key")
+            if key == logical:
+                continue
+            # Reuse the precise Compose key already on the existing volume.
+            # An explicit name prevents Compose from adding the prefix twice.
+            mount = (logical + ":" + target).encode("ascii")
+            declaration = ("\n  " + logical + ":").encode("ascii")
+            need(template.count(mount) == (2 if target == "/data" else 1)
+                 and template.count(declaration) == 1, "invalid embedded volume declaration")
+            template = template.replace(mount, (key + ":" + target).encode("ascii"))
+            template = template.replace(declaration,
+                ("\n  " + key + ":\n    name: " + name).encode("ascii"), 1)
     for role, key in ROLES.items():
         expr = [m for m in PIN_EXPR.finditer(template) if m[1].decode() == key]
         need(len(expr) == 1, "invalid embedded service definition")
@@ -114,6 +152,26 @@ class ManagedDocker(compose.Docker):
         need(self.controller["Id"] in inventory, "update agent no longer belongs to this project")
         inventory.remove(self.controller["Id"])
         return "\n".join(sorted(inventory)).encode()
+
+    def verify_topology(self, role, row):
+        # A frozen Compose plan must not silently drop externally attached
+        # networks or reverse-proxy/router labels. Never adopt arbitrary labels.
+        name = self.e["project"] + "_default"
+        networks = row.get("NetworkSettings", {}).get("Networks") or {}
+        own_networks = self.controller.get("NetworkSettings", {}).get("Networks") or {}
+        need(set(networks) == {name} and set(own_networks) == {name},
+             f"{role}: deployment uses a different network topology; use external lifecycle management")
+        own_id = own_networks[name].get("NetworkID")
+        need(own_id and networks[name].get("NetworkID") == own_id,
+             f"{role}: application and controller network IDs differ")
+        ref = compose.image(role, row["Config"]["Image"])
+        image_row = compose.inspect_one(self, ("image", "inspect"), ref)
+        need(image_row.get("Id") == row.get("Image"), f"{role}: running image identity differs")
+        def app_labels(labels):
+            return {k: v for k, v in (labels or {}).items() if not k.startswith(LABEL)}
+        need(app_labels(row["Config"].get("Labels")) ==
+             app_labels(image_row.get("Config", {}).get("Labels")),
+             f"{role}: externally supplied runtime labels; use external lifecycle management")
 
     def verify_outer(self, role, service, row):
         # Compose releases hash different serializations of the same service.
@@ -203,7 +261,11 @@ def open_project(stored, own):
     need(os.path.isabs(e.input_source) and all(ord(c) >= 32 for c in e.input_source),
          "invalid input directory")
     docker = ManagedDocker(e, own)
+    e.volume_keys = discover_volume_keys(docker, e["project"])
+    docker.volume_labels = {e["project"] + "_" + logical: key
+                            for logical, key in e.volume_keys.items()}
     e.verify_outer = docker.verify_outer
+    e.verify_topology = docker.verify_topology
     return e, docker
 
 
@@ -235,7 +297,12 @@ def enroll(own):
     if proxy_ref != refs["kaponir"]:
         _, epoch, git, refs = release(version)
     verify_checkout_pins(refs, registered_refs)
-    content = descriptor(TEMPLATE.read_bytes(), refs)
+    # Reject incompatible external topology before replacing a registered
+    # descriptor. All original signature, mount and consumer checks still run.
+    observed = compose.project_snapshot(d, e, refs, refs, refs)
+    for role, (_, row) in observed.items():
+        d.verify_topology(role, row)
+    content = descriptor(TEMPLATE.read_bytes(), refs, e.volume_keys, project)
     if not spec.exists() or compose.private_read(spec, "application") != content:
         compose.write_atom(spec, content)
     if not env.exists():
