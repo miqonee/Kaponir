@@ -195,6 +195,15 @@ def registered_project(labels, enrollment):
     # Only the embedded Compose agent supplies the outer project's identity.
     return (directory, descriptor) == getattr(enrollment, "outer_origin", ())
 
+def local_volume_matches(volume, project, name, key=None):
+    labels = volume.get("Labels") or {}
+    actual_key = labels.get("com.docker.compose.volume")
+    return (volume.get("Name") == name and volume.get("Driver") == "local"
+            and not volume.get("Options")
+            and labels.get("com.docker.compose.project") == project
+            and bool(actual_key) and (key is None or actual_key == key))
+
+
 def preflight(docker, e, targets):
     cfg = render(docker)
     need(type(cfg) is dict and cfg.get("name")==e["project"], "rendered project name mismatch")
@@ -224,10 +233,7 @@ def preflight(docker, e, targets):
          named.get("driver","local")=="local" and not named.get("driver_opts"),
          "rendered data volume does not match local managed enrollment")
     volume=inspect_one(docker,("volume","inspect"),e["data_volume"])
-    labels=volume.get("Labels") or {}
-    need(volume.get("Name")==e["data_volume"] and volume.get("Driver")=="local" and
-         labels.get("com.docker.compose.project")==e["project"] and
-         labels.get("com.docker.compose.volume")==data_key and not volume.get("Options"),
+    need(local_volume_matches(volume,e["project"],e["data_volume"],data_key),
          "live data volume has the wrong driver, mapping or owner")
     existing=ids(docker.project_inventory())
     users=ids(docker.cli("ps","--all","--quiet","--no-trunc","--filter","volume="+e["data_volume"],
@@ -506,9 +512,11 @@ def physical_volumes(d,e,current):
             need(role=='worker' and mount.get('Destination')=='/models' and mount.get('Type')=='volume'
                  and isinstance(name,str) and VOLUME.fullmatch(name) and name not in out,
                  'unsupported writable mount; automatic backup unavailable')
-            v=inspect_one(d,('volume','inspect'),name);lbl=v.get('Labels') or {}
-            need(v.get('Driver')=='local' and not v.get('Options') and lbl.get('com.docker.compose.project')==e['project']
-                 and lbl.get('com.docker.compose.volume') and ids(d.cli('ps','--all','--quiet','--no-trunc','--filter',
+            v=inspect_one(d,('volume','inspect'),name)
+            keys=getattr(d,'volume_labels',None)
+            need((keys is None or name in keys) and
+                 local_volume_matches(v,e['project'],name,None if keys is None else keys[name])
+                 and ids(d.cli('ps','--all','--quiet','--no-trunc','--filter',
                  'volume='+name,purpose='Read models consumers'))=={users['worker']},'model volume is not exclusively enrolled')
             out[name]='models'
     need('worker' not in current or list(out.values()).count('models')==1,
@@ -518,16 +526,16 @@ def physical_volumes(d,e,current):
 def confirm_volumes(d,e,volumes,rows):
     for name,kind in volumes.items():
         v=inspect_one(d,('volume','inspect'),name)
-        labels=v.get('Labels') or {}
+        keys=getattr(d,'volume_labels',None)
         wanted={cid for cid,row in rows.values() if any(m.get('Type')=='volume' and
                m.get('Name')==name and m.get('Destination')==('/data' if kind=='data' else '/models')
                and m.get('RW') is True for m in row.get('Mounts',[]))}
         expected={cid for role,(cid,_) in rows.items() if kind=='data' or role=='worker'}
         consumers=ids(d.cli('ps','--all','--quiet','--no-trunc','--filter','volume='+name,
                       purpose='Verify writer inventory'))
-        need(wanted==expected==consumers and v.get('Name')==name and v.get('Driver')=='local'
-             and not v.get('Options') and labels.get('com.docker.compose.project')==e['project']
-             and labels.get('com.docker.compose.volume'),'managed volume identity or consumers have changed')
+        need(wanted==expected==consumers and (keys is None or name in keys)
+             and local_volume_matches(v,e['project'],name,None if keys is None else keys[name]),
+             'managed volume identity or consumers have changed')
 
 def rewritten(data,old,new):
     # Deliberately narrow. Do not rewrite comments, commands, arbitrary env or
@@ -605,6 +613,9 @@ def match_running(e,cfg,hashes,rows):
     need(set(rows)==set(hashes),'running service set is different from the frozen plan')
     for role,(cid,row) in rows.items():
         service=cfg['services'][role]
+        verify_topology=getattr(e,'verify_topology',None)
+        if verify_topology is not None:
+            verify_topology(role,row)
         actual=row['Config'].get('Labels') or {}
         if actual.get(CONFIG_HASH) != hashes[role]:
             verify_outer = getattr(e, 'verify_outer', None)

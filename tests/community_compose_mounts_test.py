@@ -111,6 +111,69 @@ class MountContract(unittest.TestCase):
         with self.assertRaises(compose.Refusal):
             agent.descriptor(template.replace(b"source: ./documents", b"source: /other"), refs)
 
+    def test_prefixed_volume_keys_render_without_renaming_storage(self):
+        project = "portable-fixture"
+        template = (self.root / "compose.community.yaml").read_bytes()
+        refs = {role: compose.IMAGE_PREFIX[role] + "a" * 64 for role in agent.ROLES}
+        for data_key in ("kaponir-data", project + "_kaponir-data"):
+            for models_key in ("kaponir-models", project + "_kaponir-models"):
+                keys = {"kaponir-data": data_key, "kaponir-models": models_key}
+                with self.subTest(keys=keys):
+                    (self.root / "private.yaml").write_bytes(
+                        agent.descriptor(template, refs, keys, project))
+                    model = self.config("-f", "private.yaml", env={
+                        **self.env, "KAPONIR_INPUT_DIR": str(self.root / "documents")})
+                    for role in ("kaponir", "worker"):
+                        self.assertEqual(self.mounts(model, role)["/data"]["source"], data_key)
+                    self.assertEqual(self.mounts(model, "worker")["/models"]["source"], models_key)
+                    self.assertEqual(model["volumes"][data_key]["name"], project + "_kaponir-data")
+                    self.assertEqual(model["volumes"][models_key]["name"], project + "_kaponir-models")
+        with self.assertRaises(compose.Refusal):
+            agent.descriptor(template, refs, {"kaponir-data": "foreign", "kaponir-models": "kaponir-models"}, project)
+
+    def test_volume_key_discovery_rejects_foreign_or_nonlocal_storage(self):
+        project = "portable-fixture"
+        for prefixed in (False, True):
+            rows = {project + "_" + key: {"Name": project + "_" + key,
+                "Driver": "local", "Options": None, "Labels": {
+                    agent.LABEL + "project": project,
+                    agent.LABEL + "volume": project + "_" + key if prefixed else key}}
+                    for key in agent.VOLUME_ROLES}
+            expected = {key: project + "_" + key if prefixed else key for key in agent.VOLUME_ROLES}
+            with patch.object(compose, "inspect_one", side_effect=lambda d, cmd, name: rows[name]):
+                self.assertEqual(agent.discover_volume_keys(None, project), expected)
+                data = rows[project + "_kaponir-data"]
+                for key, bad in (("Name", "foreign"), ("Driver", "nfs"), ("Options", {"device": "/elsewhere"}),
+                                 ("Labels", {agent.LABEL + "project": "foreign", agent.LABEL + "volume": "kaponir-data"}),
+                                 ("Labels", {agent.LABEL + "project": project, agent.LABEL + "volume": "foreign"})):
+                    with self.subTest(key=key, bad=bad), patch.dict(data, {key: bad}):
+                        with self.assertRaises(compose.Refusal):
+                            agent.discover_volume_keys(None, project)
+
+    def test_runtime_topology_cannot_drop_networks_or_labels(self):
+        project = "portable-fixture"
+        d = agent.ManagedDocker.__new__(agent.ManagedDocker)
+        d.e = {"project": project}
+        network = project + "_default"
+        d.controller = {"NetworkSettings": {"Networks": {network: {"NetworkID": "fixture-id"}}}}
+        image_labels = {"org.opencontainers.image.version": "1.0.5"}
+        ref = compose.IMAGE_PREFIX["kaponir"] + "a" * 64
+        row = {"Image": "sha256:" + "b" * 64, "Config": {"Image": ref, "Labels": {
+            **image_labels, agent.LABEL + "service": "kaponir"}},
+            "NetworkSettings": {"Networks": {network: {"NetworkID": "fixture-id"}}}}
+        image = {"Id": row["Image"], "Config": {"Labels": image_labels}}
+        with patch.object(compose, "inspect_one", return_value=image):
+            d.verify_topology("kaponir", row)
+            with patch.dict(row["NetworkSettings"]["Networks"], {"extra": {"NetworkID": "other"}}):
+                with self.assertRaisesRegex(compose.Refusal, "network topology"):
+                    d.verify_topology("kaponir", row)
+            with patch.dict(row["NetworkSettings"]["Networks"][network], {"NetworkID": "other"}):
+                with self.assertRaisesRegex(compose.Refusal, "network IDs"):
+                    d.verify_topology("kaponir", row)
+            with patch.dict(row["Config"]["Labels"], {"router.fixture": "external"}):
+                with self.assertRaisesRegex(compose.Refusal, "runtime labels"):
+                    d.verify_topology("kaponir", row)
+
     def test_reenrollment_does_not_accept_stale_external_pins(self):
         baseline = {role: compose.IMAGE_PREFIX[role] + "a" * 64 for role in agent.ROLES}
         newer = {role: compose.IMAGE_PREFIX[role] + "b" * 64 for role in agent.ROLES}

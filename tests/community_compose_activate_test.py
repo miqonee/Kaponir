@@ -309,6 +309,16 @@ class Volumes(unittest.TestCase):
         mounts=update.physical_volumes(f,f.e,current)
         self.assertEqual(mounts,{'kp_data':'data','kp_models':'models'})
         update.confirm_volumes(f,f.e,mounts,current)
+        f.volume_labels={'kp_data':'data','kp_models':'models'}
+        update.confirm_volumes(f,f.e,mounts,current)
+        f.volume['Labels']['com.docker.compose.volume']='unrelated'
+        with self.assertRaisesRegex(update.Refusal,'identity or consumers have changed'):
+            update.confirm_volumes(f,f.e,mounts,current)
+        f.volume['Labels']['com.docker.compose.volume']='data'
+        f.volume_labels['kp_models']='kp_models'
+        with self.assertRaisesRegex(update.Refusal,'model volume is not exclusively enrolled'):
+            update.physical_volumes(f,f.e,current)
+        f.volume_labels['kp_models']='models'
         consumers.add('c'*64)
         with self.assertRaisesRegex(update.Refusal,'consumers have changed'):
             update.confirm_volumes(f,f.e,mounts,current)
