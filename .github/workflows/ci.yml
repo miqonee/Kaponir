@@ -27,6 +27,8 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Check portable Compose mount contract
+        run: python3 -B tests/community_compose_mounts_test.py
       - name: Install browser for the Compose sidebar test
         run: |
           python3 -m venv "$RUNNER_TEMP/compose-browser"

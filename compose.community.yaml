@@ -53,7 +53,7 @@ services:
       - kaponir-data:/data
       - kaponir-models:/models
       - type: bind
-        source: ${KAPONIR_INPUT_DIR:-./documents}
+        source: ./documents
         target: /inputs
         read_only: true
     depends_on: [kaponir]

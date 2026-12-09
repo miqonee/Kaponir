@@ -36,6 +36,9 @@ def run():
         shutil.copytree(ROOT / "deploy/managed", checkout / "deploy/managed",
                         ignore=shutil.ignore_patterns(".env", "__pycache__"))
         public_pins = checkout / "deploy/managed/pins/.env"
+        documents = checkout / "documents"
+        documents.mkdir()
+        (documents / "fixture.txt").write_text("input fixture\n")
 
         def dc(*args, capture=False):
             return subprocess.check_output(["docker", "compose", "-p", project, *args], cwd=checkout, env=environment,
@@ -43,6 +46,20 @@ def run():
 
         def token():
             return dc("exec", "-T", "kaponir", "cat", "/data/compose-api-token", capture=True)
+
+        def mount_identity():
+            result = {}
+            for role in ("kaponir", "worker", "update-agent"):
+                cid = dc("ps", "-q", role)
+                mounts = json.loads(subprocess.check_output(
+                    ["docker", "inspect", "--format", "{{json .Mounts}}", cid], text=True))
+                result[role] = {m["Destination"]: (m["Type"], m["Source"], m.get("Name"), m["RW"])
+                                for m in mounts}
+            assert result["worker"]["/inputs"] == result["update-agent"]["/inputs"]
+            assert result["worker"]["/inputs"] == ("bind", str(documents), None, False)
+            assert result["worker"]["/data"] == result["kaponir"]["/data"]
+            assert "/var/run/docker.sock" not in result["worker"] and "/var/run/docker.sock" not in result["kaponir"]
+            return result
 
         def status():
             url = "http://127.0.0.1:8787/api/v1/ui/updates"
@@ -63,6 +80,17 @@ def run():
             dc("up", "-d", "--wait", "--wait-timeout", "240")
             credential = token()
             assert status()["agent_connected"] and status()["installed"] == BASE
+            original_mounts = mount_identity()
+            dc("exec", "-T", "kaponir", "python3", "-c",
+               "from pathlib import Path; Path('/data/ci-persistence').write_text('data fixture')")
+            dc("exec", "-T", "worker", "python3", "-c",
+               "from pathlib import Path; Path('/models/ci-persistence').write_text('model fixture')")
+            def assert_persistence():
+                assert mount_identity() == original_mounts
+                assert dc("exec", "-T", "kaponir", "cat", "/data/ci-persistence") == "data fixture"
+                assert dc("exec", "-T", "worker", "cat", "/models/ci-persistence") == "model fixture"
+                assert dc("exec", "-T", "worker", "cat", "/inputs/fixture.txt") == "input fixture"
+                assert token() == credential
             with sync_playwright() as pw:
                 browser = pw.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
                 page = browser.new_page(locale="ru")
@@ -90,8 +118,10 @@ def run():
                 ref = resolved["services"][service]["image"]
                 assert ref in public_pins.read_text()
                 assert dc("exec", "-T", service, "kaponir", "--version") == "kaponir " + version
+            assert_persistence()
             dc("down")
             dc("up", "-d", "--wait", "--wait-timeout", "240")
+            assert_persistence()
             assert token() == credential and status()["installed"] == version and status()["agent_connected"]
             print(f"PASS signed sidebar update from v{BASE} to v{version}, both services and cold restart", flush=True)
         finally:
