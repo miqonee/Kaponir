@@ -54,6 +54,10 @@ fn reviewed_directory(lex: &Lexicon, path: &str, separator: char) -> bool {
             .any(|(i, _)| lex.reviewed_directories.contains(&path[..i + 1]))
 }
 
+fn account_component(parent: &str, index: usize) -> bool {
+    index <= 3 && (parent.eq_ignore_ascii_case("home") || parent.eq_ignore_ascii_case("users"))
+}
+
 fn segments(
     lex: &Lexicon,
     text: &str,
@@ -110,7 +114,7 @@ fn segments(
             s.eq_ignore_ascii_case("/home/") || sep == '\\' && s.eq_ignore_ascii_case("users\\")
         });
     let mut pos = start;
-    let mut prev: Option<String> = None;
+    let mut prev = None;
     for (idx, seg) in path.split(sep).enumerate() {
         let (a, b) = (pos, pos + seg.len());
         pos = b + sep.len_utf8();
@@ -120,7 +124,7 @@ fn segments(
         if seg.is_empty() || seg == "~" || seg == "." || seg == ".." {
             continue;
         }
-        let home = prev.as_deref().is_some_and(|p| p == "home" || p == "users") && idx <= 3;
+        let home = prev.is_some_and(|p| account_component(p, idx));
         if home {
             if lex.classify(seg) == PartClass::Unknown
                 || lex.classify(seg) == PartClass::Opaque && seg.len() > 2
@@ -141,7 +145,7 @@ fn segments(
             }
             out.push(candidate);
         }
-        prev = Some(seg.to_lowercase());
+        prev = Some(seg);
     }
 }
 
@@ -160,17 +164,7 @@ fn excluded_basename(
             || next.is_none_or(|c| c.is_whitespace() || "\"'`)]}>".contains(c)),
             |c| next == Some(c),
         )
-        && text[start..end]
-            .rsplit_once('.')
-            .is_some_and(|(stem, ext)| {
-                !stem.is_empty()
-                    // The legacy Windows matcher also consumes slashes. A mixed
-                    // component may include a directory, not just a filename.
-                    && !stem.contains(['/', '\\'])
-                    && lex
-                        .filename_exception_extensions
-                        .contains(&ext.to_ascii_lowercase())
-            })
+        && lex.excludes_filename(&text[start..end])
 }
 
 /// Сегмент пути с неизвестной частью — это имя проекта или файла целиком (`sber-pay-core`,
@@ -338,6 +332,65 @@ fn looks_like_relative_path(lex: &Lexicon, raw: &str) -> bool {
     }
     let has_tech_punct = segs.iter().any(|s| s.contains(['-', '_']));
     has_known_dir && has_tech_punct
+}
+
+impl Paths {
+    /// Complete filesystem basenames that cannot support a heuristic discovery.
+    /// A selected extension is sufficient evidence of a file even on paths too
+    /// short for the fast detector to propose private directory components.
+    pub fn excluded_filenames(&self, text: &str, lex: &Lexicon) -> Vec<std::ops::Range<usize>> {
+        let unix = self
+            .unix
+            .find_iter(text)
+            .chain(self.relative.find_iter(text))
+            .map(|m| (m, '/'));
+        let windows = self.windows.find_iter(text).map(|m| (m, '\\'));
+        let mut ranges = Vec::new();
+        for (m, sep) in unix.chain(windows) {
+            if !boundary_ok(text, m.start()) || m.as_str().starts_with("//") {
+                continue;
+            }
+            let end = if let Some(quote) = opening_quote(text, m.start()) {
+                // In a quoted filesystem path a space can belong to the basename.
+                let tail = &text[m.end()..];
+                let Some(i) = tail.find([quote, '\r', '\n']) else {
+                    continue;
+                };
+                if !tail[i..].starts_with(quote) {
+                    continue;
+                }
+                m.end() + i
+            } else {
+                // Prose delimiters are outside the path only at a complete token boundary.
+                let end = m.start() + m.as_str().trim_end_matches(['.', ',']).len();
+                let rest = text[end..].trim_start_matches(['.', ',', ';', '!']);
+                if !rest
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c.is_whitespace() || "\"'`)]}>".contains(c))
+                {
+                    continue;
+                }
+                end
+            };
+            let path = &text[m.start()..end];
+            let path = if sep == '\\' { &path[3..] } else { path };
+            if sep == '/' && looks_like_host(lex, path.split('/').next().unwrap_or_default()) {
+                continue;
+            }
+            let (parent, name) = path.rsplit_once(sep).unwrap_or(("", path));
+            if account_component(
+                parent.rsplit(sep).next().unwrap_or_default(),
+                parent.split(sep).count(),
+            ) {
+                continue;
+            }
+            if lex.excludes_filename(name) {
+                ranges.push(end - name.len()..end);
+            }
+        }
+        ranges
+    }
 }
 
 impl Recognizer for Paths {

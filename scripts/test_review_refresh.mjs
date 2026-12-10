@@ -97,3 +97,22 @@ test("initial loading and failed first request do not render an empty state",asy
   assert.equal(state.data,null);
   assert.equal(element("#review-load-state").textContent,"Не удалось загрузить находки.");
 });
+
+test("the finding card distinguishes a reviewed type from an extraction guess", () => {
+  const labels = asset.slice(asset.indexOf("function categoryStage("), asset.indexOf("function detectorReason("));
+  const stageText = vm.runInNewContext(labels + "\nstageText", {
+    kindLabel: kind => kind, tr: (text, args) => text.replace("{{0}}", args?.[0]),
+  });
+  const item = {categorization_state:"not_run", kind:"PATH"};
+  const confirmed = "Тип определён при пересмотре · PROJ";
+  for (const action of ["mask", "keep"]) {
+    assert.equal(stageText({...item, recommendation:{state:"succeeded", kind:"PROJ", action}}), confirmed);
+  }
+  assert.equal(stageText({...item, recommendation:{state:"needs_review", kind:"PROJ", reason:"configured_categorizer"}}), confirmed);
+  for (const recommendation of [undefined, {state:"failed"}, {state:"stale", kind:"PROJ"},
+    {state:"needs_review", reason:"type_format_conflict"}, {state:"succeeded", kind:"PATH", verdict_only:true}]) {
+    assert.equal(stageText({...item, recommendation}), "Тип не подтверждён");
+  }
+  assert.equal(stageText({categorization_state:"failed"}), "Категоризация завершилась ошибкой");
+  assert.equal(stageText({classification_confidence:0.9}), "Тип проверен категоризацией");
+});

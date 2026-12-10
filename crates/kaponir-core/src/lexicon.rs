@@ -13,7 +13,7 @@ pub struct Lexicon {
     pub public_package_files: HashSet<String>,
     /// Opt-in component-bounded pattern for filenames in Effect’s dist tree.
     pub effect_dist_paths: bool,
-    /// Opt-in exclusions from the generic PATH detector only.
+    /// Opt-in filename extensions for heuristic path detection and background discovery.
     pub filename_exception_extensions: HashSet<String>,
     /// Directories whose ordinary filename components have been reviewed as a group.
     pub reviewed_directories: HashSet<String>,
@@ -139,6 +139,17 @@ pub enum PartClass {
 }
 
 impl Lexicon {
+    pub fn excludes_filename(&self, basename: &str) -> bool {
+        !self.filename_exception_extensions.is_empty()
+            && basename.rsplit_once('.').is_some_and(|(stem, ext)| {
+                !stem.is_empty()
+                    && !stem.contains(['/', '\\'])
+                    && self
+                        .filename_exception_extensions
+                        .contains(&ext.to_ascii_lowercase())
+            })
+    }
+
     pub fn merge(&mut self, o: &Lexicon) {
         self.whole_rsa_private_key |= o.whole_rsa_private_key;
         self.reviewed_directories

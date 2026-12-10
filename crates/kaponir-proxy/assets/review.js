@@ -52,9 +52,20 @@ function categoryStage(item) {
   if (item.reason === "categorization_disabled") return "disabled";
   return item.classification_confidence != null ? "succeeded" : "unknown";
 }
+function reviewedKind(item) {
+  const rec = item.recommendation;
+  if (!rec?.kind || rec.verdict_only || item.proposal_conflict) return null;
+  if (rec.state === "succeeded" || rec.state === "needs_review" && rec.reason === "configured_categorizer") return rec.kind;
+  return null;
+}
 function stageText(item) {
   const stage = categoryStage(item);
-  return tr(({ disabled: "Категоризация выключена — тип не проверен", not_run: "Категоризация ещё не выполнялась",
+  if (["not_run", "disabled", "unknown"].includes(stage)) {
+    const kind = reviewedKind(item);
+    if (kind) return tr("Тип определён при пересмотре · {{0}}", [kindLabel(kind)]);
+    if (stage === "not_run" || item.recommendation) return tr("Тип не подтверждён");
+  }
+  return tr(({ disabled: "Категоризация выключена — тип не проверен",
     running: "Категоризация выполняется", verdict_only: "Тип остаётся на ручной проверке", failed: "Категоризация завершилась ошибкой", unknown: "Состояние категоризации не сохранено старой версией" })[stage]
     || "Тип проверен категоризацией");
 }
@@ -323,8 +334,9 @@ function reviewCard(item, selectedPane) {
   const canAsk = pending && !item.protected && reviewIssue(item) !== "protected_credential" && ReviewUI.data.sources.some(source => source.provider !== "none");
   const article = h("article", {class:"panel review-card", "data-review-key":item.key,
     "data-learning-id":item.origin === "learning" ? item.id : null});
+  const displayKind = pending && item.origin === "learning" ? reviewedKind(item) || item.kind : item.kind;
   const heading = h("header", {class:"decision-heading"},
-    h("div", {class:"finding-meta"}, findingOrigin(item), h("span", {}, kindLabel(item.kind))),
+    h("div", {class:"finding-meta"}, findingOrigin(item), h("span", {}, kindLabel(displayKind))),
     h("h2", {class:"review-value", tabindex:-1}, item.value));
   const verdict = h("section", {class:"decision-summary", "data-tone":hasProposal ? "proposal" : "neutral"},
     h("h3", {tabindex:-1}, decisionStatus(item)));
@@ -416,7 +428,7 @@ function reviewCard(item, selectedPane) {
     field("Категоризация", stageText(item));
     field("Модель категоризации", modelName(item.classifier));
     if (item.classification_confidence != null) field("Оценка категоризации", reviewPercent(item.classification_confidence));
-    if (item.proposed_kind && item.proposed_kind !== item.kind) field("Исходный тип модели", kindLabel(item.proposed_kind));
+    if (item.proposed_kind && item.proposed_kind !== displayKind) field("Исходный тип модели", kindLabel(item.proposed_kind));
     if (item.classification_proposed_kind && item.classification_proposed_kind !== item.kind)
       field("Тип до проверки формата", kindLabel(item.classification_proposed_kind));
     if (item.reason) field("Основание", reviewError(item.reason));

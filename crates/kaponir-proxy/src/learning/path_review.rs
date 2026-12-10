@@ -1,5 +1,5 @@
-//! A reviewed directory is context. Only an independently private part of its suffix
-//! can become another finding. Offsets refer to the text actually shown for review.
+//! Ground model suggestions in the visible path components and independent text
+//! occurrences allowed by local filename exceptions. All offsets refer to model input.
 use super::Candidate;
 use kaponir_core::{Engine, Lexicon, TokenCodec};
 use std::{
@@ -69,6 +69,113 @@ fn project_with<'a>(
     Cow::Owned(result)
 }
 
+fn abbreviated_suffix(source: &str, start: usize) -> &str {
+    let suffix = &source[start + '…'.len_utf8()..];
+    let quote = source[..start]
+        .chars()
+        .next_back()
+        .filter(|c| ['"', '\'', '\u{60}'].contains(c));
+    let end = suffix
+        .find(|c: char| {
+            c.is_control()
+                || quote.map_or_else(
+                    || c.is_whitespace() || "\"'\u{60},;:|()[]{}<>=".contains(c),
+                    |q| c == q,
+                )
+        })
+        .unwrap_or(suffix.len());
+    if quote.is_some() {
+        &suffix[..end]
+    } else {
+        suffix[..end].trim_end_matches(['.', '!', '?'])
+    }
+}
+
+/// Index filename occurrences in the complete source, before inference fragments are cut.
+fn filename_ranges(source: &str, lexicon: &Lexicon) -> Vec<Range<usize>> {
+    use std::sync::LazyLock;
+    static DETECTOR: LazyLock<kaponir_recognizers::paths::Paths> = LazyLock::new(Default::default);
+    static BASENAME: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"[\p{L}\p{M}\p{N}_.-]+\.[A-Za-z]+").unwrap());
+    if lexicon.filename_exception_extensions.is_empty() {
+        return Vec::new();
+    }
+    let mut ranges = DETECTOR.excluded_filenames(source, lexicon);
+    let mut end = 0;
+    for (at, marker) in source.match_indices('…') {
+        if at >= end && source[at + marker.len()..].starts_with(SEPARATORS) {
+            let suffix = abbreviated_suffix(source, at);
+            end = at + marker.len() + suffix.len();
+            let name = suffix.rsplit(SEPARATORS).next().unwrap_or_default();
+            if lexicon.excludes_filename(name) {
+                ranges.push(end - name.len()..end);
+            }
+        }
+    }
+    // A standalone filename can appear without a directory. Require both token
+    // boundaries so a host, email, query or nonterminal component is never cut out.
+    for m in BASENAME.find_iter(source) {
+        let name = m.as_str();
+        if lexicon.excludes_filename(name)
+            && source[..m.start()]
+                .chars()
+                .next_back()
+                .is_none_or(|c| c.is_whitespace() || "\"'`([{".contains(c))
+            && source[m.end()..]
+                .trim_start_matches('.')
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || "\"'`)]},;".contains(c))
+            && !std::iter::once(name)
+                .chain(name.match_indices('.').map(|(dot, _)| &name[dot + 1..]))
+                .any(|suffix| lexicon.corp_domains.contains(&suffix.to_ascii_lowercase()))
+        {
+            ranges.push(m.range());
+        }
+    }
+    ranges.sort_unstable_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
+    let mut previous_end = 0;
+    ranges.retain(|r| {
+        if r.end <= previous_end {
+            return false;
+        }
+        previous_end = r.end;
+        true
+    });
+    if !ranges.is_empty() && !lexicon.keys.is_empty() {
+        use kaponir_core::{AnalyzeCtx, Input, Recognizer};
+        static FIELDS: LazyLock<kaponir_recognizers::kv::KeyValue> =
+            LazyLock::new(Default::default);
+        let mut fields = Vec::new();
+        FIELDS.analyze(&Input::text(source), &AnalyzeCtx::new(lexicon), &mut fields);
+        // A value assigned to a password or account key has independent evidence.
+        fields.retain(|f| f.kind != "PATH");
+        fields.sort_unstable_by_key(|f| f.start);
+        let mut fields = fields.into_iter().peekable();
+        let mut field_end = 0;
+        ranges.retain(|name| {
+            while let Some(field) = fields.next_if(|f| f.start <= name.start) {
+                field_end = field_end.max(field.end);
+            }
+            name.end > field_end
+        });
+    }
+    ranges
+}
+
+pub(super) fn filename_evidence<'a>(source: &'a str, lexicon: &Lexicon) -> Cow<'a, str> {
+    let ranges = filename_ranges(source, lexicon);
+    if ranges.is_empty() {
+        Cow::Borrowed(source)
+    } else {
+        let mut bytes = source.as_bytes().to_vec();
+        for range in ranges {
+            bytes[range].fill(0);
+        }
+        Cow::Owned(String::from_utf8(bytes).expect("filename ranges cover complete characters"))
+    }
+}
+
 #[derive(Debug)]
 struct Path<'a> {
     start: usize,
@@ -79,25 +186,7 @@ struct Path<'a> {
 
 impl<'a> Path<'a> {
     fn read(source: &'a str, start: usize, codec: &TokenCodec, lexicon: &Lexicon) -> Self {
-        let suffix = &source[start + '…'.len_utf8()..];
-        let quote = source[..start]
-            .chars()
-            .next_back()
-            .filter(|c| ['"', '\'', '\u{60}'].contains(c));
-        let end = suffix
-            .find(|c: char| {
-                c.is_control()
-                    || quote.map_or_else(
-                        || c.is_whitespace() || "\"'\u{60},;:|()[]{}<>=".contains(c),
-                        |q| c == q,
-                    )
-            })
-            .unwrap_or(suffix.len());
-        let suffix = if quote.is_some() {
-            &suffix[..end]
-        } else {
-            suffix[..end].trim_end_matches(['.', '!', '?'])
-        };
+        let suffix = abbreviated_suffix(source, start);
         let text = &source[start..start + '…'.len_utf8() + suffix.len()];
         let mut members = Vec::new();
         let mut pos = start + '…'.len_utf8();
@@ -174,6 +263,8 @@ fn eligible(value: &str) -> bool {
 
 pub(super) struct Paths<'a> {
     source: &'a str,
+    // Same byte offsets as the model input. A control character cannot be a grounded value.
+    pub(super) evidence: Cow<'a, str>,
     paths: Vec<Path<'a>>,
 }
 
@@ -204,16 +295,29 @@ pub(super) struct Selection<'a> {
 
 impl<'a> Paths<'a> {
     pub(super) fn new(source: &'a str, codec: &TokenCodec, lexicon: &Lexicon) -> Self {
+        let evidence = filename_evidence(source, lexicon);
         let mut paths = Vec::new();
         let mut end = 0;
         for (start, marker) in source.match_indices('…') {
             if start >= end && source[start + marker.len()..].starts_with(SEPARATORS) {
-                let path = Path::read(source, start, codec, lexicon);
+                let mut path = Path::read(source, start, codec, lexicon);
+                path.members
+                    .retain(|&(name, at)| evidence.get(at..at + name.len()) == Some(name));
                 end = path.range().end;
                 paths.push(path);
             }
         }
-        Self { source, paths }
+        Self {
+            source,
+            paths,
+            evidence,
+        }
+    }
+
+    pub(super) fn in_suffix(&self, at: usize) -> bool {
+        self.paths
+            .get(self.paths.partition_point(|p| p.range().end <= at))
+            .is_some_and(|p| p.start <= at)
     }
 
     pub(super) fn select(
@@ -223,6 +327,7 @@ impl<'a> Paths<'a> {
         fragment: Range<usize>,
     ) -> Selection<'a> {
         let chunk = &self.source[fragment.clone()];
+        let evidence = &self.evidence[fragment.clone()];
         let begin = self
             .paths
             .partition_point(|p| p.range().end <= fragment.start);
@@ -265,7 +370,11 @@ impl<'a> Paths<'a> {
                     unresolved[i] = true;
                 }
             }
-            if !grounded || c.value.contains('…') || codec.find_iter(&c.value).next().is_some() {
+            if !grounded
+                || c.value.contains('…')
+                || codec.find_iter(&c.value).next().is_some()
+                || matches!(self.evidence, Cow::Owned(_)) && !super::grounded(evidence, &c)
+            {
                 continue;
             }
             if locations.len() > 1 {
@@ -275,16 +384,25 @@ impl<'a> Paths<'a> {
                 continue;
             }
             let located = locations.values().next().copied();
-            let independent = in_path
-                && located.is_none()
-                && chunk.match_indices(&c.value).any(|(at, _)| {
+            if located.is_some() {
+                result.candidates.push((c, located));
+            } else if in_path
+                || matches!(self.evidence, Cow::Owned(_))
+                    && chunk
+                        .match_indices(&c.value)
+                        .any(|(at, _)| evidence.get(at..at + c.value.len()) != Some(&c.value))
+            {
+                // Anchor a surviving occurrence so its excerpt cannot point back into the filename.
+                if let Some((at, _)) = evidence.match_indices(&c.value).find(|(at, _)| {
                     let start = fragment.start + at;
                     paths
                         .iter()
                         .all(|p| p.range().end <= start || start + c.value.len() <= p.start)
-                });
-            if located.is_some() || !in_path || independent {
-                result.candidates.push((c, located));
+                }) {
+                    result.candidates.push((c, Some(fragment.start + at)));
+                }
+            } else {
+                result.candidates.push((c, None));
             }
         }
         for (path, unresolved) in paths.iter().zip(unresolved) {
@@ -356,6 +474,123 @@ mod tests {
             kind: "PATH".into(),
             confidence: Some(0.95),
             path: None,
+        }
+    }
+
+    #[test]
+    fn selected_filename_is_not_evidence_for_a_discovery_or_a_refinement() {
+        let codec = TokenCodec::new("ANON").unwrap();
+        let mut lexicon = Lexicon::default();
+        lexicon.filename_exception_extensions.insert("js".into());
+        for text in [
+            "widget.js",
+            "src/widget.JS",
+            "/srv/private/widget.js",
+            r"C:\src\widget.js",
+            "…/private/widget.js",
+            r"…\private\widget.js",
+        ] {
+            let paths = Paths::new(text, &codec, &lexicon);
+            let name = text.rsplit(SEPARATORS).next().unwrap();
+            let at = text.find("widget").unwrap();
+            for fragment in [0..text.len(), at..at + "widget".len()] {
+                let selected =
+                    paths.select(vec![candidate("widget"), candidate(name)], &codec, fragment);
+                assert!(selected.candidates.is_empty(), "{text}");
+                assert!(!selected.choices.contains_key("widget"), "{text}");
+            }
+            assert_eq!(
+                Paths::new(text, &codec, &Lexicon::default())
+                    .select(vec![candidate("widget")], &codec, 0..text.len())
+                    .candidates
+                    .len(),
+                1
+            );
+        }
+        let text = "…/PrivateLib/widget.js";
+        let paths = Paths::new(text, &codec, &lexicon);
+        for coarse in [text, "widget.js"] {
+            let selected = paths.select(vec![candidate(coarse)], &codec, 0..text.len());
+            assert_eq!(
+                selected.choices.keys().copied().collect::<Vec<_>>(),
+                ["PrivateLib"]
+            );
+        }
+    }
+
+    #[test]
+    fn filenames_in_prose_require_a_complete_basename() {
+        let mut lexicon = Lexicon::default();
+        lexicon.filename_exception_extensions.insert("js".into());
+        for (text, name) in [
+            ("Load /srv/widget.js, then stop.", "widget.js"),
+            ("See src/widget.js.", "widget.js"),
+            (r#"Open "/srv/private widget.js""#, "private widget.js"),
+        ] {
+            let at = text.find(name).unwrap();
+            assert_eq!(filename_ranges(text, &lexicon), vec![at..at + name.len()]);
+        }
+        for text in [
+            r#"Open "/srv/widget.js partial.txt""#,
+            "/srv/widget.js?query",
+            "/srv/widget.js/src",
+            "https://private.md/widget.js",
+        ] {
+            assert!(filename_ranges(text, &lexicon).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn typed_fields_and_configured_domains_are_independent_evidence() {
+        let mut lexicon = Lexicon::default();
+        lexicon
+            .filename_exception_extensions
+            .extend(["js".into(), "md".into()]);
+        lexicon.keys.insert("password".into(), "SECRET".into());
+        lexicon.corp_domains.insert("example.md".into());
+        let source = "password = \"widget.js\"\nserver sub.example.md\nread /файлы/widget.js";
+        let basename = source.rfind("widget.js").unwrap();
+        assert_eq!(
+            filename_ranges(source, &lexicon),
+            vec![basename..source.len()]
+        );
+    }
+
+    #[test]
+    fn filename_exception_preserves_the_independent_occurrence_and_its_context() {
+        let codec = TokenCodec::new("ANON").unwrap();
+        let mut lexicon = Lexicon::default();
+        lexicon.filename_exception_extensions.insert("js".into());
+        for independent in [
+            "project widget is private",
+            "/srv/widget/src",
+            "widget.ts",
+            "https://widget.js/service",
+            "mail@widget.js",
+            "/home/widget.js",
+            "/srv/widget.js/src",
+            "/srv/widget.js?query",
+        ] {
+            for file in ["widget.js", "/srv/widget.js", "…/widget.js"] {
+                for (text, at) in [
+                    (
+                        format!("{file}\n{independent}"),
+                        file.len() + 1 + independent.find("widget").unwrap(),
+                    ),
+                    (
+                        format!("{independent}\n{file}"),
+                        independent.find("widget").unwrap(),
+                    ),
+                ] {
+                    let paths = Paths::new(&text, &codec, &lexicon);
+                    let selected = paths.select(vec![candidate("widget")], &codec, 0..text.len());
+                    let [(_, exact)] = selected.candidates.as_slice() else {
+                        panic!("{text}")
+                    };
+                    assert_eq!(*exact, Some(at), "{text}");
+                    assert!(!paths.in_suffix(at));
+                }
+            }
         }
     }
 

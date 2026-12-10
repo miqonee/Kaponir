@@ -2437,7 +2437,7 @@ fn review_input<'a>(
             value.to_owned()
         };
         let mut packet = json!({"id":id,"value":shown,"kind":item["kind"],"context":context});
-        if item["path_suffix"] == true && context == quote {
+        if item["origin"] == "learning" && context == quote {
             packet["verified_at"] = item["context_span"][0].clone();
         }
         input.push(packet);

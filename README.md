@@ -355,9 +355,10 @@ kaponir review template '{env:prod|stage}-{SVC}-{hash}'
 
 In **Rules → Rule packs → Exceptions → File extensions**, the master switch is off
 by default. Select formats under the pack details; the selection survives switching
-the pack off. The exception skips only the heuristic for the basename of a recognized
-filesystem path. It does not exempt file contents, parent directories, domains, secrets,
-or explicit rules, and does not remove existing findings.
+the pack off. The fast detector applies the exception to the last component of a filesystem
+path. Background discovery also recognizes standalone filenames such as `widget.js`. If that filename
+is the only evidence for `widget`, discovery skips the finding. A separate occurrence in file contents
+or a directory name is still checked. Explicit rules remain in effect and existing findings are retained.
 
 ### Language and domain packs
 

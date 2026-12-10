@@ -239,10 +239,6 @@ impl Question {
         self.origins.clear();
     }
 
-    pub(super) fn origin(&self, source: &str, value: &str) -> Option<u64> {
-        self.origin_at(source.find(value)?)
-    }
-
     pub(super) fn origin_at(&self, offset: usize) -> Option<u64> {
         self.origins
             .iter()
@@ -698,7 +694,7 @@ mod tests {
             "read the project\nCedarTool\nsecond tool\nvisible final answer"
         );
         let q = job.question.as_ref().unwrap();
-        assert_eq!(q.origin(&job.source, "CedarTool"), Some(2));
+        assert_eq!(q.origin_at(job.source.find("CedarTool").unwrap()), Some(2));
         assert_eq!(q.summary()["requests"], 3);
         let meta: Value = record(&v, &format!("meta:{id}")).unwrap().unwrap();
         assert!(!meta.to_string().contains("CedarTool"));

@@ -2500,7 +2500,7 @@ fn new_entry(
         updated: now_ms(),
         value: value.into(),
         quote: source[lo..hi].into(),
-        path_suffix: exact.is_some(),
+        path_suffix: false,
         context_span: occurrence
             .filter(|at| {
                 !value.is_empty()
@@ -2792,12 +2792,13 @@ fn document_key(
     engine: &kaponir_core::Engine,
 ) -> String {
     let projected = path_review::project(text, engine);
-    // Preserve per-document identity and allow previously skipped masked paths to be resubmitted.
+    let evidence = path_review::filename_evidence(&projected, engine.lexicon());
+    // Changes to eligible occurrences permit resubmission without aliasing different documents.
     let fingerprint = scenario_fingerprint(
         &document_settings(analysis, name),
         categorization,
-        &projected,
-        if projected.as_ref() == text { "" } else { text },
+        &evidence,
+        if evidence.as_ref() == text { "" } else { text },
     );
     if kind == "session" {
         format!("learning:job:session:{}:{fingerprint}", digest(name))
@@ -3318,7 +3319,7 @@ struct HelperSpan {
 }
 
 // A projected or filtered excerpt can have different offsets from the original job.
-fn helper_source_offset(original: &str, filtered: &str, start: usize, end: usize) -> Option<usize> {
+fn source_offset(original: &str, filtered: &str, start: usize, end: usize) -> Option<usize> {
     if original == filtered {
         return Some(start);
     }
@@ -3338,7 +3339,7 @@ fn helper_entry(job: &Job, text: &str, offset: usize, span: HelperSpan) -> Optio
     {
         return None;
     }
-    let at = helper_source_offset(&job.source, text, offset + span.start, offset + span.end)?;
+    let at = source_offset(&job.source, text, offset + span.start, offset + span.end)?;
     if job.source.get(at..at + span.value.len()) != Some(span.value.as_str()) {
         return None;
     }
@@ -3361,8 +3362,6 @@ fn helper_entry(job: &Job, text: &str, offset: usize, span: HelperSpan) -> Optio
         e.source = format!("{} · {id}", job.name);
     }
     e.reason = "gliner_manual_review".into();
-    // new_entry uses the exact-offset argument for path-suffix candidates too.
-    e.path_suffix = false;
     Some(e)
 }
 
@@ -3402,10 +3401,11 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
     let source_complete = job.source_complete;
     let line_quotes = diagnostics::LineQuotes::new(&job.source);
     let original_digest = digest(&job.source);
+    let paths = path_review::Paths::new(&filtered, engine.codec(), engine.lexicon());
     let document_fingerprint = discovery_fingerprint(
         &analysis,
         &categorization,
-        &filtered,
+        &paths.evidence,
         &context,
         source_complete,
         &original_digest,
@@ -3454,7 +3454,6 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
     }
     let mut helper_entries = Vec::new();
     let mut complete = Vec::new();
-    let paths = path_review::Paths::new(&filtered, engine.codec(), engine.lexicon());
     let mut calls = 0;
     let mut finished = 0;
     let mut planned = pending.len();
@@ -3579,9 +3578,9 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
                 let (text, start) = match at {
                     Some(start) => (filtered.as_str(), Some(start)),
                     None => {
-                        let mut hits = source.match_indices(&c.value);
+                        let mut hits = paths.evidence.match_indices(&c.value);
                         let first = hits.next().map(|(start, _)| start);
-                        (source.as_ref(), first.filter(|_| hits.next().is_none()))
+                        (filtered.as_str(), first.filter(|_| hits.next().is_none()))
                     }
                 };
                 let span = start.map(|start| [start, start + c.value.len()]);
@@ -3616,8 +3615,21 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
                 c.confidence,
                 &s.analysis.model,
             );
+            entry.path_suffix = at.is_some_and(|p| paths.in_suffix(p));
             if let Some(q) = &job.question {
-                entry.event_id = q.origin(&job.source, &entry.value);
+                let pos = at.or_else(|| chunk.find(&entry.value).map(|p| offset + p));
+                entry.event_id = pos
+                    .and_then(|p| source_offset(&job.source, &filtered, p, p + entry.value.len()))
+                    .and_then(|original| q.origin_at(original))
+                    .or_else(|| {
+                        let mut hits = job.source.match_indices(&entry.value);
+                        let (original, _) = hits.next()?;
+                        if hits.next().is_some() {
+                            None
+                        } else {
+                            q.origin_at(original)
+                        }
+                    });
                 if let Some(id) = entry.event_id {
                     entry.source = format!("{} · {id}", job.name);
                 }
@@ -3662,7 +3674,8 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
                         continue;
                     }
                     let pos = (offset + span.start, offset + span.end);
-                    if !occupied.contains(&pos)
+                    if paths.evidence.get(pos.0..pos.1) == Some(span.value.as_str())
+                        && !occupied.contains(&pos)
                         && !(source_complete
                             && diagnostics::only_diagnostic(&job.source, &span.value, &line_quotes))
                         && let Some(entry) = helper_entry(job, &filtered, offset, span)
@@ -3769,7 +3782,7 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
                     id,
                     value: &e.value,
                     quote: &e.quote,
-                    verified_at: e.context_span.filter(|_| e.path_suffix).map(|[at, _]| at),
+                    verified_at: e.context_span.map(|[at, _]| at),
                 })
                 .collect();
             match scenario::check(
@@ -3887,6 +3900,11 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
         let _guard = st.rule_changes.lock().await;
         anyhow::ensure!(
             *st.learning.revision_signal.borrow() == s.revision,
+            "configuration_changed"
+        );
+        anyhow::ensure!(
+            engine.lexicon().filename_exception_extensions
+                == st.engine().lexicon().filename_exception_extensions,
             "configuration_changed"
         );
         let existing = st.with_vault(|_, v| record::<Entry>(v, &e.id))?;
@@ -5270,7 +5288,7 @@ mod tests {
         assert_eq!(first.reason, "gliner_manual_review");
         assert!(helper_entry(&j, &j.source, 0, make(b, 0.89)).is_none());
         assert!(helper_entry(&j, &j.source, 0, make(1, 0.95)).is_none());
-        assert_eq!(helper_source_offset("abc abc", "abc", 0, 3), None);
+        assert_eq!(source_offset("abc abc", "abc", 0, 3), None);
     }
 
     #[test]
