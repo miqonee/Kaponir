@@ -14,6 +14,18 @@ function applyTheme(mode) {
   document.documentElement.dataset.themeMode = mode;
   document.documentElement.dataset.theme = theme;
   for (const input of document.querySelectorAll('input[name="interface-theme"]')) input.checked = input.value === mode;
+  // A standalone SVG favicon cannot inherit the console's theme tokens.
+  const favicon = document.querySelector('link[rel="icon"]');
+  const mark = document.querySelector('.brand-mark');
+  if (favicon && mark) {
+    const { backgroundColor, color } = getComputedStyle(mark);
+    favicon.href = 'data:image/svg+xml,' + encodeURIComponent(
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+        <rect width="32" height="32" rx="7" fill="${backgroundColor}"/>
+        <path d="M9 6v20m11-15L9 20m5-4 7 10" fill="none" stroke="${color}" stroke-width="4"/>
+        <circle cx="25" cy="24" r="2" fill="${color}"/>
+      </svg>`);
+  }
   window.dispatchEvent(new CustomEvent('kaponir-themechange', { detail: { mode, theme } }));
 }
 applyTheme(themeMode);
@@ -2037,20 +2049,26 @@ async function loadMetrics() {
   try {
     const m = await api('/api/v1/ui/metrics');
     const e = m.engine;
-    const rows = [[tr("Операция"), tr("Вызовы"), tr("Ошибки"), tr("Среднее время, мс"), "P50, мс", "P95, мс", "P99, мс"]];
+    const rows = [[tr("Операция"), tr("Вызовы"), tr("Ошибки"), tr("Среднее время, мс"),
+      ...["p50", "p95", "p99"].map(key => key + ", " + tr("мс"))]];
+    const duration = new Intl.NumberFormat(I18N.language, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     for (const [name, op] of [[tr("HTTP до заголовков ответа"), m.http], [tr("Маскирование"), e.mask], [tr("Восстановление фрагментов"), e.restore], [tr("Батчи S1"), e.s1]]) {
       rows.push([
         name,
-        op.calls,
-        op.errors,
-        op.calls ? (op.duration_us / op.calls / 1000).toFixed(2) : '—',
-        op.calls && op.p50_us != null ? (op.p50_us / 1000).toFixed(2) : '—',
-        op.calls && op.p95_us != null ? (op.p95_us / 1000).toFixed(2) : '—',
-        op.calls && op.p99_us != null ? (op.p99_us / 1000).toFixed(2) : '—',
+        number(op.calls),
+        number(op.errors),
+        op.calls ? duration.format(op.duration_us / op.calls / 1000) : '—',
+        ...[op.p50_us, op.p95_us, op.p99_us].map(us => op.calls && us != null ? duration.format(us / 1000) : '—'),
       ]);
     }
-    const table = (rows) => h('table', {}, ...rows.map((row, i) => h('tr', {}, ...row.map(v => h(i ? 'td' : 'th', {}, v)))));
-    $('#metrics-content').replaceChildren(table(rows), table([
+    const table = ([head, ...body]) => h('table', {},
+      h('thead', {}, h('tr', {}, ...head.map(label => h('th', { scope: 'col' }, label)))),
+      h('tbody', {}, ...body.map(([name, ...values]) => h('tr', {},
+        h('th', { scope: 'row' }, name),
+        ...values.map((v, i) => h('td', { dataset: { label: head[i + 1] } },
+          typeof v === 'number' ? number(v) : v))))));
+    $('#metrics-content').replaceChildren(table(rows));
+    $('#metrics-counters').replaceChildren(table([
       [tr("Показатель"), tr("Количество")], [tr("Замены"), e.replacements], [tr("Восстановленные значения"), e.restored],
       [tr("Неизвестные токены"), e.unknown_tokens], [tr("Отказы доступа к токенам"), e.denied_tokens],
       [tr("Кандидаты S1"), e.s1_candidates], [tr("Сбои потока провайдера"), m.stream_errors]
@@ -2058,7 +2076,7 @@ async function loadMetrics() {
     const codes = { timeout: tr("Истёк срок ожидания"), provider_error: tr("Ошибка провайдера"), invalid_response: tr("Некорректные оценки") };
     $('#metrics-events').replaceChildren(e.recent_s1_failures.length
       ? table([[tr("Время"), tr("Причина")], ...e.recent_s1_failures.slice().reverse().map(x => [new Date(x.unix_ms).toLocaleString(I18N.language), codes[x.code] || x.code])])
-      : h('p', {}, tr("Сбоев S1 с запуска сервера не зарегистрировано.")));
+      : h('div', { class: 'empty-state' }, icon('shield'), h('strong', {}, tr("Сбоев S1 с запуска сервера не зарегистрировано."))));
     $('#metrics-status').textContent = tr("Обновлено: {{0}}. Сервер работает {{1}} с.", [new Date().toLocaleTimeString(I18N.language), m.uptime_seconds]);
   } catch (e) {
     $('#metrics-status').textContent = tr("Не удалось обновить данные. Показанные ранее значения могут быть устаревшими.");

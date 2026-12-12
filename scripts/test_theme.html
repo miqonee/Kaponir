@@ -102,11 +102,11 @@ async function test(name, run) {
 }
 
 try {
-  const [html, app] = await Promise.all([source('index.html'), source('app.js')]);
+  const [html, app, init] = await Promise.all([source('index.html'), source('app.js'), source('i18n.js')]);
   const markup = new DOMParser().parseFromString(html, 'text/html');
-  const bootstrap = [...markup.querySelectorAll('head script:not([src])')]
-    .filter(script => script.textContent.includes('kaponir-theme'));
-  equal(bootstrap.length, 1, 'Найден ранний скрипт темы');
+  equal(markup.querySelectorAll('head script[src="i18n.js"]').length, 1, 'Найден ранний скрипт темы');
+  const bootstrap = init.split('window.uiReady =')[0];
+  if (!bootstrap.includes('kaponir-theme') || bootstrap === init) throw new Error('Изменились границы инициализации темы');
   const switchMarkup = markup.querySelector('#theme-switch');
   if (!switchMarkup) throw new Error('Не найден переключатель темы');
   // Fail loudly if source boundaries change; never substitute a copy of theme logic.
@@ -136,7 +136,7 @@ try {
   const script = text => '<script>' + text + '<' + '/script>';
   fixtureURL = URL.createObjectURL(new Blob([
     '<!doctype html><html><head><meta charset="utf-8">',
-    script(mock), script(bootstrap[0].textContent),
+    script(mock), script(bootstrap),
     script('window.initialTheme = {...document.documentElement.dataset};'),
     `<link rel="stylesheet" href="${cssURL}"></head><body>`,
     switchMarkup.outerHTML, script(themeScript), script('window.testReady = true;'),

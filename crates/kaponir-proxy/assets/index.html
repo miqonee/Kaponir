@@ -5,8 +5,9 @@
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1" name="viewport"/>
 <title>Kaponir</title>
-<link href="app.css" rel="stylesheet"/>
 <meta content="light dark" name="color-scheme"/>
+<link rel="icon" type="image/svg+xml" href="data:,"/>
+<link href="app.css" rel="stylesheet"/>
 <script defer="" src="i18n.js"></script>
 </head>
 <body>
@@ -33,6 +34,13 @@
 <symbol id="i-cpu" viewbox="0 0 24 24"><rect height="16" rx="2" width="16" x="4" y="4"></rect><rect height="6" width="6" x="9" y="9"></rect><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"></path></symbol>
 <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 4h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H9l-5 4V6a2 2 0 0 1 2-2Z"></path><path d="M8 8h8m-8 3h5"></path></symbol>
 <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6"></circle><path d="m15 15 5 5"></path></symbol>
+<symbol id="i-activity" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></symbol>
+<symbol id="i-error" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5m0 4h.01"/></symbol>
+<symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></symbol>
+<symbol id="i-table" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M10 10v10"/></symbol>
+<symbol id="i-line" viewBox="0 0 24 24"><path d="M3 4v16h18M6 15c3 0 3-7 6-7s3 4 5 4 3-5 4-7"/></symbol>
+<symbol id="i-bars" viewBox="0 0 24 24"><path d="M3 4v16h18"/><path d="M8 15v-4m5 4V5m5 10V9" stroke-width="2.7"/></symbol>
+<symbol id="i-filter" viewBox="0 0 24 24"><path d="M3 5h18l-7 8v5l-4 2v-7z"/></symbol>
 </defs></svg>
 <aside class="sidebar" id="sidebar">
 <a class="brand" href="#overview"><span class="brand-mark">k<span>·</span></span><span>kaponir<span class="brand-caption">PRIVACY GATEWAY</span></span></a>
@@ -61,22 +69,59 @@
 <header class="topbar"><button aria-controls="sidebar" aria-expanded="false" aria-label="Открыть меню" class="icon-button" data-i18n-aria-label="Открыть меню" id="menu-toggle"><svg><use href="#i-menu"></use></svg></button><div class="breadcrumb"><span>Kaponir</span><span class="slash">/</span><a id="breadcrumb-parent" hidden></a><span class="slash" id="breadcrumb-separator" hidden>/</span><strong data-i18n="Обзор" id="breadcrumb">Обзор</strong></div><div class="topbar-actions"><button class="job-indicator" id="job-indicator" popovertarget="job-preview"><svg aria-hidden="true"><use href="#i-clock"></use></svg><span data-i18n="Задания">Задания</span></button><span class="connection-state" id="connection-state"><i class="live-dot"></i><span data-i18n="Подключение…">Подключение…</span></span><button aria-label="Настроить доступ" class="icon-button" data-i18n-aria-label="Настроить доступ" data-i18n-title="Настроить доступ" id="access-settings" title="Настроить доступ"><svg><use href="#i-shield"></use></svg></button></div></header>
 <section id="job-preview" class="job-preview" popover="auto" aria-labelledby="job-preview-title"><div class="panel-title"><h2 id="job-preview-title" data-i18n="Задания">Задания</h2><a href="#jobs" data-go="jobs" data-i18n="Все задания">Все задания</a></div><div id="job-preview-list"></div><p class="job-sync" id="job-preview-sync" hidden></p></section>
 <main id="content" tabindex="-1">
-<div class="page-heading"><div><div class="eyebrow" data-i18n="РАБОТА ПРОКСИ" hidden="" id="page-eyebrow">РАБОТА ПРОКСИ</div><h1 data-i18n="Обзор защиты" id="page-title" tabindex="-1">Обзор защиты</h1><p data-i18n="Что происходит между вашим приложением и моделью." id="page-description">Что происходит между вашим приложением и моделью.</p></div><div class="page-actions" id="page-actions"><select aria-label="Период статистики" data-i18n-aria-label="Период статистики" id="period"><option data-i18n="Последние 24 часа" value="24">Последние 24 часа</option><option data-i18n="Текущий час" value="1">Текущий час</option><option data-i18n="Последние 7 дней" value="168">Последние 7 дней</option></select><button aria-label="Обновить" class="icon-button" data-i18n-aria-label="Обновить" data-i18n-title="Обновить" id="overview-refresh" title="Обновить"><svg><use href="#i-refresh"></use></svg></button></div></div>
+<div class="page-heading"><div><div class="eyebrow" data-i18n="РАБОТА ПРОКСИ" hidden="" id="page-eyebrow">РАБОТА ПРОКСИ</div><h1 data-i18n="Обзор защиты" id="page-title" tabindex="-1">Обзор защиты</h1><p data-i18n="Что происходит между вашим приложением и моделью." id="page-description">Что происходит между вашим приложением и моделью.</p></div><div class="page-actions" id="page-actions"><span id="updated-at" class="hint"></span><select aria-label="Период статистики" data-i18n-aria-label="Период статистики" id="period"><option data-i18n="Последние 24 часа" value="24">Последние 24 часа</option><option data-i18n="Текущий час" value="1">Текущий час</option><option data-i18n="Последние 7 дней" value="168">Последние 7 дней</option></select><button aria-label="Обновить" class="icon-button" data-i18n-aria-label="Обновить" data-i18n-title="Обновить" id="overview-refresh" title="Обновить"><svg><use href="#i-refresh"></use></svg></button></div></div>
 <div class="connection-error" hidden="" id="connection-error" role="status"></div><nav class="section-tabs" hidden id="analysis-navigation" aria-label="Настройки LLM" data-i18n-aria-label="Настройки LLM"><a href="#settings" data-go="settings" data-i18n="Модель и ресурсы">Модель и ресурсы</a><a href="#analysis" data-go="analysis" data-i18n="Обнаружение">Обнаружение</a><a href="#ocr" data-go="ocr" data-i18n="OCR и изображения">OCR и изображения</a><a href="#categorization" data-go="categorization" data-i18n="Категоризация">Категоризация</a><a href="#worker" data-go="worker" data-i18n="Служба и очередь">Служба и очередь</a></nav>
 <p class="hint llm-state-note" id="llm-stage-note" role="status" hidden></p>
 <nav class="section-tabs" hidden id="proxy-navigation" aria-label="Настройки прокси" data-i18n-aria-label="Настройки прокси"><a href="#connect" data-go="connect" data-i18n="Поставщики API">Поставщики API</a><a href="#proxy" data-go="proxy" data-i18n="Доступ и конфигурация">Доступ и конфигурация</a><a href="#metrics" data-go="metrics" data-i18n="Диагностика">Диагностика</a></nav>
 <section class="tab dashboard" hidden="" id="tab-overview">
-<div class="home-work">
+<div class="welcome-banner" hidden="" id="welcome-banner"><div class="welcome-icon"><svg><use href="#i-plug"></use></svg></div><div><h2 data-i18n="Добавьте поставщика моделей">Добавьте поставщика моделей</h2><p data-i18n="Укажите подключение, чтобы использовать API прокси.">Укажите подключение, чтобы использовать API прокси.</p></div><button class="primary" data-go="connect"><span data-i18n="Добавить поставщика">Добавить поставщика</span><svg><use href="#i-arrow"></use></svg></button></div>
+<div aria-busy="true" aria-live="polite" class="metric-grid" id="summary-cards"></div><div class="provider-alert" hidden="" id="provider-alert" role="status"></div>
+<div class="dashboard-grid">
+  <article class="panel activity-panel">
+    <div class="panel-heading">
+      <div>
+        <h2 data-i18n="Активность прокси">Активность прокси</h2>
+        <p id="traffic-chart-description"></p>
+      </div>
+      <div class="chart-tools">
+        <div id="traffic-view" class="seg" hidden>
+          <button type="button" data-view="line" aria-controls="traffic-chart" aria-pressed="true" aria-label="Линейный график" data-i18n-aria-label="Линейный график" title="Линейный график" data-i18n-title="Линейный график"><svg aria-hidden="true"><use href="#i-line"></use></svg></button>
+          <button type="button" data-view="bars" aria-controls="traffic-chart" aria-pressed="false" aria-label="Столбчатая диаграмма" data-i18n-aria-label="Столбчатая диаграмма" title="Столбчатая диаграмма" data-i18n-title="Столбчатая диаграмма"><svg aria-hidden="true"><use href="#i-bars"></use></svg></button>
+        </div>
+        <details class="chart-data">
+          <summary id="traffic-table-label"><svg aria-hidden="true"><use href="#i-table"></use></svg><span data-i18n="Данные таблицей">Данные таблицей</span></summary>
+          <div id="traffic-table" tabindex="0" role="region" aria-labelledby="traffic-table-label"></div>
+        </details>
+      </div>
+    </div>
+    <div class="traffic-chart" id="traffic-chart"></div>
+    <div class="panel-foot">
+      <div class="traffic-notes"><span id="traffic-period-note"></span><span id="latency-note"></span></div>
+      <div id="traffic-scroll" hidden>
+        <button type="button" class="small" aria-controls="traffic-chart" aria-label="Раньше" data-i18n-aria-label="Раньше"><svg aria-hidden="true"><use href="#i-arrow"></use></svg></button>
+        <button type="button" class="small" aria-controls="traffic-chart" aria-label="Позже" data-i18n-aria-label="Позже"><svg aria-hidden="true"><use href="#i-arrow"></use></svg></button>
+      </div>
+    </div>
+  </article>
+  <article class="panel category-panel">
+    <div class="panel-heading">
+      <div>
+        <h2 data-i18n="Что было скрыто">Что было скрыто</h2>
+        <p data-i18n="Доля новых замен по типу данных">Доля новых замен по типу данных</p>
+      </div>
+      <svg aria-hidden="true"><use href="#i-shield"></use></svg>
+    </div>
+    <div class="category-breakdown" id="category-breakdown"></div>
+    <p class="panel-foot" data-i18n="Считаются вхождения, а не уникальные секреты.">Считаются вхождения, а не уникальные секреты.</p>
+  </article>
+</div>
 <section class="panel performance-panel" aria-labelledby="performance-title">
 <div class="panel-heading"><div><h2 id="performance-title" data-i18n="Производительность">Производительность</h2><p data-i18n="Замеры прокси без ожидания ответа модели">Замеры прокси без ожидания ответа модели</p></div><button type="button" class="text-button" data-go="metrics" data-i18n="Диагностика">Диагностика</button></div>
 <div class="performance-cards" id="performance-cards"></div>
-</section><section id="home-job" class="panel" hidden></section></div>
-<div class="welcome-banner" hidden="" id="welcome-banner"><div class="welcome-icon"><svg><use href="#i-plug"></use></svg></div><div><h2 data-i18n="Добавьте поставщика моделей">Добавьте поставщика моделей</h2><p data-i18n="Укажите подключение, чтобы использовать API прокси.">Укажите подключение, чтобы использовать API прокси.</p></div><button class="primary" data-go="connect"><span data-i18n="Добавить поставщика">Добавить поставщика</span><svg><use href="#i-arrow"></use></svg></button></div>
-<div aria-busy="true" aria-live="polite" class="metric-grid" id="summary-cards"></div><div class="provider-alert" hidden="" id="provider-alert" role="status"></div>
-<div class="dashboard-grid"><article class="panel activity-panel"><div class="panel-heading"><div><h2 data-i18n="Активность прокси">Активность прокси</h2><p id="traffic-chart-description"></p></div><details class="chart-data"><summary id="traffic-table-label" data-i18n="Данные таблицей">Данные таблицей</summary><div id="traffic-table" tabindex="0" role="region" aria-labelledby="traffic-table-label"></div></details></div><div class="traffic-chart" id="traffic-chart"></div><div class="panel-foot"><span id="traffic-period-note"></span><span id="latency-note"></span></div></article>
-<article class="panel"><div class="panel-heading"><div><h2 data-i18n="Что было скрыто">Что было скрыто</h2><p data-i18n="Замены по типу данных">Замены по типу данных</p></div><svg><use href="#i-shield"></use></svg></div><div class="category-breakdown" id="category-breakdown"></div><p class="panel-foot" data-i18n="Считаются вхождения, а не уникальные секреты.">Считаются вхождения, а не уникальные секреты.</p></article></div>
+</section>
+<section id="home-job" class="panel" hidden></section>
 <article class="panel"><div class="panel-heading overview-sessions-heading"><div><h2 id="recent-events-title" tabindex="-1" data-i18n="Последние сессии">Последние сессии</h2><p id="overview-filter-summary" role="status"></p></div><div class="overview-sessions-actions"><button type="button" class="text-button" id="overview-filter-reset" hidden data-i18n="Сбросить фильтры">Сбросить фильтры</button><button class="text-button" data-go="events"><span data-i18n="Все сессии">Все сессии</span><svg><use href="#i-arrow"></use></svg></button></div></div><div class="table-wrap" id="recent-events"></div></article>
-<div class="dashboard-caption"><span id="updated-at"></span><span data-i18n="Статистика API-прокси · подробности последних 200 запросов">Статистика API-прокси · подробности последних 200 запросов</span></div>
+<div class="dashboard-caption"><span data-i18n="Статистика API-прокси · подробности последних 200 запросов">Статистика API-прокси · подробности последних 200 запросов</span></div>
 </section>
 <section class="tab" hidden="" id="tab-connect"><div class="connection-grid" id="connection-cards"></div></section>
 <section class="tab" hidden="" id="tab-analysis">
@@ -101,7 +146,7 @@
 <div class="form-section">
 <div class="setting-explanation"><label class="check"><input id="analysis-background" type="checkbox" aria-describedby="analysis-background-help"/><span data-i18n="Автоматически анализировать каждый вопрос">Автоматически анализировать каждый вопрос</span></label><p class="hint" id="analysis-background-help" data-i18n="Один вопрос с вызовами инструментов образует одно задание. Проверка начинается после ответа агента или минуты без новых шагов.">Один вопрос с вызовами инструментов образует одно задание. Проверка начинается после ответа агента или минуты без новых шагов.</p></div>
 <div class="setting-explanation"><label class="check"><input id="analysis-auto-review" type="checkbox" aria-describedby="analysis-auto-review-help"/><span data-i18n="Автоматически проверять новые находки">Автоматически проверять новые находки</span></label><p class="hint" id="analysis-auto-review-help" data-i18n="Модель обнаружения проверяет новые находки. При включённом автосоздании проверенные значения с решением «скрыть» и оценкой выше порога переходят в «Разобранные».">Модель обнаружения проверяет новые находки. При включённом автосоздании проверенные значения с решением «скрыть» и оценкой выше порога переходят в «Разобранные».</p></div>
-<fieldset id="analysis-review-timing" aria-describedby="analysis-review-timing-help" hidden>
+<fieldset class="form-group" id="analysis-review-timing" aria-describedby="analysis-review-timing-help" hidden>
   <legend data-i18n="Когда проверять находки из переписки">Когда проверять находки из переписки</legend>
   <label class="check"><input type="radio" name="review_timing" value="as_found" checked/><span data-i18n="По мере появления">По мере появления</span></label>
   <label class="check"><input type="radio" name="review_timing" value="after_answer"/><span data-i18n="После ответа агента">После ответа агента</span></label>
@@ -266,7 +311,7 @@
 <form class="panel settings-card" id="stop-phrases-form" method="post" aria-labelledby="stop-phrases-title">
 <h2 id="stop-phrases-title" data-i18n="Стоп-фразы">Стоп-фразы</h2>
 <p class="hint" data-i18n="Фраза ищется в отдельном текстовом поле без учёта регистра и повторяющихся пробелов. Вложения и ответы модели не проверяются.">Фраза ищется в отдельном текстовом поле без учёта регистра и повторяющихся пробелов. Вложения и ответы модели не проверяются.</p>
-<div id="stop-phrases-list"></div>
+<div class="form-stack" id="stop-phrases-list"></div>
 <div class="form-actions"><button class="secondary" type="button" id="stop-phrases-add" data-i18n="Добавить стоп-фразу" disabled>Добавить стоп-фразу</button>
 <button class="primary" type="submit" id="stop-phrases-save" data-i18n="Сохранить" disabled>Сохранить</button></div>
 <p class="form-status" id="stop-phrases-status" role="status"></p></form>
@@ -280,9 +325,41 @@
 </div>
 <p class="form-status" id="system-prompt-status" role="status"></p>
 </form>
-<article class="panel settings-card"><h2 data-i18n="Перенос настроек">Перенос настроек</h2><p class="hint" id="config-token-required" hidden data-i18n="Для импорта и экспорта всё равно нужен токен API.">Для импорта и экспорта всё равно нужен токен API.</p><p data-i18n="Один JSON для CLI и веба: параметры, правила и подключения. Это не резервная копия хранилища.">Один JSON для CLI и веба: параметры, правила и подключения. Это не резервная копия хранилища.</p><p class="hint" data-i18n="Стоп-фразы не входят в файл настроек. Импорт не изменяет локальные стоп-фразы.">Стоп-фразы не входят в файл настроек. Импорт не изменяет локальные стоп-фразы.</p><label><input id="config-secrets" type="checkbox"/> <span data-i18n="Включить API-ключи (файл не зашифрован)">Включить API-ключи (файл не зашифрован)</span></label><div class="form-actions"><button class="secondary" data-i18n="Экспортировать настройки" id="config-export">Экспортировать настройки</button></div><label class="field"><span data-i18n="Файл настроек JSON">Файл настроек JSON</span><input accept=".json,application/json" id="config-file" type="file"/></label><label class="field"><span data-i18n="Содержимое JSON">Содержимое JSON</span><textarea id="config-json" rows="8" spellcheck="false"></textarea></label><p class="hint" data-i18n="Импорт заменяет параметры, правила и список подключений. Отсутствующие ключи сохраняются только для прежнего адреса. Без ключа новое подключение отключается. После импорта перезапустите сервер.">Импорт заменяет параметры, правила и список подключений. Отсутствующие ключи сохраняются только для прежнего адреса. Без ключа новое подключение отключается. После импорта перезапустите сервер.</p><button class="primary" data-i18n="Применить настройки" id="config-import">Применить настройки</button><p id="config-status" role="status"></p></article><details class="panel settings-card"><summary data-i18n="Открытый проект">Открытый проект</summary><p data-i18n="Интерфейс доступен на русском и английском. Переводы хранятся отдельно от кода и могут дополняться сообществом.">Интерфейс доступен на русском и английском. Переводы хранятся отдельно от кода и могут дополняться сообществом.</p><div class="hint" id="who"></div></details></div></section>
-<section class="tab" hidden="" id="tab-setup"><div class="wizard-shell"><aside class="wizard-aside"><span class="brand-symbol"><svg><use href="#i-shield"></use></svg></span><h2 data-i18n="Защита, настроенная под вас">Защита, настроенная под вас</h2><p data-i18n="Выберите сценарий работы и добавьте важные названия. Базовая защита уже включена.">Выберите сценарий работы и добавьте важные названия. Базовая защита уже включена.</p><div class="quiet-note" data-i18n="Настройки можно изменить позже. Пропуск шага ничего не удаляет.">Настройки можно изменить позже. Пропуск шага ничего не удаляет.</div></aside><div class="wizard"><div class="wizard-progress" id="wizard-progress"></div><form id="setup-form"><div id="wizard-body"></div><div class="wizard-actions"><button class="text-button" data-i18n="Пропустить" id="wizard-skip" type="button">Пропустить</button><span class="grow"></span><button data-i18n="Назад" id="wizard-back" type="button">Назад</button><button class="primary" data-i18n="Продолжить" id="wizard-next" type="submit">Продолжить</button></div></form></div></div></section>
-<section class="tab" hidden="" id="tab-metrics"><p class="hint" data-i18n="Экспорт Prometheus: /metrics">Экспорт Prometheus: /metrics</p><div class="toolbar"><button data-i18n="Обновить" id="metrics-refresh">Обновить</button></div><p class="hint" data-i18n="Счётчики с запуска сервера, включая предпросмотры. Сохраняются при изменении правил; обнуляются при перезапуске.">Счётчики с запуска сервера, включая предпросмотры. Сохраняются при изменении правил; обнуляются при перезапуске.</p><p id="metrics-status" role="status"></p><div class="table-wrap panel" id="metrics-content"></div><h3 data-i18n="Последние сбои S1">Последние сбои S1</h3><p class="hint" data-i18n="До 64 событий без исходных данных. При сбое сохраняется решение локальной политики.">До 64 событий без исходных данных. При сбое сохраняется решение локальной политики.</p><div class="table-wrap panel" id="metrics-events"></div></section>
+<article class="panel settings-card"><h2 data-i18n="Перенос настроек">Перенос настроек</h2><p class="hint" id="config-token-required" hidden data-i18n="Для импорта и экспорта всё равно нужен токен API.">Для импорта и экспорта всё равно нужен токен API.</p><p data-i18n="Один JSON для CLI и веба: параметры, правила и подключения. Это не резервная копия хранилища.">Один JSON для CLI и веба: параметры, правила и подключения. Это не резервная копия хранилища.</p><p class="hint" data-i18n="Стоп-фразы не входят в файл настроек. Импорт не изменяет локальные стоп-фразы.">Стоп-фразы не входят в файл настроек. Импорт не изменяет локальные стоп-фразы.</p><label class="check"><input id="config-secrets" type="checkbox"/> <span data-i18n="Включить API-ключи (файл не зашифрован)">Включить API-ключи (файл не зашифрован)</span></label><div class="form-actions"><button class="secondary" data-i18n="Экспортировать настройки" id="config-export">Экспортировать настройки</button></div><label class="field"><span data-i18n="Файл настроек JSON">Файл настроек JSON</span><input accept=".json,application/json" id="config-file" type="file"/></label><label class="field"><span data-i18n="Содержимое JSON">Содержимое JSON</span><textarea id="config-json" rows="8" spellcheck="false"></textarea></label><p class="hint" data-i18n="Импорт заменяет параметры, правила и список подключений. Отсутствующие ключи сохраняются только для прежнего адреса. Без ключа новое подключение отключается. После импорта перезапустите сервер.">Импорт заменяет параметры, правила и список подключений. Отсутствующие ключи сохраняются только для прежнего адреса. Без ключа новое подключение отключается. После импорта перезапустите сервер.</p><button class="primary" data-i18n="Применить настройки" id="config-import">Применить настройки</button><p id="config-status" role="status"></p></article><details class="panel settings-card"><summary data-i18n="Открытый проект">Открытый проект</summary><p data-i18n="Интерфейс доступен на русском и английском. Переводы хранятся отдельно от кода и могут дополняться сообществом.">Интерфейс доступен на русском и английском. Переводы хранятся отдельно от кода и могут дополняться сообществом.</p><div class="hint" id="who"></div></details></div></section>
+<section class="tab" hidden="" id="tab-setup"><div class="panel wizard-shell"><aside class="wizard-aside"><span class="brand-symbol"><svg><use href="#i-shield"></use></svg></span><h2 data-i18n="Защита, настроенная под вас">Защита, настроенная под вас</h2><p data-i18n="Выберите сценарий работы и добавьте важные названия. Базовая защита уже включена.">Выберите сценарий работы и добавьте важные названия. Базовая защита уже включена.</p><div class="quiet-note" data-i18n="Настройки можно изменить позже. Пропуск шага ничего не удаляет.">Настройки можно изменить позже. Пропуск шага ничего не удаляет.</div></aside><div class="wizard"><div class="wizard-progress" id="wizard-progress"></div><form id="setup-form"><div id="wizard-body"></div><div class="wizard-actions"><button class="text-button" data-i18n="Пропустить" id="wizard-skip" type="button">Пропустить</button><span class="grow"></span><button data-i18n="Назад" id="wizard-back" type="button">Назад</button><button class="primary" data-i18n="Продолжить" id="wizard-next" type="submit">Продолжить</button></div></form></div></div></section>
+<section class="tab" hidden id="tab-metrics">
+  <article class="panel">
+    <header class="panel-heading">
+      <div>
+        <h2 id="metrics-heading" data-i18n="Производительность">Производительность</h2>
+        <p id="metrics-status" role="status"></p>
+      </div>
+      <button type="button" id="metrics-refresh" class="secondary"><svg aria-hidden="true"><use href="#i-refresh"></use></svg><span data-i18n="Обновить">Обновить</span></button>
+    </header>
+    <div class="table-wrap table-wrap-full" id="metrics-content" tabindex="0" role="region" aria-labelledby="metrics-heading"></div>
+    <div class="panel-foot" data-i18n="Экспорт Prometheus: /metrics">Экспорт Prometheus: /metrics</div>
+  </article>
+  <div class="metrics-panels">
+    <article class="panel">
+      <header class="panel-heading">
+        <div>
+          <h2 data-i18n="Счётчики">Счётчики</h2>
+          <p data-i18n="Счётчики с запуска сервера, включая предпросмотры. Сохраняются при изменении правил; обнуляются при перезапуске.">Счётчики с запуска сервера, включая предпросмотры. Сохраняются при изменении правил; обнуляются при перезапуске.</p>
+        </div>
+      </header>
+      <div class="table-wrap table-wrap-full" id="metrics-counters"></div>
+    </article>
+    <article class="panel">
+      <header class="panel-heading">
+        <div>
+          <h2 id="metrics-events-heading" data-i18n="Последние сбои S1">Последние сбои S1</h2>
+          <p data-i18n="До 64 событий без исходных данных. При сбое сохраняется решение локальной политики.">До 64 событий без исходных данных. При сбое сохраняется решение локальной политики.</p>
+        </div>
+      </header>
+      <div class="table-wrap" id="metrics-events" tabindex="0" role="region" aria-labelledby="metrics-events-heading"></div>
+    </article>
+  </div>
+</section>
 <nav class="section-tabs lab-navigation" id="lab-navigation" hidden aria-label="Лаборатория" data-i18n-aria-label="Лаборатория">
 <a href="#mask" data-go="mask" data-i18n="Проверка текста">Проверка текста</a><a href="#image-lab" data-go="image-lab" data-i18n="Проверка изображения или PDF">Проверка изображения или PDF</a><a href="#discover" data-go="discover" data-i18n="Найти значения">Найти значения</a><a href="#restore" data-go="restore" data-i18n="Восстановление">Восстановление</a>
 <a class="lab-return" href="#review" data-go="review"><svg aria-hidden="true"><use href="#i-arrow"></use></svg><span data-i18n="К находкам">К находкам</span></a></nav>

@@ -71,6 +71,7 @@ jobs:
           python3 -m venv .venv-browser
           .venv-browser/bin/python -m pip install playwright
           .venv-browser/bin/python -m playwright install --with-deps chromium
+          .venv-browser/bin/python scripts/validate_overview_performance.py
           .venv-browser/bin/python scripts/validate_console.py target/release/kaponir --output artifacts/console
           .venv-browser/bin/python scripts/validate_learning.py target/release/kaponir --output artifacts/learning
           .venv-browser/bin/python scripts/validate_model_transition.py target/release/kaponir --output artifacts/model-transition

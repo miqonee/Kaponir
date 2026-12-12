@@ -62,6 +62,15 @@ pub(crate) fn routes() -> Router<Shared> {
             }),
         )
         .route(
+            "/ui/charts.js",
+            get(|| async {
+                asset(
+                    include_str!("../assets/charts.js"),
+                    "text/javascript; charset=utf-8",
+                )
+            }),
+        )
+        .route(
             "/ui/panel.js",
             get(|| async {
                 asset(

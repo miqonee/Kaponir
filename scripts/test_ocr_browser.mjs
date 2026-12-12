@@ -152,7 +152,7 @@ try {
   const session = page.locator("#tab-events").getByRole("button",{name:"Открыть переписку"});
   await session.first().click();
   const dialogue = page.locator("#session-dialog");
-  await dialogue.getByText("Проверь конфигурацию",{exact:true}).waitFor();
+  await dialogue.locator(".conversation-question").getByText("Проверь конфигурацию",{exact:true}).waitFor();
   const card = dialogue.locator(".conversation-question .ocr-attachment");
   await card.waitFor();
   assert.equal(await card.count(),1);

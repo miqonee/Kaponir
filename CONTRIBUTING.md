@@ -15,6 +15,7 @@ cargo fmt --all -- --check
 python3 -m unittest discover -s scripts -p 'test_*.py'
 node --check crates/kaponir-proxy/assets/app.js
 node --check crates/kaponir-proxy/assets/panel.js
+node --check crates/kaponir-proxy/assets/charts.js
 node --check crates/kaponir-proxy/assets/i18n.js
 python3 scripts/check_docs.py
 ```
@@ -44,8 +45,12 @@ rules. Keep them with the source. Historical validation reports belong in the lo
 
 ## Control panel
 
+Use the [console design system](docs/UI_SYSTEM.md) for theme tokens, shared components,
+accessible chart interactions and browser checks.
+
 - `assets/index.html`: sidebar, semantic structure, forms and static labels.
 - `assets/app.css`: shared styles, responsive layout and accessible focus states.
+- `assets/charts.js`: shared chart scales, interval selection, trends and comparison bars.
 - `assets/app.js`: lab, document discovery and rule management.
 - `assets/review.js`: unified detector/LLM review, explicit recommendations and action previews.
 - `assets/help.js`: shared settings help for pointer, keyboard and touch.

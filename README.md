@@ -140,7 +140,8 @@ verified the address, route, and rules with synthetic data.
 
 ## Web UI
 
-The **Overview** shows proxy traffic, recent sessions, and findings awaiting a decision.
+**Overview** shows request volume, errors, and masking latency. Select an hour or day on the chart
+to see sessions in that interval. Select the **Errors** card to filter for failed requests.
 Choose English or Russian and a light or dark theme from the sidebar.
 
 - In **Sessions**, model replies and tool calls appear under the user message that started them.
@@ -160,7 +161,7 @@ Choose English or Russian and a light or dark theme from the sidebar.
   and exporting checked examples as JSONL. Findings, rules, and decision history remain available
   in installations with the module disabled. [Dataset workflow](docs/DISCOVERY.md#датасет)
 
-Screenshots use synthetic traffic against a local test provider.
+The dashboard screenshots show one day of synthetic traffic.
 
 ![Dashboard in dark mode](docs/images/console-dashboard-dark-en.png)
 
@@ -437,6 +438,7 @@ cargo test --locked --workspace
 python3 -m unittest discover -s scripts -p 'test_*.py'
 node --check crates/kaponir-proxy/assets/app.js
 node --check crates/kaponir-proxy/assets/panel.js
+node --check crates/kaponir-proxy/assets/charts.js
 node --check crates/kaponir-proxy/assets/i18n.js
 python3 scripts/check_docs.py
 ```

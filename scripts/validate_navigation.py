@@ -56,7 +56,7 @@ def check_navigation(page, output):
     sidebar.get_by_role('link', name='Настройки LLM').click()
     expect(page.locator('#workspace-model-choice')).to_be_visible()
     expect(page.locator('#proxy-navigation')).to_be_hidden()
-    for dest in ['analysis', 'categorization', 'worker', 'settings']:
+    for dest in ['analysis', 'ocr', 'categorization', 'worker', 'settings']:
         link = page.locator(f'#analysis-navigation [data-go={dest}]')
         link.click()
         expect(link).to_have_attribute('aria-current','page')
@@ -162,8 +162,7 @@ def check_navigation(page, output):
     finally:
         page.unroute_all(behavior='wait')
 
-    routes = ['overview','mask','restore','events','review','discover','dataset','rules','setup',
-              'jobs','settings','analysis','categorization','worker','connect','proxy','metrics']
+    routes = page.locator('main > section.tab').evaluate_all("els => els.map(el => el.id.slice(4))")
     for width in [390,1440]:
         page.set_viewport_size({'width':width,'height':900})
         for route in routes:
@@ -171,6 +170,14 @@ def check_navigation(page, output):
             expect(page.locator('#tab-'+route)).to_be_visible()
             assert page.locator('main > section.tab:visible').count() == 1, route
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth + 1'), (route,width)
+            if route == 'setup':
+                for selector in ['#setup-domains', '.wizard-preview']:
+                    page.locator('#wizard-next').click()
+                    expect(page.locator(selector)).to_be_visible()
+                    assert page.locator('.wizard-shell').evaluate('el => el.scrollWidth <= el.clientWidth + 1'), width
+                # Leave the preview without applying the settings.
+                page.locator('#wizard-back').click()
+                page.locator('#wizard-back').click()
     page.set_viewport_size({'width':390,'height':844})
     expect(page.locator('#breadcrumb')).to_be_visible()
     assert page.locator('.topbar').bounding_box()['height'] <= 62

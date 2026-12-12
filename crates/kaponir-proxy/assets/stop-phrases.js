@@ -41,10 +41,11 @@ const stopPhraseEditor = (() => {
     }
     action.addEventListener("change", explain);
     explain();
-    const el = h("fieldset",{dataset:{id:r.id}},h("legend",{},tr("Стоп-фразы")),
+    const el = h("fieldset",{class:"form-group",dataset:{id:r.id}},h("legend",{},tr("Стоп-фразы")),
       label("Название правила",name),label("Текст фразы",phrase),label("Область проверки",scope),
-      label("Действие",action),hint,h("small",{class:"hint"},tr("ID правила")+": "+r.id),
-      h("button",{type:"button",class:"secondary",onclick:()=>{el.remove();changed();}},tr("Удалить")));
+      label("Действие",action),hint,
+      h("div",{class:"form-actions"},h("small",{class:"hint"},tr("ID правила")+": "+r.id),
+        h("button",{type:"button",class:"danger small",onclick:()=>{el.remove();changed();}},tr("Удалить"))));
     list.append(el);
     return name;
   }

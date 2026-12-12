@@ -267,7 +267,7 @@ function groupedJobs(rows, data, preview = false) {
     const total = {queued:data.queued - (data.collecting || 0), running:data.active - data.queued, collecting:data.collecting || 0}[group];
     if (!part.length && !(preview && total)) return [];
     const sharedWait = group === "queued" && part.length > 1 && part.every(j => j.queue_wait?.reason === part[0].queue_wait?.reason);
-    return [h("section", {class:"job-group", "data-group":group},
+    return [h("section", {class:preview ? "job-group" : "job-group panel", "data-group":group},
       h(preview ? "h3" : "h2", {class:"job-group-title"}, tr(title), total != null ? h("span", {}, number(total)) : null),
       sharedWait ? h("p", {class:"job-wait"}, jobActivity(part[0]).label) : null,
       part.map(job => jobRow(job,preview,sharedWait)),
@@ -547,10 +547,9 @@ async function refreshJobs() {
       }
       nodes = groupedJobs(data.jobs, data);
       if (!nodes.length)
-        nodes.push(
-          h("div", { class: "empty" }, tr("Очередь пуста. Запустите проверку из находок.")),
-          workButton("Открыть находки", () => showReview()),
-        );
+        nodes.push(h("div", { class: "panel empty-state" }, icon("clock"),
+          h("strong", {}, tr("Очередь пуста. Запустите проверку из находок.")),
+          workButton("Открыть находки", () => showReview())));
       if (desk.offset || desk.offset + data.jobs.length < data.total)
         nodes.push(
           h(

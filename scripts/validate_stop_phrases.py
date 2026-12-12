@@ -131,6 +131,9 @@ def main():
                 page.get_by_label("Текст фразы").fill("тихий\nсад")
                 page.get_by_label("Область проверки").select_option("system")
                 expect(page.get_by_role("combobox", name="Действие", exact=True)).to_have_value("deny")
+                page.set_viewport_size({"width": 320, "height": 800})
+                assert page.locator("#stop-phrases-form").evaluate("form => form.scrollWidth <= form.clientWidth")
+                page.set_viewport_size({"width": 1280, "height": 720})
                 page.locator("#stop-phrases-save").click()
                 expect(page.locator("#stop-phrases-status")).to_have_text("Настройки сохранены")
                 settings = api(base, "/api/v1/ui/stop-phrases")[2]

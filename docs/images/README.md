@@ -9,8 +9,16 @@ The overview diagrams are editable SVGs, not application screenshots:
 | `kaponir-masking.jpg` | Russian | Existing masking laboratory capture |
 | `kaponir-worker.jpg` | Russian | Existing document worker capture |
 
-The `console-dashboard-*-en.png` assets are real English UI captures. Do not translate text
-over screenshots or reuse Russian captures in the English README.
+The four `console-dashboard-*.png` images capture the shipped console in Chromium with
+the same synthetic 24-hour history in both languages and themes. To refresh them, install
+Playwright and its Chromium browser, then run this from the repository root.
+
+```sh
+python3 scripts/validate_overview_performance.py --screenshots docs/images
+```
+
+The fixture serves local assets and generated metrics without starting the API.
+Do not translate text over screenshots or reuse Russian captures in the English README.
 
 ## Capturing replacement screenshots
 

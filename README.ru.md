@@ -142,7 +142,8 @@ OPENAI_BASE_URL=http://127.0.0.1:8787/v1 my-script
 
 ## Веб-интерфейс
 
-На **Обзоре** видны трафик прокси, последние сессии и находки, которые ждут решения.
+**Обзор** показывает объём запросов, ошибки и время маскирования. Выберите час или день на графике,
+чтобы перейти к сессиям за этот интервал. Карточка **Ошибки** отфильтрует неудачные запросы.
 Язык и тему можно переключить в боковом меню.
 
 - В **Сессиях** ответы модели и вызовы инструментов сгруппированы под исходным сообщением пользователя.
@@ -162,7 +163,7 @@ OPENAI_BASE_URL=http://127.0.0.1:8787/v1 my-script
   проверенных примеров в JSONL. При отключённом модуле доступны разбор находок, правила и история
   решений. [Работа с датасетом](docs/DISCOVERY.md#датасет)
 
-Снимки сделаны на синтетическом трафике локального тестового поставщика.
+На снимках дашборда показаны синтетические данные за сутки.
 
 ![Дашборд в тёмной теме](docs/images/console-dashboard-dark.png)
 
@@ -451,6 +452,7 @@ cargo test --locked --workspace
 python3 -m unittest discover -s scripts -p 'test_*.py'
 node --check crates/kaponir-proxy/assets/app.js
 node --check crates/kaponir-proxy/assets/panel.js
+node --check crates/kaponir-proxy/assets/charts.js
 node --check crates/kaponir-proxy/assets/i18n.js
 python3 scripts/check_docs.py
 ```

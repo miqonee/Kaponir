@@ -924,11 +924,15 @@ def main():
                 page.on('pageerror', lambda error: errors.append(str(error)))
                 page.goto(base + '/ui/#overview')
                 page.locator('#summary-cards .metric-value').first.wait_for()
-                assert page.locator('.performance-panel').bounding_box()['y'] < 300
-                assert page.locator('#summary-cards').bounding_box()['y'] < 800
+                assert page.locator('#welcome-banner').is_visible() == (not api('/api/v1/ui/info')['provider_configured'])
                 api('/api/v1/connections', {'kind': 'openai', 'name': 'Fixture', 'base_url': upstream, 'api_key': 'fixture-key', 'pool': True, 'models': ['fixture-model'], 'auto_models': False})
                 page.locator('#overview-refresh').click()
                 page.wait_for_function("() => document.querySelector('#welcome-banner').hidden")
+                summary = page.locator('#summary-cards').bounding_box()
+                traffic_chart = page.locator('#traffic-chart').bounding_box()
+                assert summary['y'] < 300 and summary['y'] + summary['height'] <= traffic_chart['y']
+                assert traffic_chart['y'] + traffic_chart['height'] < 900
+                assert traffic_chart['y'] < page.locator('.performance-panel').bounding_box()['y']
                 assert api('/api/v1/metrics')['traffic']['total']['requests'] == 0
 
                 if args.inspection_only:
@@ -1041,15 +1045,41 @@ def main():
 
                 choose_preference(page, 'language', 'ru')
 
-                for width in [390, 768, 1440]:
+                settings = ['settings', 'analysis', 'categorization', 'worker', 'ocr', 'connect', 'proxy', 'metrics', 'admin']
+                tabs = page.locator('main .tab[id^=tab-]').evaluate_all("els => els.map(el => el.id.slice(4))")
+                expected_tabs = {'overview', 'events', 'review', 'jobs', 'dataset', 'rules', 'setup',
+                                 'mask', 'discover', 'restore', 'image-lab', *settings}
+                assert expected_tabs.issubset(tabs), expected_tabs.difference(tabs)
+                for width in [320, 390, 768, 1024, 1440]:
                     page.set_viewport_size({'width': width, 'height': 1000})
                     for theme in ['dark', 'light']:
                         choose_preference(page, 'theme', theme)
-                        for tab in ['overview', 'events', 'analysis', 'categorization', 'worker', 'discover', 'mask', 'rules', 'settings']:
+                        for tab in tabs:
                             page.evaluate('(tab)=>showTab(tab)', tab)
                             page.wait_for_timeout(120)
+                            assert page.locator('#tab-' + tab).is_visible(), (width, theme, tab)
+                            assert page.locator('main .tab:visible').count() == 1, (width, theme, tab)
                             assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth'), (width, theme, tab)
-                            assert page.locator('.tabs [aria-current=page]').count() == 1
+                            if tab in settings or tab == 'setup':
+                                # A clipped header or empty state can overflow inside a card
+                                # even when the document and scrollable tables still fit.
+                                targets = ':is(.panel, .panel-heading, .empty-state, .wizard-aside, .wizard-actions)'
+                                assert page.locator(f'#tab-{tab} {targets}').evaluate_all("""elements =>
+                                    elements.every(el => el.scrollWidth <= el.clientWidth + 1)"""), (width, theme, tab)
+                            if tab == 'metrics':
+                                expect(page.locator('#metrics-content tbody tr')).to_have_count(4)
+                                expect(page.locator('#metrics-counters tbody tr')).to_have_count(6)
+                                expect(page.locator('#metrics-events')).not_to_be_empty()
+                                if width <= 390:
+                                    assert page.locator('#metrics-content').evaluate(
+                                        'el => el.scrollWidth <= el.clientWidth + 1'), width
+                                    expect(page.locator('#metrics-content thead')).to_be_hidden()
+                                    expect(page.locator('#metrics-content [data-label="p95, мс"]')).to_have_count(4)
+                            if tab == 'image-lab':
+                                assert page.locator('#tab-image-lab .file-name').evaluate_all(
+                                    'els => els.every(el => el.scrollWidth <= el.clientWidth + 1)'), width
+                            # Jobs is opened from the header, outside the sidebar.
+                            assert page.locator('.tabs [aria-current=page]').count() == (0 if tab == 'jobs' else 1), tab
                             page.screenshot(path=str(args.output / f'{tab}-{theme}-{width}.png'), full_page=True)
                 page.evaluate("showTab('analysis')")
                 page.evaluate("showTab('discover')")

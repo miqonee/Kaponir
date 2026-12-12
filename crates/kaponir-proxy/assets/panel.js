@@ -60,6 +60,7 @@ function panelHeading(name, parent) {
   $("#analysis-navigation").hidden = parent !== "settings";
   $("#proxy-navigation").hidden = parent !== "connect";
   $("#overview-refresh").hidden = name === "events";
+  $("#updated-at").hidden = name !== "overview";
   for (const b of document.querySelectorAll("#analysis-navigation a,#proxy-navigation a,#lab-navigation a")) {
     if (b.dataset.go === name) b.setAttribute("aria-current", "page");
     else b.removeAttribute("aria-current");
@@ -112,6 +113,22 @@ let dashboard = null,
   eventsView = "sessions";
 const HOUR_MS = 3600000;
 const overviewFilter = { interval: null, errorsOnly: false, collapsed: new Set(), issues: new Set() };
+Charts.setupNavigation();
+let trafficView = "line";
+$("#traffic-view").addEventListener("click", event => {
+  const button = event.target.closest("button");
+  if (!button || button.dataset.view === trafficView) return;
+  trafficView = button.dataset.view;
+  $(".chart-data").open = false;
+  renderDashboard();
+});
+$(".chart-data").addEventListener("keydown", event => {
+  if (event.key === "Escape" && event.currentTarget.open) {
+    event.currentTarget.open = false;
+    $("#traffic-table-label").focus();
+  }
+});
+$("#traffic-chart").addEventListener("focusin", () => { $(".chart-data").open = false; });
 const expandedSessions = new Set();
 const CATEGORY_LABELS = [
   "Пароли и ключи",
@@ -121,12 +138,6 @@ const CATEGORY_LABELS = [
   "Контакты",
   "Другие значения",
 ];
-function categoryColors() {
-  return getComputedStyle(document.documentElement)
-    .getPropertyValue("--category-colors")
-    .split(",")
-    .map((c) => c.trim());
-}
 const numberFormats = new Map();
 function number(v) {
   const lang = I18N.language;
@@ -258,7 +269,7 @@ function renderCards(buckets) {
       "Запросы",
       sum("requests"),
       tr("В обработке: {{0}}", [number(dashboard.traffic.in_flight)]),
-      "list",
+      "activity",
     ],
     [
       "Замены",
@@ -270,7 +281,7 @@ function renderCards(buckets) {
       "Ошибки",
       sum("errors"),
       tr("Прервано: {{0}}", [number(sum("cancelled"))]),
-      "arrow",
+      "error",
       true,
     ],
     [
@@ -280,7 +291,7 @@ function renderCards(buckets) {
         number(usage("prompt_tokens")),
         number(usage("completion_tokens")),
       ]),
-      "grid",
+      "layers",
     ],
   ];
   $("#summary-cards").replaceChildren(
@@ -288,11 +299,12 @@ function renderCards(buckets) {
       h(
         filtersErrors ? "button" : "article",
         filtersErrors ? {
-          type: "button", class: "metric-card metric-filter", id: "overview-error-filter",
+          type: "button", class: "metric-card metric-filter", id: "overview-error-filter", dataset: { series: value ? "errors" : "idle" },
           "aria-pressed": String(overviewFilter.errorsOnly), "aria-controls": "recent-events",
           onclick: () => applyOverviewFilter(overviewFilter.interval, !overviewFilter.errorsOnly),
-        } : { class: "metric-card" },
-        h("span", { class: "metric-top" }, h("span", {}, tr(title)), icon(symbol)),
+        } : { class: "metric-card", dataset: { series: symbol } },
+        h("span", { class: "metric-top" }, h("span", { class: "metric-icon" }, icon(symbol)),
+          tr(title), filtersErrors ? icon("filter") : null),
         h("strong", { class: "metric-value" }, number(value)),
         h("span", { class: "metric-caption" }, caption),
       ),
@@ -347,63 +359,53 @@ function cacheRate({ hits, misses }) {
   const attempts = hits + misses;
   return attempts ? hits / attempts : null;
 }
-const cachePercentFormats = new Map();
-function formatCacheRate(rate) {
+const percentFormats = new Map();
+function formatShare(rate) {
   if (rate === null) return "—";
   const lang = I18N.language;
-  if (!cachePercentFormats.has(lang)) cachePercentFormats.set(lang,
+  if (!percentFormats.has(lang)) percentFormats.set(lang,
     new Intl.NumberFormat(lang, { style: "percent", maximumFractionDigits: 1 }));
-  return cachePercentFormats.get(lang).format(rate);
-}
-function performanceTrend(values, fixedMax) {
-  const svg = (tag, attrs) => {
-    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
-    for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
-    return node;
-  };
-  const plot = svg("svg", { viewBox: "0 0 210 36", preserveAspectRatio: "none",
-    class: "performance-trend", "aria-hidden": "true", focusable: "false" });
-  const max = fixedMax ?? Math.max(1, ...values.filter((value) => value !== null));
-  let path = "";
-  for (const [i, value] of values.entries()) {
-    if (value === null) continue;
-    const x = values.length === 1 ? 105 : 4 + 202 * i / (values.length - 1);
-    const y = 32 - (28 * value / max);
-    const previous = values[i - 1] != null, next = values[i + 1] != null;
-    if (previous || next) path += `${previous ? "L" : "M"}${x.toFixed(2)},${y.toFixed(2)}`;
-    else plot.append(svg("circle", { cx: x, cy: y, r: 2.5 }));
-  }
-  if (path) plot.prepend(svg("path", { d: path }));
-  return plot;
+  return percentFormats.get(lang).format(rate);
 }
 function renderPerformance(groups, { total, byInterval }) {
-  const card = (title, ...children) =>
-    h("article", { class: "performance-card" }, h("h3", {}, tr(title)), ...children);
-  const metric = (label, value) => h("div", { class: "performance-metric" },
-    h("span", {}, label), h("strong", {}, value));
-  const foot = (caption) => h("p", { class: "hint" }, caption);
+  const metric = (key, value) => h("div", { class: "performance-metric", dataset: { series: key } },
+    h("span", {}, key), h("strong", {}, formatMaskTime(value)));
+  const foot = text => h("p", { class: "hint" }, text);
   const finished = groups.reduce((sum, group) => sum + group.requests, 0);
-  const cache = total.cache;
+  const { cache, p50, p95 } = total;
   const rate = cacheRate(cache);
+  const median = byInterval.map(b => b.p50);
+  const tail = byInterval.map(b => b.p95);
+  const rates = byInterval.map(b => cacheRate(b.cache));
+  const timeline = Charts.hasTrend(median);
+  const cacheTimeline = Charts.hasTrend(rates);
+  const max = Math.max(...tail);
   $("#performance-cards").replaceChildren(
-    card("Маскирование входа",
-      h("div", { class: "performance-percentiles" },
-        metric("p50", formatMaskTime(total.p50)), metric("p95", formatMaskTime(total.p95))),
-      total.n ? performanceTrend(byInterval.map((bucket) => bucket.p50)) : null,
-      foot(total.n ? tr("График показывает p50 по интервалам") : tr("Нет замеров за выбранный период"))),
-    card("Выборка",
-      metric(tr("Запросы с замером"), number(total.n)),
-      foot(tr("Из {{0}} завершённых запросов", [number(finished)])),
-      foot(tr("Только сохранённые замеры; разбивка в таблице активности"))),
-    card("Кеш маскирования",
-      h("strong", { class: "performance-value" }, formatCacheRate(rate)),
-      cache.measured ? foot(tr("Измерено запросов: {{0}} из {{1}}", [number(cache.measured), number(finished)])) : null,
-      cache.measured ? foot(tr("В обход: {{0}}", [number(cache.bypassed)])) : null,
-      rate === null
-        ? foot(tr(cache.measured ? "Нет обращений к кешу" : "Нет данных"))
-        : foot(tr("Попадания: {{0}} · промахи: {{1}}", [number(cache.hits), number(cache.misses)])),
-      rate === null ? null : performanceTrend(byInterval.map((bucket) => cacheRate(bucket.cache)), 1),
-      rate === null ? null : foot(tr("Доля попаданий по интервалам"))),
+    h("article", { class: "performance-card masking-times" },
+      h("h3", {}, tr("Маскирование входа")),
+      h("div", { class: "performance-percentiles" }, metric("p50", p50), metric("p95", p95)),
+      !total.n ? foot(tr("Нет замеров за выбранный период"))
+        : timeline ? Charts.trend(groups, { p50: median, p95: tail }, Charts.scale(max, 3, true),
+            formatMaskTime, tr("Маскирование входа"))
+        : h("div", { class: "timing-comparison" },
+            ...[["p50", p50], ["p95", p95]].map(([key, value]) =>
+              h("div", {}, h("span", {}, key), Charts.track(value / p95, key))),
+            foot(tr("Недостаточно замеров для графика по времени. Показано сравнение за период."))),
+      timeline ? foot(tr("p50 — медиана. Время маскирования у 95 % запросов не превышает p95.")) : null),
+    h("article", { class: "performance-card timing-sample" },
+      h("h3", {}, tr("Запросы с замером")), h("strong", {}, number(total.n)),
+      foot(tr("из {{0}} завершённых", [number(finished)]))),
+    h("article", { class: "performance-card cache-times" },
+      h("h3", {}, tr("Кеш маскирования")),
+      h("div", { class: "cache-summary" }, h("strong", {}, formatShare(rate)), tr("Доля попаданий")),
+      rate === null ? foot(tr(cache.measured ? "Нет обращений к кешу" : "Нет данных"))
+        : cacheTimeline ? Charts.trend(groups, { cache: rates }, { top: 1, steps: 2 },
+            formatShare, tr("Кеш маскирования"))
+        : Charts.track(rate, "cache"),
+      rate === null ? null : foot(tr("Попадания: {{0}} · промахи: {{1}}", [number(cache.hits), number(cache.misses)])),
+      cache.measured ? h("div", { class: "cache-sample" },
+        foot(tr("Измерено запросов: {{0}} из {{1}}", [number(cache.measured), number(finished)])),
+        foot(tr("В обход: {{0}}", [number(cache.bypassed)]))) : null),
   );
 }
 function chartFilterAttrs(group, source) {
@@ -418,7 +420,7 @@ function chartFilterAttrs(group, source) {
 }
 function renderCacheCell(cache) {
   return h("td", { class: "num traffic-cache-cell" },
-    h("span", { class: "cache-rate" }, formatCacheRate(cacheRate(cache))),
+    h("span", { class: "cache-rate" }, formatShare(cacheRate(cache))),
     cache.measured ? h("small", {}, tr("Измерено: {{0}}", [number(cache.measured)])) : null,
     cache.measured ? h("small", {}, tr("В обход: {{0}}", [number(cache.bypassed)])) : null,
     cache.measured ? null : h("small", {}, tr("Нет данных")),
@@ -426,105 +428,52 @@ function renderCacheCell(cache) {
 }
 function renderChart(groups, byDay, events, performance) {
   const chart = $("#traffic-chart");
-  const previousTimeline = chart.querySelector(".chart-timeline");
-  const followLatest = !previousTimeline ||
-    previousTimeline.scrollLeft + previousTimeline.clientWidth >= previousTimeline.scrollWidth - 1;
+  const timelineOffset = chart.querySelector(".chart-timeline")?.scrollLeft || 0;
   $("#traffic-chart-description").textContent = tr(byDay
     ? "Выберите день, чтобы увидеть его запросы."
     : "Выберите час, чтобы увидеть его запросы.");
   const hasRequests = groups.some((b) => b.requests);
-  const max = Math.max(1, ...groups.map((b) => b.requests));
-  const top = max <= 5 ? max : Math.ceil(max / 5) * 5;
-  const bars = h("div", {
-    class: "chart-bars",
-    role: "group",
-    "aria-label": tr("График реальных запросов"),
-  });
-  const tooltip = h("div", {
-    class: "chart-tooltip",
-    "aria-hidden": "true",
-    hidden: true,
-  });
-  for (const bucket of groups) {
-    const period = intervalLabel(bucket);
-    const value = tr("Запросов: {{0}}", [number(bucket.requests)]);
-    const label = period + " · " + value;
-    const showTip = () => {
-      tooltip.replaceChildren(
-        h("strong", {}, number(bucket.requests)),
-        h("span", {}, period),
-      );
-      tooltip.hidden = false;
-    };
-    bars.append(
-      h(
-        "button",
-        {
-          ...chartFilterAttrs(bucket, "bar"),
-          class: "chart-bar",
-          "aria-label": label,
-          "aria-describedby": "traffic-chart-description",
-          onmouseenter: showTip,
-          onfocus: showTip,
-          onmouseleave: () => {
-            tooltip.hidden = true;
-          },
-          onblur: () => {
-            tooltip.hidden = true;
-          },
-        },
-        h("span", {
-          class: "chart-bar-fill",
-          style: `height:${bucket.requests ? Math.max(3, (bucket.requests / top) * 100) : 0}%`,
-        }),
-      ),
-    );
+  const switcher = $("#traffic-view");
+  switcher.hidden = !hasRequests || groups.length < 2;
+  const view = switcher.hidden ? "bars" : trafficView;
+  for (const button of switcher.children)
+    button.setAttribute("aria-pressed", String(button.dataset.view === view));
+  chart.dataset.view = view;
+  const selected = groups.findIndex(b => b.key === overviewFilter.interval);
+  const readout = h("div", { class: "chart-readout", "aria-hidden": "true" });
+  function describe(index) {
+    const i = index ?? selected;
+    if (i < 0) {
+      readout.replaceChildren(
+        h("span", { class: "legend-key", dataset: { series: "activity" } }, tr("Запросы")),
+        h("span", { class: "legend-key", dataset: { series: "errors" } }, tr("Из них с ошибкой")));
+      return;
+    }
+    const b = groups[i];
+    readout.replaceChildren(h("strong", {}, intervalLabel(b)),
+      h("span", {}, tr("Запросов: {{0}}", [number(b.requests)])),
+      h("span", { class: b.errors ? "err" : "" }, tr("Ошибок: {{0}}", [number(b.errors)])));
   }
-  const axis = h(
-    "div",
-    { class: "chart-y-axis", "aria-hidden": "true" },
-    h("span", {}, number(top)),
-    h("span", {}, number(top / 2)),
-    h("span", {}, "0"),
-  );
-  const ticks = new Set([groups[0], groups[Math.floor((groups.length - 1) / 2)], groups.at(-1)]);
-  const labels = h(
-    "div",
-    { class: "chart-labels" },
-    ...[...ticks].map((b) =>
-      h(
-        "span",
-        {},
-        time(
-          b.start * HOUR_MS,
-          byDay
-            ? { day: "numeric", month: "short" }
-            : { hour: "2-digit", minute: "2-digit" },
-        ),
-      ),
-    ),
-  );
-  const timeline = h("div", { class: "chart-timeline", style: `--chart-columns:${groups.length}` }, bars, labels);
-  chart.replaceChildren(h("div", { class: "chart-plot" }, axis, timeline), tooltip);
-  timeline.scrollLeft = followLatest ? timeline.scrollWidth : previousTimeline.scrollLeft;
-  if (!hasRequests)
-    chart.append(
-      h(
-        "div",
-        { class: "chart-empty" },
-        icon("plug"),
-        h("strong", {}, tr("Пока нет запросов")),
-        h("span", {}, tr("За выбранный период запросов нет.")),
-      ),
-    );
-  $("#traffic-table").replaceChildren(
+  if (hasRequests) {
+    describe(null);
+    chart.replaceChildren(readout, Charts.traffic(groups, byDay, chartFilterAttrs, describe, view));
+    chart.querySelector(".chart-timeline").scrollLeft = timelineOffset;
+  } else {
+    $("#traffic-chart-description").textContent = "";
+    chart.replaceChildren(h("div", { class: "empty-state" }, icon("activity"),
+      h("strong", {}, tr("Пока нет запросов")), h("p", {}, tr("За выбранный период запросов нет."))));
+  }
+  Charts.syncNavigation();
+  const table = $("#traffic-table");
+  const { scrollLeft, scrollTop } = table;
+  table.replaceChildren(
     h(
       "table",
       {},
       h(
         "thead",
         {},
-        h("tr", {}, ...[tr("Время"), tr("Запросы"), tr("С замером"), "p50", "p95", tr("Кеш: доля попаданий")]
+        h("tr", {}, ...[tr("Время"), tr("Запросы"), tr("Ошибки"), tr("С замером"), "p50", "p95", tr("Кеш: доля попаданий")]
           .map((label) => h("th", { scope: "col" }, label))),
       ),
       h(
@@ -540,6 +489,7 @@ function renderChart(groups, byDay, events, performance) {
               h("button", { ...chartFilterAttrs(b, "table"), class: "text-button" }, intervalLabel(b)),
             ),
             h("td", { class: "num" }, number(b.requests)),
+            h("td", { class: "num" }, number(b.errors)),
             h("td", { class: "num" }, number(performance[i].n)),
             h("td", { class: "num" }, formatMaskTime(performance[i].p50)),
             h("td", { class: "num" }, formatMaskTime(performance[i].p95)),
@@ -549,17 +499,18 @@ function renderChart(groups, byDay, events, performance) {
       ),
     ),
   );
-  $("#traffic-period-note").textContent = tr("В обработке: {{0}}", [
-    number(dashboard.traffic.in_flight),
+  table.scrollLeft = scrollLeft;
+  table.scrollTop = scrollTop;
+  const requests = groups.reduce((n, b) => n + b.requests, 0);
+  const errors = groups.reduce((n, b) => n + b.errors, 0);
+  $("#traffic-period-note").textContent = tr("Доля ошибок: {{0}}", [
+    formatShare(requests ? errors / requests : null),
   ]);
   const latencies = events
     .filter((e) => e.outcome !== "in_progress")
-    .map((e) => e.duration_ms)
-    .sort((a, b) => a - b);
+    .map((e) => e.duration_ms).filter(Number.isFinite);
   $("#latency-note").textContent = latencies.length
-    ? tr("p95 последних событий: {{0}} мс", [
-        number(latencies[Math.ceil(latencies.length * 0.95) - 1]),
-      ])
+    ? tr("Полное время запроса, p95: {{0}} мс", [number(percentile(latencies, 0.95))])
     : tr("Задержка появится после первого запроса");
 }
 function renderCategories(buckets) {
@@ -578,39 +529,18 @@ function renderCategories(buckets) {
     );
     return;
   }
-  const max = Math.max(1, ...counts);
-  const colors = categoryColors();
+  const total = counts.reduce((n, count) => n + count, 0);
   $("#category-breakdown").replaceChildren(
-    ...CATEGORY_LABELS.map((label, i) =>
-      h(
-        "div",
-        { style: `--category-color:${colors[i]}` },
-        h(
-          "div",
-          { class: "category-line" },
-          h(
-            "span",
-            {},
-            h("i", { class: "category-dot", "aria-hidden": "true" }),
-            tr(label),
-          ),
-          h("strong", {}, number(counts[i])),
-        ),
-        h(
-          "div",
-          { class: "category-track", "aria-hidden": "true" },
-          h("div", {
-            class: "category-fill",
-            style: `width:${(counts[i] / max) * 100}%`,
-          }),
-        ),
-      ),
-    ),
+    ...CATEGORY_LABELS.map((label, i) => {
+      const share = counts[i] / total;
+      return h("div", { class: "category-row" },
+        h("div", { class: "category-line" },
+          h("span", {}, tr(label)), h("strong", {}, number(counts[i])),
+          h("span", { class: "category-share" }, formatShare(share))),
+        Charts.track(share, "category-" + i));
+    }),
   );
 }
-window.addEventListener("kaponir-themechange", () => {
-  if (dashboard) renderCategories(periodBuckets());
-});
 
 function outcomeLabel(e) {
   if (isStopPhraseBlock(e)) return tr("Заблокирован стоп-фразой");
@@ -1437,7 +1367,7 @@ function renderDashboard() {
     return;
   }
   const focused = document.activeElement;
-  const control = focused?.matches("#overview-error-filter, #traffic-chart button, #traffic-table, #traffic-table button") ? focused.id : null;
+  const control = focused?.matches("#overview-error-filter, #traffic-chart button, #traffic-table, #traffic-table button, .trend-slider") ? focused.id : null;
   if (overviewFilter.interval && !groups.some((group) => group.key === overviewFilter.interval)) {
     overviewFilter.interval = null;
     overviewFilter.collapsed.clear();
@@ -1469,7 +1399,6 @@ function renderDashboard() {
       ),
     );
 
-  $("#updated-at").textContent = tr("Обновлено {{0}}", [time(Date.now())]);
 }
 function setConnected(online) {
   const state = $("#connection-state");
@@ -1482,6 +1411,7 @@ async function loadDashboard() {
   try {
     const [metrics] = await Promise.all([api("/api/v1/ui/metrics"), loadInfo()]);
     dashboard = metrics;
+    $("#updated-at").textContent = tr("Обновлено {{0}}", [time(Date.now())]);
     setConnected(true);
     $("#connection-error").hidden = true;
     renderDashboard();
