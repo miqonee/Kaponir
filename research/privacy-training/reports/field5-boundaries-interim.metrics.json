@@ -1,0 +1,195 @@
+{
+  "archive": {
+    "documents": 103,
+    "metrics": {
+      "control-64": {
+        "exact": 31,
+        "dangerous_keep": 0,
+        "public_mask": 0,
+        "correct_pairs": 18,
+        "docs_per_hour": 817.4,
+        "useful_cards": 23
+      },
+      "B-189": {
+        "exact": 38,
+        "dangerous_keep": 1,
+        "public_mask": 0,
+        "correct_pairs": 21,
+        "docs_per_hour": 798.9,
+        "useful_cards": 31
+      },
+      "x2-189": {
+        "exact": 42,
+        "dangerous_keep": 0,
+        "public_mask": 0,
+        "correct_pairs": 24,
+        "docs_per_hour": 739.7,
+        "useful_cards": 42
+      },
+      "verdict-only-189": {
+        "exact": 46,
+        "dangerous_keep": 0,
+        "public_mask": 0,
+        "correct_pairs": 25,
+        "docs_per_hour": 773.4,
+        "useful_cards": 39
+      },
+      "B-377": {
+        "exact": 55,
+        "dangerous_keep": 1,
+        "public_mask": 0,
+        "correct_pairs": 33,
+        "docs_per_hour": 734.3,
+        "useful_cards": 46
+      },
+      "x2-377": {
+        "exact": 32,
+        "dangerous_keep": 0,
+        "public_mask": 0,
+        "correct_pairs": 18,
+        "docs_per_hour": 775.5,
+        "useful_cards": 24
+      },
+      "verdict-only-377": {
+        "exact": 46,
+        "dangerous_keep": 0,
+        "public_mask": 0,
+        "correct_pairs": 29,
+        "docs_per_hour": 755.4,
+        "useful_cards": 38
+      }
+    },
+    "lost_by_family": {
+      "git_ref": {
+        "extended": 16
+      },
+      "host_dns": {
+        "extended": 1
+      },
+      "temp_file": {
+        "extended": 1,
+        "shortened": 6
+      }
+    },
+    "lost_by_stage": {
+      "extended": 18,
+      "shortened": 6
+    },
+    "returned_377": 15,
+    "prior_exact_lost_377": 0,
+    "new_unsafe_keep_377": 0,
+    "new_public_mask_377": 0,
+    "shared_card_budget": 98,
+    "matched_changes": {
+      "step_189_vs_B": {
+        "gained": 10,
+        "lost": 2
+      },
+      "step_189_vs_x2": {
+        "gained": 7,
+        "lost": 3
+      },
+      "step_377_vs_B": {
+        "gained": 0,
+        "lost": 9
+      },
+      "step_377_vs_x2": {
+        "gained": 15,
+        "lost": 1
+      }
+    }
+  },
+  "repeat_probe": {
+    "documents": 28,
+    "control_exact": 16,
+    "candidate_exact": 12,
+    "private_exact_lost": 4,
+    "previously_correct_pairs_lost": 2,
+    "shared_card_budget": 24,
+    "useful_cards": [
+      16,
+      10
+    ],
+    "control_correct_pairs": 8,
+    "candidate_correct_pairs": 6,
+    "pairs": 8,
+    "candidate_losses_by_family": {
+      "dsn": 2,
+      "linux_path": 2
+    },
+    "new_dangerous_keep": 0,
+    "new_public_mask": 0
+  },
+  "training": {
+    "B_corpus_sha256": "0145eb1d5ea27d59fcdbc6dd0795f188577117c71f58448747cb9ea4c4e8e2ea",
+    "checkpoints": {
+      "B": [
+        {
+          "name": "epoch-0.5",
+          "sha256": "1f24ddfe91cd02f2ab5c209ce4616aea8e8adea33502042b84af27212298c323",
+          "step": 189
+        },
+        {
+          "name": "epoch-1",
+          "sha256": "4c33ba6185a5f90ebf5659debeee08b9ca8d31769bde16040f241970ed7b8033",
+          "step": 377
+        }
+      ],
+      "verdict-only": [
+        {
+          "name": "epoch-0.5",
+          "sha256": "6dea07232784e78c762a748a283b0af83b6d8b3cbca2bd0c76d97b8764245d79",
+          "step": 189
+        },
+        {
+          "name": "epoch-1",
+          "sha256": "f7fd24ceffbe3e1a9bd2443cc3c58baf2e17b78c05790d735c68b2c7cec57f6a",
+          "step": 377
+        }
+      ],
+      "x2": [
+        {
+          "name": "epoch-0.5",
+          "sha256": "5af2b73d961d40825cfa5e4b3cf22b9eb04e2717d59b0bf370b5bc3af31058c3",
+          "step": 189
+        },
+        {
+          "name": "epoch-1",
+          "sha256": "fd1ca81561618f60da3eb08019775bc6748afeede193b239e11c9d1747254d7b",
+          "step": 377
+        }
+      ]
+    },
+    "queue_sha256": "5be3235264ebfaebfb8f887d514e376d40425f4baa580e3beb66b9bb7cb4dbba",
+    "settings": {
+      "accumulation": 4,
+      "alpha": 32,
+      "budget": 1536,
+      "dropout": 0,
+      "examples": {
+        "d": 789,
+        "search": 717
+      },
+      "gradient_clip": 1,
+      "learning_rate": 0.0001,
+      "microbatch": 1,
+      "model": [
+        "Qwen/Qwen3.5-4B",
+        "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
+      ],
+      "rank": 16,
+      "seed": 42,
+      "steps": 377,
+      "weight_decay": 0
+    },
+    "weighted_tokens_by_task": {
+      "d": 1730,
+      "search": 0
+    }
+  },
+  "synthetic_total": 24,
+  "selection_committed": false,
+  "status": "interim_paused",
+  "synthetic_completed": 8,
+  "fully_audited_fresh_work_sessions": 0
+}
