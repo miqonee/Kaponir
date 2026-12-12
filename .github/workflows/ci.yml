@@ -68,20 +68,23 @@ jobs:
           "${ocr_python[0]}" scripts/test_ocr_proxy.py --binary target/release/kaponir
       - name: Browser console regression
         run: |
-          python3 -m venv .venv-browser
-          .venv-browser/bin/python -m pip install playwright
-          .venv-browser/bin/python -m playwright install --with-deps chromium
-          .venv-browser/bin/python scripts/validate_overview_performance.py
-          .venv-browser/bin/python scripts/validate_console.py target/release/kaponir --output artifacts/console
-          .venv-browser/bin/python scripts/validate_learning.py target/release/kaponir --output artifacts/learning
-          .venv-browser/bin/python scripts/validate_model_transition.py target/release/kaponir --output artifacts/model-transition
-          .venv-browser/bin/python scripts/validate_models.py target/release/kaponir --output artifacts/models
-          .venv-browser/bin/python scripts/validate_review.py target/release/kaponir --output artifacts/review
-          .venv-browser/bin/python scripts/validate_review_dataset.py target/release/kaponir
-          .venv-browser/bin/python scripts/validate_ocr_timeouts.py target/release/kaponir
-          .venv-browser/bin/python scripts/validate_release_notes.py target/release/kaponir
-          .venv-browser/bin/python scripts/validate_filename_exceptions.py target/release/kaponir
-          .venv-browser/bin/python scripts/validate_stop_phrases.py --binary target/release/kaponir
+          # Keep Playwright's bundled Markdown outside the source documentation scan.
+          browser_venv="$RUNNER_TEMP/console-browser"
+          python3 -m venv "$browser_venv"
+          browser_python="$browser_venv/bin/python"
+          "$browser_python" -m pip install playwright
+          "$browser_python" -m playwright install --with-deps chromium
+          "$browser_python" scripts/validate_overview_performance.py
+          "$browser_python" scripts/validate_console.py target/release/kaponir --output artifacts/console
+          "$browser_python" scripts/validate_learning.py target/release/kaponir --output artifacts/learning
+          "$browser_python" scripts/validate_model_transition.py target/release/kaponir --output artifacts/model-transition
+          "$browser_python" scripts/validate_models.py target/release/kaponir --output artifacts/models
+          "$browser_python" scripts/validate_review.py target/release/kaponir --output artifacts/review
+          "$browser_python" scripts/validate_review_dataset.py target/release/kaponir
+          "$browser_python" scripts/validate_ocr_timeouts.py target/release/kaponir
+          "$browser_python" scripts/validate_release_notes.py target/release/kaponir
+          "$browser_python" scripts/validate_filename_exceptions.py target/release/kaponir
+          "$browser_python" scripts/validate_stop_phrases.py --binary target/release/kaponir
       - uses: actions/upload-artifact@v4
         if: always()
         with:
