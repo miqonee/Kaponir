@@ -1189,10 +1189,10 @@ async function loadWorkspaceModels() {
   ]
     .filter((v) => v > 0)
     .sort((a, b) => a - b)[0];
-  const catalog = worker.catalog || Object.entries(models)
+  const catalog = localModelCatalog(worker.catalog || Object.entries(models)
     .filter(([, files]) => files.downloaded)
     .map(([id, files]) => builtinModelChoices.find(model => model.id === id) ||
-      {id, label: files.label || id, bytes: files.bytes});
+      {id, label: files.label || id, bytes: files.bytes}));
   const fits = (m) => budget && m.bytes > 0 && m.bytes * 1.3 + 512 * 1024 ** 2 < budget * 0.8;
   const candidates = catalog.filter(
     (m) =>

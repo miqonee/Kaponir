@@ -74,7 +74,16 @@
 <p class="hint llm-state-note" id="llm-stage-note" role="status" hidden></p>
 <nav class="section-tabs" hidden id="proxy-navigation" aria-label="Настройки прокси" data-i18n-aria-label="Настройки прокси"><a href="#connect" data-go="connect" data-i18n="Поставщики API">Поставщики API</a><a href="#proxy" data-go="proxy" data-i18n="Доступ и конфигурация">Доступ и конфигурация</a><a href="#metrics" data-go="metrics" data-i18n="Диагностика">Диагностика</a></nav>
 <section class="tab dashboard" hidden="" id="tab-overview">
-<div class="welcome-banner" hidden="" id="welcome-banner"><div class="welcome-icon"><svg><use href="#i-plug"></use></svg></div><div><h2 data-i18n="Добавьте поставщика моделей">Добавьте поставщика моделей</h2><p data-i18n="Укажите подключение, чтобы использовать API прокси.">Укажите подключение, чтобы использовать API прокси.</p></div><button class="primary" data-go="connect"><span data-i18n="Добавить поставщика">Добавить поставщика</span><svg><use href="#i-arrow"></use></svg></button></div>
+<div class="welcome-banner" hidden id="welcome-banner">
+  <div class="welcome-icon"><svg aria-hidden="true"><use href="#i-shield"></use></svg></div>
+  <div><h2 data-i18n="Попробуйте маскирование">Попробуйте маскирование</h2>
+    <p data-i18n="Проверьте пример без ключа поставщика или сразу подключите API.">Проверьте пример без ключа поставщика или сразу подключите API.</p>
+  </div>
+  <div class="welcome-actions">
+    <button type="button" class="primary" data-go="setup"><span data-i18n="Начать настройку">Начать настройку</span><svg aria-hidden="true"><use href="#i-arrow"></use></svg></button>
+    <button type="button" data-go="connect" data-i18n="Добавить поставщика">Добавить поставщика</button>
+  </div>
+</div>
 <div aria-busy="true" aria-live="polite" class="metric-grid" id="summary-cards"></div><div class="provider-alert" hidden="" id="provider-alert" role="status"></div>
 <div class="dashboard-grid">
   <article class="panel activity-panel">
@@ -130,7 +139,7 @@
 <div class="panel-heading"><div><h2 data-i18n="Фоновое обнаружение">Фоновое обнаружение</h2><p data-i18n="Завершённые ходы и документы. Текущий запрос не ждёт модель.">Завершённые ходы и документы. Текущий запрос не ждёт модель.</p></div></div>
 <div class="setting-explanation"><label class="check"><input id="analysis-enabled" type="checkbox" aria-describedby="analysis-enabled-help"/><span data-i18n="Включить фоновый анализ">Включить фоновый анализ</span></label><p class="hint" id="analysis-enabled-help" data-i18n="Анализирует очередь сообщений и документов для накопления правил. Веса модели не изменяются. При выключении очередь сохраняется, действующие правила продолжают работать.">Анализирует очередь сообщений и документов для накопления правил. Веса модели не изменяются. При выключении очередь сохраняется, действующие правила продолжают работать.</p></div>
 <label class="field"><span data-i18n="Источник модели">Источник модели</span><select id="analysis-provider"><option data-i18n="Выключено" value="none">Выключено</option><option data-i18n="Локальная модель" value="local">Локальная модель</option><option data-i18n="Модель по API" value="api">Модель по API</option></select></label>
-<div id="analysis-local-fields" class="form-stack local-model-fields"><label class="field"><span data-i18n="Модель обнаружения">Модель обнаружения</span><select id="analysis-local-model"><option value="qwen3-0.6b">Qwen3-0.6B · Q4 · 378 MiB</option><option value="qwen3-0.6b-q8">Qwen3-0.6B · Q8 · 610 MiB</option><option value="qwen3.5-0.8b">Qwen3.5-0.8B · Q4 · 508 MiB</option></select></label><p class="hint" id="analysis-profile-note" aria-live="polite" hidden></p><a hidden class="text-button" id="analysis-study" target="_blank" rel="noopener noreferrer" data-i18n="Результаты сравнения">Результаты сравнения</a><button type="button" class="text-button" id="analysis-preset" hidden data-i18n="Восстановить рекомендованные настройки">Восстановить рекомендованные настройки</button><button type="button" class="text-button" data-add-hf="analysis" data-i18n="Своя модель по ссылке Hugging Face">Своя модель по ссылке Hugging Face</button><div class="model-install" id="analysis-model-install"></div></div>
+<div id="analysis-local-fields" class="form-stack local-model-fields"><label class="field"><span data-i18n="Модель обнаружения">Модель обнаружения</span><select id="analysis-local-model"></select></label><p class="hint" id="analysis-profile-note" aria-live="polite" hidden></p><a hidden class="text-button" id="analysis-study" target="_blank" rel="noopener noreferrer" data-i18n="Результаты сравнения">Результаты сравнения</a><button type="button" class="text-button" id="analysis-preset" hidden data-i18n="Восстановить рекомендованные настройки">Восстановить рекомендованные настройки</button><button type="button" class="text-button" data-add-hf="analysis" data-i18n="Своя модель по ссылке Hugging Face">Своя модель по ссылке Hugging Face</button><div class="model-install" id="analysis-model-install"></div></div>
 <div id="analysis-api-fields" class="form-stack">
 <p class="disclosure-note" data-i18n="Текст фонового анализа передаётся выбранному API-серверу. Используйте доверенное подключение.">Текст фонового анализа передаётся выбранному API-серверу. Используйте доверенное подключение.</p>
 <div class="field-with-hint"><label class="field"><span data-i18n="Endpoint URL">Endpoint URL</span><input id="analysis-url" aria-describedby="analysis-url-help" data-inline-help placeholder="https://api.example/v1/chat/completions" type="url"/></label><p class="hint" id="analysis-url-help" data-i18n="Для OpenAI-совместимого API подойдут адреса /v1, /chat/completions или /models.">Для OpenAI-совместимого API подойдут адреса /v1, /chat/completions или /models.</p></div>
@@ -163,7 +172,7 @@
 <div class="panel-heading"><div><h2 data-i18n="Категоризация находок">Категоризация находок</h2><p data-i18n="Определяет тип найденных данных и область действия правила: личная, командная или корпоративная. Выполняется после обнаружения.">Определяет тип найденных данных и область действия правила: личная, командная или корпоративная. Выполняется после обнаружения.</p></div></div>
 <label class="field"><span data-i18n="Способ категоризации">Способ категоризации</span><select id="categorization-provider"><option data-i18n="Выключено" value="none">Выключено</option><option data-i18n="Локальная модель" value="local">Локальная модель</option><option value="api" data-i18n="Модель по API">Модель по API</option><option value="analysis" data-i18n="Модель обнаружения" hidden>Модель обнаружения</option><option value="s1">S1 Choice</option></select></label>
 <p class="hint" id="categorization-analysis-note" hidden></p>
-<div id="categorization-local-fields" class="form-stack local-model-fields"><label class="field"><span data-i18n="Модель категоризации">Модель категоризации</span><select id="categorization-local-model"><option value="qwen3-0.6b">Qwen3-0.6B · Q4 · 378 MiB</option><option value="qwen3-0.6b-q8">Qwen3-0.6B · Q8 · 610 MiB</option><option value="qwen3.5-0.8b">Qwen3.5-0.8B · Q4 · 508 MiB</option></select></label><p class="hint" id="categorization-profile-note" aria-live="polite" hidden></p><a hidden class="text-button" id="categorization-study" target="_blank" rel="noopener noreferrer" data-i18n="Результаты сравнения">Результаты сравнения</a><button type="button" class="text-button" id="categorization-preset" hidden data-i18n="Восстановить рекомендованные настройки">Восстановить рекомендованные настройки</button><button type="button" class="text-button" data-add-hf="categorization" data-i18n="Своя модель по ссылке Hugging Face">Своя модель по ссылке Hugging Face</button><div class="model-install" id="categorization-model-install"></div></div>
+<div id="categorization-local-fields" class="form-stack local-model-fields"><label class="field"><span data-i18n="Модель категоризации">Модель категоризации</span><select id="categorization-local-model"></select></label><p class="hint" id="categorization-profile-note" aria-live="polite" hidden></p><a hidden class="text-button" id="categorization-study" target="_blank" rel="noopener noreferrer" data-i18n="Результаты сравнения">Результаты сравнения</a><button type="button" class="text-button" id="categorization-preset" hidden data-i18n="Восстановить рекомендованные настройки">Восстановить рекомендованные настройки</button><button type="button" class="text-button" data-add-hf="categorization" data-i18n="Своя модель по ссылке Hugging Face">Своя модель по ссылке Hugging Face</button><div class="model-install" id="categorization-model-install"></div></div>
 <div id="categorization-api-fields" class="form-stack"><p class="disclosure-note" data-i18n="Найденные значения и короткие цитаты передаются выбранному серверу категоризации. Используйте доверенное подключение.">Найденные значения и короткие цитаты передаются выбранному серверу категоризации. Используйте доверенное подключение.</p><label class="field" id="categorization-legacy-field" hidden><span data-i18n="Протокол S1">Протокол S1</span><select id="categorization-protocol"><option value="systemone">S1 Choice</option><option value="probabilities">Probabilities (legacy)</option></select></label><div class="field-with-hint"><label class="field"><span data-i18n="Endpoint URL">Endpoint URL</span><input id="categorization-url" aria-describedby="categorization-url-help" data-inline-help placeholder="https://api.example/v1/chat/completions" type="url"/></label><p class="hint" id="categorization-url-help" data-i18n="Для OpenAI-совместимого API подойдут адреса /v1, /chat/completions или /models.">Для OpenAI-совместимого API подойдут адреса /v1, /chat/completions или /models.</p></div><label class="field"><span data-i18n="API-ключ">API-ключ</span><input autocomplete="new-password" id="categorization-key" type="password"/></label><label class="check"><input id="categorization-clear-key" type="checkbox" aria-describedby="categorization-key-help"/><span data-i18n="Удалить сохранённый ключ">Удалить сохранённый ключ</span></label><p class="hint" id="categorization-key-help" data-i18n="Ключ будет удалён после сохранения настроек. Пустое поле без галочки сохраняет прежний ключ.">Ключ будет удалён после сохранения настроек. Пустое поле без галочки сохраняет прежний ключ.</p>
 <div class="api-picker">
 <div class="api-picker-field" id="categorization-manual-field"><label for="categorization-api-model" data-i18n="ID модели">ID модели</label><input autocomplete="off" spellcheck="false" id="categorization-api-model" aria-describedby="categorization-catalog-status" data-inline-help placeholder="model-id"/></div>
@@ -326,7 +335,64 @@
 <p class="form-status" id="system-prompt-status" role="status"></p>
 </form>
 <article class="panel settings-card"><h2 data-i18n="Перенос настроек">Перенос настроек</h2><p class="hint" id="config-token-required" hidden data-i18n="Для импорта и экспорта всё равно нужен токен API.">Для импорта и экспорта всё равно нужен токен API.</p><p data-i18n="Один JSON для CLI и веба: параметры, правила и подключения. Это не резервная копия хранилища.">Один JSON для CLI и веба: параметры, правила и подключения. Это не резервная копия хранилища.</p><p class="hint" data-i18n="Стоп-фразы не входят в файл настроек. Импорт не изменяет локальные стоп-фразы.">Стоп-фразы не входят в файл настроек. Импорт не изменяет локальные стоп-фразы.</p><label class="check"><input id="config-secrets" type="checkbox"/> <span data-i18n="Включить API-ключи (файл не зашифрован)">Включить API-ключи (файл не зашифрован)</span></label><div class="form-actions"><button class="secondary" data-i18n="Экспортировать настройки" id="config-export">Экспортировать настройки</button></div><label class="field"><span data-i18n="Файл настроек JSON">Файл настроек JSON</span><input accept=".json,application/json" id="config-file" type="file"/></label><label class="field"><span data-i18n="Содержимое JSON">Содержимое JSON</span><textarea id="config-json" rows="8" spellcheck="false"></textarea></label><p class="hint" data-i18n="Импорт заменяет параметры, правила и список подключений. Отсутствующие ключи сохраняются только для прежнего адреса. Без ключа новое подключение отключается. После импорта перезапустите сервер.">Импорт заменяет параметры, правила и список подключений. Отсутствующие ключи сохраняются только для прежнего адреса. Без ключа новое подключение отключается. После импорта перезапустите сервер.</p><button class="primary" data-i18n="Применить настройки" id="config-import">Применить настройки</button><p id="config-status" role="status"></p></article><details class="panel settings-card"><summary data-i18n="Открытый проект">Открытый проект</summary><p data-i18n="Интерфейс доступен на русском и английском. Переводы хранятся отдельно от кода и могут дополняться сообществом.">Интерфейс доступен на русском и английском. Переводы хранятся отдельно от кода и могут дополняться сообществом.</p><div class="hint" id="who"></div></details></div></section>
-<section class="tab" hidden="" id="tab-setup"><div class="panel wizard-shell"><aside class="wizard-aside"><span class="brand-symbol"><svg><use href="#i-shield"></use></svg></span><h2 data-i18n="Защита, настроенная под вас">Защита, настроенная под вас</h2><p data-i18n="Выберите сценарий работы и добавьте важные названия. Базовая защита уже включена.">Выберите сценарий работы и добавьте важные названия. Базовая защита уже включена.</p><div class="quiet-note" data-i18n="Настройки можно изменить позже. Пропуск шага ничего не удаляет.">Настройки можно изменить позже. Пропуск шага ничего не удаляет.</div></aside><div class="wizard"><div class="wizard-progress" id="wizard-progress"></div><form id="setup-form"><div id="wizard-body"></div><div class="wizard-actions"><button class="text-button" data-i18n="Пропустить" id="wizard-skip" type="button">Пропустить</button><span class="grow"></span><button data-i18n="Назад" id="wizard-back" type="button">Назад</button><button class="primary" data-i18n="Продолжить" id="wizard-next" type="submit">Продолжить</button></div></form></div></div></section>
+<section class="tab" hidden id="tab-setup">
+  <div class="panel wizard-shell">
+    <aside class="wizard-aside" aria-labelledby="wizard-example-title">
+      <h2 id="wizard-example-title" data-i18n="Как работает маскирование">Как работает маскирование</h2>
+      <p data-i18n="Kaponir проверяет вымышленный пароль локально. Пример не отправляется модели и не сохраняется в хранилище.">Kaponir проверяет вымышленный пароль локально. Пример не отправляется модели и не сохраняется в хранилище.</p>
+      <div id="wizard-example" aria-live="polite"></div>
+    </aside>
+    <div class="wizard">
+      <ol class="wizard-progress" id="wizard-progress"></ol>
+      <form id="setup-form" method="post" action="/api/v1/ui/setup" aria-labelledby="wizard-heading" autocomplete="off">
+        <div id="wizard-body">
+          <h2 id="wizard-heading" tabindex="-1"></h2>
+          <div id="wizard-mode">
+            <p data-i18n="Выберите, какой раздел открыть в конце. Все инструменты останутся доступны.">Выберите, какой раздел открыть в конце. Все инструменты останутся доступны.</p>
+            <fieldset class="choice-grid">
+              <legend class="sr-only" data-i18n="Как вы будете использовать Kaponir?">Как вы будете использовать Kaponir?</legend>
+              <label class="choice" for="setup-proxy">
+                <input class="sr-only" type="radio" id="setup-proxy" name="setup-mode" value="proxy" checked>
+                <span class="choice-top"><span class="choice-icon"><svg aria-hidden="true"><use href="#i-plug"></use></svg></span><svg aria-hidden="true"><use href="#i-check"></use></svg></span>
+                <strong data-i18n="Через API-прокси">Через API-прокси</strong>
+                <span data-i18n="Подключить поставщика для приложения или агента">Подключить поставщика для приложения или агента</span>
+              </label>
+              <label class="choice" for="setup-manual">
+                <input class="sr-only" type="radio" id="setup-manual" name="setup-mode" value="manual">
+                <span class="choice-top"><span class="choice-icon"><svg aria-hidden="true"><use href="#i-flask"></use></svg></span><svg aria-hidden="true"><use href="#i-check"></use></svg></span>
+                <strong data-i18n="Вручную в лаборатории">Вручную в лаборатории</strong>
+                <span data-i18n="Скрыть данные перед копированием в чат и восстановить ответ">Скрыть данные перед копированием в чат и восстановить ответ</span>
+              </label>
+            </fieldset>
+          </div>
+          <div id="wizard-rules" hidden>
+            <p data-i18n="Базовые детекторы уже включены. Оба поля можно оставить пустыми.">Базовые детекторы уже включены. Оба поля можно оставить пустыми.</p>
+            <label for="setup-domains"><span data-i18n="Внутренние домены">Внутренние домены</span>
+              <input id="setup-domains" name="domains" placeholder="corp.example, internal.example" spellcheck="false" autocapitalize="none" autocorrect="off" aria-describedby="wizard-domain-hint wizard-error">
+              <span class="hint" id="wizard-domain-hint" data-i18n="Через запятую или пробел, без протокола, порта и пути.">Через запятую или пробел, без протокола, порта и пути.</span>
+            </label>
+            <label for="setup-projects"><span data-i18n="Конфиденциальные названия проектов">Конфиденциальные названия проектов</span>
+              <textarea id="setup-projects" name="projects" placeholder="Vega Ledger" spellcheck="false" autocapitalize="none" autocorrect="off" aria-describedby="wizard-project-hint wizard-error"></textarea>
+              <span class="hint" id="wizard-project-hint" data-i18n="По одному названию на строку, от трёх символов. Совпадения будут скрываться во всех текстах.">По одному названию на строку, от трёх символов. Совпадения будут скрываться во всех текстах.</span>
+            </label>
+          </div>
+          <div id="wizard-review" hidden>
+            <p id="wizard-summary"></p>
+            <div class="wizard-preview"></div>
+            <p id="wizard-destination"></p>
+          </div>
+        </div>
+        <p class="err" role="alert" id="wizard-error" tabindex="-1"></p>
+        <div class="wizard-actions">
+          <button class="text-button" data-i18n="Пропустить" id="wizard-skip" type="button">Пропустить</button>
+          <span class="grow"></span>
+          <button data-i18n="Назад" id="wizard-back" type="button">Назад</button>
+          <button class="primary" id="wizard-next" type="submit"></button>
+        </div>
+      </form>
+    </div>
+  </div>
+</section>
 <section class="tab" hidden id="tab-metrics">
   <article class="panel">
     <header class="panel-heading">
@@ -650,7 +716,7 @@
 <details class="learning-retention"><summary data-i18n="Итоги за всё время">Итоги за всё время</summary><div class="learning-metrics" id="learning-totals"></div></details>
 <div class="learning-foot"><span id="learning-storage"></span><span id="learning-memory"></span></div><details class="learning-retention"><summary data-i18n="Хранение данных">Хранение данных</summary><p class="hint" data-i18n="Исходники удаляются после обработки или через 7 дней. Журнал хранится 30 дней. При заполнении вытесняются старые ожидающие ходы; документы и выполняемые задания защищены.">Исходники удаляются после обработки или через 7 дней. Журнал хранится 30 дней. При заполнении вытесняются старые ожидающие ходы; документы и выполняемые задания защищены.</p></details></article>
 <div class="settings-grid" hidden="" id="worker-controls">
-<article class="panel settings-card"><h2 data-i18n="Установка локальных моделей">Установка локальных моделей</h2><p data-i18n="Файлы устанавливаются на машине службы анализа. Одна установка может использоваться для обнаружения и категоризации.">Файлы устанавливаются на машине службы анализа. Одна установка может использоваться для обнаружения и категоризации.</p><label class="field"><span data-i18n="Вариант модели">Вариант модели</span><select id="worker-model"><option value="qwen3-0.6b">Qwen3-0.6B · Q4 · 378 MiB</option><option value="qwen3-0.6b-q8">Qwen3-0.6B · Q8 · 610 MiB</option><option value="qwen3.5-0.8b">Qwen3.5-0.8B · Q4 · 508 MiB</option></select></label><p class="hint" id="worker-profile-note" aria-live="polite" hidden></p><button type="button" class="text-button" data-add-hf="worker" data-i18n="Своя модель по ссылке Hugging Face">Своя модель по ссылке Hugging Face</button><div class="model-install" id="worker-model-install"></div></article>
+<article class="panel settings-card"><h2 data-i18n="Установка локальных моделей">Установка локальных моделей</h2><p data-i18n="Файлы устанавливаются на машине службы анализа. Одна установка может использоваться для обнаружения и категоризации.">Файлы устанавливаются на машине службы анализа. Одна установка может использоваться для обнаружения и категоризации.</p><label class="field"><span data-i18n="Вариант модели">Вариант модели</span><select id="worker-model"></select></label><p class="hint" id="worker-profile-note" aria-live="polite" hidden></p><button type="button" class="text-button" data-add-hf="worker" data-i18n="Своя модель по ссылке Hugging Face">Своя модель по ссылке Hugging Face</button><div class="model-install" id="worker-model-install"></div></article>
 <article class="panel settings-card worker-job-card"><h2 data-i18n="Добавить задание">Добавить задание</h2>
 <form id="worker-job-form" class="form-stack">
 <fieldset class="job-source"><legend data-i18n="Источник задания">Источник задания</legend>

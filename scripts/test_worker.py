@@ -28,11 +28,11 @@ class WorkerTests(unittest.TestCase):
             self.worker.verification_thread.join(timeout=5)
         self.temp.cleanup()
 
-    def settled_model(self, worker=None):
+    def settled_model(self, worker=None, model_id='qwen3-0.6b'):
         worker = worker or self.worker
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            model = worker.status()['models']['qwen3-0.6b']
+            model = worker.status()['models'][model_id]
             if model['state'] != 'checking': return model
             time.sleep(.01)
         self.fail('model verification did not finish')
@@ -213,14 +213,15 @@ class WorkerTests(unittest.TestCase):
         item = ('fixture.gguf', len(data), hashlib.sha256(data).hexdigest(), 'https://example.test/model')
         (self.worker.models / item[0]).write_bytes(data)
         self.worker.cfg['runtime'] = '/missing/llama-server'
-        with patch.dict('kaponir_worker.FILES', {'q4': item}), patch('kaponir_worker.urllib.request.urlopen', side_effect=AssertionError('offline')):
+        model_id = self.worker.cfg['model']
+        with patch.dict('kaponir_worker.FILES', {model_id: item}), patch('kaponir_worker.urllib.request.urlopen', side_effect=AssertionError('offline')):
             job = self.worker.submit('download')
             self.worker.process_one(job['id'])
             result = self.worker.get(job['id'])
             self.assertEqual(result['state'], 'failed')
             self.assertEqual(result['errors'][0]['code'], 'runtime_missing')
             self.assertEqual(result['errors'][0]['stage'], 'runtime_install')
-            self.assertTrue(self.settled_model()['downloaded'])
+            self.assertTrue(self.settled_model(model_id=model_id)['downloaded'])
             self.assertFalse(self.worker.status()['runtime_ready'])
             self.worker.runtime.parent.mkdir(parents=True, exist_ok=True)
             self.worker.runtime.write_text('fixture')

@@ -9,8 +9,8 @@ from compare_local_models import ROOT
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--report', type=Path, default=ROOT/'docs/VALIDATION_RESULTS.json')
-    parser.add_argument('--output', type=Path, default=ROOT/'docs/assets/validation-memory.svg')
+    parser.add_argument('--report', type=Path, default=ROOT/'benchmark/data/validation-results.json')
+    parser.add_argument('--output', type=Path, default=ROOT/'artifacts/validation-report/validation-memory.svg')
     args = parser.parse_args()
     report = json.loads(args.report.read_text())
     model = report['primary_matrix']['models']['qwen3.5-2b']

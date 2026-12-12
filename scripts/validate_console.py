@@ -905,9 +905,14 @@ def main():
 
         log = (args.output / 'server.log').open('w')
 
-        def start():
+        def start(first_run=False):
             nonlocal process
-            process = subprocess.Popen([binary, '--home', home, 'serve', '--listen', f'127.0.0.1:{port}', '--openai-upstream', upstream], stdout=log, stderr=log, env=env)
+            root, config, options = home, env, ['--openai-upstream', upstream]
+            if first_run:
+                root, config, options = home / 'first-run', env.copy(), []
+                config.pop('KAPONIR_DATASET_ENABLED')
+                subprocess.run([binary, '--home', root, 'init'], check=True, capture_output=True, env=config)
+            process = subprocess.Popen([binary, '--home', root, 'serve', '--listen', f'127.0.0.1:{port}', *options], stdout=log, stderr=log, env=config)
             wait_for(lambda: api('/api/v1/ui/info'))
 
         def stop():
@@ -916,9 +921,14 @@ def main():
                 process.wait(timeout=30)
 
         try:
-            start()
             with sync_playwright() as p:
                 browser = p.chromium.launch(executable_path=shutil.which('chromium') or shutil.which('google-chrome'), headless=True, args=['--no-sandbox'])
+                if not args.inspection_only:
+                    from validate_navigation import check_first_run
+                    start(first_run=True)
+                    check_first_run(browser, base, api, args.output)
+                    stop()
+                start()
                 page = browser.new_page(viewport={'width': 1440, 'height': 1000}, locale='ru-RU', color_scheme='dark')
                 errors = []
                 page.on('pageerror', lambda error: errors.append(str(error)))

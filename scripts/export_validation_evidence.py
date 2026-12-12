@@ -59,7 +59,7 @@ def export(directory, output):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--directory',type=Path,default=ROOT/'artifacts/validation-schemes')
-    parser.add_argument('--output',type=Path,default=ROOT/'docs/benchmarks')
+    parser.add_argument('--output',type=Path,default=ROOT/'artifacts/validation-report/benchmarks')
     args=parser.parse_args()
     manifest=export(args.directory,args.output)
     print(json.dumps({'archived_checkpoints':len(manifest['files'])}))

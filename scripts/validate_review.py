@@ -18,11 +18,11 @@ def check_local_presets(page, api, output):
             rows = list(csv.DictReader(f))
         page.wait_for_function("() => document.querySelector('#analysis-local-model optgroup')?.label === 'Загружены'")
         ready = model.locator('optgroup').first.locator('option')
-        assert set(ready.evaluate_all('(options) => options.map(o => o.value)')) == {'qwen3.5-2b','qwen3-0.6b'}
-        hidden = {'huihui-qwen3.5-2b-abliterated','tiny-aya-global'}
-        assert not options.intersection(hidden)
+        assert set(ready.evaluate_all('(options) => options.map(o => o.value)')) == {'qwen3.5-2b','qwen3.5-4b'}
+        # This fixture has no catalog, so exercise the browser's fallback too.
+        assert options == {'qwen3.5-2b', 'qwen3.5-4b', 'gemma4-e2b-it-q4km', 'gemma4-e4b-it-q4km'}
         for row in rows:
-            if row['model'] in hidden:
+            if row['model'] not in options:
                 continue
             model.select_option(row['model'])
             preset = page.evaluate("chosenLocalPreset('analysis')")
@@ -43,7 +43,7 @@ def check_local_presets(page, api, output):
                 assert g['prompt_threads'] == int(row['prompt_threads'])
                 assert g['generation_threads'] == int(row['generation_threads'])
         page.locator('#analysis-discovery-mode').evaluate("e => e.value = 'values'")
-        page.locator('#analysis-local-model').select_option('gemma4-e4b-qat')
+        page.locator('#analysis-local-model').select_option('gemma4-e4b-it-q4km')
         assert page.locator('#analysis-discovery-mode').input_value() == 'typed'
         assert page.locator('#analysis-context-tokens').input_value() == '16384'
         assert page.locator('#analysis-timeout').input_value() == '1200'
@@ -69,7 +69,7 @@ def check_local_presets(page, api, output):
         page.evaluate("showTab('categorization')")
         page.locator('#categorization-provider').select_option('local')
         for row in rows:
-            if row['model'] in hidden: continue
+            if row['model'] not in options: continue
             page.locator('#categorization-local-model').select_option(row['model'])
             assert page.locator('#categorization-scenario').input_value() == row['best_abcd_variant']
         page.locator('#categorization-local-model').select_option('gemma4-e4b-it-q4km')
@@ -98,16 +98,23 @@ def check_local_presets(page, api, output):
         expect(study.locator('.selected-scenario th')).to_have_text('B')
         study.get_by_role('tab',name='Среднее по стенду').click()
         expect(study.locator('.scenario-comparison')).to_contain_text('160 / 256')
-        page.locator('#categorization-local-model').select_option('nanbeige42-3b')
+        # Load an existing assignment from before the catalog was reduced.
+        legacy = dict(categorization, provider='local', model='nanbeige42-3b', scenario='D')
+        legacy['inference'] = page.evaluate("chosenLocalPreset('categorization','nanbeige42-3b').inference")
+        api('/api/v1/ui/categorization', {'settings':legacy}, 'PUT')
+        page.reload()
+        expect(page.locator('#categorization-local-model')).to_have_value('nanbeige42-3b')
+        assert page.locator('#categorization-local-model option:checked').evaluate('option => option.hidden')
+        study.get_by_role('tab',name='Замеры модели').click()
         expect(study.locator('.benchmark-summary')).to_contain_text('21 из 32')
         expect(study.locator('.selected-scenario')).to_contain_text('24/32')
         expect(study.locator('.scenario-goal')).to_have_count(0)
         expect(study.locator('.model-comparison tbody tr').first).to_contain_text('—')
         assert page.locator('#categorization-response-format').input_value() == 'grammar'
         assert page.evaluate("chosenLocalPreset('categorization').inference.local_generation.completion_schema")
-        page.locator('#categorization-local-model').select_option('gemma4-e4b-qat')
+        page.locator('#categorization-local-model').select_option('gemma4-e4b-it-q4km')
         page.locator('#categorization-save').click()
-        wait_for(lambda: api('/api/v1/ui/categorization')['settings']['model'] == 'gemma4-e4b-qat')
+        wait_for(lambda: api('/api/v1/ui/categorization')['settings']['model'] == 'gemma4-e4b-it-q4km')
         settings = api('/api/v1/ui/categorization')['settings']
         assert settings['scenario'] == 'D'
         page.locator('#categorization-scenario').select_option('C')
@@ -123,7 +130,7 @@ def check_local_presets(page, api, output):
             page.locator('#d-settings > summary').click()
         assert page.locator('#d-mode').input_value() == 'background'
         assert page.locator('#d-scenario').is_visible()
-        expect(page.locator('#d-scenario-study .benchmark-summary')).to_contain_text('C · верно 26 из 32')
+        expect(page.locator('#d-scenario-study .benchmark-summary')).to_contain_text('C · верно 22 из 32')
         if page.locator('#d-settings').get_attribute('open') is None:
             page.locator('#d-settings > summary').click()
         page.locator('#d-mode').select_option('fast')
@@ -155,14 +162,14 @@ def check_local_presets(page, api, output):
         assert scenario_only.value.ok and scenario_only.value.request.post_data_json == {'scenario': 'C'}
         assert api('/api/v1/ui/analysis')['settings']['inference'] == before
         separate = api('/api/v1/ui/analysis')['settings']
-        separate['model'] = 'qwen3-0.6b'
+        separate['model'] = 'qwen3.5-4b'
         api('/api/v1/ui/analysis', {'settings': separate}, 'PUT')
         page.reload()
         expect(top.locator('#workspace-scenario')).to_have_value('C')
         top.locator('#workspace-scenario').select_option('B')
         top.get_by_role('button', name='Сохранить сценарий').click()
         wait_for(lambda: api('/api/v1/ui/categorization')['settings']['scenario'] == 'B')
-        assert api('/api/v1/ui/analysis')['settings']['model'] == 'qwen3-0.6b'
+        assert api('/api/v1/ui/analysis')['settings']['model'] == 'qwen3.5-4b'
         slots = api('/api/v1/ui/workspace/model')['slots']
         suggested = 1 if slots > 1 else 2
         check_url = '**/api/v1/ui/worker'
@@ -178,7 +185,7 @@ def check_local_presets(page, api, output):
             model_pick.select_option('qwen3.5-2b')
             apply = top.get_by_role('button',name=f'Применить {suggested} слотов')
             expect(apply).to_be_visible()
-            model_pick.select_option('qwen3-0.6b')
+            model_pick.select_option('qwen3.5-4b')
             expect(apply).to_be_hidden()
             parallel = top.get_by_role('spinbutton',name='Параллельные запросы')
             save = top.get_by_role('button',name='Сохранить',exact=True)
@@ -394,7 +401,7 @@ def main():
             raw=json.dumps(data).encode();self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
         def do_GET(self):
             self.respond({'configured':True,'online':True,'enabled':True,'state':'ready','can_manage':False,
-                'model_verification':True, 'models':{'qwen3-0.6b':{'downloaded':True,'state':'ready'},'qwen3.5-2b':{'downloaded':True,'state':'ready'}},'runtime_ready':True} if self.path=='/status' else {'data':[{'id':'fixture-review'}]})
+                'model_verification':True, 'models':{'qwen3.5-4b':{'downloaded':True,'state':'ready'},'qwen3.5-2b':{'downloaded':True,'state':'ready'}},'runtime_ready':True} if self.path=='/status' else {'data':[{'id':'fixture-review'}]})
         def do_POST(self):
             body=json.loads(self.rfile.read(int(self.headers.get('Content-Length',0))) or b'{}')
             if self.path in ['/enable','/disable']:self.respond({'enabled':True});return
@@ -763,8 +770,8 @@ def main():
                                 assert page.evaluate('document.documentElement.scrollWidth<=innerWidth'),(language,theme,width)
                                 page.screenshot(path=str(args.output/f'review-{language}-{theme}-{width}.png'),full_page=True)
                     # A later confident categorizer cannot silently activate a numeric type correction.
-                    cat.update(provider='local',model='qwen3-0.6b');api('/api/v1/ui/categorization',{'settings':cat},'PUT')
-                    settings.update(provider='local', model='qwen3-0.6b', auto_apply=True)
+                    cat.update(provider='local',model='qwen3.5-4b');api('/api/v1/ui/categorization',{'settings':cat},'PUT')
+                    settings.update(provider='local', model='qwen3.5-4b', auto_apply=True)
                     api('/api/v1/ui/analysis',{'settings':settings},'PUT')
                     api('/api/v1/ui/worker/start',{})
                     rules_before=json.dumps(api('/api/v1/rules'))

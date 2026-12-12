@@ -228,6 +228,7 @@ pub(crate) fn routes() -> Router<Shared> {
         )
         .route("/api/v1/ui/s1", get(get_s1).put(put_s1))
         .route("/api/v1/ui/setup", post(setup))
+        .route("/api/v1/ui/setup/example", get(setup_example))
         .route("/api/v1/ui/mask", post(mask))
         .route("/api/v1/ui/restore", post(restore))
         .route("/api/v1/ui/discover", post(discover))
@@ -2028,6 +2029,29 @@ async fn set_domains(
         .await
         .map_err(rule_edit_error)?;
     Ok(Json(json!({"ok": true})).into_response())
+}
+
+/// Exercise the active rules without contacting S1 or using the persistent vault.
+async fn setup_example(State(st): State<Shared>, headers: HeaderMap) -> ApiResult {
+    authorized(&st, &headers, true)?;
+    let source = "password: Cedar-47!Plum";
+    let engine = st.engine();
+    let mut vault = kaponir_core::MemoryVault::new();
+    let opts = MaskOptions {
+        owner: st.owner().to_string(),
+        journal: false,
+        ..Default::default()
+    };
+    let masked = engine
+        .mask_without_s1(&Input::text(source), &opts, &mut vault)
+        .map_err(|e| internal(e.into()))?;
+    let restored = engine
+        .restore(&masked.text, &st.principal, &vault, Escape::None)
+        .map_err(|e| internal(e.into()))?;
+    Ok(Json(json!({
+        "source": source, "masked": masked.text, "restored": restored.text,
+    }))
+    .into_response())
 }
 
 #[derive(Deserialize)]

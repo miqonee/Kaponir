@@ -8,7 +8,7 @@ from validate_console import free_port,wait_for
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary',type=Path);parser.add_argument('--model-dir',type=Path,required=True)
-    parser.add_argument('--model',default='qwen3.5-0.8b');parser.add_argument('--parallelism',type=int,default=2)
+    parser.add_argument('--model',default='qwen3.5-2b');parser.add_argument('--parallelism',type=int,default=2)
     parser.add_argument('--screenshots',action='store_true')
     parser.add_argument('--output',type=Path,default=Path('artifacts/local-learning'))
     args=parser.parse_args();args.output.mkdir(parents=True,exist_ok=True);binary=args.binary.resolve()

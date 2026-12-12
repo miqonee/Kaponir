@@ -392,7 +392,7 @@ dialog input { width: 100%; margin-top: 8px; }
 .welcome-banner h2, .welcome-banner p { margin: 0; }
 .welcome-banner p { font-size: var(--type-label); }
 .welcome-icon { display: flex; color: var(--action-primary); }
-.welcome-banner > button { margin-inline-start: auto; }
+.welcome-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-inline-start: auto; }
 .metric-grid, .dashboard-grid { display: grid; gap: var(--space-4); }
 .metric-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .metric-card { display: flex; flex-direction: column; align-items: stretch; justify-content: start; gap: var(--space-1); padding: var(--space-4) var(--panel-padding); text-align: start; line-height: 1.4; font-weight: 400; container-type: inline-size; }
@@ -574,7 +574,7 @@ dialog input { width: 100%; margin-top: 8px; }
   .traffic-notes { flex-direction: column; }
   .trend-plot { margin-bottom: var(--space-8); }
   .trend-readout { margin-inline-start: -3rem; }
-  .welcome-banner > button { margin: 0; }
+  .welcome-actions { margin: 0; }
 }
 
 .overview-sessions-heading { flex-wrap: wrap; }
@@ -710,19 +710,21 @@ dialog input { width: 100%; margin-top: 8px; }
 /* Quick start */
 .wizard-shell { display: grid; grid-template-columns: minmax(210px, .58fr) minmax(0, 1.42fr); overflow: hidden; }
 .wizard-aside { display: flex; flex-direction: column; gap: var(--space-3); padding: var(--space-6); background: var(--surface-selected); }
-.wizard-aside .brand-symbol { display: grid; place-items: center; width: var(--control-height); height: var(--control-height); border-radius: var(--radius-control); background: var(--surface-panel); color: var(--action-primary); }
 .wizard-aside h2 { margin: 0; font-size: var(--type-heading); }
 .wizard-aside p, .wizard p { margin: 0; color: var(--text-secondary); font-size: var(--type-label); line-height: 1.6; }
-.wizard-aside .quiet-note { margin-top: auto; padding-top: var(--space-4); }
+#wizard-example { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
+#wizard-example code { display: block; overflow-wrap: anywhere; padding: var(--space-2); background: var(--surface-panel); border-radius: var(--radius-control); font-size: var(--type-label); }
+#wizard-example summary { color: var(--action-primary); font-size: var(--type-label); padding-block: var(--space-2); }
+#wizard-masked { color: var(--action-primary); font-weight: 600; }
 .wizard { container: wizard / inline-size; min-width: 0; padding: var(--space-6); }
-.wizard-progress { display: flex; gap: var(--space-3); margin-bottom: var(--space-6); }
+.wizard-progress { display: flex; gap: var(--space-3); margin: 0 0 var(--space-5); padding: 0; list-style: none; }
 .wizard-step { flex: 1; padding-top: var(--space-2); border-top: 3px solid var(--border); color: var(--text-secondary); font-size: var(--type-caption); }
 .wizard-step.active { border-color: var(--action-primary); color: var(--action-primary); }
 .wizard h2 { margin: var(--space-2) 0; font-size: var(--type-heading); }
 .wizard label:not(.check):not(.choice) { display: flex; flex-direction: column; gap: var(--space-2); margin: var(--space-4) 0; font-size: var(--type-label); font-weight: 600; }
 .wizard textarea { min-height: 110px; resize: vertical; }
 .wizard-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); margin-top: var(--space-5); padding-top: var(--space-4); border-top: 1px solid var(--border); }
-.choice-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-3); margin-top: var(--space-5); }
+.choice-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-3); margin: var(--space-5) 0 0; min-width: 0; padding: 0; border: 0; }
 .choice { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--panel-padding); border: 1px solid var(--border); border-radius: var(--radius-panel); cursor: pointer; transition: border-color var(--motion-fast), background var(--motion-fast); }
 .choice:hover { border-color: var(--action-primary); }
 .choice:has(input:checked) { border-color: var(--action-primary); background: var(--surface-selected); box-shadow: 0 0 0 1px var(--action-primary); }
@@ -735,7 +737,11 @@ dialog input { width: 100%; margin-top: 8px; }
 .choice > span:last-child { color: var(--text-secondary); font-size: var(--type-caption); line-height: 1.55; }
 .wizard-preview { display: grid; gap: var(--space-2); margin-top: var(--space-4); padding: var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--surface-subtle); }
 .wizard-preview p { overflow-wrap: anywhere; }
-.readonly #wizard-next { opacity: .55; }
+#wizard-error:not(:empty), #wizard-destination { margin-top: var(--space-3); }
+.wizard [aria-invalid="true"] { border-color: var(--status-danger); }
+.wizard label .hint { font-weight: 400; font-size: var(--type-caption); }
+.wizard input:not([type=radio]), .wizard textarea { font-size: 1rem; }
+.wizard-actions button { min-height: 3rem; }
 
 /* Laboratory */
 .lab-navigation { display: flex; align-items: center; gap: var(--space-5); padding: 0 0 2px; }
@@ -831,8 +837,6 @@ mark, .tok { background: none; color: inherit; }
   .wizard-shell { grid-template-columns: minmax(0, 1fr); }
   .wizard-aside, .wizard { padding: var(--panel-padding); }
   .wizard-aside { gap: var(--space-2); }
-  .wizard-aside .brand-symbol { display: none; }
-  .wizard-aside .quiet-note { padding-top: 0; }
   .s1-guide { grid-template-columns: 1fr; }
 }
 @media (max-width: 480px) {
@@ -1458,10 +1462,9 @@ body:has(#tab-review:not([hidden]) #review-selection:not([hidden])) .toast {top:
   #job-indicator[data-compact]::after {content:attr(data-compact);content:attr(data-compact) / "";white-space:nowrap}
   #review-selection {padding:var(--space-2);gap:3px; inset-block-end:max(4px,env(safe-area-inset-bottom))}
   #review-selection .form-actions {gap:2px 5px}
-  #review-selection button {padding-inline:7px; font-size:var(--type-caption)}
+  #review-selection button {padding-inline:var(--space-1); min-inline-size:var(--control-height); font-size:var(--type-caption)}
   #review-selection .selection-head {width:100%;gap:var(--space-1)}
   .selection-head strong {margin-inline-end:auto}
-  #review-selection .review-settings {min-width:36px}
   #review-selection .review-settings span,.batch-full {display:none}
   .batch-short {display:inline}
   .job-preview {position-anchor:auto;position-area:none;inset:62px 8px auto; width:min(390px,calc(100% - 16px));margin:0 0 0 auto}

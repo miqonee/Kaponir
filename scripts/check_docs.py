@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 FENCE = re.compile(r"^\s{0,3}(```|~~~)")
 HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*$")
 HTML_ID = re.compile(r"""\bid\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
-LINK_START = re.compile(r"(?<!!)\[[^\]\n]*\]\(")
+LINK_START = re.compile(r"\[[^\]\n]*\]\(")
 
 
 def slugify(text: str) -> str:

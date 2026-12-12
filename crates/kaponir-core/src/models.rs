@@ -1,4 +1,7 @@
 //! Stable local model identifiers. Custom artifacts are resolved and registered by the worker.
+pub const DEFAULT_LOCAL_MODEL: &str = "qwen3.5-2b";
+
+/// The compatibility set includes IDs saved by previous releases.
 pub fn valid_local_id(model: &str) -> bool {
     matches!(
         model,

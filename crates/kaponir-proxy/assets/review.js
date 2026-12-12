@@ -1025,7 +1025,7 @@ function renderReviewSelection() {
       tr("Проверить"), () => requestReview(), manualCount ? "secondary" : "primary", busy));
   }
   if (selected && manualCount && ReviewUI.view !== "history") {
-    controls.append(workButton("Закрыть без правила", closeSelectedFindings, "secondary", busy));
+    controls.append(batchButton(tr("Закрыть без правила"), tr("Без правила"), closeSelectedFindings, "secondary", busy));
   }
   if (datasetAvailable) controls.append(batchButton(modelCount!==count ? tr("Добавить примеры в датасет") : tr(selected?"В датасет · {{0}}":"В датасет все {{0}}",[count]), tr("В датасет"),async()=>collectFindings(await selectedPayload(null, true)),"secondary",busy));
   quick.replaceChildren();

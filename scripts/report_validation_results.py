@@ -192,13 +192,14 @@ def build_report(directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--directory', type=Path, default=ROOT/'artifacts/validation-schemes')
-    parser.add_argument('--output', type=Path, default=ROOT/'docs/VALIDATION_RESULTS.json')
+    parser.add_argument('--output', type=Path, default=ROOT/'artifacts/validation-report/VALIDATION_RESULTS.json')
     parser.add_argument('--tables-output',type=Path,help='Readable tables; defaults beside the JSON report')
     args = parser.parse_args()
     report = build_report(args.directory)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     atomic_json(args.output, report)
     from render_validation_tables import write_tables
-    write_tables(report,args.tables_output or args.output.with_name('VALIDATION_TABLES.md'))
+    write_tables(report,args.tables_output or args.output.with_name('VALIDATION_TABLES.md'),args.output)
     print(json.dumps({model: row['status'] for model, row in report['primary_matrix']['models'].items()}))
 
 

@@ -32,7 +32,7 @@ const PAGE_META = {
   dataset: ["", "Датасет", "Проверьте разметку черновиков и выгрузите проверенные примеры для обучения."],
   settings: ["", "Настройки LLM", ""],
   proxy: ["", "Доступ и конфигурация", ""],
-  setup: ["", "Настройка правил", ""],
+  setup: ["", "Настройка Kaponir", ""],
   metrics: [
     "",
     "Диагностика",
@@ -311,7 +311,7 @@ function renderCards(buckets) {
     ),
   );
   $("#summary-cards").setAttribute("aria-busy", "false");
-  $("#welcome-banner").hidden = info.provider_configured === true;
+  $("#welcome-banner").hidden = info.provider_configured === true || wizard.complete;
 }
 // server.rs partitions the input masking timer into mask_us and classifier_us.
 // Older events serialize default-zero timings, so zero alone isn't a sample.
@@ -1704,221 +1704,156 @@ $("#audit-enable").addEventListener("click", () =>
 for (const b of $("#rules-view").querySelectorAll("[data-rules-view]"))
   b.addEventListener("click", () => showRulesView(b.dataset.rulesView));
 $("#audit-refresh").addEventListener("click", () => loadAudit().catch(fail));
-const W = {
-  step: 0,
-  mode: "proxy",
-  domains: "",
-  projects: "",
-  plan: null,
-  busy: false,
-};
-function captureWizard() {
-  const selected = $('input[name="setup-mode"]:checked');
-  if (selected) W.mode = selected.value;
-  if ($("#setup-domains")) W.domains = $("#setup-domains").value;
-  if ($("#setup-projects")) W.projects = $("#setup-projects").value;
+const wizard = { step: 0, plan: null, busy: false, complete: false };
+try { wizard.complete = localStorage.getItem("kaponir-setup-complete") === "true"; } catch {}
+
+async function openWizard() {
+  renderWizard();
+  const example = $("#wizard-example");
+  const pending = h("p", {}, tr("Проверяем пример…"));
+  example.replaceChildren(pending);
+  try {
+    const { source, masked, restored } = await api("/api/v1/ui/setup/example");
+    if (!pending.isConnected) return;
+    example.replaceChildren(
+      h("p", {}, tr("Исходный текст")),
+      h("code", {id:"wizard-source"}, source),
+      h("p", {}, tr("Что увидит модель")),
+      h("code", {id:"wizard-masked"}, masked),
+      masked === source ? h("p", {class:"err"}, tr("Текущие правила оставили пример без изменений.")) :
+        h("details", {}, h("summary", {}, tr("Показать восстановленный текст")),
+          h("code", {id:"wizard-restored"}, restored),
+          restored !== source ? h("p", {class:"err"}, tr("Исходная строка восстановлена не полностью.")) : null),
+    );
+  } catch {
+    if (pending.isConnected) pending.textContent = tr("Не удалось проверить пример. Настройку можно продолжить.");
+  }
 }
+
 function setupAnswers() {
   return {
-    domains: W.domains.split(/[\s,;]+/).filter(Boolean),
-    projects: W.projects
-      .split(/\n/)
-      .map((x) => x.trim())
-      .filter(Boolean),
+    domains: $("#setup-domains").value.split(/[\s,;]+/).filter(Boolean),
+    projects: $("#setup-projects").value.split(/\n/).map(x => x.trim()).filter(Boolean),
   };
 }
-function renderWizard() {
-  $("#wizard-progress").replaceChildren(
-    ...["Как использовать", "Ваши данные", "Проверка"].map((label, i) =>
-      h(
-        "span",
-        { class: "wizard-step" + (i <= W.step ? " active" : "") },
-        `0${i + 1} · ` + tr(label),
-      ),
-    ),
-  );
-  const body = $("#wizard-body");
-  $("#wizard-back").hidden = W.step === 0;
-  $("#wizard-next").textContent = tr(
-    W.step === 2 ? "Применить настройки" : "Продолжить",
-  );
-  $("#wizard-next").disabled = W.busy || (W.step === 2 && !info.editable);
-  if (W.step === 0)
-    body.replaceChildren(
-      h("span", { class: "eyebrow" }, tr("ШАГ 1 ИЗ 3")),
-      h("h2", {}, tr("Как вы будете использовать Kaponir?")),
-      h(
-        "p",
-        {},
-        tr(
-          "Это поможет выбрать инструкции. Все инструменты останутся доступны.",
-        ),
-      ),
-      h(
-        "div",
-        { class: "choice-grid" },
-        ...[
-          [
-            "proxy",
-            "Через API-прокси",
-            "Автоматическая защита приложений и агентов",
-          ],
-          [
-            "manual",
-            "Через чат в браузере",
-            "Подготовка текста и восстановление ответа",
-          ],
-        ].map(([value, title, desc]) => {
-          const radio = h("input", {
-            class: "sr-only",
-            type: "radio",
-            name: "setup-mode",
-            value,
-          });
-          radio.checked = W.mode === value;
-          return h(
-            "label",
-            { class: "choice" },
-            radio,
-            h(
-              "span",
-              { class: "choice-top" },
-              h(
-                "span",
-                { class: "choice-icon" },
-                icon(value === "proxy" ? "plug" : "flask"),
-              ),
-              icon("check"),
-            ),
-            h("strong", {}, tr(title)),
-            h("span", {}, tr(desc)),
-          );
-        }),
-      ),
-    );
-  if (W.step === 1) {
-    body.replaceChildren(
-      h("span", { class: "eyebrow" }, tr("ШАГ 2 ИЗ 3")),
-      h("h2", {}, tr("Что важно скрывать у вас?")),
-      h(
-        "p",
-        {},
-        tr(
-          "Базовые детекторы уже включены. Добавьте известные вам корпоративные значения или оставьте поля пустыми.",
-        ),
-      ),
-      h(
-        "label",
-        {},
-        tr("Внутренние домены"),
-        h("input", {
-          id: "setup-domains",
-          placeholder: "corp.example, internal.example",
-          value: W.domains,
-          spellcheck: "false",
-        }),
-      ),
-      h(
-        "label",
-        {},
-        tr("Конфиденциальные названия проектов"),
-        h(
-          "textarea",
-          {
-            id: "setup-projects",
-            placeholder: tr("Одно название на строку"),
-            spellcheck: "false",
-          },
-          W.projects,
-        ),
-      ),
-      h(
-        "p",
-        { class: "hint" },
-        tr(
-          "Укажите только конфиденциальные названия. Эти значения будут маскироваться во всех текстах по точному совпадению.",
-        ),
-      ),
-    );
-  }
-  if (W.step === 2) {
-    body.replaceChildren(
-      h("span", { class: "eyebrow" }, tr("ШАГ 3 ИЗ 3")),
-      h("h2", {}, tr("Проверьте перед сохранением")),
-      h(
-        "p",
-        {},
-        tr(
-          "Добавим только личные MASK-правила. Существующие настройки сохранятся, внешние модели не подключаются.",
-        ),
-      ),
-      h(
-        "div",
-        { class: "wizard-preview" },
-        h("strong", {}, tr("Домены: {{0}}", [W.plan?.domains.length || 0])),
-        h("p", {}, W.plan?.domains.join(", ") || tr("Не добавляются")),
-        h("strong", {}, tr("Проекты: {{0}}", [W.plan?.rules.length || 0])),
-        h(
-          "p",
-          {},
-          W.plan?.rules.map((r) => r.value).join(", ") || tr("Не добавляются"),
-        ),
-      ),
-    );
-    if (!info.editable)
-      body.append(
-        h(
-          "p",
-          { class: "err" },
-          tr(
-            "Этот сервер не управляет правилами (запущен без каталога правил).",
-          ),
-        ),
-      );
-  }
+
+function hasSetupRules() {
+  return !!(wizard.plan?.domains.length || wizard.plan?.rules.length);
 }
-$("#wizard-back").addEventListener("click", () => {
-  captureWizard();
-  W.step = Math.max(0, W.step - 1);
+
+function wizardControls() {
+  $("#wizard-body").inert = wizard.busy;
+  $("#wizard-skip").disabled = $("#wizard-back").disabled = wizard.busy;
+  $("#wizard-next").disabled = wizard.busy || (wizard.step === 2 && hasSetupRules() && !info.editable);
+}
+
+function clearWizardError() {
+  $("#wizard-error").textContent = "";
+  for (const el of document.querySelectorAll("#setup-form [aria-invalid]")) el.removeAttribute("aria-invalid");
+}
+
+function renderWizard(focus = false) {
+  const {step, plan} = wizard;
+  clearWizardError();
+  $("#wizard-progress").replaceChildren(
+    ...["Как использовать", "Свои правила", "Проверка"].map((label, i) =>
+      h("li", {class:"wizard-step" + (i <= step ? " active" : ""), "aria-current":i === step ? "step" : null},
+        "0" + (i + 1) + " · " + tr(label))),
+  );
+  const heading = $("#wizard-heading");
+  heading.textContent = tr(["Как вы будете использовать Kaponir?", "Что важно скрывать у вас?", "Проверьте настройки"][step]);
+  $("#wizard-mode").hidden = step !== 0;
+  $("#wizard-rules").hidden = step !== 1;
+  $("#wizard-review").hidden = step !== 2;
+  const preview = $("#wizard-review .wizard-preview");
+  preview.replaceChildren();
+  $("#wizard-back").hidden = step === 0;
+  let next = "Продолжить";
+  if (step === 2) {
+    const manual = $("#setup-manual").checked;
+    const changes = hasSetupRules();
+    $("#wizard-summary").textContent = tr(changes
+      ? "Добавим только личные MASK-правила. Существующие настройки сохранятся, внешние модели не подключаются."
+      : "Базовая защита уже работает. Правила останутся без изменений.");
+    if (plan.domains.length) preview.append(h("strong", {}, tr("Домены: {{0}}", [plan.domains.length])),
+      h("p", {}, plan.domains.join(", ")));
+    if (plan.rules.length) preview.append(h("strong", {}, tr("Проекты: {{0}}", [plan.rules.length])),
+      h("p", {}, plan.rules.map(rule => rule.value).join(", ")));
+    if (!changes) preview.append(h("strong", {}, tr("Новых правил нет")));
+    $("#wizard-destination").textContent = tr(manual
+      ? "В лаборатории вы сможете проверить свой текст перед отправкой в чат."
+      : "В разделе поставщиков вы сможете подключить API и скопировать адрес прокси.");
+    if (changes && !info.editable) $("#wizard-error").textContent = tr("Этот сервер не управляет правилами (запущен без каталога правил).");
+    next = changes ? "Применить настройки" : manual ? "Открыть лабораторию" : "Перейти к поставщикам";
+  }
+  $("#wizard-next").textContent = tr(next);
+  wizardControls();
+  if (focus) heading.focus();
+}
+
+function resetWizard() {
+  wizard.step = 0;
+  wizard.plan = null;
+  $("#setup-form").reset();
   renderWizard();
+}
+
+$("#setup-form").addEventListener("input", clearWizardError);
+$("#wizard-back").addEventListener("click", () => {
+  wizard.plan = null;
+  wizard.step = Math.max(0, wizard.step - 1);
+  renderWizard(true);
 });
 $("#wizard-skip").addEventListener("click", () => {
-  captureWizard();
+  resetWizard();
   showTab("overview");
 });
-$("#setup-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  if (W.busy) return;
-  captureWizard();
-  W.busy = true;
-  $("#wizard-next").disabled = true;
+$("#setup-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  if (wizard.busy) return;
+  if (wizard.step === 0) {
+    wizard.step = 1;
+    renderWizard(true);
+    return;
+  }
+  clearWizardError();
+  wizard.busy = true;
+  wizardControls();
   try {
-    if (W.step === 0) W.step = 1;
-    else if (W.step === 1) {
-      const result = await api("/api/v1/ui/setup", {
-        method: "POST",
-        body: setupAnswers(),
-      });
-      W.plan = result.plan;
-      W.step = 2;
+    if (wizard.step === 1) {
+      const answers = setupAnswers();
+      wizard.plan = answers.domains.length || answers.projects.length
+        ? (await api("/api/v1/ui/setup", {method:"POST", body:answers})).plan
+        : {domains:[], rules:[]};
+      wizard.step = 2;
     } else {
-      await api("/api/v1/ui/setup", {
-        method: "POST",
-        body: { ...setupAnswers(), apply: true },
-      });
-      await loadInfo();
-      toast(tr("Настройки применены"));
-      W.step = 0;
-      showTab(W.mode === "manual" ? "mask" : "connect");
+      const destination = $("#setup-manual").checked ? "mask" : "connect";
+      const changes = hasSetupRules();
+      if (changes) {
+        const { domains, rules } = wizard.plan;
+        await api("/api/v1/ui/setup", {method:"POST", body:{domains, projects:rules.map(rule => rule.value), apply:true}});
+        toast(tr("Настройки применены"));
+        await loadInfo().catch(fail);
+      }
+      wizard.complete = true;
+      try { localStorage.setItem("kaponir-setup-complete", "true"); } catch {}
+      resetWizard();
+      if (!$("#tab-setup").hidden) showTab(destination);
       return;
     }
-    renderWizard();
   } catch (error) {
-    fail(error);
+    const field = {"setup.invalid_domain":"#setup-domains", "setup.invalid_project":"#setup-projects"}[error.messageKey];
+    const target = field && wizard.step === 1 ? $(field) : $("#wizard-error");
+    $("#wizard-error").textContent = error.message;
+    if (target !== $("#wizard-error")) target.setAttribute("aria-invalid", "true");
+    $("#wizard-body").inert = false;
+    target.focus();
+    return;
   } finally {
-    W.busy = false;
-    $("#wizard-next").disabled = W.step === 2 && !info.editable;
+    wizard.busy = false;
+    wizardControls();
   }
+  renderWizard(true);
 });
 
 const systemPromptPath = "/api/v1/ui/system-prompt";
@@ -1977,7 +1912,7 @@ Object.assign(TABS, {
   connect: renderConnection,
   settings: () => {},
   proxy: renderSettings,
-  setup: renderWizard,
+  setup: openWizard,
   analysis: loadAnalysis,
   rules: () => showRulesView(rulesView),
 });
@@ -1986,7 +1921,6 @@ for (const input of $("#language-switch").querySelectorAll("input"))
 $("#language-switch").addEventListener("change", async (e) => {
   await window.uiReady;
   if (!e.target.checked) return;
-  captureWizard();
   I18N.setLanguage(e.target.value);
   relocalizeConstants();
   localizeReviewKinds();

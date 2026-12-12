@@ -126,7 +126,7 @@ enum Cmd {
         #[command(subcommand)]
         action: kaponir_cli::s1::Command,
     },
-    /// Управление локальными CPU-моделями (Qwen3 GGUF, S1 ngram): список, скачивание, статус.
+    /// Список и загрузка локальных моделей Qwen и Gemma, статус llama-server и S1 ngram.
     Models {
         #[command(subcommand)]
         action: Option<ModelsCmd>,
@@ -165,11 +165,11 @@ enum OcrCmd {
 
 #[derive(Subcommand)]
 enum ModelsCmd {
-    /// Показать доступные и установленные модели (Qwen3-0.6B Q4/Q8, S1 ngram).
+    /// Показать встроенные модели Qwen и Gemma и состояние S1 ngram.
     List,
-    /// Скачать текстовую CPU-модель (qwen3-0.6b | qwen3-0.6b-q8 | q4 | q5).
+    /// Скачать модель по идентификатору из «kaponir models list».
     Download {
-        #[arg(default_value = "qwen3-0.6b")]
+        #[arg(default_value = kaponir_core::models::DEFAULT_LOCAL_MODEL)]
         model: String,
     },
     /// Проверить статус весов, рантайма llama-server и классификатора S1.
@@ -1854,37 +1854,39 @@ fn models_cmd(home: &Home, action: ModelsCmd) -> Result<ExitCode> {
     });
     let catalog = [
         (
-            "qwen3-0.6b",
-            "q4",
-            "Qwen3-0.6B-Q4_K_M.gguf",
-            396_705_472u64,
-            "Локальная CPU микро-LLM (быстрая, ~397 МБ, рекомендуется)",
+            "qwen3.5-2b",
+            "Qwen3.5-2B-Q4_K_M.gguf",
+            1_280_835_840u64,
+            "Qwen3.5-2B Q4_K_M",
         ),
         (
-            "qwen3-0.6b-q8",
-            "q5",
-            "Qwen3-0.6B-Q8_0.gguf",
-            639_446_688u64,
-            "Текстовая Qwen3-0.6B Q8_0 (~639 МБ)",
+            "qwen3.5-4b",
+            "Qwen3.5-4B-Q4_K_M.gguf",
+            2_740_937_888,
+            "Qwen3.5-4B Q4_K_M",
         ),
         (
-            "qwen3.5-0.8b",
-            "3.5",
-            "Qwen3.5-0.8B-Q4_K_M.gguf",
-            532_517_120u64,
-            "Qwen3.5-0.8B Q4_K_M (~533 МБ, CPU)",
+            "gemma4-e2b-it-q4km",
+            "gemma-4-E2B-it-Q4_K_M.gguf",
+            3_106_738_272,
+            "Gemma 4 E2B-it Q4_K_M",
+        ),
+        (
+            "gemma4-e4b-it-q4km",
+            "gemma-4-E4B-it-Q4_K_M.gguf",
+            4_977_171_584,
+            "Gemma 4 E4B-it Q4_K_M",
         ),
     ];
     match action {
         ModelsCmd::List => {
             println!("Локальные модели Kaponir ({}):", model_dir.display());
-            for (id, alias, file, size, desc) in catalog {
+            for (id, file, size, desc) in catalog {
                 let p = model_dir.join(file);
                 let installed = p.is_file() && p.metadata().is_ok_and(|m| m.len() == size);
                 println!(
-                    "  {:<14} (алиас {:<2}) {:<12} {:>6.1} МБ  {}",
+                    "  {:<19} {:<12} {:>6.1} МиБ  {}",
                     id,
-                    alias,
                     if installed {
                         "УСТАНОВЛЕНА"
                     } else {
@@ -1894,8 +1896,9 @@ fn models_cmd(home: &Home, action: ModelsCmd) -> Result<ExitCode> {
                     desc
                 );
             }
+            println!("\nКлассификатор и среда запуска");
             println!(
-                "  {:<14}            {:<12}            Локальный классификатор правил ({})",
+                "  {:<19} {:<13}            Локальный классификатор правил ({})",
                 "s1:ngram",
                 if s1_ngram_path.is_file() {
                     "ОБУЧЕНА"
@@ -1905,7 +1908,7 @@ fn models_cmd(home: &Home, action: ModelsCmd) -> Result<ExitCode> {
                 s1_ngram_path.display()
             );
             println!(
-                "  {:<14}            {:<12}            {}",
+                "  {:<19} {:<13}            {}",
                 "llama-server",
                 if runtime_path.is_file() {
                     "ГОТОВ"
@@ -1915,19 +1918,19 @@ fn models_cmd(home: &Home, action: ModelsCmd) -> Result<ExitCode> {
                 runtime_path.display()
             );
             println!(
-                "\nКоманды: kaponir models download qwen3-0.6b | kaponir models status | kaponir s1 train"
+                "\nКоманды: kaponir models download qwen3.5-2b | kaponir models status | kaponir s1 train"
             );
             Ok(ExitCode::SUCCESS)
         }
         ModelsCmd::Status => {
             let mut models = serde_json::Map::new();
-            for (id, alias, file, size, desc) in catalog {
+            for (id, file, size, desc) in catalog {
                 let p = model_dir.join(file);
                 let installed = p.is_file() && p.metadata().is_ok_and(|m| m.len() == size);
                 models.insert(
                     id.to_string(),
                     serde_json::json!({
-                        "alias": alias,
+                        "alias": null,
                         "file": file,
                         "path": p,
                         "bytes": size,

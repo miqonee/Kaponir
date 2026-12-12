@@ -2,10 +2,15 @@
 """Render readable tables from the saved report, without running inference."""
 import argparse
 import json
+import os
 from pathlib import Path
+from urllib.parse import quote
 
 from compare_local_models import ROOT
 from evaluate_scheme_matrix import METHODS
+
+ARCHIVE = ROOT / 'docs/experiments/early'
+REPORT = ROOT / 'benchmark/data/validation-results.json'
 
 LABELS={'detector_proposals':'Предложения детекторов','current_union':'Детекторы + поиск LLM',
         'point':'Проверка предложений детекторов','regions':'Поиск в записях срабатывания',
@@ -36,11 +41,14 @@ def error_note(row):
     return '; '+'; '.join(notes) if notes else ''
 
 
-def render(report):
+def render(report, directory=ARCHIVE, source=REPORT):
+    def link(path):
+        return quote(Path(os.path.relpath(path, directory)).as_posix())
+
     lines=['# Сводные таблицы экспериментов','',
-        'Источник: [VALIDATION_RESULTS.json](VALIDATION_RESULTS.json). '
-        'Короткий разбор: [LOCAL_MODEL_FINDINGS.md](LOCAL_MODEL_FINDINGS.md). '
-        'Методы и ограничения: [SCHEME_COMPARISON.md](SCHEME_COMPARISON.md).','',
+        f'Источник: [VALIDATION_RESULTS.json]({link(source)}). '
+        f'Короткий разбор: [LOCAL_MODEL_FINDINGS.md]({link(ARCHIVE / "LOCAL_MODEL_FINDINGS.md")}). '
+        f'Методы и ограничения: [SCHEME_COMPARISON.md]({link(ARCHIVE / "SCHEME_COMPARISON.md")}).','',
         'Это синтетические документы. Совпадение — точное значение в правильном документе. '
         'Значения вне эталона включают ошибки границ и не все являются ложными срабатываниями.','',
         '## Общая матрица всех моделей','',
@@ -186,21 +194,21 @@ def render(report):
             for method in ['detector_proposals','current_union']])
     lines+=['','Результаты коротких диагностических проб на 20 случаях не включены '
         'в документную матрицу. Сырые контрольные точки и их SHA — '
-        '[benchmarks](benchmarks/README.md).','']
+        f'[benchmarks]({link(ARCHIVE / "EVIDENCE.md")}).','']
     return '\n'.join(lines)
 
 
-def write_tables(report,path):
+def write_tables(report,path,source=REPORT):
     path.parent.mkdir(parents=True,exist_ok=True)
     partial=path.with_suffix('.tmp')
-    partial.write_text(render(report));partial.replace(path)
+    partial.write_text(render(report,path.parent,source));partial.replace(path)
 
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--report',type=Path,default=ROOT/'docs/VALIDATION_RESULTS.json')
-    parser.add_argument('--output',type=Path,default=ROOT/'docs/VALIDATION_TABLES.md')
-    args=parser.parse_args();write_tables(json.loads(args.report.read_text()),args.output)
+    parser.add_argument('--report',type=Path,default=REPORT)
+    parser.add_argument('--output',type=Path,default=ROOT/'artifacts/validation-report/VALIDATION_TABLES.md')
+    args=parser.parse_args();write_tables(json.loads(args.report.read_text()),args.output,args.report)
 
 
 if __name__=='__main__':main()

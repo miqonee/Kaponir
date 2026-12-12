@@ -27,7 +27,7 @@ impl Default for Settings {
             input_root: "inbox".into(),
             data_dir: "worker".into(),
             model_dir: "models".into(),
-            model: "q4".into(),
+            model: kaponir_core::models::DEFAULT_LOCAL_MODEL.into(),
             threads: 2,
             max_files: 1000,
             max_file_bytes: 16777216,

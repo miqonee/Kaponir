@@ -30,6 +30,7 @@ def main():
     downloads, fail_download, release = [], threading.Event(), threading.Event()
     fail_download.set()
     fixture_data = {variant: ('fixture weights ' + variant).encode() for variant in FILES}
+    original_files = FILES.copy()
 
     class Origin(BaseHTTPRequestHandler):
         def log_message(self, *_): pass
@@ -68,6 +69,16 @@ def main():
                    KAPONIR_WORKER_TOKEN='fixture-worker-token')
         proxy_home = home / 'proxy-home'
         subprocess.run([binary, '--home', proxy_home, 'init'], check=True, capture_output=True, env=env)
+        cli = json.loads(subprocess.check_output([binary, '--home', proxy_home, 'models', 'status'], env=env))['models']
+        assert set(cli) == {item['id'] for item in worker.status()['catalog']}
+        listing = subprocess.check_output([binary, '--home', proxy_home, 'models', 'list'], env=env, text=True)
+        assert sorted(line.split()[0] for line in listing.splitlines() if 'МиБ' in line) == sorted(cli)
+        for model, metadata in cli.items():
+            assert metadata['file'].endswith('-Q4_K_M.gguf') and 'Q4_K_M' in metadata['description']
+            key = worker.canonical_model(model)
+            if metadata['alias']:
+                assert worker.canonical_model(metadata['alias']) == key
+            assert (metadata['file'], metadata['bytes']) == original_files[key][:2], model
         port = free_port()
         base = f'http://127.0.0.1:{port}'
         worker.cfg['api_url'] = base
@@ -86,6 +97,8 @@ def main():
         try:
             wait_for(lambda: api('/api/v1/ui/info'))
             legacy_settings = api('/api/v1/ui/analysis')['settings']
+            assert legacy_settings['model'] == 'qwen3.5-2b'
+            assert api('/api/v1/ui/categorization')['settings']['model'] == 'qwen3.5-2b'
             legacy_settings.update(provider='local', model='q4')
             api('/api/v1/ui/analysis', {'settings': legacy_settings}, method='PUT')
             with sync_playwright() as playwright:
@@ -97,6 +110,10 @@ def main():
                 page.goto(base + '/ui/#analysis')
                 page.locator('#analysis-provider').select_option('local')
                 assert page.locator('#analysis-local-model').input_value() == 'qwen3-0.6b'
+                assert page.locator('#analysis-local-model option:checked').evaluate('o => o.hidden')
+                assert page.locator('#worker-model').input_value() == 'qwen3.5-2b'
+                fallback = page.evaluate('Object.fromEntries(builtinModelChoices.map(m => [m.id, m.bytes]))')
+                assert fallback == {key: row['bytes'] for key, row in cli.items()}
                 page.locator('#analysis-model-install .model-state').filter(has_text='не установлена').wait_for()
                 assert page.locator('#analysis-download').is_disabled()
                 page.locator('#analysis-verify').click()
@@ -147,28 +164,28 @@ def main():
                 assert len(downloads) == 2
 
                 # A different selected model has its own presence/integrity state.
-                page.locator('#analysis-local-model').select_option('qwen3.5-0.8b')
+                page.locator('#analysis-local-model').select_option('qwen3.5-2b')
                 page.locator('#analysis-save').click()
                 page.locator('#llm-stage-note').filter(has_text='ожидает подготовки модели обнаружения').wait_for()
                 assert api('/api/v1/ui/worker')['models']['qwen3-0.6b']['downloaded']
-                path = worker.models / FILES['qwen3.5-0.8b'][0]
-                path.write_bytes(b'x' * len(fixture_data['qwen3.5-0.8b']))
+                path = worker.models / FILES['qwen3.5-2b'][0]
+                path.write_bytes(b'x' * len(fixture_data['qwen3.5-2b']))
                 page.locator('#analysis-verify').click()
                 page.locator('#analysis-model-install .installation-error').filter(has_text='Контрольная сумма').wait_for()
                 assert page.locator('#analysis-test').is_disabled()
-                path.write_bytes(fixture_data['qwen3.5-0.8b'])
+                path.write_bytes(fixture_data['qwen3.5-2b'])
                 page.locator('#analysis-verify').click()
-                wait_for(lambda: model_ready('qwen3.5-0.8b'))
+                wait_for(lambda: model_ready('qwen3.5-2b'))
                 page.locator('#analysis-model-install .model-state').filter(has_text='проверены и готовы').wait_for()
                 wait_for(lambda: 'ожидает подготовки' not in page.locator('#llm-stage-note').inner_text())
 
                 page.locator('#analysis-navigation [data-go=categorization]').click()
-                page.locator('#categorization-local-model').select_option('qwen3-0.6b-q8')
+                page.locator('#categorization-local-model').select_option('gemma4-e2b-it-q4km')
                 page.locator('#categorization-save').click()
                 page.locator('#llm-stage-note').filter(has_text='ожидает подготовки модели категоризации').wait_for()
-                (worker.models / FILES['q5'][0]).write_bytes(fixture_data['q5'])
+                (worker.models / FILES['gemma4-e2b-it-q4km'][0]).write_bytes(fixture_data['gemma4-e2b-it-q4km'])
                 page.locator('#categorization-verify').click()
-                wait_for(lambda: model_ready('qwen3-0.6b-q8'))
+                wait_for(lambda: model_ready('gemma4-e2b-it-q4km'))
                 wait_for(lambda: 'ожидает подготовки' not in page.locator('#llm-stage-note').inner_text())
                 assert len(downloads) == 2
 
@@ -217,16 +234,18 @@ def main():
                 page.unroute('**/api/v1/ui/worker/start')
 
                 # An unknown saved/preset ID is a catalog problem, not a missing weight file.
-                unknown=worker.status();unknown['models'].pop('minicpm5-2b');unknown['catalog']=[item for item in unknown['catalog'] if item['id']!='minicpm5-2b']
-                page.locator('#analysis-local-model').select_option('minicpm5-2b')
+                unknown=worker.status();unknown['models'].pop('qwen3.5-4b');unknown['catalog']=[item for item in unknown['catalog'] if item['id']!='qwen3.5-4b']
+                page.locator('#analysis-local-model').select_option('qwen3.5-4b')
                 page.route('**/api/v1/ui/worker',lambda route:route.fulfill(json=unknown))
                 page.evaluate('loadWorkerSummary()')
                 page.locator('#analysis-model-install .model-state').filter(has_text='нет в каталоге').wait_for()
                 assert page.locator('#analysis-download').is_disabled() and page.locator('#analysis-verify').is_disabled()
-                page.unroute('**/api/v1/ui/worker');page.locator('#analysis-local-model').select_option('qwen3.5-0.8b');page.evaluate('loadWorkerSummary()')
+                page.unroute('**/api/v1/ui/worker');page.locator('#analysis-local-model').select_option('qwen3.5-2b');page.evaluate('loadWorkerSummary()')
 
                 # An older worker and an unreachable worker must never look like a missing model.
                 old = worker.status()
+                retired = ['minicpm5-2b','q4','q5','qwen3-0.6b','qwen3-0.6b-q8','qwen3.5-0.8b','gemma4-e4b-qat']
+                old['catalog'].extend({'id':key, 'label':key} for key in retired)
                 old.pop('model_verification')
                 old.pop('runtime')
                 for model in old['models'].values():
@@ -235,6 +254,15 @@ def main():
                 page.evaluate('loadWorkerSummary()')
                 page.locator('#analysis-model-install .model-state').filter(has_text='Обновите воркер').wait_for()
                 assert page.locator('#analysis-verify').is_disabled()
+                page.evaluate("showTab('settings')")
+                choices = page.locator('#workspace-model-choice select').first
+                ids = choices.evaluate('el => Array.from(el.options, o => o.value).filter(Boolean)')
+                assert sorted(ids) == sorted(cli), ids
+                page.evaluate("showTab('analysis')")
+                for selector in ('#analysis-local-model', '#categorization-local-model', '#worker-model'):
+                    visible = page.locator(f'{selector} option:not([hidden])')
+                    ids = visible.evaluate_all('opts => opts.map(o => o.value)')
+                    assert sorted(ids) == sorted(cli), (selector, ids)
                 page.unroute('**/api/v1/ui/worker')
                 page.route('**/api/v1/ui/worker', lambda route: route.fulfill(json={'online': False, 'configured': True, 'enabled': False, 'state': 'error', 'can_manage': True}))
                 page.evaluate('loadWorkerSummary()')

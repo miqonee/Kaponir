@@ -17,6 +17,17 @@ from check_docs import check as check_documentation
 from check_docs import FENCE, markdown_files, targets
 
 
+def copy_community_docs(source_root, package_root):
+    docs = source_root / 'docs'
+
+    def excluded(directory, names):
+        if Path(directory) == docs:
+            return {'enterprise', 'experiments'}.intersection(names)
+        return set()
+
+    shutil.copytree(docs, package_root / 'docs', ignore=excluded)
+
+
 def qualify_source_links(source_root, package_root, revision):
     """Keep packaged docs local; bind omitted research/code links to this source revision."""
     if not re.fullmatch(r'[a-f0-9]{40}', revision):
@@ -76,7 +87,7 @@ def main():
         revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
         for name in ('README.md', 'README.ru.md', 'CONTRIBUTING.md', 'LICENSE'):
             shutil.copy2(root / name, staged / name)
-        shutil.copytree(root / 'docs', staged / 'docs')
+        copy_community_docs(root, staged)
         shutil.copytree(root / 'examples', staged / 'examples')
         source_links = qualify_source_links(root, staged, revision)
         with tarfile.open(artifact, 'w:gz') as archive:

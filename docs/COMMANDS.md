@@ -312,16 +312,17 @@ kaponir worker --input-root /absolute/path/to/documents run .
 kaponir worker --input-root /absolute/path/to/documents run contracts/file.pdf
 ```
 
-Постоянная очередь:
+Для постоянной очереди запустите обработку из панели или выполните `kaponir worker serve`
+в отдельном терминале. Управляйте очередью со второй вкладки терминала.
 
 ```bash
-kaponir worker serve
-kaponir worker download q4
-kaponir worker download q5
+kaponir models list
+kaponir models status
+kaponir models download qwen3.5-2b
 kaponir worker submit contracts
 kaponir worker submit sessions/export.json
 kaponir worker submit scans --s1
-kaponir worker submit contracts --mode xiaomi --s1
+kaponir worker submit contracts --mode qwen --model qwen3.5-2b --s1
 kaponir worker status
 kaponir worker pause JOB_ID
 kaponir worker resume JOB_ID
@@ -329,7 +330,8 @@ kaponir worker cancel JOB_ID
 ```
 
 `--mode local` (по умолчанию) использует локальный поиск и OCR для сканов.
-`--mode xiaomi` добавляет модельный поиск кандидатов, в том числе в текстовых файлах;
+`--mode qwen` включает поиск кандидатов выбранной локальной моделью Qwen или Gemma.
+Идентификаторы для `--model` перечислены в [каталоге](WORKER.md#встроенные-модели).
 S1 оценивает предложения, правила подтверждает пользователь.
 
 CLI управления обращается к настроенному worker; `run` выполняет обработку сам и требует свободной

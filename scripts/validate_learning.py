@@ -119,7 +119,7 @@ def main():
         def reply(self,body,status=200):
             data=json.dumps(body).encode();self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
         def do_GET(self):
-            if self.path=='/status':self.reply({'online':True,'configured':True,'can_manage':True,'enabled':enabled,'state':'ready' if enabled else 'disabled','models':{'qwen3-0.6b':{'downloaded':True,'state':'ready'}},'model_verification':True,'runtime_ready':True})
+            if self.path=='/status':self.reply({'online':True,'configured':True,'can_manage':True,'enabled':enabled,'state':'ready' if enabled else 'disabled','models':{'qwen3.5-2b':{'downloaded':True,'state':'ready'}},'model_verification':True,'runtime_ready':True})
             else:self.reply({'data':[{'id':'fixture-model'}]})
         def do_POST(self):
             nonlocal enabled,active,peak

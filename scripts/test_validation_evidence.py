@@ -8,10 +8,20 @@ import unittest
 
 from export_validation_evidence import export
 from report_validation_results import run_summary
-from render_validation_tables import error_note
+from render_validation_tables import ARCHIVE, REPORT, error_note, render, write_tables
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_archived_tables_reproduce_and_new_reports_link_to_their_own_data(self):
+        report = json.loads(REPORT.read_text())
+        self.assertEqual(render(report), (ARCHIVE / 'VALIDATION_TABLES.md').read_text())
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / 'new data.json'
+            source.write_text(json.dumps(report))
+            output = Path(temporary) / 'tables' / 'report.md'
+            write_tables(report, output, source)
+            self.assertIn('(../new%20data.json)', output.read_text())
+
     def test_stopped_but_invalid_json_is_counted_separately_from_stage_errors(self):
         with tempfile.TemporaryDirectory() as temporary:
             path=Path(temporary)/'result.json'

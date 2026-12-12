@@ -28,16 +28,15 @@ def word(number):
 
 def verify_repeated_findings(page, api, output):
     value = 'zorgdedupaccount'
-    api('/api/v1/ui/mask', {'text': f'/srv/{value}/config.toml', 'commit': True})
     api('/api/v1/ui/mask', {'text': '/srv/zorgdedupneighbor/config.toml', 'commit': True})
-    for index in range(3):
+    for index in range(4):
         text = f'ticket {index}\nПроект: {value}\naccount: {value}'
         api('/api/v1/ui/discover', {'remember': True, 'documents': [{'name': f'origin-{index}.txt', 'text': text}]})
 
     findings = '/api/v1/ui/review?q=' + value
     raw = api(findings + '&status=all')['items']
     assert len(raw) == 4
-    assert {(item['origin'], item['kind']) for item in raw} == {('detector', 'PATH'), ('learning', 'PROJ')}
+    assert {(item['origin'], item['kind']) for item in raw} == {('learning', 'PROJ')}
     assert api(findings)['total'] == 1
     assert api('/api/v1/ui/info')['review_pending'] == api('/api/v1/ui/review')['total']
     snapshot = api('/api/v1/ui/review?q=zorgdedup&stable=true&limit=1')['snapshot']
@@ -84,8 +83,13 @@ def verify_repeated_findings(page, api, output):
     section.locator('#review-query').fill(value)
     section.locator('.finding-value').click()
     section.get_by_role('button', name='Исправить').click()
-    # Another operator finishes while the decision dialog is open.
-    detector = next(item for item in raw if item['origin'] == 'detector')
+    # Equal text with different sources and actions gets separate cards.
+    # Another operator acts on a new detector finding while this dialog is open.
+    api('/api/v1/ui/mask', {'text': f'/srv/{value}/config.toml', 'commit': True})
+    separate = api(findings)['items']
+    assert len(separate) == 2
+    assert {(row['origin'], row['kind']) for row in separate} == {('detector', 'PATH'), ('learning', 'PROJ')}
+    detector = next(item for item in separate if item['origin'] == 'detector')
     route = '/api/v1/ui/review/detector/' + detector['id']
     api(route + '/mask', {'kind': 'USER', 'scope': 'team'})
     rules_before = api('/api/v1/rules')
@@ -95,21 +99,23 @@ def verify_repeated_findings(page, api, output):
     assert api(findings)['total'] == 0
     assert api(findings + '&status=proposals')['total'] == 0
     assert {item['state'] for item in api(findings + '&status=history')['items']} == {'masked', 'covered'}
-    for item in raw:
+    for item in [*raw, detector]:
         path = f"/api/v1/ui/review/{item['origin']}/{item['id']}/mask"
         assert api(path, {})['already_covered']
     assert api('/api/v1/rules') == rules_before
     assert api('/api/v1/ui/info')['review_pending'] == api('/api/v1/ui/review')['total']
     page.screenshot(path=output/'findings-after-mask.png')
     section.get_by_role('button', name='Искать в разобранных').click()
-    expect(section.locator('.finding-value')).to_have_count(4)
+    expect(section.locator('.finding-value')).to_have_count(5)
     expect(section.locator('#review-query')).to_have_value(value)
     api(route + '/rollback', {})
     reopened = api(findings)
-    assert reopened['total'] == 1 and len(reopened['items'][0]['occurrence_keys']) == 4
+    assert reopened['total'] == 2
+    assert {row['key'] for row in reopened['items']} == {row['key'] for row in separate}
+    assert len(next(row for row in reopened['items'] if row['origin'] == 'learning')['occurrence_keys']) == 4
     api(route + '/mask', {'kind': 'USER', 'scope': 'team'})
     api(route + '/rollback', {})
-    assert api(findings)['total'] == 1
+    assert api(findings)['total'] == 2
 
 
 def main():
@@ -291,7 +297,13 @@ def main():
                     dock.screenshot(path=str(output/'findings-selection.png'))
                     page.set_viewport_size({'width':390,'height':844})
                     assert dock.bounding_box()['height'] < 112
+                    skip = dock.get_by_role('button', name='Закрыть без правила', exact=True)
+                    assert skip.inner_text() == 'Без правила'
+                    dock.screenshot(path=str(output/'findings-selection-mobile.png'))
+                    page.set_viewport_size({'width':320,'height':680})
+                    assert dock.evaluate('el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth')
                     page.set_viewport_size({'width':1440,'height':940})
+                    assert skip.inner_text() == 'Закрыть без правила'
                     section.locator('.findings-table tbody tr').first.locator('td').nth(3).click()
                     expect(section.locator('.finding-detail')).to_be_visible()
                     expect(section.locator('.finding-detail mark').first).to_be_visible()

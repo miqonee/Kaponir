@@ -207,7 +207,7 @@ impl Default for AnalysisSettings {
             enabled: false,
             parallelism: 1,
             provider: "none".into(),
-            model: "qwen3-0.6b".into(),
+            model: kaponir_core::models::DEFAULT_LOCAL_MODEL.into(),
             url: String::new(),
             background: true,
             gliner_helper: false,
@@ -249,7 +249,7 @@ impl Default for CategorizationSettings {
             api_manual: Vec::new(),
             scenario: Scenario::Standard,
             provider: "local".into(),
-            model: "qwen3-0.6b".into(),
+            model: kaponir_core::models::DEFAULT_LOCAL_MODEL.into(),
             http: kaponir_s1::http::HttpSettings {
                 timeout_ms: 30_000,
                 ..Default::default()

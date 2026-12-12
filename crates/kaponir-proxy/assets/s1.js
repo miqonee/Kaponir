@@ -509,13 +509,13 @@ function renderLearningForms() {
     profile.manual=new Set(s.api_manual || []);
     profile.identity=JSON.stringify([role==="analysis" ? s.url : s.http.url,role==="analysis" ? s.model : s.http.model]);
     LearningUI.providerDrafts[role] = {provider};
-    ensureModelChoice(canonicalModel(s.model), role);
+    if (role === "categorization" || s.provider === "local") ensureModelChoice(canonicalModel(s.model), role);
     $(`#${role}-provider`).value = provider;
     if (role === "analysis") {
       if (analysisGliner) analysisGliner.check.checked = !!s.gliner_helper;
       $("#analysis-enabled").checked = s.enabled;
       $("#analysis-local-model").value =
-        s.provider === "local" ? canonicalModel(s.model) : "qwen3-0.6b";
+        s.provider === "local" ? canonicalModel(s.model) : defaultLocalModel;
       $("#analysis-api-model").value = s.provider === "api" ? s.model : "";
       $("#analysis-url").value = s.url;
       $("#analysis-background").checked = s.background;
@@ -691,7 +691,7 @@ for (const role of ["analysis", "categorization"]) {
       if (role === "categorization") $("#categorization-clear-key").checked = previous.clearKey;
     } else if (provider === "local") {
       const select = modelSelect(role);
-      const installed = [...select.options].filter(option => WORKER.data?.models?.[option.value]?.downloaded);
+      const installed = [...select.options].filter(option => !option.hidden && WORKER.data?.models?.[option.value]?.downloaded);
       const sibling = modelSelect(role === "analysis" ? "categorization" : "analysis").value;
       if (installed.length) select.value = installed.find(option => option.value === sibling)?.value || installed[0].value;
       applyLocalPreset(role);

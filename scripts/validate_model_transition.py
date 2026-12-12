@@ -51,7 +51,7 @@ def check_model_selection(page, base, upstream, api, catalog_reads, slow_started
     picker.select_option('new')
     expect(page.locator('#categorization-api-profile-note')).to_contain_text('32 768')
     page.get_by_role('button',name='Ввести ID вручную').click()
-    manual.fill('qwen3-0.6b')  # Also a local catalog ID, but this assignment is remote.
+    manual.fill('qwen3.5-4b')  # Also a local catalog ID, but this assignment is remote.
     url.fill(upstream+'/slow/v1')
     assert slow_started.wait(4)
     url.fill(upstream+'/manual/v1')
@@ -60,7 +60,7 @@ def check_model_selection(page, base, upstream, api, catalog_reads, slow_started
     with page.expect_response(lambda r:r.url.endswith('/model-catalog')):
         page.locator('#categorization-catalog-refresh').click()
     expect(manual).to_be_visible()
-    expect(manual).to_have_value('qwen3-0.6b')
+    expect(manual).to_have_value('qwen3.5-4b')
     assert catalog_reads[-1] == ('/manual/v1/models', None)
     # Separate, unsaved drafts for the Choice protocol and chat API.
     method.select_option('s1')
@@ -71,13 +71,13 @@ def check_model_selection(page, base, upstream, api, catalog_reads, slow_started
     manual.fill('choice-fixture')
     method.select_option('api')
     expect(url).to_have_value(upstream+'/manual/v1')
-    expect(manual).to_have_value('qwen3-0.6b')
+    expect(manual).to_have_value('qwen3.5-4b')
     with page.expect_response(lambda r:r.url.endswith('/ui/categorization') and r.request.method=='PUT') as response:
         page.locator('#categorization-save').click()
     assert response.value.ok
     page.goto(base+'/ui/#settings')
     section = page.locator('#workspace-model-choice')
-    expect(section.locator('dd strong').last).to_have_text('qwen3-0.6b')
+    expect(section.locator('dd strong').last).to_have_text('qwen3.5-4b')
     expect(section.locator('dd small').last).to_contain_text('Модель по API')
     expect(section.locator('#workspace-local-setup')).to_be_hidden()
     section.get_by_role('button',name='Выбрать локальную модель').click()
@@ -110,8 +110,8 @@ def check_model_selection(page, base, upstream, api, catalog_reads, slow_started
     expect(page.locator('#worker-job-form .setting-help-button:visible')).to_have_count(0)
     mode.select_option('qwen')
     expect(page.locator('#worker-job-model')).to_be_visible()
-    page.locator('#worker-job-model').select_option('qwen3-0.6b-q8')
-    expect(page.locator('#worker-model')).to_have_value('qwen3-0.6b-q8')
+    page.locator('#worker-job-model').select_option('gemma4-e4b-it-q4km')
+    expect(page.locator('#worker-model')).to_have_value('gemma4-e4b-it-q4km')
     mode.select_option('local')
     expect(page.locator('#worker-job-model')).to_have_count(0)
     expect(page.locator('#worker-mode-help')).to_contain_text('без языковой модели')

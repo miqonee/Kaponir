@@ -1718,6 +1718,20 @@ async fn metrics_count_stream_restore_and_survive_rule_reload() {
 }
 
 #[tokio::test]
+async fn setup_example_roundtrips_without_persisting_tokens() {
+    let base = spawn(None).await;
+    let (status, example) = call("GET", format!("{base}/api/v1/ui/setup/example"), None).await;
+    assert_eq!(status, 200);
+    assert_eq!(example["source"], "password: Cedar-47!Plum");
+    assert_eq!(example["masked"], "password: ANON_SECRET_1");
+    assert_eq!(example["restored"], example["source"]);
+    assert_eq!(entries(&base).await, 0);
+    let protected = spawn(Some("guard")).await;
+    let (status, _) = call("GET", format!("{protected}/api/v1/ui/setup/example"), None).await;
+    assert_eq!(status, 401);
+}
+
+#[tokio::test]
 async fn setup_previews_and_applies_additively_without_duplicate_rules() {
     let base = spawn(None).await;
     let answers = json!({"domains":["corp.example"],"projects":["Vega Ledger"]});

@@ -307,15 +307,21 @@ FILES = {
     'gemma4-e2b-it-q4km': ('gemma-4-E2B-it-Q4_K_M.gguf', 3106738272, '740185b21d22ceb83a11c3aa62ad5842ef32c70f6096d756bbee85a1e4ec34b8', 'https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/0314792d7f1f7e229411f620751375812bb9faf2/gemma-4-E2B-it-Q4_K_M.gguf'),
     'gemma4-e4b-it-q4km': ('gemma-4-E4B-it-Q4_K_M.gguf', 4977171584, '85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87', 'https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/bfc15c382204943c3a8fff0c750b94ae2364d7a3/gemma-4-E4B-it-Q4_K_M.gguf'),
 }
+# FILES also resolves older installations and reproducible benchmark runs.
+# Only these built-ins are offered for a new assignment.
+BUILTIN_CATALOG = frozenset({
+    'qwen3.5-2b', 'qwen3.5-4b', 'gemma4-e2b-it-q4km', 'gemma4-e4b-it-q4km',
+})
 MODEL_ALIASES = {
     **{variant: variant for variant in FILES},
     'qwen3-0.6b': 'q4',
     'qwen3-0.6b-q8': 'q5',
+    '3.5': 'qwen3.5-0.8b',
 }
 MODEL_LABELS = {
     'lfm2.5-1.2b-instruct': 'LFM2.5-1.2B-Instruct',
     'lfm2.5-2.6b': 'LFM2.5-2.6B',
-    'qwen3.5-4b': 'Qwen3.5-4B',
+    'qwen3.5-4b': 'Qwen3.5-4B · Q4_K_M',
     'spark-x2.6-4b': 'Spark-X2.6-4B',
     'lfm2.5-8b-a1b': 'LFM2.5-8B-A1B',
     'gemma4-e2b-it-q4km': 'Gemma 4 E2B-it · Unsloth Q4_K_M',
@@ -563,7 +569,7 @@ def configuration(home, overrides=None):
     config = tomllib.loads(path.read_text()) if path.exists() else {}
     raw = config.get('worker', {})
     defaults = {'listen':'127.0.0.1:8788', 'input_root':'inbox', 'data_dir':'worker', 'model_dir':'models',
-                'model':'q4', 'threads':2, 'max_files':1000, 'max_file_bytes':16777216, 'max_pages':100,
+                'model':'qwen3.5-2b', 'threads':2, 'max_files':1000, 'max_file_bytes':16777216, 'max_pages':100,
                 'max_edge':1024, 'ocr_timeout_seconds':300, 'runtime':None, 'api_url':None}
     defaults.update({k:v for k,v in raw.items() if v is not None})
     for key, env in [('listen','KAPONIR_WORKER_LISTEN'),('input_root','KAPONIR_INPUT_ROOT'),('model_dir','KAPONIR_MODEL_DIR'),('api_url','KAPONIR_WORKER_API_URL')]:
@@ -995,11 +1001,9 @@ class Worker:
             models[variant] = info
             if variant == PRIVACY_MODEL:
                 info['label'] = 'Kaponir Privacy v4 · epoch-2 · Q4_K_M'
-                if not info['downloaded']:
-                    continue
-            if variant in ('huihui-qwen3.5-2b-abliterated', 'tiny-aya-global'):
+            if variant not in BUILTIN_CATALOG and not info['custom']:
                 continue
-            catalog.append({'id':{'q4':'qwen3-0.6b','q5':'qwen3-0.6b-q8'}.get(variant,variant),
+            catalog.append({'id':variant,
                 'label':info['label'],'bytes':fsize,'custom':info['custom']})
         models['qwen3-0.6b'] = dict(models['q4'])
         models['qwen3-0.6b-q8'] = dict(models['q5'])

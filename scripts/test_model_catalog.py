@@ -45,6 +45,16 @@ class ModelCatalogTests(unittest.TestCase):
             time.sleep(.01)
         self.fail('verification did not settle')
 
+    def test_builtin_catalog_is_curated_without_breaking_saved_ids(self):
+        status = self.worker.status()
+        self.assertCountEqual([item['id'] for item in status['catalog']], [
+            'qwen3.5-2b', 'qwen3.5-4b', 'gemma4-e2b-it-q4km', 'gemma4-e4b-it-q4km',
+        ])
+        self.assertEqual(self.worker.cfg['model'], 'qwen3.5-2b')
+        for old in ('minicpm5-2b', 'qwen3-0.6b', 'qwen3.5-0.8b', 'gemma4-e4b-qat'):
+            self.assertIn(old, status['models'])
+        self.assertEqual(status['models']['q5'], status['models']['qwen3-0.6b-q8'])
+
     def test_public_repository_and_file_references(self):
         self.assertEqual(hf_reference('https://hf.co/acme/model-GGUF'),('acme/model-GGUF','main',None))
         self.assertEqual(hf_reference('https://huggingface.co/acme/model/blob/'+REVISION+'/quants/model.gguf?download=true'),

@@ -13,7 +13,8 @@ Web UI и устанавливаемый Helm chart. Этап 1 ниже — о�
   miqonee/Kaponir. Серверные роли, админку и chart поставляй из приватного репозитория. Подключи общие
   Rust-крейты с зафиксированной ревизией. Community v1.0.3 на 9e3a814babadb66790598c6e73d0e6ad971849b1
   служит исходной точкой сравнения. В публичном репозитории прочитай
-  docs/ENTERPRISE_ARCHITECTURE.md (редакция 10 или новее), docs/SECURITY.md, docs/OPERATIONS.md,
+  docs/enterprise/README.md (редакция 10 или новее), docs/enterprise/DEPLOYMENT.md,
+  docs/SECURITY.md, docs/OPERATIONS.md,
   docs/COMMANDS.md, docs/S1.md, docs/IMAGE_PROTECTION.md и docs/ROADMAP.md. В спорных местах сопоставь план с кодом и
   запиши принятое решение. Не выдавай план или стендовый прототип PostgreSQL за готовую реализацию.
 2. Проследи один настоящий запрос через crates/kaponir-proxy/src/server.rs, state.rs, openai.rs, sse.rs и
@@ -354,7 +355,7 @@ Git SHA, образ и chart. Для обновления укажи также 
 
 Опорные материалы
 
-Архитектура — https://github.com/miqonee/Kaponir/blob/main/docs/ENTERPRISE_ARCHITECTURE.md
+Архитектура — https://github.com/miqonee/Kaponir/blob/main/docs/enterprise/README.md
 Модель доверия Community — https://github.com/miqonee/Kaponir/blob/v1.0.3/docs/SECURITY.md
 Границы схем PostgreSQL — https://www.postgresql.org/docs/17/ddl-schemas.html
 Резервное восстановление — https://www.postgresql.org/docs/17/backup.html

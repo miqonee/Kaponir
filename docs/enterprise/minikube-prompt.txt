@@ -15,7 +15,7 @@ Kaponir Enterprise — независимая приёмка в Minikube
   SQLite, но нет Helm-развёртывания Enterprise. Если передали его или требуемой реализации ещё нет, выдай
   BLOCKED с SHA, точным отсутствующим компонентом и командой, на которой остановился. Установка нескольких
   Community-подов с локальными vault не проходит приёмку.
-• В публичном miqonee/Kaponir прочитай docs/ENTERPRISE_ARCHITECTURE.md (редакция 10 или новее),
+• В публичном miqonee/Kaponir прочитай docs/enterprise/README.md (редакция 10 или новее), docs/enterprise/DEPLOYMENT.md,
   docs/SECURITY.md и docs/OPERATIONS.md. Контракт маршрутов, chart, values, миграции и команды bootstrap
   возьми из проверяемой ветки Enterprise. Перед запуском запиши SHA Enterprise, полный SHA использованного
   ядра и базовый тег Community. Профиль core
@@ -368,8 +368,8 @@ P9. Опциональный SSO портала. Подними локальны
 
 Справка
 
-Архитектура — https://github.com/miqonee/Kaponir/blob/main/docs/ENTERPRISE_ARCHITECTURE.md
-Контрольный замер только хранилища — https://github.com/miqonee/Kaponir/blob/main/docs/enterprise-vault-storage-benchmark.json
+Архитектура — https://github.com/miqonee/Kaponir/blob/main/docs/enterprise/README.md
+Контрольный замер только хранилища — https://github.com/miqonee/Kaponir/blob/main/docs/enterprise/enterprise-vault-storage-benchmark.json
 NetworkPolicy в Minikube — https://minikube.sigs.k8s.io/docs/handbook/network_policy/
 Локальные образы — https://minikube.sigs.k8s.io/docs/commands/image/
 EndpointSlice — https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/

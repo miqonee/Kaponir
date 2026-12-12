@@ -1,68 +1,55 @@
-# Kaponir
+# Kaponir Community
 
-Click the version above the sidebar’s language and theme controls to check for a Community update. Adjust or disable checks under **Administration → Community updates**. Maintainers publish by pushing a stable version tag. [Community updates](docs/UPDATE.md)
+**English · [Русский](README.ru.md)** · Rust · [Apache-2.0](LICENSE)
 
-**English · [Русский](README.ru.md)**
+Kaponir is a local privacy proxy for AI agents and chat apps. It replaces detected passwords,
+personal data and internal names with tokens before a request leaves your machine. When the
+model returns a known token, Kaponir restores the original value from an encrypted local vault.
 
-Local processing · Rust · [Apache-2.0](LICENSE)
+**Try it without a provider key or a model download.** The web console and CLI use the same
+rules as the proxy. Check the replacements on representative samples before sending real data.
 
-### Useful context for AI. Sensitive values stay under your control.
+[Quick start](#quick-start) · [First run](#first-run) · [Local models](#local-models) ·
+[Features](#what-kaponir-does) · [Web UI](#web-ui) · [Limitations](#limitations) · [Docs](#documentation)
 
-Mask sensitive values before an LLM request and restore them in the response.
-Kaponir is an **extensible anonymization system with a modular Rust core and built-in
-AI-agent integration**. Its engine, recognizers, rule policy, packs, and encrypted vault
-power a CLI, Web UI, LLM proxy, and document discovery worker. Use shared rules with an
-agent, in a shell pipeline, or behind your own API.
-
-[Quick start](#quick-start) · [Features](#what-kaponir-does) ·
-[Web UI](#web-ui) · [Attachment protection](#protect-images-and-pdfs) ·
-[Comparison](#kaponir-and-presidio) · [Documentation](#documentation)
-
-![Workflow: Kaponir masks a password before the LLM request and restores its token locally in the response](docs/images/kaponir-flow-en.svg)
-
-*Illustrative workflow with synthetic data. Restoration uses mappings in your local vault.*
-
-## Project goals
-
-Give an AI agent useful configurations, document excerpts, and support history while replacing
-sensitive fragments. Kaponir preserves supported text and configuration syntax, then restores
-known tokens returned by the model—including in streaming responses and tool arguments.
-
-**Start locally:** basic masking needs no model or provider account. Add your own rules,
-connect an LLM provider, or use document discovery when your workflow needs them.
-Detection depends on your policy and data; review representative examples before deployment.
-
-## What Kaponir does
-
-| Workflow | What you can use today |
-|---|---|
-| **Mask text and files** | Secrets, infrastructure identifiers, personal data, and custom values; text, JSON, YAML, TOML, ENV, and INI; CLI pipelines, preview, and explanations. |
-| **Restore original values** | Stable tokens, DNS-compatible forms, HMAC pseudonyms, and IP surrogates; encrypted mappings; text, escaped JSON, and streaming restoration. An irreversible mode is also available. |
-| **Set your own policy** | Exact values, regex, Composite DSL templates, MASK/KEEP, per-kind strategies, and Personal/Team/Global scopes with enforced global rules. Language/domain packs and custom dictionaries extend detection. |
-| **Connect an AI agent** | OpenAI Chat Completions, Anthropic Messages, and [stateless Responses](docs/RESPONSES_API.md) for text and client function tools; JSON and SSE. |
-| **Protect attachments** | Mask sensitive areas of inline PNG, JPEG, WebP, and PDF files before forwarding them. Download or inspect the processed copy. |
-| **Manage provider connections** | Up to 64 connections with encrypted keys, custom compatible endpoints, model pools, session affinity, and opt-in HTTP 429 retry. |
-| **Build rules from documents** | Search text, images, PDFs, and saved sessions with fast detectors or optional model-based discovery. Review findings and turn confirmed decisions into rules. |
-| **Operate and integrate** | English/Russian Web UI, sidecar REST, Docker Compose, settings transfer, sanitized events, JSON metrics, and Prometheus. |
-
-Optional **S1** scores already detected uncertain candidates using a local model or HTTP service.
-It complements rules; it does not find entities missed by detectors. [How S1 works](docs/S1.md).
+![A password is masked before a request and restored locally when the model returns its token](docs/images/kaponir-flow-en.svg)
 
 ## Quick start
 
 ### Install Community with Docker
 
-From a clone of this repository on Linux or WSL2 with Docker Compose 2.20+, run:
+On Linux or WSL2 with Docker Compose 2.20+, run these commands from a clone of this repository.
 
 ```sh
 docker compose up -d
+docker compose exec kaponir cat /data/compose-api-token
 ```
 
-Open `http://127.0.0.1:8787/ui/`. Retrieve your first login token with `docker compose exec kaponir cat /data/compose-api-token`. If you set `KAPONIR_API_TOKEN`, use that token.
+Open [the console](http://127.0.0.1:8787/ui/) and enter the token printed by the second command.
+If you set `KAPONIR_API_TOKEN`, use that token and skip the second command.
 
-Compose starts the official proxy, OCR worker and update agent. The next compatible release appears as **Update to vX.Y.Z** above the theme and language controls. Click the installed version to check manually, or change the schedule under **Administration → Community updates**. [Update guide](docs/UPDATE.md)
+Compose starts the published proxy and OCR worker, plus an update agent with access to the
+Docker socket. To try changes on `main` before they ship, [build the CLI](#try-the-cli-from-source)
+or [build the source checkout with Compose](#6-build-the-source-checkout-with-docker-compose).
 
-Behind a reverse proxy, set `KAPONIR_PUBLIC_URL=https://kaponir.example.com` to show that origin in CLI startup links and client examples. This does not change the listener, authentication, TLS, or worker connections. Use a host with an optional port, without a path or credentials.
+### First run
+
+1. Choose **Overview → Start setup**. The example shows `password: Cedar-47!Plum` becoming
+   `password: ANON_SECRET_1` with the default rules. Select **Show restored text** to see the original.
+   This check runs in memory without contacting a model or saving the example to the vault.
+2. Choose **Manually in the lab** to test text, or **Through the API proxy** to connect an app. Both choices
+   keep **Findings** and **LLM settings** in the sidebar. **Dataset** starts disabled.
+3. Optionally enter internal domains or project names. Review the proposed personal rules before
+   saving. Leave both fields blank to continue without changing any rules.
+
+<details>
+<summary>See the setup wizard</summary>
+
+![Kaponir showing the original, masked and restored example and the two setup choices](docs/images/first-run-en.png)
+
+Reopen it from **Rules → Rule setup wizard**. [Console guide](docs/CONTROL_PANEL.md#необязательная-адаптация)
+
+</details>
 
 ### Install without a checkout
 
@@ -72,9 +59,17 @@ On Linux, or in a WSL2 Linux terminal on Windows, start Docker with Compose v2 a
 curl -fsSL https://raw.githubusercontent.com/miqonee/Kaponir/main/install.py | python3 -
 ```
 
-Open the local address printed by the installer and sign in with the displayed token. The signed release includes the proxy and OCR worker. When the next release is published, click **Update to vX.Y.Z** above the theme and language controls. Click the installed version to check immediately, or change the hourly check under **Administration → Community updates**. [Update guide](docs/UPDATE.md)
+Open the printed address and sign in with the provided token. The signed release includes the proxy and OCR worker.
 
 Already running official digest-pinned images? Run the same command from the directory containing the active Compose file. It connects that project and preserves its data, port and credentials. A locally built demo gets a separate clean installation.
+
+### Updates and deployments
+
+Click the installed version in the sidebar to check for a release. When a compatible release
+is available, click **Update to vX.Y.Z**. Schedule or disable checks in
+**Administration → Community updates**. [Update guide](docs/UPDATE.md)
+
+Behind a reverse proxy, set `KAPONIR_PUBLIC_URL=https://kaponir.example.com` to show that origin in CLI startup links and client examples. This does not change the listener, authentication, TLS, or worker connections. Use a host with an optional port, without a path or credentials.
 
 ### Try the CLI from source
 
@@ -135,6 +130,45 @@ OPENAI_BASE_URL=http://127.0.0.1:8787/v1 my-script
 When a connection is saved, Kaponir injects the provider key. Without a matching profile, it uses
 direct upstream mode with the client's credentials. Do not send real requests until you have
 verified the address, route, and rules with synthetic data.
+
+## Local models
+
+Built-in detectors handle the first masking pass. For background discovery and review,
+open **LLM settings**. New installations default to **Qwen3.5-2B**.
+Start the [worker](docs/WORKER.md#1-минимальный-cli), then select **Download to server**
+or run `kaponir models download qwen3.5-2b` on the worker host to fetch the weights.
+
+| Model | Quantization | Private occurrences masked | Public occurrences affected | Model call time |
+|---|---|---:|---:|---:|
+| Qwen3.5-2B | Q4_K_M | 173/193 | 3/87 | 7.08 min |
+| Qwen3.5-4B | Q4_K_M | 173/193 | 6/87 | 9.77 min |
+| Gemma 4 E2B-it | Q4_K_M | 132/193 | 2/87 | 11.55 min |
+| Gemma 4 E4B-it | Q4_K_M | 137/193 | 0/87 | 17.44 min |
+
+These [discovery results on three synthetic documents](docs/experiments/model-search-final.csv)
+include the total time spent calling each model across the run.
+[Set up background analysis](docs/LEARNING.md#фоновый-поиск-кандидатов-во-время-работы)
+and check your own samples in **Findings**.
+
+Run `kaponir models list` to see the [built-in catalog](docs/WORKER.md#встроенные-модели).
+Updates preserve existing assignments and model files.
+You can also [import a custom GGUF](docs/WORKER.md#своя-модель-по-ссылке-hugging-face).
+
+## What Kaponir does
+
+| Workflow | What you can use today |
+|---|---|
+| **Mask text and files** | Secrets, infrastructure identifiers, personal data, and custom values; text, JSON, YAML, TOML, ENV, and INI; CLI pipelines, preview, and explanations. |
+| **Restore original values** | Stable tokens, DNS-compatible forms, HMAC pseudonyms, and IP surrogates; encrypted mappings; text, escaped JSON, and streaming restoration. An irreversible mode is also available. |
+| **Set your own policy** | Exact values, regex, Composite DSL templates, MASK/KEEP, per-kind strategies, and Personal/Team/Global scopes with enforced global rules. Language/domain packs and custom dictionaries extend detection. |
+| **Connect an AI agent** | OpenAI Chat Completions, Anthropic Messages, and [stateless Responses](docs/RESPONSES_API.md) for text and client function tools; JSON and SSE. |
+| **Protect attachments** | Mask sensitive areas of inline PNG, JPEG, WebP, and PDF files before forwarding them. Download or inspect the processed copy. |
+| **Manage provider connections** | Up to 64 connections with encrypted keys, custom compatible endpoints, model pools, session affinity, and opt-in HTTP 429 retry. |
+| **Build rules from documents** | Search text, images, PDFs, and saved sessions with fast detectors or optional model-based discovery. Review findings and turn confirmed decisions into rules. |
+| **Operate and integrate** | English/Russian Web UI, sidecar REST, Docker Compose, settings transfer, sanitized events, JSON metrics, and Prometheus. |
+
+Optional **S1** scores already detected uncertain candidates using a local model or HTTP service.
+It complements rules; it does not find entities missed by detectors. [How S1 works](docs/S1.md).
 
 <a id="screenshots"></a>
 
@@ -451,9 +485,7 @@ development guidelines.
 
 ## Documentation
 
-The [Kaponir Enterprise architecture](docs/ENTERPRISE_ARCHITECTURE.md) describes the planned Kubernetes edition, its admin console and its shared Rust core with Kaponir Community.
-
-Start with the [documentation index](docs/README.md). Main routes:
+The [documentation index](docs/README.md) groups Community guides by task.
 
 - [CLI reference](docs/COMMANDS.md) — commands, flags, formats, and examples.
 - [Control panel](docs/CONTROL_PANEL.md) — UI, providers, pools, and events.
@@ -465,11 +497,10 @@ Start with the [documentation index](docs/README.md). Main routes:
 - [Operations](docs/OPERATIONS.md) — quality, metrics, benchmark, CI, and release.
 - [Settings transfer](docs/SETTINGS_TRANSFER.md) — shared JSON for CLI and Web.
 - [Architecture](docs/DESIGN.md) — internal contracts and decisions.
+- [Community updates](docs/UPDATE.md) — release checks, upgrades and publishing a stable tag.
 
-For a single local Qwen model, see the [installation recommendation, benchmark results, and reproduction instructions](research/privacy-training/README.md).
-Research and historical reports are listed separately in the [documentation index](docs/README.md#исследования-и-история).
-They describe specific runs and do not replace the current guides. The detailed guides are
-currently written in Russian; the Russian project overview is available in [README.ru.md](README.ru.md).
+[Research and historical reports](docs/README.md#исследования-и-история) include methods, original data, and earlier comparisons.
+The detailed guides are in Russian. See also the [Russian project overview](README.ru.md).
 
 ## License
 

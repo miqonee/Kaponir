@@ -31,31 +31,37 @@ const installationErrors = {
 const modelAliases = { q4: "qwen3-0.6b", q5: "qwen3-0.6b-q8" };
 const canonicalModel = (model) => modelAliases[model] || model;
 const builtinModelChoices = [
-  ["qwen3-0.6b", "Qwen3-0.6B · Q4_K_M", 396705472],
-  ["qwen3-0.6b-q8", "Qwen3-0.6B · Q8_0", 639446688],
-  ["qwen3.5-0.8b", "Qwen3.5-0.8B · Q4_K_M", 532517120],
   ["qwen3.5-2b", "Qwen3.5-2B · Q4_K_M", 1280835840],
-  ["minicpm5-2b", "MiniCPM5-2B · Q4_K_M", 1561318368],
-  ["lfm2.5-1.2b-instruct", "LFM2.5-1.2B-Instruct", 730895168],
-  ["lfm2.5-2.6b", "LFM2.5-2.6B", 1674455040],
-  ["qwen3.5-4b", "Qwen3.5-4B", 2740937888],
-  ["spark-x2.6-4b", "Spark-X2.6-4B", 3543441312],
-  ["lfm2.5-8b-a1b", "LFM2.5-8B-A1B", 5155564768],
+  ["qwen3.5-4b", "Qwen3.5-4B · Q4_K_M", 2740937888],
   ["gemma4-e2b-it-q4km", "Gemma 4 E2B-it · Unsloth Q4_K_M", 3106738272],
   ["gemma4-e4b-it-q4km", "Gemma 4 E4B-it · Unsloth Q4_K_M", 4977171584],
-  ["nanbeige42-3b", "Nanbeige4.2-3B · Q4_K_M", 2684023968],
-  ["granite42-3b", "Granite-4.2-3B · Q4_K_M", 2244011552],
-  ["gemma4-e4b-qat", "Gemma 4 E4B · QAT Q4_0", 5154941280],
 ].map(([id,label,bytes])=>({id,label,bytes}));
+const defaultLocalModel = builtinModelChoices[0].id;
+const builtinModelIds = new Set(builtinModelChoices.map(item => item.id));
+function offeredLocalModel(id) {
+  return builtinModelIds.has(id) || /^hf-[a-f0-9]{24}$/.test(id);
+}
+// Older workers can advertise retired models or both spellings of a Qwen ID.
+function localModelCatalog(items) {
+  const choices = new Map();
+  for (const item of items) {
+    const id = canonicalModel(item.id);
+    if (!offeredLocalModel(id) || (id !== item.id && choices.has(id))) continue;
+    choices.set(id, {...item, id, label:item.label || id});
+  }
+  return [...choices.values()];
+}
 function modelSelect(role) { return $(role === "worker" ? "#worker-model" : `#${role}-local-model`); }
 function ensureModelChoice(model, role) {
-  if (!model || !(model === "huihui-qwen3.5-2b-abliterated" || model === "kaponir-privacy-v4-epoch-2" || builtinModelChoices.some((item)=>item.id===model) || /^hf-[a-f0-9]{24}$/.test(model))) return;
+  if (!model) return;
   const select=modelSelect(role);
-  if (![...select.options].some((option)=>option.value===model)) select.append(h("option",{value:model},WORKER.data?.models?.[model]?.label || model));
+  if ([...select.options].some(option => option.value === model)) return;
+  // Keep a saved assignment readable without offering it for a new selection.
+  select.append(h("option", {value:model, hidden:!offeredLocalModel(model)}, WORKER.data?.models?.[model]?.label || model));
+  delete select.dataset.catalog;
 }
 function syncModelChoices() {
-  const catalog=(WORKER.data?.catalog || builtinModelChoices).filter(item =>
-    !["huihui-qwen3.5-2b-abliterated", "tiny-aya-global"].includes(item.id));
+  const catalog = localModelCatalog(WORKER.data?.catalog || builtinModelChoices);
   for (const role of ["analysis","categorization","worker"]) {
     const select=modelSelect(role), current=select.value;
     const items=[...catalog];
@@ -72,10 +78,11 @@ function syncModelChoices() {
     if (select.dataset.catalog === signature) continue;
     select.dataset.catalog = signature;
     select.replaceChildren(...groups.flatMap((group, index) => group.length ? [
-      h("optgroup", {label:tr(labels[index])}, group.map(item => h("option", {value:item.id},
+      h("optgroup", {label:tr(labels[index])}, group.map(item => h("option", {value:item.id, hidden:!offeredLocalModel(item.id)},
         item.label + (item.bytes ? " · " + formatModelBytes(item.bytes) : ""))))
     ] : []));
-    if (current) select.value=current;
+    if (current) select.value = current;
+    else if (catalog.some(item => item.id === defaultLocalModel)) select.value = defaultLocalModel;
   }
 }
 const formatModelBytes = (bytes) => `${(Number(bytes || 0) / 1048576).toFixed(1)} MiB`;
