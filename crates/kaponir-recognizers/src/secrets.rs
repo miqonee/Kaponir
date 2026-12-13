@@ -62,6 +62,7 @@ pub fn rsa_line_envelopes(text: &str) -> impl Iterator<Item = std::ops::Range<us
 pub struct Secrets {
     known: Vec<(&'static str, Regex)>,
     auth: Regex,
+    credential: Regex,
     entropy: Regex,
     password_token: Regex,
     uuid: Regex,
@@ -130,6 +131,44 @@ fn class_transitions(s: &str) -> usize {
     count
 }
 
+// The password heuristic also accepts punctuation. A match such as
+// "login?token=..." must not win over the URL parser and swallow the key.
+// Only remove recognized HTTP syntax from the front. Keep the *entire*
+// credential covered, even in a recognizer pipeline without Web.
+fn query_start(text: &str, start: usize, raw: &str, lex: &Lexicon) -> Option<usize> {
+    let (route, query) = raw.split_once('?')?;
+    let (key, value) = query.split_once('=')?;
+    if !matches!(
+        key,
+        "password" | "token" | "api_key" | "access_token" | "secret"
+    ) || !crate::kind_for_key(lex, key).is_some_and(|k| crate::key_kind_class(k).1)
+        || value.is_empty()
+        || value.contains(['&', '#', '?'])
+        || !text[..start].ends_with('/')
+    {
+        return None;
+    }
+    let left = kaponir_core::engine::ceil_boundary(text, start.saturating_sub(1024));
+    let prefix = text[left..start]
+        .rsplit(|c: char| c.is_whitespace() || "'\x22\x60<>".contains(c))
+        .next()?;
+    let origin = prefix
+        .strip_prefix("https://")
+        .or_else(|| prefix.strip_prefix("http://"))?;
+    let (host, path) = origin.split_once('/')?;
+    if host.is_empty() || origin.contains(['?', '#', '@']) || path.contains('=') {
+        return None;
+    }
+    if !matches!(
+        route,
+        "login" | "api" | "auth" | "token" | "oauth" | "callback"
+    ) && !crate::infra::storage_bucket(&text[start - prefix.len()..start + route.len()], route)
+    {
+        return None;
+    }
+    Some(start + raw.len() - value.len())
+}
+
 impl Secrets {
     pub fn new() -> Self {
         let known = [
@@ -158,6 +197,13 @@ impl Secrets {
             known,
             auth: Regex::new(r"(?i)\b(?:bearer|basic|token|apikey|api-key)[ \t]+([A-Za-z0-9._~+/\-]{16,}=*)")
                 .expect("valid regex"),
+            credential: Regex::new(concat!(
+                r"(?i)\b(?:access[ _-]secret|client[ _-]secret|api[ _-]secret|",
+                r"(?:active|live|service)[ _-]credential|ключ доступа|секрет доступа|токен доступа)",
+                r"(?:[ \t]+(?:for|для)(?:[ \t]+[a-zа-яё-]+){1,4})?",
+                r"(?:[ \t]*[:=][ \t]*|[ \t]+(?:is[ \t]+)?)['\x22\x60]?",
+                r"([a-z0-9_~+/-]{12,256}={0,2})"
+            )).expect("credential in a handover"),
             entropy: Regex::new(r"[A-Za-z0-9+/_\-]{20,}={0,2}").expect("valid regex"),
             password_token: Regex::new(r"[A-Za-z0-9!@#$%^&*+~=?_\-]{12,128}").expect("valid regex"),
             uuid: Regex::new(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$").expect("valid regex"),
@@ -249,6 +295,46 @@ impl Secrets {
     }
 }
 
+// Filter the statistical heuristics only at the exact metadata location.
+// A token with the same spelling in a command, header or credential field
+// still passes through all ordinary detectors.
+fn structured_metadata(text: &str, start: usize, end: usize) -> bool {
+    let raw = &text[start..end];
+    let tail = &text[end..];
+    if raw.len() == 29
+        && raw.starts_with("sh_")
+        && raw[3..].bytes().all(|b| b.is_ascii_alphanumeric())
+        && text[..start].ends_with("<background-result kind=\"shell\" id=\"")
+        && tail.starts_with("\" state=\"completed\" command=\"")
+    {
+        return true;
+    }
+    if let Some(id) = raw
+        .strip_prefix('/')
+        .and_then(|s| s.strip_suffix("/events"))
+        && tail.starts_with(".jsonl")
+        && text[..start].ends_with('…')
+        && id.split_once('-').is_some_and(|(key, short)| {
+            key.len() == 16
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+                && short.len() == 6
+                && short.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    {
+        return true;
+    }
+    // A high-entropy heuristic can start at the port of an API URL.
+    if let Some((port, _)) = raw.split_once('/')
+        && port.parse::<u16>().is_ok()
+        && text[..start].ends_with(':')
+    {
+        return crate::web::api_operation(text, start + port.len() + 1, end);
+    }
+    false
+}
+
 impl Recognizer for Secrets {
     fn id(&self) -> &str {
         ID
@@ -317,6 +403,36 @@ impl Recognizer for Secrets {
                     .with_evidence("format:auth-header", 1.0),
             );
         }
+        // Short service keys can be below the entropy threshold. Require
+        // an explicit credential role plus a complete, mixed-case value.
+        for cap in self.credential.captures_iter(text) {
+            let value = cap.get(1).unwrap();
+            let key = value.as_str();
+            let tail = &text[value.end()..];
+            let tail = tail.strip_prefix('.').unwrap_or(tail);
+            if key.bytes().any(|b| b.is_ascii_uppercase())
+                && key.bytes().any(|b| b.is_ascii_lowercase())
+                && key.bytes().any(|b| b.is_ascii_digit())
+                && !key.starts_with('/')
+                && tail
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c.is_whitespace() || "'\x22\x60,;)]}".contains(c))
+            {
+                out.push(
+                    Candidate::new(
+                        value.start(),
+                        value.end(),
+                        "SECRET",
+                        Category::Credential,
+                        ID,
+                        0.98,
+                    )
+                    .hard()
+                    .with_evidence("credential-role", 1.0),
+                );
+            }
+        }
         for m in self.password_token.find_iter(text) {
             if metadata.iter().any(|&(a, b)| m.start() < b && a < m.end()) {
                 continue;
@@ -353,6 +469,12 @@ impl Recognizer for Secrets {
             }
             let candidate_str = &text[s..e];
             if let Some(ent) = self.complex_password(candidate_str) {
+                if structured_metadata(text, s, e) {
+                    continue;
+                }
+                if let Some(value) = query_start(text, s, candidate_str, ctx.lexicon) {
+                    s = value;
+                }
                 out.push(
                     Candidate::new(s, e, "SECRET", Category::Credential, ID, 0.92)
                         .hard()
@@ -371,6 +493,9 @@ impl Recognizer for Secrets {
                 continue;
             }
             if let Some(e) = self.high_entropy(m.as_str(), ctx.lexicon) {
+                if structured_metadata(text, m.start(), m.end()) {
+                    continue;
+                }
                 out.push(
                     Candidate::new(m.start(), m.end(), "SECRET", Category::Credential, ID, 0.65)
                         .with_evidence(format!("entropy:{e:.2}"), (e - 3.7) * 1.5),

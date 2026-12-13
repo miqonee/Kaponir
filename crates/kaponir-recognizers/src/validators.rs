@@ -24,7 +24,7 @@ pub fn luhn(digits: &[u8]) -> bool {
 
 pub fn iban_valid(s: &str) -> bool {
     let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.len() < 15 || compact.len() > 34 {
+    if !compact.is_ascii() || compact.len() < 15 || compact.len() > 34 {
         return false;
     }
     let rearranged = format!("{}{}", &compact[4..], &compact[..4]);
@@ -59,9 +59,48 @@ fn card_prefix(d: &[u8]) -> bool {
         || n(2) == 65
 }
 
+// Only discount weak checksum matches. A known issuer still takes priority,
+// even when a real card happens to be embedded in an artifact filename.
+fn numeric_metadata(text: &str, m: regex::Match<'_>) -> bool {
+    let prefix = &text[..m.start()];
+    let tail = &text[m.end()..];
+    if prefix.ends_with("/session-")
+        && m.len() == 19
+        && m.as_str()
+            .parse::<u64>()
+            .is_ok_and(|n| (1_000_000_000_000_000_000..4_000_000_000_000_000_000).contains(&n))
+        && tail
+            .strip_prefix(".json.gz")
+            .or_else(|| tail.strip_prefix(".json"))
+            .is_some_and(|s| {
+                s.chars()
+                    .next()
+                    .is_none_or(|c| c.is_whitespace() || "'\x22\x60".contains(c))
+            })
+    {
+        return true;
+    }
+    if let Some((_, stamp)) = m.as_str().split_once('-')
+        && stamp.len() == 12
+        && stamp.starts_with("20")
+        && stamp.bytes().all(|b| b.is_ascii_digit())
+        && tail.starts_with('.')
+        && prefix.ends_with('.')
+    {
+        let line = prefix.rsplit('\n').next().unwrap().trim();
+        return line.split_once("Version:").is_some_and(|(_, v)| {
+            let mut parts = v.trim().trim_start_matches('v').split('.');
+            matches!((parts.next(),parts.next(),parts.next(),parts.next()),
+                (Some(major),Some(minor),Some(""),None) if major.parse::<u32>().is_ok() && minor.parse::<u32>().is_ok())
+        });
+    }
+    false
+}
+
 pub struct Validators {
     card: Regex,
     iban: Regex,
+    iban_prefix: Regex,
 }
 
 impl Default for Validators {
@@ -74,7 +113,8 @@ impl Validators {
     pub fn new() -> Self {
         Self {
             card: Regex::new(r"\d(?:[ \-]?\d){12,18}").expect("valid regex"),
-            iban: Regex::new(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?\b")
+            iban_prefix: Regex::new(r"(?-u)[A-Z]{2}[0-9]{2}").expect("IBAN prefix"),
+            iban: Regex::new(r"\b[A-Z]{2}[0-9]{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?\b")
                 .expect("valid regex"),
         }
     }
@@ -100,6 +140,9 @@ impl Recognizer for Validators {
             if !(13..=19).contains(&digits.len()) || !luhn(&digits) {
                 continue;
             }
+            if !card_prefix(&digits) && numeric_metadata(text, m) {
+                continue;
+            }
             let c = Candidate::new(m.start(), m.end(), "CARD", Category::Financial, ID, 0.6)
                 .with_evidence("luhn", 0.5);
             out.push(if card_prefix(&digits) {
@@ -107,6 +150,9 @@ impl Recognizer for Validators {
             } else {
                 c
             });
+        }
+        if !self.iban_prefix.is_match(text) {
+            return;
         }
         for m in self.iban.find_iter(text) {
             if iban_valid(m.as_str()) {
@@ -123,6 +169,13 @@ impl Recognizer for Validators {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iban_only_rotates_ascii_identifiers() {
+        assert!(!iban_valid("DE１２ 3704 0044 0532 0130 00"));
+        assert!(!iban_valid("АБВГ 1234 1234 1234"));
+        assert!(iban_valid("DE89 3704 0044 0532 0130 00"));
+    }
 
     #[test]
     fn checksums() {

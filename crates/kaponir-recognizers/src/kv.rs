@@ -72,6 +72,20 @@ impl KeyValue {
         let hard = key_kind_class(kind).1;
         let quoted = start > 0 && matches!(text.as_bytes()[start - 1], b'\'' | b'"');
         let value = &text[start..end];
+        if kind == "ENDPOINT" && (provider_root(lex, value) || example_endpoint(lex, value)) {
+            return;
+        }
+        if kind == "USER" && !quoted && !hard && generated_account(text, key, start, end) {
+            return;
+        }
+        // These predicates apply only to the weak contextual assignment,
+        // never to hard formats, quoted credentials or literal arguments.
+        if !quoted && hard && getter_reference(value) && text[..start].trim_end().ends_with('=') {
+            return;
+        }
+        if !hard && matches!(kind, "BUCKET" | "USER") && example_binding(text, kind, start, end) {
+            return;
+        }
         let placeholder = if hard && (quoted || value.len() < 3) {
             credential_placeholder(value)
         } else {
@@ -82,6 +96,139 @@ impl KeyValue {
         }
         out.push(key_candidate(key, kind, start, end));
     }
+}
+
+fn getter_reference(value: &str) -> bool {
+    let Some((call, args)) = value.split_once('(') else {
+        return false;
+    };
+    matches!(
+        call,
+        "get_token" | "get_iam_token" | "read_token" | "load_token" | "load_credentials"
+    ) && args.strip_suffix(')').is_some_and(|var| {
+        var.len() <= 64
+            && var.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+            && (var.ends_with("_FILE") || var.ends_with("_PATH"))
+    })
+}
+
+fn example_binding(text: &str, kind: &str, start: usize, end: usize) -> bool {
+    let value = &text[start..end];
+    let from = kaponir_core::engine::ceil_boundary(text, start.saturating_sub(384));
+    let to = kaponir_core::engine::floor_boundary(text, (end + 100).min(text.len()));
+    let prefix = &text[from..start];
+    let tail = &text[end..to];
+    match kind {
+        "BUCKET" => {
+            value.ends_with("-demo-bucket")
+                && prefix.trim_end().ends_with("--bucket")
+                && prefix.contains("Request Example")
+                && tail.contains("Response Example")
+        }
+        "USER" => {
+            value == "admin"
+                && prefix.trim_end().ends_with("username:")
+                && prefix.contains("namespace: default")
+                && prefix.contains("name: test-secret")
+                && tail.trim_start().starts_with("password:")
+        }
+        _ => false,
+    }
+}
+
+fn example_endpoint(lex: &Lexicon, value: &str) -> bool {
+    let Some((host, path)) = value
+        .strip_prefix("https://")
+        .and_then(|s| s.split_once('/'))
+    else {
+        return false;
+    };
+    matches!(host, "api.example" | "api.example.org" | "api.example.com")
+        && matches!(
+            path,
+            "v1/chat/completions" | "v1/models" | "v1/responses" | "v1/messages" | "endpoint"
+        )
+        && !lex
+            .corp_domains
+            .iter()
+            .any(|d| host == d || host.strip_suffix(d).is_some_and(|p| p.ends_with('.')))
+}
+
+// A concrete login is sensitive. An unevaluated Python format string can be
+// just a naming convention. Require a second assignment using the same
+// variable, and restrict the exception to the USER detector.
+fn generated_account(text: &str, key: &str, start: usize, end: usize) -> bool {
+    let raw = &text[start..end];
+    if !key.ends_with("_user") || !raw.starts_with("f\"") || !raw.ends_with('"') || raw.len() < 4 {
+        return false;
+    }
+    let Some((prefix, rest)) = raw[2..raw.len() - 1].split_once("_{") else {
+        return false;
+    };
+    let Some((field, role)) = rest.split_once("}_") else {
+        return false;
+    };
+    if !(2..=4).contains(&prefix.len())
+        || !prefix.bytes().all(|b| b.is_ascii_lowercase())
+        || !matches!(field, "project" | "tenant" | "env")
+        || !matches!(role, "admin" | "owner" | "reader" | "writer")
+    {
+        return false;
+    }
+    let left = kaponir_core::engine::ceil_boundary(text, start.saturating_sub(384));
+    let right = kaponir_core::engine::floor_boundary(text, (end + 384).min(text.len()));
+    let before = &text[left..start];
+    if !before
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .strip_suffix('=')
+        .is_some_and(|s| s.trim() == key)
+    {
+        return false;
+    }
+    let placeholder = format!("{{{field}}}");
+    before
+        .lines()
+        .chain(text[end..right].lines().skip(1))
+        .any(|line| {
+            line.split_once('=').is_some_and(|(var, rhs)| {
+                let var = var.trim();
+                let rhs = rhs.trim();
+                !var.is_empty()
+                    && var != key
+                    && var.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
+                    && rhs.starts_with("f\"")
+                    && rhs.ends_with('"')
+                    && rhs.contains(&placeholder)
+            })
+        })
+}
+
+/// A shared provider origin without a tenant or any user-controlled URL
+/// component. Only a declared multi-tenant suffix on a public domain qualifies.
+fn provider_root(lex: &Lexicon, value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.strip_suffix('/').unwrap_or(rest);
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+        || !lex.suffixes.contains(host)
+    {
+        return false;
+    }
+    let mut labels = host.split('.');
+    let parent = labels.next().and_then(|label| host.get(label.len() + 1..));
+    parent.is_some_and(|d| lex.public_domains.contains(d))
+        && !lex.corp_domains.iter().any(|d| {
+            host == d
+                || host
+                    .strip_suffix(d)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
 }
 
 fn key_candidate(key: &str, kind: &str, start: usize, end: usize) -> Candidate {
@@ -421,8 +568,22 @@ impl Recognizer for KeyValue {
             from = val.end();
             // В прозе этот проход касается только учётных данных, а не произвольных меток.
             if !kind_for_key(lex, key.as_str()).is_some_and(|kind| key_kind_class(kind).1) {
-                // An enclosing message/log field can contain a configuration snippet.
-                if matches!(text.as_bytes().get(key.end()), Some(b'"' | b'\'')) {
+                // Do not consume an embedded credential as the value of an
+                // ordinary prose label ("Status: password=..."). Rewind only
+                // for a recognized inner key, never for arbitrary URL syntax.
+                let nested = text[key.end()..val.start()].contains(':')
+                    && val
+                        .as_str()
+                        .split_once(['=', ':'])
+                        .is_some_and(|(inner, _)| {
+                            inner.len() <= 128
+                                && inner
+                                    .chars()
+                                    .all(|c| c.is_alphanumeric() || "_.-".contains(c))
+                                && kind_for_key(lex, inner)
+                                    .is_some_and(|kind| key_kind_class(kind).1)
+                        });
+                if nested || matches!(text.as_bytes().get(key.end()), Some(b'"' | b'\'')) {
                     from = key.end();
                 }
                 continue;

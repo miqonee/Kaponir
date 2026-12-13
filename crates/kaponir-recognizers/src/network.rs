@@ -23,6 +23,7 @@ pub struct Network {
     v4: Regex,
     v6: Regex,
     mac: Regex,
+    mac_shape: Regex,
     phone: Regex,
 }
 
@@ -40,6 +41,9 @@ impl Network {
                 .expect("valid regex"),
             mac: Regex::new(r"(?i)\b[0-9a-f]{2}(?:([:\-])[0-9a-f]{2})(?:[:\-][0-9a-f]{2}){4}\b")
                 .expect("valid regex"),
+            // A timestamp is not enough reason to scan Unicode word boundaries.
+            mac_shape: Regex::new(r"(?-u)[0-9a-fA-F]{2}(?:[:-][0-9a-fA-F]{2}){5}")
+                .expect("MAC address without boundaries"),
             phone: Regex::new(r"\+\d[\d \-()]{8,18}\d").expect("valid regex"),
         }
     }
@@ -132,7 +136,12 @@ impl Recognizer for Network {
                 0.85,
             ));
         }
-        for m in self.mac.find_iter(text) {
+        let mac_text = if self.mac_shape.is_match(text) {
+            text
+        } else {
+            ""
+        };
+        for m in self.mac.find_iter(mac_text) {
             out.push(Candidate::new(
                 m.start(),
                 m.end(),

@@ -3,6 +3,8 @@
 //! По умолчанию анализ локальный. S1 включается явно и только оценивает предложения;
 //! создание правил и обучающих меток всегда требует решения человека.
 
+mod noise;
+
 pub use crate::candidate_filter::weak_business_value;
 use crate::rules::{Rule, RuleAction};
 use crate::{Category, Engine, Input, MemoryVault};
@@ -199,6 +201,8 @@ pub fn analyze_with_options(engine: &Engine, documents: &[Document], options: &O
         for c in &candidates {
             if c.polarity != crate::Polarity::Mask
                 || c.origin != crate::Origin::Builtin
+                || noise::weak_name_collision(engine, &doc.text, c)
+                || noise::path_syntax(&doc.text, c)
                 || covered.iter().any(|&(a, b)| a < c.end && c.start < b)
                 || business
                     .iter()
@@ -268,6 +272,27 @@ pub fn analyze_with_options(engine: &Engine, documents: &[Document], options: &O
                 }
             }
         }
+        // Match the configured prefix and both DNS and snake forms with the
+        // same codec as masking. Only discard spans fully inside a token.
+        let tokens: Vec<_> = engine
+            .codec()
+            .find_iter(&doc.text)
+            .map(|m| (m.start, m.end))
+            .collect();
+        spans.retain(|span| {
+            if span.category == Category::Credential {
+                return true;
+            }
+            let i = tokens.partition_point(|&(start, _)| start <= span.start);
+            if i > 0 && span.end <= tokens[i - 1].1 {
+                return false;
+            }
+            let value = &doc.text[span.start..span.end];
+            !value
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .is_some_and(|tag| tag == "KNOWN" || crate::kinds::STANDARD.contains(&tag))
+        });
         // Group recommendations by the actual host before limiting stored examples.
         for span in &mut spans {
             if span.kind == "DOM"
@@ -516,7 +541,10 @@ fn business_spans(text: &str) -> Vec<Span> {
     for (re, kind, category, reason) in business_patterns() {
         for caps in re.captures_iter(text) {
             let m = caps.name("value").unwrap();
-            if m.as_str().chars().count() > 240 || weak_business_value(kind, m.as_str()) {
+            if m.as_str().chars().count() > 240
+                || weak_business_value(kind, m.as_str())
+                || noise::prose_after_label(text, kind, m.start(), m.as_str())
+            {
                 continue;
             }
             if *kind == "ID" && !m.as_str().chars().any(|c| c.is_ascii_digit()) {

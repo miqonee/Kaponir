@@ -2,7 +2,10 @@
 //! (пакетов), а не зашиты в код.
 
 mod builtin;
+mod business;
 pub mod composite;
+pub mod infra;
+pub mod kubernetes;
 pub mod kv;
 pub mod names;
 pub mod network;
@@ -33,6 +36,25 @@ pub(crate) fn char_after(text: &str, i: usize) -> Option<char> {
 /// `[start, end)` не продолжает соседние идентификаторы.
 pub(crate) fn word_bounded(text: &str, start: usize, end: usize) -> bool {
     !char_before(text, start).is_some_and(is_ident) && !char_after(text, end).is_some_and(is_ident)
+}
+
+/// An explicit example heading can weaken an inference about a project.
+/// This is intentionally local. It never bypasses a credential detector,
+/// an explicit rule, or stronger evidence elsewhere in the same input.
+pub(crate) fn example_heading(text: &str, start: usize) -> bool {
+    static EXAMPLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)^[#* \t]*(?:(?:see[ \t]+)?(?:public |sample |demo |usage )?examples?|public (?:assets|files|build)|",
+            r"(?:публичн[а-яё]+ |учебн[а-яё]+ )?пример(?:ы)?|публичн[а-яё]+ (?:файлы|сборка))\b"
+        )).expect("example heading")
+    });
+    let left = kaponir_core::engine::ceil_boundary(text, start.saturating_sub(256));
+    let mut lines = text[left..start].rsplit('\n');
+    let current = lines.next().unwrap();
+    (left == 0 || current.len() < start - left) && EXAMPLE.is_match(current)
+        || lines
+            .next()
+            .is_some_and(|s| s.trim_end().ends_with(':') && EXAMPLE.is_match(s))
 }
 
 /// Категория и «жёсткость» значения по KIND ключа конфига.

@@ -25,6 +25,7 @@ const MAX_CACHED_SPELLINGS: usize = 4096;
 
 pub struct Names {
     calendar: Regex,
+    month: Regex,
 }
 
 impl Default for Names {
@@ -35,7 +36,13 @@ impl Default for Names {
 
 impl Names {
     pub fn new() -> Self {
-        Self { calendar: Regex::new(r"(?i)\b(?:(?:mon|tue|wed|thu|fri|sat|sun)(?:day)?[,]?\s+)?(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2}\b|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{4}\b)").expect("calendar regex") }
+        const MONTH: &str = "(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)";
+        Self {
+            month: Regex::new(&format!(r"(?i){MONTH}[a-z]*\s+\d")).expect("month fragment"),
+            calendar: Regex::new(&format!(
+                r"(?i)\b(?:(?:mon|tue|wed|thu|fri|sat|sun)(?:day)?[,]?\s+)?(?:{MONTH}[a-z]*\s+\d{{1,2}}\b|\d{{1,2}}\s+{MONTH}[a-z]*\s+\d{{4}}\b)"
+            )).expect("calendar regex"),
+        }
     }
 }
 
@@ -193,6 +200,56 @@ fn joined(text: &str, a: &Word, b: &Word) -> bool {
     gap.chars().count() <= 2 && gap.chars().all(|c| c == ' ' || c == '\u{a0}' || c == '\t')
 }
 
+// A case-insensitive title lookup alone reads "125 ms. Then" as "Ms. Then".
+// Reject units and identifier suffixes, but still analyze the next word normally.
+fn title_before(text: &str, title: &Word, next: &Word, lex: &Lexicon) -> bool {
+    let gap = &text[title.end..next.start];
+    let space = gap.strip_prefix('.').unwrap_or(gap);
+    if space.is_empty()
+        || space.chars().count() > 2
+        || !space.chars().all(|c| matches!(c, ' ' | '\u{a0}'))
+    {
+        return false;
+    }
+    let word = &text[title.start..title.end];
+    if !lex.names.titles.contains(&name_key(word)) {
+        return false;
+    }
+    let before = &text[..title.start];
+    if matches!(word, "ms" | "MS")
+        && (before.ends_with('_')
+            || before
+                .trim_end_matches([' ', '\t', '\u{a0}', '\u{202f}'])
+                .ends_with(|c: char| c.is_ascii_digit()))
+    {
+        return false;
+    }
+    // Technical acronyms at a sentence break, e.g. "merge the MR. The build ...".
+    // Keep normal honorifics and multiword names such as "MR. Will Smith".
+    !(matches!(word, "MR" | "DR")
+        && gap.starts_with('.')
+        && matches!(
+            &text[next.start..next.end],
+            "The"
+                | "But"
+                | "If"
+                | "Then"
+                | "Since"
+                | "When"
+                | "This"
+                | "That"
+                | "Потребует"
+                | "Потребуется"
+                | "Нужно"
+                | "Затем"
+                | "Если"
+                | "После"
+        )
+        && text[next.end..]
+            .strip_prefix(' ')
+            .is_some_and(|s| s.starts_with(char::is_lowercase) || s.starts_with('[')))
+}
+
 fn sentence_start(text: &str, start: usize) -> bool {
     match text[..start]
         .trim_end_matches([' ', '\t', '\u{a0}', '"', '«', '(', '*', '#', '>', '-', '•'])
@@ -202,6 +259,143 @@ fn sentence_start(text: &str, start: usize) -> bool {
         None => true,
         Some(c) => matches!(c, '.' | '!' | '?' | '…' | '\n' | '\r'),
     }
+}
+
+// A single weak spelling may also be an identifier in compact generated JS.
+// A comma-separated list alone is insufficient: require a second assignment.
+fn in_generated_array(left: &str, right: &str) -> bool {
+    let short = |s: &str| {
+        (1..=3).contains(&s.len())
+            && !s.as_bytes()[0].is_ascii_digit()
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    let Some(left) = left.strip_suffix(',') else {
+        return false;
+    };
+    let Some(right) = right.strip_prefix(',') else {
+        return false;
+    };
+    let left = &left[kaponir_core::engine::ceil_boundary(left, left.len().saturating_sub(24))..];
+    let right = &right[..kaponir_core::engine::floor_boundary(right, right.len().min(64))];
+    let Some((entries, next)) = right.split_once("]),") else {
+        return false;
+    };
+    left.rsplit(',').take_while(|s| short(s)).take(4).count() == 4
+        && entries.split(',').count() >= 4
+        && entries.split(',').all(short)
+        && next.split_once("=[").is_some_and(|(id, _)| short(id))
+}
+
+// A dictionary of aliases interleaving abbreviations and their long
+// forms is not a contact list. Require consecutive entries with the
+// same key stem and independently recognizable abbreviations.
+fn alias_table(text: &str, a: usize, b: usize) -> bool {
+    if !text[..a].ends_with('\'') || !text[b..].starts_with("'],") {
+        return false;
+    }
+    let from = kaponir_core::engine::ceil_boundary(text, a.saturating_sub(256));
+    let to = kaponir_core::engine::floor_boundary(text, (b + 128).min(text.len()));
+    let prev = text[from..a].rsplit('\n').next().unwrap();
+    let Some((key, values)) = prev.split_once("=> [") else {
+        return false;
+    };
+    let Some((stem, _)) = key
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .trim()
+        .trim_end_matches('\'')
+        .rsplit_once('_')
+    else {
+        return false;
+    };
+    let following = text[b..to].lines().nth(1).unwrap_or_default();
+    stem.len() >= 4
+        && following.contains(stem)
+        && following.contains("=> [")
+        && values
+            .split(',')
+            .filter(|v| {
+                let word = v.trim().trim_matches('\'');
+                (2..=5).contains(&word.len()) && word.bytes().all(|c| c.is_ascii_uppercase())
+            })
+            .take(3)
+            .count()
+            == 3
+}
+
+fn lower_technical_word(text: &str, w: &Word) -> bool {
+    let after = &text[w.end..];
+    match &text[w.start..w.end] {
+        "aria" => after
+            .strip_prefix(" snapshot")
+            .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric)),
+        "will" => {
+            text[..w.start]
+                .strip_suffix(' ')
+                .and_then(|s| s.rsplit(|c: char| !c.is_ascii_alphabetic()).next())
+                .is_some_and(|s| {
+                    matches!(
+                        s,
+                        "Function"
+                            | "function"
+                            | "method"
+                            | "script"
+                            | "command"
+                            | "service"
+                            | "process"
+                    )
+                })
+                && [" do ", " be ", " have ", " return ", " fail ", " use "]
+                    .iter()
+                    .any(|verb| after.starts_with(verb))
+        }
+        _ => false,
+    }
+}
+
+// Called only on a single Latin initial and an unsupported name.
+fn is_technical_heading(text: &str, ws: &[Word]) -> bool {
+    let left = &text[..ws[0].start];
+    let word = &text[ws[1].start..ws[1].end];
+    let tail = &text[ws[1].end..];
+    if (matches!(word, "На" | "Для" | "При")
+        && ["узле ", "сервере ", "хосте "]
+            .iter()
+            .any(|s| left.ends_with(s)))
+        || (word == "Ручной"
+            && left.ends_with("— ")
+            && [" выбор ", " ввод ", " режим "]
+                .iter()
+                .any(|s| tail.starts_with(s)))
+    {
+        return true;
+    }
+    if left.ends_with("**") {
+        let line = tail[..kaponir_core::engine::floor_boundary(tail, tail.len().min(128))]
+            .split(['\r', '\n'])
+            .next()
+            .unwrap_or_default();
+        let cyrillic = word.starts_with(|c| ('А'..='Я').contains(&c) || c == 'Ё');
+        let symbol = matches!(
+            word,
+            "Зигзаг" | "Шеврон" | "Стрелка" | "Кружок" | "Точка" | "Полоса"
+        );
+        if let Some((description, after)) = line.split_once("**")
+            && (cyrillic
+                && description
+                    .strip_prefix(' ')
+                    .is_some_and(|s| s.starts_with(char::is_lowercase))
+                || symbol && description.starts_with(", ") && after.starts_with(" — ")
+                || symbol && description.is_empty() && after.starts_with(" | ")
+                || word.ends_with("ing")
+                    && description.starts_with(" dot, ")
+                    && after.starts_with(": "))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Токены смыслового окна. Левая граница не должна разрезать слово: в длинной JSON-строке
@@ -405,7 +599,51 @@ impl Names {
             has(NameRole::Patronymic),
             has(NameRole::Surname),
         );
+        if !title && !initials && ws.len() == 1 {
+            let word = &ws[0];
+            if word.tok == Tok::Lower && lower_technical_word(text, word)
+                || word.end - word.start <= 3
+                    && in_generated_array(&text[..word.start], &text[word.end..])
+                || &text[word.start..word.end] == "Галочка"
+                    && text[..word.start]
+                        .trim_end_matches([' ', '\t'])
+                        .ends_with("//")
+                    && [
+                        " появляется ",
+                        " отображается ",
+                        " снимается ",
+                        " установлена ",
+                    ]
+                    .iter()
+                    .any(|s| text[word.end..].starts_with(s))
+            {
+                return;
+            }
+        }
         if !(given || patronymic || surname || title || initials) {
+            return;
+        }
+        // A single Latin list marker in a bold Cyrillic heading (**A. Выбор модели**)
+        // is not independent evidence of a surname. Retain names supported by
+        // morphology, titles or additional initials.
+        if ws.len() == 2
+            && ws[0].tok == Tok::Initial
+            && ws[1].tok == Tok::Name
+            && !title
+            && !given
+            && !surname
+            && !patronymic
+            && text.as_bytes()[ws[0].start].is_ascii_uppercase()
+            && is_technical_heading(text, ws)
+        {
+            return;
+        }
+        if !title
+            && !initials
+            && !patronymic
+            && ws.len() == 2
+            && alias_table(text, ws[0].start, ws[1].end)
+        {
             return;
         }
         if name_words.iter().any(|w| w.tok == Tok::Lower) {
@@ -542,15 +780,15 @@ impl Recognizer for Names {
         let names = &ctx.lexicon.names;
         let mut weak_by_spelling = HashMap::new();
         let ws = words(text);
-        let calendar: Vec<_> = self
-            .calendar
-            .find_iter(text)
-            .map(|m| (m.start(), m.end()))
-            .collect();
+        let dates = if self.month.is_match(text) { text } else { "" };
+        let mut calendar = self.calendar.find_iter(dates).peekable();
         let mut i = 0;
         while i < ws.len() {
             let w = &ws[i];
-            if calendar.iter().any(|&(a, b)| w.start < b && a < w.end) {
+            // Words and calendar matches are ordered, so expired matches
+            // never need to be visited a second time.
+            while calendar.next_if(|m| m.end() <= w.start).is_some() {}
+            if calendar.peek().is_some_and(|m| m.start() < w.end) {
                 i += 1;
                 continue;
             }
@@ -586,16 +824,18 @@ impl Recognizer for Names {
                 j += 1;
             }
             let group = &ws[i..j];
+            // Unicode General_Category aliases. A two-word group beginning
+            // with Lt would otherwise be treated as a rank and a surname.
+            if group.len() == 2
+                && &text[w.start..group[1].end] == "Lt Lu"
+                && text[group[1].end..].starts_with(" M Mark ")
+                && text[..w.start].ends_with("Lowercase_Letter ")
+            {
+                i = j;
+                continue;
+            }
             // Обращение прямо перед группой: `Mr. Smith`, `господин Иванов`, `Уважаемый Иван`.
-            let title = i > 0 && {
-                let t = &ws[i - 1];
-                let gap = &text[t.end..w.start];
-                let gap = gap.strip_prefix('.').unwrap_or(gap);
-                gap.chars().count() <= 2
-                    && gap.chars().all(|c| c == ' ' || c == '\u{a0}')
-                    && !gap.is_empty()
-                    && names.titles.contains(&name_key(&text[t.start..t.end]))
-            };
+            let title = i > 0 && title_before(text, &ws[i - 1], w, ctx.lexicon);
             // Обращение с заглавной само по себе не имя.
             let (mut group, title) = if names
                 .titles

@@ -5,7 +5,10 @@ use std::thread;
 use kaponir_core::{AnalyzeCtx, Candidate, Input, Recognizer};
 use rayon_core::{ThreadPool, ThreadPoolBuilder};
 
-use crate::{composite, kv, names, network, paths, secrets, tabular, users, validators, web};
+use crate::{
+    business, composite, infra, kubernetes, kv, names, network, paths, secrets, tabular, users,
+    validators, web,
+};
 
 const MIN_PARALLEL_BYTES: usize = 32 * 1024;
 const MAX_SCAN_THREADS: usize = 3;
@@ -44,7 +47,7 @@ type Detector = Box<dyn Recognizer>;
 pub struct BuiltinDetectors {
     before_web: [Detector; 5],
     web: web::Web,
-    after_web: [Detector; 3],
+    after_web: [Detector; 6],
     names: names::Names,
 }
 
@@ -62,6 +65,9 @@ impl Default for BuiltinDetectors {
             after_web: [
                 Box::new(paths::Paths::new()),
                 Box::new(composite::Composite::new()),
+                Box::new(kubernetes::Kubernetes::default()),
+                Box::new(infra::Infrastructure::default()),
+                Box::new(business::Business::default()),
                 Box::new(validators::Validators::new()),
             ],
             names: names::Names::new(),
@@ -102,15 +108,24 @@ impl BuiltinDetectors {
         let mut after_web = Vec::new();
         let mut names = Vec::new();
         pool.in_place_scope(|scope| {
+            // Эта группа зависит только от текста, словаря и собственных совпадений.
+            let mut scan_after = || {
+                for d in &self.after_web {
+                    d.analyze(input, ctx, &mut after_web);
+                }
+            };
             scope.spawn(|_| self.names.analyze(input, ctx, &mut names));
             scope.spawn(|_| self.web.analyze(input, ctx, &mut web));
+            // With two helpers, schedule the independent group on the first
+            // helper to finish. Keep the serial merge order in both cases.
+            if pool.current_num_threads() >= 2 {
+                scope.spawn(move |_| scan_after());
+            } else {
+                scan_after();
+            }
             // secrets и config-keys читают уже добавленные совпадения, включая входной out.
             for d in &self.before_web {
                 d.analyze(input, ctx, out);
-            }
-            // Эти три детектора зависят только от текста, словаря и собственных совпадений.
-            for d in &self.after_web {
-                d.analyze(input, ctx, &mut after_web);
             }
         });
         out.append(&mut web);

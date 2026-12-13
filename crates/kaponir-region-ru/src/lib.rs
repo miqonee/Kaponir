@@ -95,7 +95,12 @@ pub struct RuRecognizer {
     snils: Regex,
     passport: Regex,
     phone: Regex,
+    measurements: measurements::Measurements,
+    contracts: contracts::Contracts,
 }
+
+mod contracts;
+mod measurements;
 
 impl Default for RuRecognizer {
     fn default() -> Self {
@@ -106,6 +111,8 @@ impl Default for RuRecognizer {
 impl RuRecognizer {
     pub fn new() -> Self {
         Self {
+            contracts: contracts::Contracts::default(),
+            measurements: measurements::Measurements::default(),
             number: Regex::new(r"\d{9,20}").expect("valid regex"),
             snils: Regex::new(r"\d{3}-\d{3}-\d{3}[ \-]\d{2}").expect("valid regex"),
             passport: Regex::new(r"\d{2} ?\d{2} \d{6}").expect("valid regex"),
@@ -133,6 +140,7 @@ impl Recognizer for RuRecognizer {
 
     fn analyze(&self, input: &Input<'_>, _ctx: &AnalyzeCtx<'_>, out: &mut Vec<Candidate>) {
         let text = input.text;
+        self.contracts.analyze(text, out);
         let numbers: Vec<(usize, usize, Vec<u8>)> = self
             .number
             .find_iter(text)
@@ -151,15 +159,17 @@ impl Recognizer for RuRecognizer {
                 Candidate::new(s, e, kind, cat, ID, prior).with_evidence(ev, 0.0)
             };
             match d.len() {
-                9 if d[0] == 0 && d[1] == 4 => {
+                9 if d[0] == 0 && d[1] == 4 && !self.measurements.fractional_time(text, s, e) => {
                     out.push(c("BIK", Category::Financial, 0.4, "bik-format"))
                 }
-                10 if inn_valid(d) => out.push(c("INN", Category::Identity, 0.35, "inn-checksum")),
+                10 if inn_valid(d) && !self.measurements.capacity(text, s, e) => {
+                    out.push(c("INN", Category::Identity, 0.35, "inn-checksum"))
+                }
                 12 if inn_valid(d) => out.push(c("INN", Category::Identity, 0.6, "inn-checksum")),
                 11 if snils_valid(d) => {
                     out.push(c("SNILS", Category::Identity, 0.4, "snils-checksum"))
                 }
-                13 | 15 if ogrn_valid(d) => {
+                13 | 15 if ogrn_valid(d) && !self.measurements.metric_or_time(text, s, e) => {
                     out.push(c("OGRN", Category::Financial, 0.45, "ogrn-checksum"))
                 }
                 20 => {
@@ -270,7 +280,8 @@ impl RegionRu {
                 api_version: kaponir_core::PACK_API_VERSION,
                 scripts: vec![],
                 license: "Apache-2.0".into(),
-                description: "РФ: ИНН, СНИЛС, ОГРН, БИК, счета, паспорт, телефоны".into(),
+                description: "РФ: ИНН, СНИЛС, ОГРН, БИК, счета, паспорт, телефоны, контрагенты"
+                    .into(),
             },
             lexicon,
         }

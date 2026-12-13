@@ -6,9 +6,13 @@ use kaponir_core::lexicon::split_parts;
 use kaponir_core::{AnalyzeCtx, Candidate, Category, Input, Lexicon, PartClass, Recognizer};
 use regex::Regex;
 
-use crate::{Slot, char_before};
+use crate::{Slot, char_before, composite::ENVS};
 
 const ID: &str = "paths";
+mod inventory;
+mod operations;
+mod reports;
+mod workspaces;
 
 pub struct Paths {
     unix: Regex,
@@ -58,6 +62,143 @@ fn account_component(parent: &str, index: usize) -> bool {
     index <= 3 && (parent.eq_ignore_ascii_case("home") || parent.eq_ignore_ascii_case("users"))
 }
 
+// Realm-based home directories: /home/<domain>/<initial>.<surname>/
+fn realm_account(parent: &str, seg: &str) -> bool {
+    let Some((name, realm)) = parent.rsplit_once('.') else {
+        return false;
+    };
+    !name.is_empty()
+        && realm.len() >= 2
+        && !realm.bytes().all(|c| c.is_ascii_digit())
+        && parent
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.'))
+        && dotted_account(seg)
+}
+
+fn dotted_account(seg: &str) -> bool {
+    let Some((initial, surname)) = seg.split_once('.') else {
+        return false;
+    };
+    initial.len() == 1
+        && initial.as_bytes()[0].is_ascii_lowercase()
+        && (3..=32).contains(&surname.len())
+        && surname.bytes().all(|c| c.is_ascii_lowercase() || c == b'-')
+        && !KNOWN_EXTS.contains(&surname)
+}
+
+// Public runtime layout, not a blanket exclusion for files with these names.
+// The installation directory, account and neighboring files remain eligible.
+fn runtime_files(path: &str) -> Option<usize> {
+    if !kaponir_core::rules::unambiguous_path(path, '/') {
+        return None;
+    }
+    if let Some((app, file)) = path.strip_prefix("/opt/").and_then(|p| p.split_once('/'))
+        && !app.is_empty()
+        && matches!(file, "resources/app.asar" | "chrome_crashpad_handler")
+    {
+        return Some(path.len() - file.len());
+    }
+    let cache = "/.cache/ms-playwright/";
+    let (home, file) = path.rsplit_once(cache)?;
+    if !(home.starts_with("/home/") || home == "~") {
+        return None;
+    }
+    let version = file
+        .strip_prefix("chromium_headless_shell-")?
+        .strip_suffix("/chrome-linux/headless_shell")?;
+    if !(3..=6).contains(&version.len()) || !version.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(home.len() + "/.cache/".len())
+}
+
+// A GitOps application manifest under an environment-specific Argo CD tree.
+// Do not extend the evidence to directories, file extensions or unrelated YAML.
+fn argo_manifest(path: &str, sep: char, slot: &str) -> bool {
+    let mut parts = path.rsplit(sep);
+    let file = parts.next().unwrap_or_default();
+    let Some((stem, "yaml" | "yml")) = file.rsplit_once('.') else {
+        return false;
+    };
+    // A short version suffix such as "-v2" may be omitted by
+    // segment_slot. Only raise the confidence of the original project stem.
+    if stem != slot
+        && !stem
+            .strip_prefix(slot)
+            .and_then(|s| s.strip_prefix('-'))
+            .is_some_and(|s| matches!(s.as_bytes(), [b'a'..=b'z', b'0'..=b'9']))
+    {
+        return false;
+    }
+    let env = parts.next().unwrap_or_default();
+    if !ENVS.contains(&env.split('-').next().unwrap_or_default()) {
+        return false;
+    }
+    match parts.next() {
+        Some("argocd-apps" | "argocd-applications") => true,
+        Some("apps" | "applications") => parts.next() == Some("argocd"),
+        _ => false,
+    }
+}
+
+// An ecosystem-specific cache or a tool's fixed layout does not make the
+// private parent directory public. Skip only the matching segment(s).
+pub(super) fn tooling_range(
+    text: &str,
+    start: usize,
+    end: usize,
+) -> Option<std::ops::Range<usize>> {
+    let path = &text[start..end];
+    if path.contains("/../") || path.contains("//") {
+        return None;
+    }
+    if path.starts_with("/opt/") && path.ends_with("-runtime/node_modules/.") {
+        let left = kaponir_core::engine::ceil_boundary(text, start.saturating_sub(80));
+        let prefix = text[left..start].trim_end();
+        if prefix.rsplit_once("COPY --from=").is_some_and(|(_, name)| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        }) && text[end..].trim_start().starts_with("./node_modules/")
+            && path.matches('/').count() == 4
+        {
+            return Some(start + 5..end - "/node_modules/.".len());
+        }
+    }
+    if !path.starts_with("/home/") {
+        return None;
+    }
+    if let Some((root, rest)) = path.split_once("/.cache/uv/archive-v")
+        && let Some((version, file)) = rest.split_once('/')
+        && version.parse::<u32>().is_ok()
+        && let Some((hash, file)) = file.split_once("/lib/python")
+        && (12..=40).contains(&hash.len())
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        && file.split_once("/site-packages/").is_some_and(|(v, _)| {
+            v.split_once('.')
+                .is_some_and(|(x, y)| x.parse::<u8>().is_ok() && y.parse::<u8>().is_ok())
+        })
+    {
+        // Only the generated key is known. The package may still be private.
+        let offset = start + root.len() + "/.cache/uv/archive-v".len() + version.len() + 1;
+        return Some(offset..offset + hash.len());
+    }
+    if let Some((root, skill)) = path.split_once("/.config/opencode/skills/")
+        && text[..start].ends_with("Base directory for this skill: ")
+        && text[end..]
+            .trim_start()
+            .starts_with("Relative paths in this skill")
+        && skill.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+    {
+        return Some(start + root.len() + "/.config/opencode/".len()..end);
+    }
+    None
+}
+
 fn segments(
     lex: &Lexicon,
     text: &str,
@@ -87,7 +228,17 @@ fn segments(
     } else {
         None
     };
-    let published_from = effect_public_from.or_else(|| {
+    let runtime_from = if sep == '/'
+        && complete_basename(text, end, quote)
+        && (path.ends_with("/app.asar")
+            || path.ends_with("/chrome_crashpad_handler")
+            || path.ends_with("/headless_shell"))
+    {
+        runtime_files(path).map(|offset| start + offset)
+    } else {
+        None
+    };
+    let published_from = runtime_from.or(effect_public_from).or_else(|| {
         if lex.public_package_files.is_empty() {
             None
         } else {
@@ -107,6 +258,11 @@ fn segments(
             })
         }
     });
+    let tooling = if sep == '/' {
+        tooling_range(text, start, end)
+    } else {
+        None
+    };
     let private_root = path
         .get(..5)
         .is_some_and(|s| s.eq_ignore_ascii_case("/srv/") || s.eq_ignore_ascii_case("/opt/"))
@@ -121,10 +277,20 @@ fn segments(
         if published_from.is_some_and(|from| a >= from) {
             break;
         }
+        if tooling
+            .as_ref()
+            .is_some_and(|known| a >= known.start && b <= known.end)
+        {
+            prev = Some(seg);
+            continue;
+        }
         if seg.is_empty() || seg == "~" || seg == "." || seg == ".." {
             continue;
         }
-        let home = prev.is_some_and(|p| account_component(p, idx));
+        let home = prev.is_some_and(|p| {
+            account_component(p, idx)
+                || idx == 3 && path.starts_with("/home/") && b < end && realm_account(p, seg)
+        });
         if home {
             if lex.classify(seg) == PartClass::Unknown
                 || lex.classify(seg) == PartClass::Opaque && seg.len() > 2
@@ -143,6 +309,12 @@ fn segments(
             if private_root {
                 candidate = candidate.with_evidence("private-path-root", 0.2);
             }
+            if b == end
+                && argo_manifest(path, sep, &text[s..e])
+                && complete_basename(text, end, quote)
+            {
+                candidate = candidate.with_evidence("argocd-app-manifest", 0.6);
+            }
             out.push(candidate);
         }
         prev = Some(seg);
@@ -158,13 +330,53 @@ fn excluded_basename(
     end: usize,
     quote: Option<char>,
 ) -> bool {
-    let next = text[end..].chars().next();
     !lex.filename_exception_extensions.is_empty()
-        && quote.map_or_else(
-            || next.is_none_or(|c| c.is_whitespace() || "\"'`)]}>".contains(c)),
-            |c| next == Some(c),
-        )
+        && complete_basename(text, end, quote)
         && lex.excludes_filename(&text[start..end])
+}
+
+fn complete_basename(text: &str, end: usize, quote: Option<char>) -> bool {
+    let next = text[end..].chars().next();
+    quote.map_or_else(
+        || next.is_none_or(|c| c.is_whitespace() || "\"'`)]}>".contains(c)),
+        |c| next == Some(c),
+    )
+}
+
+// A full table location may be sensitive even when every component is
+// generic. Require storage language, an internal location and a data file.
+fn internal_table(text: &str, start: usize, path: &str, lex: &Lexicon) -> bool {
+    use kaponir_core::engine::ceil_boundary;
+    use std::sync::LazyLock;
+    if !(path.starts_with("/srv/") || path.starts_with("/var/lib/"))
+        || !path
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| matches!(ext, "csv" | "tsv" | "xlsx" | "parquet"))
+        || path.matches('/').count() < 3
+        || !kaponir_core::rules::unambiguous_path(path, '/')
+        || lex.excludes_filename(path.rsplit('/').next().unwrap_or_default())
+    {
+        return false;
+    }
+    static ROLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+        r"(?i)\b(?:internal|private|confidential|непубличн[а-яё]+|внутренн[а-яё]+|конфиденциальн[а-яё]+)",
+        r"[^\r\n.;]{0,96}\b(?:stored (?:at|in)|saved (?:at|in)|хранится (?:в|на) [а-яё ]{2,40}|",
+        r"сервере|каталоге|хранилище)[ \t]*:?[ \t]*['\x60\x22]?\z"
+    )).expect("explicit private storage location")
+    });
+    static EXAMPLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\b(?:sample|public|example|публичн[а-яё]+|открыт[а-яё]+|пример|учебн[а-яё]+)\b",
+        )
+        .expect("public storage example")
+    });
+    let begin = ceil_boundary(text, start.saturating_sub(320));
+    let before = text[begin..start]
+        .rsplit(['\n', ';'])
+        .next()
+        .unwrap_or_default();
+    ROLE.is_match(before) && !EXAMPLE.is_match(before)
 }
 
 /// Сегмент пути с неизвестной частью — это имя проекта или файла целиком (`sber-pay-core`,
@@ -401,6 +613,10 @@ impl Recognizer for Paths {
     fn analyze(&self, input: &Input<'_>, ctx: &AnalyzeCtx<'_>, out: &mut Vec<Candidate>) {
         let text = input.text;
         let lex = ctx.lexicon;
+        inventory::analyze(text, lex, out);
+        operations::analyze(text, lex, out);
+        reports::analyze(text, lex, out);
+        workspaces::analyze(text, lex, out);
         let mut covered: Vec<(usize, usize)> = Vec::new();
         for m in self.unix.find_iter(text) {
             if !boundary_ok(text, m.start()) || text[m.end()..].starts_with("//") {
@@ -423,6 +639,22 @@ impl Recognizer for Paths {
                 continue;
             }
             if !reviewed_directory(lex, raw, '/') {
+                let path = raw.strip_suffix('.').unwrap_or(raw);
+                if internal_table(text, m.start(), path, lex)
+                    && complete_basename(text, m.end(), opening_quote(text, m.start()))
+                {
+                    out.push(
+                        Candidate::new(
+                            m.start(),
+                            m.start() + path.len(),
+                            "PATH",
+                            Category::Infra,
+                            ID,
+                            0.94,
+                        )
+                        .with_evidence("private-table-location", 0.0),
+                    );
+                }
                 segments(
                     lex,
                     text,
@@ -436,7 +668,9 @@ impl Recognizer for Paths {
             covered.push((m.start(), m.end()));
         }
         for m in self.relative.find_iter(text) {
-            if covered.iter().any(|&(s, e)| m.start() < e && s < m.end())
+            // Covered absolute paths come from a single ordered, disjoint scan.
+            let next = covered.partition_point(|&(_, end)| end <= m.start());
+            if covered.get(next).is_some_and(|&(start, _)| start < m.end())
                 || !boundary_ok(text, m.start())
             {
                 continue;

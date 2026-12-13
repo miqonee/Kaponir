@@ -38,7 +38,48 @@ impl Web {
 }
 
 fn overlaps(spans: &[(usize, usize)], a: usize, b: usize) -> bool {
-    spans.iter().any(|&(s, e)| a < e && s < b)
+    // Each list comes from one non-overlapping regex iterator. Mixing
+    // e-mail and URL spans in one list would break the ordering here.
+    let next = spans.partition_point(|&(_, end)| end <= a);
+    spans.get(next).is_some_and(|&(start, _)| start < b)
+}
+
+// DNS labels cannot contain whitespace. Skip words with no dot before
+// running the full Unicode label expression. Keep offsets in the original
+// document so adjacent URL paths and surrounding punctuation work as before.
+fn dotted_words(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut offset = 0;
+    text.split_inclusive(char::is_whitespace)
+        .filter_map(move |part| {
+            let start = offset;
+            offset += part.len();
+            let token = part.trim_end();
+            let dot = token.find('.')?;
+            (dot + 1 < token.len()).then_some((start, token))
+        })
+}
+
+fn hosts<'a>(pattern: &'a Regex, text: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
+    dotted_words(text).flat_map(move |(start, token)| {
+        pattern
+            .find_iter(token)
+            .map(move |m| (start + m.start(), start + m.end()))
+    })
+}
+
+fn email_matches<'a>(
+    pattern: &'a Regex,
+    text: &'a str,
+) -> impl Iterator<Item = (usize, usize, usize)> + 'a {
+    dotted_words(text)
+        .filter(|(_, token)| token.contains('@'))
+        .flat_map(move |(start, token)| {
+            pattern.captures_iter(token).map(move |cap| {
+                let m = cap.get(0).expect("match");
+                let dom = cap.get(1).expect("domain");
+                (start + m.start(), start + dom.start(), start + m.end())
+            })
+        })
 }
 
 /// Разбор хоста. Возвращает `false`, если строка не похожа на хост (нет известного TLD).
@@ -110,10 +151,24 @@ fn host(
         }
     }
 
+    // In-cluster default DNS name of the Kubernetes API, with no tenant or
+    // custom namespace. Explicit corporate domains above retain precedence.
+    if lower == "kubernetes.default.svc" && lex.internal_suffixes.contains("svc.cluster.local") {
+        return true;
+    }
     if let Some(k) = (1..=n)
         .rev()
         .find(|&k| lex.internal_suffixes.contains(&join(k)))
     {
+        if n > k + 1 && private_dns_label(text, hs) {
+            out.push(
+                Candidate::new(hs, he, "HOST", Category::Infra, ID, 0.94)
+                    .dns()
+                    .canonical(lower)
+                    .with_evidence("private-dns-name", 0.0),
+            );
+            return true;
+        }
         for &(a, b) in &labels[..n - k] {
             push_slots(lex, text, a, b, &sub("HOST", 0.75), out);
         }
@@ -141,6 +196,15 @@ fn host(
     let reg = n - k - 1;
     let registrable = join(k + 1);
     let public = lex.public_domains.contains(&registrable) || lex.public_domains.contains(&lower);
+    if !public && reg > 0 && names[reg] != "example" && private_dns_label(text, hs) {
+        out.push(
+            Candidate::new(hs, he, "HOST", Category::Infra, ID, 0.94)
+                .dns()
+                .canonical(lower)
+                .with_evidence("private-dns-name", 0.0),
+        );
+        return true;
+    }
     let (dom_prior, sub_prior) = if public { (0.0, 0.6) } else { (0.65, 0.65) };
     if !public {
         let (a, b) = labels[reg];
@@ -155,6 +219,68 @@ fn host(
         push_slots(lex, text, a, b, &sub("SUB", sub_prior), out);
     }
     true
+}
+
+fn private_dns_label(text: &str, start: usize) -> bool {
+    static ROLE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:(?:private|internal) (?:dns(?: name| zone)?|hostname|host|server)|",
+            r"(?:частн(?:ая|ое|ый|ой)|внутренн(?:ей|яя|ее|ий)) (?:dns(?:[- ]зон[аеы])?|имя|хост|",
+            r"сервер(?: (?:кэша|приложений|почты|печати|файлов|БД))?))",
+            r"(?:[ \t]*[:=][ \t]*|[ \t]+)['\x22\x60]?\z"
+        ))
+        .expect("private DNS role")
+    });
+    let left = kaponir_core::engine::ceil_boundary(text, start.saturating_sub(96));
+    ROLE.is_match(&text[left..start])
+}
+
+/// A named REST/SOAP method within an API setting. Check the complete
+/// assignment, including scalar boundaries. A query, userinfo, or extra
+/// path component disqualifies the exception.
+pub(super) fn api_operation(text: &str, start: usize, end: usize) -> bool {
+    let name = &text[start..end];
+    if !(8..=64).contains(&name.len())
+        || !(name.ends_with("REST") || name.ends_with("SOAP"))
+        || !name.as_bytes()[0].is_ascii_uppercase()
+        || !name.bytes().all(|b| b.is_ascii_alphabetic())
+        || !name.bytes().any(|b| b.is_ascii_lowercase())
+    {
+        return false;
+    }
+    let from = kaponir_core::engine::ceil_boundary(text, start.saturating_sub(340));
+    let before = &text[from..start];
+    let Some((key, addr)) = before.rsplit_once("https://") else {
+        return false;
+    };
+    let Some((host, port)) = addr.strip_suffix('/').and_then(|a| a.rsplit_once(':')) else {
+        return false;
+    };
+    if !host.contains('.')
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+        || !port.parse::<u16>().is_ok_and(|n| n > 0)
+    {
+        return false;
+    }
+    let Some(quote @ ('\x22' | '\'')) = key.chars().last() else {
+        return false;
+    };
+    if !text[end..].starts_with(quote) {
+        return false;
+    }
+    let key = key[..key.len() - 1].trim_end();
+    let Some(field) = key.strip_suffix("=>").or_else(|| key.strip_suffix('=')) else {
+        return false;
+    };
+    let field = field
+        .trim_end()
+        .rsplit([' ', '\n', '\t'])
+        .next()
+        .unwrap_or_default()
+        .trim_matches(['\x22', '\'']);
+    matches!(field, "api_url" | "base_url")
 }
 
 /// Сегменты пути URL / образа контейнера / scp-пути.
@@ -172,10 +298,26 @@ fn url_path(lex: &Lexicon, text: &str, start: usize, end: usize, out: &mut Vec<C
         None => (path, None),
     };
     let mut pos = start;
+    let mut previous = "";
     for seg in p.split('/') {
-        if !seg.is_empty() {
+        // An opaque session ID can be split into a public prefix and a
+        // high-entropy suffix. Keep both parts together at this URL position.
+        if previous == "session"
+            && seg.strip_prefix("ses_").is_some_and(|id| {
+                id.len() == 26
+                    && id.bytes().all(|b| b.is_ascii_alphanumeric())
+                    && id.bytes().any(|b| b.is_ascii_digit())
+                    && id.bytes().any(|b| b.is_ascii_alphabetic())
+            })
+        {
+            out.push(
+                Candidate::new(pos, pos + seg.len(), "ID", Category::Identity, ID, 0.95)
+                    .with_evidence("session-url", 0.0),
+            );
+        } else if !seg.is_empty() && !api_operation(text, pos, pos + seg.len()) {
             push_slots(lex, text, pos, pos + seg.len(), &slot, out);
         }
+        previous = seg;
         pos += seg.len() + 1;
     }
     let Some(qi) = query else {
@@ -224,6 +366,49 @@ fn path_tail(text: &str, from: usize) -> usize {
     trim_trailing(&rest[..len])
 }
 
+// Desktop extension IDs share the syntax of e-mail addresses. A suffix
+// is insufficient evidence. Require a complete directory entry, a listing
+// and either an extension role or two independent cache markers. A configured
+// corporate domain always has priority in the caller.
+fn desktop_extension(text: &str, start: usize, end: usize, local: &str, domain: &str) -> bool {
+    if !text[..start].ends_with('\n')
+        || !text[end..].starts_with(['\n', '\r'])
+        || !local
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return false;
+    }
+    let from = kaponir_core::engine::ceil_boundary(text, start.saturating_sub(256));
+    let to = kaponir_core::engine::floor_boundary(text, (end + 256).min(text.len()));
+    let left = &text[from..start];
+    let right = &text[end..to];
+    let parent = left
+        .lines()
+        .zip(left.lines().skip(1))
+        .any(|(a, b)| a == "." && b == "..");
+    let cache = right.contains("-cache.") || right.contains("_cache");
+    let extension = local.ends_with("-indicator") && (parent || cache)
+        || domain
+            .strip_suffix(".github.com")
+            .is_some_and(|s| !s.contains('.') && s != "noreply")
+            && (local.ends_with("-clipboard") && parent
+                || left.contains(".cache") && right.contains("_cache_db"));
+    extension
+        && left
+            .lines()
+            .rev()
+            .chain(right.lines())
+            .filter(|s| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            })
+            .take(4)
+            .count()
+            == 4
+}
+
 impl Recognizer for Web {
     fn id(&self) -> &str {
         ID
@@ -232,19 +417,23 @@ impl Recognizer for Web {
     fn analyze(&self, input: &Input<'_>, ctx: &AnalyzeCtx<'_>, out: &mut Vec<Candidate>) {
         let text = input.text;
         let lex = ctx.lexicon;
-        let mut covered: Vec<(usize, usize)> = Vec::new();
+        let mut mail_spans = Vec::new();
 
-        for cap in self.email.captures_iter(text) {
-            let m = cap.get(0).expect("match");
-            let dom = cap.get(1).expect("domain");
-            if char_before(text, m.start()).is_some_and(|c| is_ident(c) || c == '/' || c == ':') {
+        let dotted = text.contains('.');
+        let mail_text = if dotted && text.contains('@') {
+            text
+        } else {
+            ""
+        };
+        for (start, dom, end) in email_matches(&self.email, mail_text) {
+            if char_before(text, start).is_some_and(|c| is_ident(c) || c == '/' || c == ':') {
                 continue;
             }
-            let local = &text[m.start()..dom.start() - 1];
+            let local = &text[start..dom - 1];
             if local.eq_ignore_ascii_case("git") || local.starts_with('.') {
                 continue;
             }
-            let domain = dom.as_str().to_lowercase();
+            let domain = text[dom..end].to_lowercase();
             let corp = lex
                 .corp_domains
                 .iter()
@@ -256,18 +445,23 @@ impl Recognizer for Web {
             {
                 continue;
             }
+            if !corp && desktop_extension(text, start, end, local, &domain) {
+                continue;
+            }
             let prior = if corp { 0.97 } else { 0.9 };
             out.push(
-                Candidate::new(m.start(), m.end(), "EMAIL", Category::Contact, ID, prior)
-                    .canonical(m.as_str().to_lowercase()),
+                Candidate::new(start, end, "EMAIL", Category::Contact, ID, prior)
+                    .canonical(text[start..end].to_lowercase()),
             );
-            covered.push((m.start(), m.end()));
+            mail_spans.push((start, end));
         }
 
-        for cap in self.url.captures_iter(text) {
+        let mut url_spans = Vec::new();
+        let urls = if text.contains("://") { text } else { "" };
+        for cap in self.url.captures_iter(urls) {
             let m = cap.get(0).expect("match");
             let rest = cap.get(2).expect("rest");
-            if overlaps(&covered, m.start(), m.end()) {
+            if overlaps(&mail_spans, m.start(), m.end()) {
                 continue;
             }
             let end = rest.start() + trim_trailing(rest.as_str());
@@ -322,12 +516,15 @@ impl Recognizer for Web {
             if auth_len < body.len() {
                 url_path(lex, text, rest.start() + auth_len, end, out);
             }
-            covered.push((m.start(), end));
+            url_spans.push((m.start(), end));
         }
 
-        for m in self.host.find_iter(text) {
-            let (hs, he) = (m.start(), m.end());
-            if overlaps(&covered, hs, he) {
+        if !dotted {
+            return;
+        }
+        let mut previous_end = 0;
+        for (hs, he) in hosts(&self.host, text) {
+            if hs < previous_end || overlaps(&mail_spans, hs, he) || overlaps(&url_spans, hs, he) {
                 continue;
             }
             let before = char_before(text, hs);
@@ -358,7 +555,7 @@ impl Recognizer for Web {
                 url_path(lex, text, end + 1, end + 1 + tail, out);
                 end += 1 + tail;
             }
-            covered.push((hs, end));
+            previous_end = end;
         }
     }
 }
@@ -366,6 +563,52 @@ impl Recognizer for Web {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn segmented_host_scan_matches_the_full_unicode_scan() {
+        let web = Web::new();
+        let fragments = [
+            "alpha.beta",
+            "юзер@север.рф",
+            "abc+x@alpha.beta",
+            "user@a.b,test@b.c",
+            "arm.рф",
+            ".leading",
+            "lead.",
+            "z",
+            "...",
+            "例子.测试",
+            "10.0.3.1",
+            "a.b,c.d",
+            "host.aa:/path/z.z",
+            "k8s.cluster.local",
+            "@e.org?q=x.y",
+            "",
+            "a.-q",
+            "x.y.",
+        ];
+        for separator in ["", "\t", "\r\n", "\u{2009}", " ", "🧩", "\u{2028}"] {
+            let text = fragments.join(separator);
+            let full: Vec<_> = web
+                .host
+                .find_iter(&text)
+                .map(|m| (m.start(), m.end()))
+                .collect();
+            assert_eq!(hosts(&web.host, &text).collect::<Vec<_>>(), full);
+            let full_mail: Vec<_> = web
+                .email
+                .captures_iter(&text)
+                .map(|cap| {
+                    let m = cap.get(0).unwrap();
+                    (m.start(), cap.get(1).unwrap().start(), m.end())
+                })
+                .collect();
+            assert_eq!(
+                email_matches(&web.email, &text).collect::<Vec<_>>(),
+                full_mail
+            );
+        }
+    }
 
     fn lex() -> Lexicon {
         let mut l = Lexicon::default();
