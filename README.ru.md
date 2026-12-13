@@ -118,6 +118,27 @@ kaponir ui --no-open
 
 Обработка файлов, `--dry-run` и настройка клиентов прокси описаны в [справочнике CLI](docs/COMMANDS.md).
 
+### Kaponir Connect для агентов и чатов в браузере
+
+Авторизация у поставщика остаётся в клиенте. Поддерживаемый текст поступает на выбранный
+сервер Community или Enterprise для маскирования. Для работающей локальной службы
+установите Node.js 22.13+ и выполните из корня исходников следующие команды. Введите
+токен Kaponir в скрытом поле мастера.
+
+```sh
+npm install -g ./connect
+kpn setup --server http://127.0.0.1:8787
+kpn install claude
+kpn check
+```
+
+В пилот вошли Claude Code, Codex CLI, Copilot CLI, Antigravity CLI, OpenCode,
+DeepSeek Harness, MCP, ACP и настольные расширения для Chromium и Firefox.
+В Codex и Antigravity нативные обработчики останавливают чувствительный ввод.
+Для автоматической замены запроса используйте ACP. Если OpenCode и dsh работают
+только через шлюз Kaponir, плагин необязателен.
+[Установка и ограничения](docs/CONNECT.md) · [Проверки](connect/test/README.md)
+
 ### Прокси для существующего клиента
 
 ```bash

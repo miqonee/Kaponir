@@ -1,0 +1,6 @@
+/* Loaded only on sites the user selected. Do not rely on page styles for isolation. */
+[data-kaponir-hidden] { display: none !important }
+[data-kaponir-guard] { visibility: hidden !important; pointer-events: none !important }
+[data-kaponir-host] { display: block !important; min-width: 0 !important; width: 100% !important; max-width: none !important; box-sizing: border-box !important; flex: 1 1 auto !important; overflow: visible !important }
+[data-kaponir-host][hidden] { display: none !important }
+[data-kaponir-host="warning"] { position: fixed !important; width: min(390px, 95vw) !important; bottom: 15px !important; right: 12px !important; z-index: 2147483647 !important }

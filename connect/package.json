@@ -1,0 +1,14 @@
+{
+  "name": "@kaponir/connect",
+  "version": "0.1.0",
+  "description": "Kaponir Community and Enterprise adapters for coding agents and browser chats",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": { "node": ">=22.13" },
+  "bin": { "kpn": "./bin/kpn.mjs", "kaponir-connect": "./bin/kpn.mjs" },
+  "files": ["bin", "lib", "clients", "browser", "README.md", "LICENSE"],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "build:browser": "node browser/build.mjs"
+  }
+}

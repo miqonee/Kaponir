@@ -1,0 +1,8 @@
+{
+  "type": "object",
+  "properties": {
+    "Server": { "type": "string", "title": "Approved Kaponir HTTPS address" },
+    "Sites": { "type": "array", "items": { "type": "string" }, "title": "Allowed chat IDs" },
+    "NativeOnly": { "type": "boolean", "title": "Require the local credential store" }
+  }
+}

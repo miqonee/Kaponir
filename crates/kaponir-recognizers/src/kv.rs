@@ -494,6 +494,37 @@ impl Recognizer for KeyValue {
     }
 
     fn analyze(&self, input: &Input<'_>, ctx: &AnalyzeCtx<'_>, out: &mut Vec<Candidate>) {
+        self.scan(input, ctx, out, true);
+    }
+}
+
+// Map decoded UTF-8 boundaries back to the exact spelling in the enclosing JSON
+// string. A supplementary code point written as a surrogate pair spans 12 bytes.
+fn encoded_offsets(raw: &str, decoded: &str, start: usize) -> Vec<usize> {
+    let mut offsets = vec![start; decoded.len() + 1];
+    let mut pos = 0;
+    for (index, ch) in decoded.char_indices() {
+        offsets[index] = start + pos;
+        pos += if raw[pos..].starts_with(r"\u") {
+            if ch.len_utf16() == 2 { 12 } else { 6 }
+        } else if raw[pos..].starts_with('\\') {
+            2
+        } else {
+            ch.len_utf8()
+        };
+    }
+    offsets[decoded.len()] = start + pos;
+    offsets
+}
+
+impl KeyValue {
+    fn scan(
+        &self,
+        input: &Input<'_>,
+        ctx: &AnalyzeCtx<'_>,
+        out: &mut Vec<Candidate>,
+        nested: bool,
+    ) {
         let text = input.text;
         let lex = ctx.lexicon;
         let json_document = input.format == Format::Json
@@ -526,6 +557,28 @@ impl Recognizer for KeyValue {
             let key = cap.get(1).expect("key");
             let val = cap.get(2).expect("value");
             self.emit(lex, key.as_str(), val.start(), val.end(), text, out);
+            // Agent title/summarization requests may contain a JSON transcript
+            // inside a text field. An escaped newline is a word character to the
+            // outer regex. Examine one decoded layer without reserializing it.
+            let raw = val.as_str();
+            if nested
+                && raw.contains('\\')
+                && (raw.contains([':', '=']) || raw.contains(r"\u"))
+                && !kind_for_key(lex, key.as_str()).is_some_and(|kind| key_kind_class(kind).1)
+                && let Ok(inner) =
+                    serde_json::from_str::<String>(&text[val.start() - 1..=val.end()])
+            {
+                let mut found = Vec::new();
+                self.scan(&Input::text(&inner), ctx, &mut found, false);
+                if found.iter().any(|c| c.hard) {
+                    let offsets = encoded_offsets(raw, &inner, val.start());
+                    for mut c in found.into_iter().filter(|c| c.hard) {
+                        c.start = offsets[c.start];
+                        c.end = offsets[c.end];
+                        out.push(c);
+                    }
+                }
+            }
         }
         for cap in self.xml.captures_iter(text) {
             let (open, close) = (cap.get(1).expect("open"), cap.get(3).expect("close"));
@@ -639,6 +692,20 @@ mod tests {
         out.into_iter()
             .map(|c| (c.kind.clone(), text[c.start..c.end].to_string()))
             .collect()
+    }
+
+    #[test]
+    fn credentials_in_serialized_agent_messages_keep_encoded_offsets() {
+        let text = r#"Title for [{"seq":8,"text":"Почта \ud83d\udc4b\npassword: Synthetic-Private-42!\ntoken=\"two words\""}]"#;
+        let f = found(text);
+        assert!(
+            f.contains(&("SECRET".into(), "Synthetic-Private-42!".into())),
+            "{f:?}"
+        );
+        assert!(f.contains(&("SECRET".into(), "two words".into())), "{f:?}");
+        let text = r#"{"text":"message\r\npass\u0077ord: ab\u0021cd"}"#;
+        assert!(found(text).contains(&("SECRET".into(), r"ab\u0021cd".into())));
+        assert!(found(r#"{"text":"\nnotpassword: visible"}"#).is_empty());
     }
 
     #[test]

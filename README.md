@@ -115,6 +115,26 @@ with synthetic data.
 
 For file processing, `--dry-run`, and proxy client setup, see the [CLI reference](docs/COMMANDS.md).
 
+### Kaponir Connect for agents and browser chats
+
+Keep the client's provider login and send supported text to a trusted Community
+or Enterprise service for masking. With Node.js 22.13+ and a running local service,
+run these commands from a checkout and enter the Kaponir token at the prompt.
+
+```sh
+npm install -g ./connect
+kpn setup --server http://127.0.0.1:8787
+kpn install claude
+kpn check
+```
+
+The pilot includes Claude Code, Codex CLI, Copilot CLI, Antigravity CLI, OpenCode,
+DeepSeek Harness, MCP, ACP and desktop extensions for Chromium and Firefox.
+Native Codex and Antigravity hooks block sensitive input. Use ACP for automatic
+prompt replacement. OpenCode and dsh need no plugin for traffic already going
+through Kaponir. [Installation, scope and limits](docs/CONNECT.md) ·
+[Tests](connect/test/README.md)
+
 ### Proxy for an existing client
 
 ```bash

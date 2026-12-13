@@ -46,6 +46,13 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test Connect adapters and local distribution
+        run: |
+          node --test connect/test/*.test.mjs
+          python3 connect/release/package.py --output "$RUNNER_TEMP/connect-packages"
       - run: python3 -m unittest discover -s scripts -p 'test_*.py'
       - run: python3 -B tests/community_compose_update_test.py -q
       - run: python3 -B tests/community_compose_activate_test.py -q
@@ -57,6 +64,7 @@ jobs:
             node --check "$script"
           done
       - run: cargo build --locked --release -p kaponir-cli
+      - run: python3 connect/test/live_mcp.py --community "$PWD/target/release/kaponir"
       - run: python3 -B tests/community_release_identity_check.py target/release/kaponir
       - name: OCR proxy regression
         run: |
@@ -73,7 +81,12 @@ jobs:
           python3 -m venv "$browser_venv"
           browser_python="$browser_venv/bin/python"
           "$browser_python" -m pip install playwright
-          "$browser_python" -m playwright install --with-deps chromium
+          "$browser_python" -m playwright install --with-deps chromium firefox
+          for family in chromium firefox; do
+            binary=$("$browser_python" -c "from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.$family.executable_path); p.stop()")
+            "$browser_python" connect/test/live_browser.py --family "$family" --binary "$binary" --community "$PWD/target/release/kaponir"
+            "$browser_python" connect/test/live_browser.py --family "$family" --binary "$binary" --community "$PWD/target/release/kaponir" --native
+          done
           "$browser_python" scripts/validate_overview_performance.py
           "$browser_python" scripts/validate_console.py target/release/kaponir --output artifacts/console
           "$browser_python" scripts/validate_learning.py target/release/kaponir --output artifacts/learning

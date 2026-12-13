@@ -1,0 +1,134 @@
+import { serverAddress, check, Closed, fault } from './lib/core.mjs'
+import { sites, match } from './sites.mjs'
+
+const api = globalThis.browser?.runtime?.getBrowserInfo ? globalThis.browser : chrome
+const $ = id => document.getElementById(id)
+const form = $('setup')
+const key = $('key')
+const browser = api.runtime.getURL('').startsWith('moz-extension:') ? 'firefox' : 'chrome'
+$('command').textContent = 'kpn native-install ' + browser + ' ' + api.runtime.id
+$('native-note').textContent = browser === 'firefox' ? 'Для Firefox используйте идентификатор подписанной сборки.' :
+  'Для Chromium, Edge или Brave замените chrome на chromium, edge или brave соответственно.'
+
+function error(err) {
+  const messages = {
+    invalid_server: 'Проверьте адрес сервера, включая протокол.',
+    https_required: 'Для удалённого сервера требуется HTTPS.',
+    access_denied: 'Сервер отклонил ключ. Проверьте права и срок действия.',
+    permission_required: 'Для подключения разрешите доступ к выбранным адресам.',
+    native_unavailable: 'Проверьте установку локального приложения и его привязку к браузеру.',
+    managed_policy: 'Параметры не соответствуют настройкам организации.',
+    invalid_policy: 'Не удалось прочитать настройки организации.',
+    invalid_sites: 'Выберите хотя бы один сайт.',
+    probe_failed: 'Проверочная строка вернулась без маскирования. Подключение остановлено.'
+  }
+  $('result').className = 'error'
+  $('result').textContent = messages[fault(err)] || 'Не удалось проверить подключение. Проверьте доступ к Kaponir и настройки браузера. (' + fault(err) + ')'
+}
+
+async function request(data) {
+  const result = await api.runtime.sendMessage(data)
+  if (!result?.ok) throw new Closed(result?.error)
+  return result
+}
+
+function choose() {
+  const native = form.elements.mode.value === 'native'
+  $('manual').hidden = native
+  $('native').hidden = !native
+  $('server').required = key.required = !native
+  if (native) key.value = ''
+}
+
+async function load() {
+  const { policy, profile, connected } = await request({ action: 'settings' })
+  $('state').textContent = connected ? 'Настроено' : profile ? 'Нужен ключ' : 'Нет подключения'
+  $('state').className = connected ? 'online' : ''
+  $('policy').hidden = !Object.keys(policy).length
+  $('disconnect').hidden = !profile
+  form.elements.mode.value = policy.NativeOnly || profile?.native ? 'native' : 'server'
+  form.elements.mode[0].disabled = !!policy.NativeOnly
+  $('server').value = policy.Server || profile?.server || ''
+  $('server').readOnly = !!policy.Server
+  $('sites').replaceChildren()
+  for (const site of sites) {
+    const check = document.createElement('input')
+    const label = document.createElement('label')
+    const host = document.createElement('small')
+    check.type = 'checkbox'
+    check.value = site.id
+    check.disabled = policy.Sites && !policy.Sites.includes(site.id)
+    check.checked = !check.disabled && (!profile || profile.sites.includes(site.id))
+    host.textContent = new URL(site.origin).hostname
+    label.append(check, site.name, host)
+    $('sites').append(label)
+  }
+  choose()
+  $('save').disabled = false
+}
+
+function granted(profile) {
+  if (!profile) return []
+  const hosts = sites.filter(s => profile.sites.includes(s.id)).map(s => match(s.origin))
+  if (!profile.native) hosts.push(match(profile.server))
+  return hosts
+}
+
+async function revokeUnused(keep = []) {
+  const origins = (await api.permissions.getAll()).origins.filter(o => !keep.includes(o))
+  if (origins.length) await api.permissions.remove({ origins })
+}
+
+form.addEventListener('change', choose)
+form.addEventListener('submit', async event => {
+  event.preventDefault()
+  $('save').disabled = true
+  $('result').className = ''
+  $('result').textContent = 'Проверяем маскирование на тестовом адресе…'
+  try {
+    const selected = [...$('sites').querySelectorAll('input:checked')].map(el => el.value)
+    check(selected.length, 'invalid_sites')
+    const native = form.elements.mode.value === 'native'
+    const origins = sites.filter(s => selected.includes(s.id)).map(s => match(s.origin))
+    const server = native ? undefined : serverAddress($('server').value.trim())
+    if (!native) origins.push(match(server))
+    check(await api.permissions.request({ origins }), 'permission_required')
+    const { profile } = await request({ action: 'configure', native, sites: selected, server, key: key.value.trim() })
+    key.value = ''
+    await revokeUnused(origins)
+    await load()
+    $('result').textContent = 'Проверка пройдена. Подключено к ' + profile.server + '. Обновите открытые вкладки чатов.'
+  } catch (err) {
+    key.value = ''
+    // Release permissions for an unsuccessful pairing. A previous working
+    // connection must keep its own grants if the new credential is rejected.
+    try {
+      const { profile } = await request({ action: 'settings' })
+      await revokeUnused(granted(profile))
+    } catch { /* Keep the original diagnostic if permissions changed concurrently. */ }
+    error(err)
+  } finally { $('save').disabled = false }
+})
+
+$('disconnect').onclick = async () => {
+  try {
+    await request({ action: 'disconnect' })
+    await revokeUnused()
+    key.value = ''
+    $('result').className = ''
+    $('result').textContent = 'Защита отключена. Обновите открытые вкладки.'
+    await load()
+  } catch (err) { error(err) }
+}
+
+api.storage.onChanged.addListener((_changes, area) => {
+  if (area !== 'managed') return
+  $('save').disabled = true
+  key.value = ''
+  load().then(() => {
+    $('result').textContent = 'Правила организации изменились. Подключитесь заново.'
+  }).catch(error)
+})
+
+$('save').disabled = true
+load().then(() => { $('result').textContent = '' }).catch(error)

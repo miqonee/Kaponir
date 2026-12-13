@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="frame.css">
+  <title>Защищённое поле Kaponir</title>
+</head>
+<body>
+  <main id="compose" hidden>
+    <textarea id="draft" rows="1" placeholder="Сообщение…" aria-label="Защищённое сообщение" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" disabled></textarea>
+    <footer>
+      <button type="button" id="options" title="Настройки подключения">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linejoin="round" d="M12 2 3.5 5v6c0 6 5 9 8.5 11 3.5-2 8.5-5 8.5-11V5Z"/><path d="m8 11 3 3 5-5"/></svg>
+        Kaponir
+      </button>
+      <span id="status" role="status"></span>
+      <button type="button" id="send" aria-label="Отправить" title="Отправить (Enter)" disabled>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V4M5 11l7-7 7 7"/></svg>
+      </button>
+    </footer>
+  </main>
+  <div id="text" hidden dir="auto"></div>
+  <script type="module" src="frame.mjs"></script>
+</body>
+</html>

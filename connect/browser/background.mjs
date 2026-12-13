@@ -1,0 +1,199 @@
+import { check, Closed, digest, fault, probe, protector, serverAddress, sidecar } from './lib/core.mjs'
+import { match, nativeName, sites, siteFor, validPolicy } from './sites.mjs'
+
+const api = globalThis.browser?.runtime?.getBrowserInfo ? globalThis.browser : chrome
+const local = api.storage.local
+const memory = api.storage.session
+const plugin = 'kaponir-connect'
+const options = api.runtime.getURL('options.html')
+const frame = api.runtime.getURL('frame.html')
+const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/
+const top = (tab, data) => api.tabs.sendMessage(tab, { ...data, kpn: true }, { frameId: 0 })
+
+async function policy() {
+  // Firefox reports an error for a missing optional managed storage manifest.
+  try {
+    const data = await api.storage.managed.get(null)
+    check(validPolicy(data), 'invalid_policy')
+    if (data.Server) serverAddress(data.Server)
+    return data
+  } catch (err) {
+    if (/not found|not managed|not set|no managed|manifest.*missing/i.test(err.message)) return {}
+    throw new Closed('invalid_policy')
+  }
+}
+
+async function validate(profile) {
+  const rules = await policy()
+  check(profile && uuid.test(profile.id) && typeof profile.native === 'boolean' &&
+    profile.server === serverAddress(profile.server) &&
+    Array.isArray(profile.sites) && profile.sites.length > 0 && profile.sites.every(id => sites.some(s => s.id === id)),
+  'setup_required')
+  check((!rules.Server || profile.server === serverAddress(rules.Server)) &&
+    (!rules.NativeOnly || profile.native) &&
+    (!rules.Sites || profile.sites.every(id => rules.Sites.includes(id))), 'managed_policy')
+  return profile
+}
+
+async function current() {
+  return validate((await local.get('profile')).profile)
+}
+
+const matches = profile => sites.filter(s => profile.sites.includes(s.id)).map(s => match(s.origin))
+async function access(profile) {
+  const origins = matches(profile)
+  if (!profile.native) origins.push(match(profile.server))
+  check(await api.permissions.contains({ origins }), 'permission_required')
+}
+
+async function native(data) {
+  const result = await api.runtime.sendNativeMessage(nativeName, data).catch(() => {
+    throw new Closed('native_unavailable')
+  })
+  if (!result?.ok) throw new Closed(result?.error || 'native_unavailable')
+  return result
+}
+
+async function inject(profile) {
+  const existing = await api.scripting.getRegisteredContentScripts({ ids: [plugin] })
+  if (!profile) {
+    if (existing.length) await api.scripting.unregisterContentScripts({ ids: [plugin] })
+    return
+  }
+  const params = { id: plugin, matches: matches(profile), js: ['content.js'], css: ['guard.css'],
+    runAt: 'document_start', allFrames: false, persistAcrossSessions: true }
+  if (existing.length) await api.scripting.updateContentScripts([params])
+  else await api.scripting.registerContentScripts([params])
+}
+
+async function configure(data) {
+  const profile = { id: crypto.randomUUID(), native: data.native === true, sites: data.sites }
+  if (profile.native) {
+    const info = await native({ action: 'probe' })
+    profile.server = info.server
+    profile.host = info.profile
+  } else profile.server = serverAddress(data.server)
+  await validate(profile)
+  await access(profile)
+  if (!profile.native) await probe(sidecar({ server: profile.server, key: data.key }))
+  await inject(profile)
+  await memory.clear()
+  if (!profile.native) await memory.set({ sessionKey: { id: profile.id, key: data.key } })
+  await local.set({ profile })
+  return { profile }
+}
+
+async function settings(data) {
+  if (data.action === 'settings') {
+    const { profile } = await local.get('profile')
+    const { sessionKey } = await memory.get('sessionKey')
+    return { profile, policy: await policy(), connected: !!profile && (profile.native || profile.id === sessionKey?.id) }
+  }
+  if (data.action === 'configure') return configure(data)
+  if (data.action === 'disconnect') {
+    await memory.clear()
+    await local.remove('profile')
+    await inject(null)
+    return {}
+  }
+  throw new Closed('invalid_action')
+}
+
+// No original values go through the site's isolated content script, page DOM,
+// web messages or page event handlers. Only the extension document gets display().
+const receiptKey = (tab, scope) => 'receipts-' + tab + '-' + scope
+
+async function transform(profile, tab, scope, action, text) {
+  if (profile.native) return native({ action, session: scope, profile: profile.host, text })
+  const { sessionKey } = await memory.get('sessionKey')
+  check(sessionKey?.id === profile.id, 'setup_required')
+  const binding = await digest(JSON.stringify([profile.id, profile.server, sessionKey.key]))
+  const store = receiptKey(tab, scope)
+  const receipts = new Map((await memory.get(store))[store] ?? [])
+  const p = protector(sidecar({ server: profile.server, key: sessionKey.key }),
+    'browser-' + scope, binding, receipts)
+  if (action === 'display') return { text: await p.display(text) }
+  const masked = await p.mask(text, { display: true })
+  check((await current()).id === profile.id, 'profile_changed')
+  await memory.set({ [store]: [...receipts] })
+  return { text: masked, tokens: [...receipts.keys()] }
+}
+
+async function handler(data, sender) {
+  check(sender.id === api.runtime.id && typeof data?.action === 'string', 'access_denied')
+  if (sender.url === options && !sender.frameId) return settings(data)
+  const tab = sender.tab?.id
+  check(Number.isInteger(tab) && tab >= 0, 'access_denied')
+  if (sender.frameId === 0) {
+    const site = siteFor(sender.url)
+    check(site, 'access_denied')
+    if (data.action === 'release' && uuid.test(data.scope)) {
+      await memory.remove(receiptKey(tab, data.scope))
+      return {}
+    }
+    const p = await current()
+    check(p.sites.includes(site.id), 'site_disabled')
+    if (data.action === 'bind') {
+      await access(p)
+      return { id: p.id, site: site.id }
+    }
+    if (data.action === 'refresh' && Number.isInteger(data.id) && data.id > 0) {
+      await api.tabs.sendMessage(tab, { refresh: true, slot: data.slot }, { frameId: data.id })
+      return {}
+    }
+    throw new Closed('invalid_action')
+  }
+  // External pages can embed a web-accessible frame. Only an instance in the
+  // closed shadow root with a matching, live capability may request operations.
+  check(sender.frameId > 0 && sender.url?.split('#')[0] === frame && uuid.test(data.slot), 'access_denied')
+  const read = () => top(tab, { ask: 'resolve', slot: data.slot, frame: sender.frameId })
+  const ctx = await read()
+  check(uuid.test(ctx?.scope) && ctx.active, 'chat_changed')
+  if (data.action === 'size') {
+    check(Number.isFinite(data.height), 'invalid_size')
+    return top(tab, { ask: 'size', slot: data.slot, height: Math.min(1800, Math.max(18, data.height)),
+      visible: data.visible === true, frame: sender.frameId })
+  }
+  if (data.action === 'options') {
+    await api.runtime.openOptionsPage()
+    return {}
+  }
+  if (data.action === 'open' && ctx.kind === 'warning') {
+    return { kind: 'warning', unavailable: !ctx.profile || !ctx.site }
+  }
+  const p = await current()
+  check(ctx.profile === p.id && p.sites.includes(ctx.site), 'profile_changed')
+  await access(p)
+  if (data.action === 'open') {
+    const connected = p.native || (await memory.get('sessionKey')).sessionKey?.id === p.id
+    return { kind: ctx.kind, site: ctx.site, server: p.server, connected }
+  }
+  check(ctx.kind === 'compose' && data.action === 'mask' ||
+    ctx.kind === 'view' && data.action === 'display', 'access_denied')
+  const result = await transform(p, tab, ctx.scope, data.action, ctx.kind === 'compose' ? data.text : ctx.text)
+  const active = await read()
+  check(active?.active && active.scope === ctx.scope && active.profile === p.id &&
+    active.text === ctx.text && (await current()).id === p.id, 'chat_changed')
+  if (ctx.kind === 'view') return { text: result.text, changed: result.text !== ctx.text }
+  check(typeof result.text === 'string' && result.text.trim(), 'invalid_mask')
+  const sent = await top(tab, { ask: 'deliver', slot: data.slot, frame: sender.frameId, scope: ctx.scope,
+    text: result.text, tokens: result.tokens })
+  check(sent?.ok, sent?.error || 'send_blocked')
+  return {}
+}
+
+api.runtime.onMessage.addListener((data, sender, respond) => {
+  handler(data, sender).then(value => respond({ ok: true, ...value }), err => respond({ ok: false, error: fault(err) }))
+  return true
+})
+api.action.onClicked.addListener(() => api.runtime.openOptionsPage())
+api.runtime.onInstalled.addListener(({ reason }) => {
+  if (reason === 'install') api.runtime.openOptionsPage()
+})
+
+api.tabs.onRemoved.addListener(tab => {
+  memory.get(null).then(all => {
+    const keys = Object.keys(all).filter(key => key.startsWith(receiptKey(tab, '')))
+    if (keys.length) return memory.remove(keys)
+  }).catch(() => {})
+})

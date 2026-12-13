@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Настройки · Kaponir Connect</title>
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <main>
+    <header>
+      <div class="brand"><span class="mark" aria-hidden="true">К</span>Kaponir <span>Connect</span></div>
+      <span id="state">Нет подключения</span>
+    </header>
+    <h1>Защита в чатах</h1>
+    <p class="lead">Напишите сообщение в поле Kaponir. Чат получит текст после маскирования. Разрешённые имена и контакты в ответе появятся в отдельном поле расширения.</p>
+    <form id="setup">
+      <section>
+        <fieldset>
+          <legend>Подключение</legend>
+          <div class="switch">
+            <label><input name="mode" type="radio" value="server" checked><span>По API-ключу</span></label>
+            <label><input name="mode" type="radio" value="native"><span>Через приложение</span></label>
+          </div>
+        </fieldset>
+        <div id="manual">
+          <label for="server">Адрес Kaponir</label>
+          <input type="url" id="server" autocomplete="off" spellcheck="false" placeholder="https://kaponir.example.org" required>
+          <p>Корпоративный HTTPS-сервер или локальная служба Community. Сюда поступает исходный текст.</p>
+          <label for="key">Личный API-ключ Kaponir</label>
+          <input type="password" id="key" autocomplete="off" spellcheck="false" placeholder="Введите ключ" required>
+          <p>Ключ действует до закрытия браузера. Для постоянного подключения используйте приложение.</p>
+        </div>
+        <div id="native" hidden>
+          <p>Расширение использует профиль Kaponir Connect на этом компьютере. Ключ остаётся в приложении. Для привязки выполните в терминале команду</p>
+          <code id="command"></code>
+          <p id="native-note"></p>
+        </div>
+        <div class="notice" id="policy" hidden>Организация управляет частью настроек.</div>
+      </section>
+      <section>
+        <fieldset>
+          <legend>Где включить защиту</legend>
+          <div id="sites"></div>
+        </fieldset>
+        <p>Расширение запросит доступ к выбранным сайтам. Защищён только текст в поле с отметкой Kaponir. Файлы, голос и изображения не поддерживаются.</p>
+      </section>
+      <footer>
+        <button id="save" type="submit">Проверить и подключить</button>
+        <button id="disconnect" type="button" hidden>Отключить</button>
+      </footer>
+      <output role="status" id="result">Загружаем настройки…</output>
+    </form>
+  </main>
+  <script type="module" src="options.mjs"></script>
+</body>
+</html>

@@ -1,0 +1,23 @@
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+:root { color-scheme: light dark; --fg: #132c27; --bg: #fff; --accent: #006849; --hint: #596b65; --alert: #a33721; --line: #bfd7cc }
+body { margin: 0; font: 16px/1.5 system-ui, sans-serif; background: transparent; color: var(--fg) }
+main { background: var(--bg); padding: 10px 11px 8px; border-radius: 16px; border: 1px solid var(--line) }
+main:focus-within { border-color: var(--accent) }
+textarea { display: block; margin: 0; width: 100%; border: 0; resize: none; padding: 2px 5px; font: inherit; outline: 0; max-height: 220px; background: transparent; color: inherit }
+textarea::placeholder { color: var(--hint) }
+footer, button { display: flex; align-items: center; gap: 5px }
+footer { margin-top: 6px; gap: 10px }
+button { padding: 0; background: transparent; border: 0; font: 650 13px/1.4 system-ui; color: var(--accent); flex-shrink: 0; cursor: pointer }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px }
+button:disabled { opacity: .5; cursor: default }
+#options { padding: 3px }
+svg { height: 17px; width: 17px }
+#send { background: var(--accent); color: var(--bg); border-radius: 50%; width: 32px; height: 32px; justify-content: center; margin-left: auto }
+#send svg { width: 20px; height: 20px }
+#status { color: var(--hint); font: 12px/1.4 system-ui; overflow-wrap: anywhere }
+#status.error { color: var(--alert) }
+#text { white-space: pre-wrap; overflow-wrap: anywhere; padding-left: 9px; border-left: 2px solid var(--accent); color: var(--fg); background: var(--bg); user-select: text }
+@media (prefers-color-scheme: dark) {
+  :root { --fg: #ebf2ef; --bg: #222624; --accent: #85dbba; --hint: #b2c7be; --alert: #ffaf95; --line: #465b53 }
+}
