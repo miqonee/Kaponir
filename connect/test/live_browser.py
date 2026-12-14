@@ -506,7 +506,9 @@ def exercise(b, service, name, page, output):
     if name in ("qwen", "gemini"):
         expected = "/c/guest" if name == "qwen" else "/app/first"
         assert b.js("return location.pathname") == expected
-        assert b.js("return document.querySelectorAll('[data-kaponir-host=view]:not([hidden])').length") == 2
+        # The frame renders the reply before its size message unhides the host.
+        wait(lambda: b.js("return document.querySelectorAll('[data-kaponir-host=view]:not([hidden])').length") == 2,
+             "both restored messages visible on " + name)
     if name == "chatgpt":
         assert b.js("return location.pathname") == "/c/first"
         if isinstance(b, Chromium):

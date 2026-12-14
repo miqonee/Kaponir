@@ -33,8 +33,11 @@ class Firefox:
             for path in extension.rglob("*"):
                 if path.is_file():
                     archive.write(path, path.relative_to(extension))
+        # Firefox 162 requires Marionette to opt in to driving moz-extension
+        # pages, including the options page in this temporary test profile.
+        env = dict(BASE, HOME=str(home), MOZ_HEADLESS="1", MOZ_REMOTE_ALLOW_SYSTEM_ACCESS="1")
         self.process = subprocess.Popen([binary, "-headless", "-profile", str(profile), "-no-remote", "-marionette"],
-                                        env=dict(BASE, HOME=str(home), MOZ_HEADLESS="1"), cwd=home,
+                                        env=env, cwd=home,
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             self.sequence = 0
