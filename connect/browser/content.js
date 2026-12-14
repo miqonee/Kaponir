@@ -3,12 +3,15 @@
   if (globalThis.kaponirConnectActive || window !== window.top) return
   globalThis.kaponirConnectActive = true
   const api = globalThis.browser?.runtime?.getBrowserInfo ? globalThis.browser : chrome
+  const guestInput = 'textarea#mobile-composer-prompt'
+  const guestUser = 'ol > li[data-message-role="user"]'
   const adapters = {
     chatgpt: {
-      input: '#prompt-textarea,textarea[data-testid="composer-text-input"]',
-      send: 'button[data-testid="send-button"],button#composer-submit-button',
-      user: '[data-message-author-role="user"]',
-      messages: '[data-message-author-role="assistant"],[data-message-author-role="user"]'
+      requireEcho: true,
+      input: '#prompt-textarea,textarea[data-testid="composer-text-input"],' + guestInput,
+      send: 'button[data-testid="send-button"],button#composer-submit-button,form:has(' + guestInput + ') button[type="submit"]',
+      user: '[data-message-author-role="user"],' + guestUser,
+      messages: '[data-message-author-role="assistant"],[data-message-author-role="user"],ol > li[data-message-role="assistant"],' + guestUser
     },
     claude: {
       input: '[data-testid="chat-input"][contenteditable="true"],[data-testid="chat-input"] [contenteditable="true"],div.ProseMirror[contenteditable="true"]',
@@ -21,12 +24,29 @@
       send: 'button[data-testid="send-button"],[role="button"][aria-label="Send"],[role="button"][aria-label="Отправить"],button[aria-label="Send"]',
       user: '[data-testid="user-message"]',
       messages: '[data-testid="user-message"],[data-testid="assistant-message"],.ds-markdown,.ds-message'
+    },
+    qwen: {
+      requireEcho: true,
+      container: '.message-input-container',
+      input: '.message-input-container textarea.message-input-textarea',
+      send: '.chat-prompt-send-button button.send-button',
+      user: '.chat-user-message .user-message-content',
+      messages: '.chat-user-message .user-message-content,.chat-response-message .phase-answer .qwen-markdown-paragraph'
+    },
+    gemini: {
+      requireEcho: true,
+      container: 'input-area-v2',
+      input: 'input-area-v2 rich-textarea .ql-editor[contenteditable="true"]',
+      send: '[data-test-id="send-button-container"] .send-button.submit button',
+      user: 'user-query .query-text',
+      messages: 'user-query .query-text,model-response message-content .markdown'
     }
   }
   const slots = new Map()
   const views = new Map()
   const tokens = new Set()
   const guarded = new Set()
+  const blocked = new Set()
   const uuid = () => crypto.randomUUID()
   const address = () => location.pathname + location.search + location.hash
   const visible = el => !!el?.getClientRects().length && getComputedStyle(el).visibility !== 'hidden'
@@ -83,8 +103,36 @@
     scope = uuid()
   }
 
-  const newChat = value => /^\/(?:new|a\/chat)?\/?(?:\?.*)?$/.test(value)
-  const thread = value => /^\/(?:c|chat|a\/chat\/s)\/[A-Za-z0-9_-]+\/?$/.test(value)
+  const geminiHome = /^(\/(?:u\/\d+\/)?app)\/?(?:\?.*)?$/
+  function newChat(value) {
+    if (site === 'gemini') return geminiHome.test(value)
+    if (site === 'qwen') return /^\/(?:c\/new-chat\/?)?(?:\?.*)?$/.test(value)
+    return /^\/(?:new|a\/chat)?\/?(?:\?.*)?$/.test(value)
+  }
+
+  function thread(value) {
+    if (site === 'gemini') {
+      const base = route.match(geminiHome)?.[1]
+      return base && value.startsWith(base + '/') && /^[A-Za-z0-9_-]+\/?$/.test(value.slice(base.length + 1))
+    }
+    if (site === 'qwen') return /^\/c\/[A-Za-z0-9_-]+\/?$/.test(value)
+    return /^\/(?:c|chat|a\/chat\/s)\/[A-Za-z0-9_-]+\/?$/.test(value) ||
+      (site === 'chatgpt' && /^\/uc\/[A-Za-z0-9_-]+\/?$/.test(value))
+  }
+  const normalize = text => text.trim().replace(/\s+/gu, ' ')
+
+  function echoes(text) {
+    const expected = normalize(text)
+    return [...document.querySelectorAll(adapter.user)].slice(-36).filter(el => {
+      const parts = el.matches(guestUser) || site === 'gemini' ? [...el.querySelectorAll('p')] : []
+      const content = parts.length ? parts.map(p => p.textContent).join('\n') : el.innerText || el.textContent
+      return normalize(content) === expected
+    })
+  }
+
+  function hasEcho(submission) {
+    return echoes(submission.text).some(el => !submission.previous.has(el))
+  }
 
   function changeRoute() {
     const next = address()
@@ -98,27 +146,49 @@
       route = next
     }
     if (!promotion?.waiting) return
-    const normalize = text => text.trim().replace(/\s+/gu, ' ')
-    const found = [...document.querySelectorAll(adapter.user)].some(el =>
-      normalize(el.innerText || el.textContent) === normalize(promotion.text))
-    if (found) promotion = undefined
+    // Qwen briefly visits /c/new-chat before assigning the conversation URL.
+    if (!newChat(route) && hasEcho(promotion)) promotion = undefined
     else if (Date.now() - promotion.when >= 10000) clear()
   }
 
+  const nativeEditors = 'textarea,[contenteditable="true" i],[contenteditable=""],[contenteditable="plaintext-only" i],' +
+    '[role="textbox"],input[name="prompt"],input[aria-multiline="true"]'
+  const formSelector = 'form,[data-testid="composer"],[data-testid="chat-input-container"]'
+  const media = 'input[type="file"],[data-start-voice],button[data-testid="composer-speech-button"],' +
+    '[data-mobile-composer-action-field] button[data-composer-action],button[aria-label="Start dictation"],' +
+    'button[aria-label="Start voice mode"],button[aria-label="Add files and more"],' +
+    '.message-input-container .omb__btn,.message-input-container .mode-select-open,' +
+    'input-area-v2 .simplified-input-menu-container button,' +
+    'input-area-v2 .gem-mic-button-wrapper button'
+  const controlSelector = 'button,[role="button"],input[type="submit"],input[type="image"],' + media
+
+  const chatEditor = el => el && !el.closest('[role="search"]') &&
+    !el.matches('input[type="search"],input[type="password"],input[type="email"],input[type="tel"],' +
+      'input[autocomplete="username"],input[autocomplete="one-time-code"]')
+
   function container(input) {
-    const form = input.closest('form,[data-testid="composer"],[data-testid="chat-input-container"]')
+    if (input.matches(guestInput) && input.form) return input.form
+    const area = adapter?.container && input.closest(adapter.container)
+    if (area) return area
+    const form = input.closest(formSelector)
     if (form) return form
     let parent = input.parentElement
     for (let i = 0; i < 6 && parent && parent !== document.body; i++, parent = parent.parentElement) {
-      if (parent.querySelector(adapter.send)) return parent
+      if (parent.querySelector(adapter?.send || controlSelector)) return parent
     }
     return input.parentElement
   }
 
   function controls(input) {
     const form = container(input)
-    for (const node of form.querySelectorAll(adapter.send + ',input[type=file],button[data-testid="composer-speech-button"]')) {
-      if (!guarded.has(node)) {
+    for (const node of guarded) {
+      if (!form.contains(node)) {
+        node.removeAttribute('data-kaponir-guard')
+        guarded.delete(node)
+      }
+    }
+    for (const node of form.querySelectorAll(adapter.send + ',' + media)) {
+      if (!guarded.has(node) || !node.hasAttribute('data-kaponir-guard')) {
         node.setAttribute('data-kaponir-guard', '')
         guarded.add(node)
       }
@@ -126,16 +196,41 @@
     return form
   }
 
+  function guardedAction(target, control) {
+    const form = control?.form || target.closest(formSelector)
+    const managed = composer?.anchor.isConnected && container(composer.anchor).contains(target)
+    if (managed) {
+      return !control || control.matches(adapter.send + ',' + media + ',[type="submit"],button:not([type])')
+    }
+    if (form) return [...form.querySelectorAll(nativeEditors)].some(el => chatEditor(el) && visible(el))
+    return [...blocked].some(el => el.isConnected && container(el).contains(target))
+  }
+
+  // Registered at document_start, including while bind is pending and after
+  // disconnect. Never wait for a MutationObserver to recognize a new editor.
   function capture(event) {
-    if (!composer || approved || !composer.anchor.isConnected) return
-    const form = container(composer.anchor)
-    if (!form.contains(event.target)) return
-    if (event.type === 'click' && !event.target.closest?.(adapter.send + ',input[type=file]')) return
-    if (event.type === 'keydown' && event.key !== 'Enter') return
+    const target = event.target
+    if (!(target instanceof Element)) return
+    const editor = target.closest(nativeEditors)
+    const control = target.closest(controlSelector)
+    const submit = event.type === 'submit'
+    const click = event.type === 'click'
+    if (approved && (click && control === approved ||
+        submit && target === approved.form && event.submitter === approved)) return
+    if (!chatEditor(editor)) {
+      if (click && !control) return
+      if (!submit && !click && event.type !== 'drop' && event.type !== 'paste' &&
+          !(event.type === 'keydown' && event.key === 'Enter')) return
+      if (!guardedAction(target, control)) return
+    }
+    if (event.type === 'keydown' && ['Tab', 'Escape'].includes(event.key)) return
     event.preventDefault()
     event.stopImmediatePropagation()
+    schedule()
   }
-  for (const type of ['click','submit','drop','paste','keydown']) document.addEventListener(type, capture, true)
+  for (const type of ['beforeinput','click','submit','drop','paste','keydown','keypress','compositionstart']) {
+    window.addEventListener(type, capture, true)
+  }
 
   const read = el => el instanceof HTMLTextAreaElement ? el.value :
     [...el.childNodes].map(n => n.textContent).join([...el.children].some(n => n.tagName === 'P') ? '\n' : '')
@@ -160,36 +255,71 @@
       (!rec.anchor || rec.anchor.isConnected) && (rec.kind !== 'compose' || composer === rec)
   }
 
+  function candidate(el) {
+    return (el instanceof HTMLTextAreaElement || el.isContentEditable) && !el.disabled && !el.readOnly && visible(el)
+  }
+
+  async function handoff(rec, button, text, maskedTokens) {
+    const input = rec.anchor
+    const submission = { text, previous: new WeakSet(echoes(text)), when: Date.now() }
+    if (newChat(route)) promotion = submission
+    approved = button
+    try {
+      button.click()
+    } finally {
+      approved = undefined
+    }
+    // A reset or a consent dialog is not proof that the site took the message.
+    // Never fill or dismiss a site's age check, and never retry on its behalf.
+    for (let attempt = 0; attempt < 100; attempt++) {
+      changeRoute()
+      if (stopped || rec.scope !== scope) return { ok: false, error: 'chat_changed' }
+      if (site === 'qwen' && visible(document.querySelector('.age-confirmation-modal'))) {
+        if (promotion === submission) promotion = undefined
+        return { ok: false, error: 'qwen_age_required' }
+      }
+      const cleared = !adapter.requireEcho && input.isConnected && !read(input)
+      if (!promotion?.waiting && (cleared || hasEcho(submission))) {
+        for (const token of maskedTokens) tokens.add(token)
+        schedule()
+        return { ok: true }
+      }
+      await new Promise(resolve => setTimeout(resolve, 50))
+    }
+    // A URL change without an echo must stay quarantined until changeRoute
+    // releases the old scope. Never expose earlier views in that conversation.
+    if (promotion === submission && !submission.waiting) promotion = undefined
+    return { ok: false, error: 'send_unconfirmed' }
+  }
+
   async function deliver(rec, msg) {
     if (sending || promotion?.waiting || rec.kind !== 'compose' || scope !== msg.scope || !active(rec)) return { ok: false }
     const input = rec.anchor
     const text = msg.text.replace(/\r\n?/g, '\n')
     const attachments = () => [...container(input).querySelectorAll('input[type=file]')].some(el => el.files?.length) ||
       container(input).querySelector('[data-testid*="attachment-"],[data-testid="file-preview"],[data-testid="upload-preview"]')
+    const changed = () => !active(rec) || !input.matches(adapter.input) ||
+      [...document.querySelectorAll(adapter.input)].some(el => el !== input && candidate(el))
+    if (changed()) return { ok: false, error: 'unsupported_editor' }
     if (attachments() || read(input).trim()) return { ok: false }
     sending = true
-    let clicked = false
+    let accepted = false
     try {
       write(input, text)
       for (let attempt = 0; attempt < 24; attempt++) {
         await new Promise(resolve => setTimeout(resolve, 50))
-        if (!active(rec) || !input.matches(adapter.input) || read(input) !== text || attachments()) break
+        if (changed() || read(input) !== text || attachments()) break
         const buttons = [...controls(input).querySelectorAll(adapter.send)]
           .filter(b => !b.disabled && b.getAttribute('aria-disabled') !== 'true' && b.getClientRects().length)
         if (buttons.length !== 1) continue
-        for (const token of msg.tokens) tokens.add(token)
-        if (newChat(route)) promotion = { when: Date.now(), text }
-        approved = true
-        clicked = true
-        buttons[0].click()
-        schedule()
-        return { ok: true }
+        const result = await handoff(rec, buttons[0], text, msg.tokens)
+        accepted = result.ok
+        return result
       }
       return { ok: false, error: 'unsupported_editor' }
     } finally {
-      approved = false
       sending = false
-      if (!clicked && input.isConnected && read(input) === text) write(input, '')
+      if (!accepted && active(rec) && read(input) === text) write(input, '')
     }
   }
 
@@ -202,8 +332,9 @@
     }
     rec.id = msg.frame
     if (msg.ask === 'resolve') {
+      const text = rec.kind === 'view' ? rec.anchor.textContent : undefined
       respond({ active: true, site, scope, profile, kind: rec.kind,
-        text: rec.kind === 'view' ? rec.anchor.textContent : undefined })
+        text, tokens: text ? [...new Set(text.split(/[^a-zA-Z0-9_]+/).filter(t => tokens.has(t)))] : undefined })
     } else if (msg.ask === 'size') {
       rec.box.style.height = msg.height + 'px'
       if (rec.kind === 'view') {
@@ -242,6 +373,37 @@
     }
   }
 
+  // Editing the server-rendered DOM before hydration can replace the whole
+  // composer and lose a draft. Qwen sizes its textarea after mounting React.
+  // ChatGPT may initialize its guest home composer after window.load.
+  function pendingGuest(el) {
+    if (site === 'qwen') return !el.style.height
+    if (site !== 'chatgpt' || !el.matches(guestInput)) return false
+    return document.readyState !== 'complete' || (newChat(route) && el.hasAttribute('data-octane-input') &&
+      document.documentElement.getAttribute('data-octane-home-behavior-ready') !== '1')
+  }
+  window.addEventListener('load', schedule, { once: true })
+  let pendingWarning
+
+  function guardUnknown() {
+    const editors = new Set([...document.querySelectorAll(nativeEditors)].filter(el =>
+      chatEditor(el) && visible(el) && !el.disabled && !el.readOnly &&
+      el !== composer?.anchor && !el.contains(composer?.host ?? null)))
+    for (const el of blocked) {
+      if (!editors.has(el)) {
+        el.inert = false
+        blocked.delete(el)
+      }
+    }
+    for (const el of editors) {
+      if (!el.inert) {
+        el.inert = true
+        blocked.add(el)
+      }
+    }
+    return editors.size > 0
+  }
+
   function reconcile() {
     scheduled = false
     if (!adapter || !document.body || stopped) return
@@ -251,15 +413,29 @@
       composer = undefined
     }
     if (!composer) {
-      const editors = [...document.querySelectorAll(adapter.input)].filter(el =>
-        (el instanceof HTMLTextAreaElement || el.isContentEditable) && visible(el))
+      const editors = [...document.querySelectorAll(adapter.input)].filter(candidate)
+      if (editors.some(pendingGuest)) {
+        pendingWarning ??= setTimeout(() => {
+          if (!composer && !warning && !stopped && editors.some(el => el.isConnected && pendingGuest(el))) {
+            warning = frame('warning')
+          }
+        }, 10000)
+        return
+      }
+      clearTimeout(pendingWarning)
+      pendingWarning = undefined
       if (editors.length === 1 && !read(editors[0]).trim()) {
         destroy(warning)
         warning = undefined
+        if (blocked.delete(editors[0])) editors[0].inert = false
         composer = frame('compose', editors[0])
-      } else if (!warning && [...document.querySelectorAll('textarea,[contenteditable="true"]')].some(visible)) {
-        warning = frame('warning')
       }
+    }
+    const unknown = guardUnknown()
+    if (unknown && !composer && !warning) warning = frame('warning')
+    if (!unknown && warning) {
+      destroy(warning)
+      warning = undefined
     }
     if (composer) controls(composer.anchor)
     refreshViews()
@@ -271,17 +447,6 @@
     requestAnimationFrame(reconcile)
   }
 
-  // The extension may still be starting when a site focuses its editor.
-  // Opted-in adapters never accept a user draft in the native field.
-  const protectedInputs = Object.values(adapters).map(a => a.input).join(',')
-  function preventNativeInput(e) {
-    if (!e.isTrusted || !e.target.closest?.(adapter?.input ?? protectedInputs)) return
-    e.preventDefault()
-    e.stopImmediatePropagation()
-    schedule()
-  }
-  for (const type of ['beforeinput', 'drop', 'paste']) document.addEventListener(type, preventNativeInput, true)
-
   // Keep the native field guarded while a failed registration or a change
   // of policy is being resolved. Never silently switch a draft to a new server.
   function unavailable() {
@@ -289,7 +454,10 @@
     stopped = true
     profile = undefined
     clear()
-    const warn = () => { if (document.body && !warning) warning = frame('warning') }
+    const warn = () => {
+      guardUnknown()
+      if (document.body && !warning) warning = frame('warning')
+    }
     if (document.body) warn()
     else document.addEventListener('DOMContentLoaded', warn, { once: true })
   }
@@ -301,8 +469,11 @@
     adapter = adapters[site]
     const observer = new MutationObserver(schedule)
     observer.observe(document, { childList: true, characterData: true, subtree: true,
-      attributes: true, attributeFilter: ['id', 'data-testid', 'contenteditable', 'aria-label'] })
-    const timer = setInterval(() => { if (address() !== route || promotion?.waiting) schedule() }, 300)
+      attributes: true, attributeFilter: ['id', 'data-testid', 'contenteditable', 'aria-label', 'role', 'disabled',
+        'readonly', 'data-message-role', 'data-octane-home-behavior-ready', 'data-test-id'] })
+    const timer = setInterval(() => {
+      if (address() !== route || promotion?.waiting || pendingWarning && !warning) schedule()
+    }, 300)
     window.addEventListener('popstate', schedule)
     api.storage.onChanged.addListener((changes, area) => {
       if (area !== 'managed' &&

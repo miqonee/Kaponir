@@ -4,3 +4,6 @@
 [data-kaponir-host] { display: block !important; min-width: 0 !important; width: 100% !important; max-width: none !important; box-sizing: border-box !important; flex: 1 1 auto !important; overflow: visible !important }
 [data-kaponir-host][hidden] { display: none !important }
 [data-kaponir-host="warning"] { position: fixed !important; width: min(390px, 95vw) !important; bottom: 15px !important; right: 12px !important; z-index: 2147483647 !important }
+/* Guest ChatGPT positions its native label over the entire editor. */
+form:has(textarea#mobile-composer-prompt[data-kaponir-hidden]) label[for="mobile-composer-prompt"] { pointer-events: none !important }
+textarea#mobile-composer-prompt[data-kaponir-hidden] + [data-kaponir-host="compose"] { position: relative !important; z-index: 2 !important; pointer-events: auto !important }

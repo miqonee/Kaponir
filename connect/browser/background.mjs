@@ -103,8 +103,8 @@ async function settings(data) {
 // web messages or page event handlers. Only the extension document gets display().
 const receiptKey = (tab, scope) => 'receipts-' + tab + '-' + scope
 
-async function transform(profile, tab, scope, action, text) {
-  if (profile.native) return native({ action, session: scope, profile: profile.host, text })
+async function transform(profile, tab, scope, action, text, tokens) {
+  if (profile.native) return native({ action, session: scope, profile: profile.host, text, tokens })
   const { sessionKey } = await memory.get('sessionKey')
   check(sessionKey?.id === profile.id, 'setup_required')
   const binding = await digest(JSON.stringify([profile.id, profile.server, sessionKey.key]))
@@ -112,7 +112,7 @@ async function transform(profile, tab, scope, action, text) {
   const receipts = new Map((await memory.get(store))[store] ?? [])
   const p = protector(sidecar({ server: profile.server, key: sessionKey.key }),
     'browser-' + scope, binding, receipts)
-  if (action === 'display') return { text: await p.display(text) }
+  if (action === 'display') return { text: await p.display(text, new Set(tokens)) }
   const masked = await p.mask(text, { display: true })
   check((await current()).id === profile.id, 'profile_changed')
   await memory.set({ [store]: [...receipts] })
@@ -170,14 +170,18 @@ async function handler(data, sender) {
   }
   check(ctx.kind === 'compose' && data.action === 'mask' ||
     ctx.kind === 'view' && data.action === 'display', 'access_denied')
-  const result = await transform(p, tab, ctx.scope, data.action, ctx.kind === 'compose' ? data.text : ctx.text)
+  const result = await transform(p, tab, ctx.scope, data.action, ctx.kind === 'compose' ? data.text : ctx.text, ctx.tokens)
   const active = await read()
   check(active?.active && active.scope === ctx.scope && active.profile === p.id &&
     active.text === ctx.text && (await current()).id === p.id, 'chat_changed')
   if (ctx.kind === 'view') return { text: result.text, changed: result.text !== ctx.text }
   check(typeof result.text === 'string' && result.text.trim(), 'invalid_mask')
+  // Both backends can retain receipts for an earlier, unconfirmed draft.
+  // Grant display only for replacements made in this handoff, never literals.
+  const words = new Set(result.text.split(/[^a-zA-Z0-9_]+/))
+  const tokens = result.tokens.filter(t => words.has(t) && !data.text.includes(t))
   const sent = await top(tab, { ask: 'deliver', slot: data.slot, frame: sender.frameId, scope: ctx.scope,
-    text: result.text, tokens: result.tokens })
+    text: result.text, tokens })
   check(sent?.ok, sent?.error || 'send_blocked')
   return {}
 }

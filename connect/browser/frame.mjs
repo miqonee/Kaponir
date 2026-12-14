@@ -42,7 +42,7 @@ async function deliver() {
   try {
     await call('mask', { text: draft.value })
     draft.value = ''
-    note('Текст проверен')
+    note('Передано в чат')
   } catch (err) {
     const reasons = {
       setup_required: 'Введите ключ в настройках.',
@@ -54,6 +54,8 @@ async function deliver() {
       text_limit: 'Лимит сообщения 32 КиБ.',
       chat_changed: 'Чат изменился. Отправка остановлена.',
       send_blocked: 'Проверьте чат и уберите вложения.',
+      qwen_age_required: 'Подтвердите возраст в Qwen и нажмите «Отправить» ещё раз.',
+      send_unconfirmed: 'Отправка не подтверждена. Проверьте чат перед повтором.',
       unsupported_editor: 'Редактор изменился. Проверьте чат перед повтором.'
     }
     note(reasons[err.message] || 'Нет связи с Kaponir. Отправка остановлена.', true)
@@ -99,7 +101,7 @@ async function init() {
     draft.hidden = send.hidden = true
     return note(config.unavailable
       ? 'Защита приостановлена. Проверьте настройки и обновите вкладку.'
-      : 'Редактор не распознан. Защита недоступна.', true)
+      : 'Редактор не распознан. Ввод заблокирован.', true)
   }
   $('options').title = 'Настройки · ' + config.server
   if (!config.connected) return note('Введите ключ в настройках Kaponir.', true)

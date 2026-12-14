@@ -157,14 +157,14 @@ export function protector(request, session, binding, receipts = new Map()) {
 
   // Plain text for a trusted view only. Never forward it to a model, tool, markdown
   // renderer with active links, file, tag, URL or a website's document.
-  async function display(text) {
+  async function display(text, allowed = receipts) {
     check(typeof text === 'string' && bytes(text) <= 262144, 'text_limit')
     if (!receipts.size) return text
     const parts = text.split(/([A-Za-z0-9_]+)/u)
     const values = new Map()
     for (let i = 1; i < parts.length; i += 2) {
       const token = parts[i]
-      if (!receipts.has(token)) continue
+      if (!allowed.has(token) || !receipts.has(token)) continue
       if (!values.has(token)) {
         if (values.size === 64) continue
         values.set(token, await displayValue(token))

@@ -25,12 +25,36 @@ SITES = {
     "claude": ("https://claude.ai", '<div class="ProseMirror" contenteditable="true"></div>',
                'aria-label="Send message"', 'class="font-claude-response"'),
     "deepseek": ("https://chat.deepseek.com", '<textarea id="chat-input"></textarea>',
-                 'aria-label="Send" role="button"', 'class="ds-markdown"')
+                 'aria-label="Send" role="button"', 'class="ds-markdown"'),
+    "qwen": ("https://chat.qwen.ai", '<textarea class="message-input-textarea"></textarea>',
+             'class="send-button"', 'class="chat-response-message"'),
+    "gemini": ("https://gemini.google.com",
+               '<rich-textarea><div class="ql-editor" role="textbox" contenteditable="true"><p><br></p></div></rich-textarea>',
+               'aria-label="Send message"', '')
 }
 
 
 def fixture(name):
     _, editor, button, message = SITES[name]
+    send = f'<button type="button" {button} disabled>Send</button>'
+    compose = editor + '<input type="file">' + send
+    answer = '<p id="answer">Ready</p>'
+    user = '<p data-message-author-role="user"></p>'
+    if name == "qwen":
+        compose = (f'<div class="message-input-container">{editor}<input type="file">'
+                   f'<div class="chat-prompt-send-button">{send}</div>'
+                   '<div role="button" class="mode-select-open" id="upload">+</div>'
+                   '<div role="button" class="omb__btn" id="voice">Voice</div></div>'
+                   '<div class="age-confirmation-modal" hidden>Age confirmation</div>')
+        answer = '<div class="phase-answer"><div class="qwen-markdown-paragraph" id="answer">Ready</div></div>'
+        user = '<div class="chat-user-message"><p class="user-message-content"></p></div>'
+    elif name == "gemini":
+        compose = (f'<input-area-v2>{editor}<div class="simplified-input-menu-container"><input type="file">'
+                   '<button type="button" id="upload">+</button></div>'
+                   f'<div data-test-id="send-button-container"><div class="send-button submit">{send}</div></div>'
+                   '<div class="gem-mic-button-wrapper"><button id="voice" type="button">Voice</button></div></input-area-v2>')
+        answer = f'<model-response><message-content><div class="markdown">{answer}</div></message-content></model-response>'
+        user = '<user-query><div class="query-text"><h5>You said</h5><p class="query-text-line"></p></div></user-query>'
     return ("""<!doctype html><html lang="ru"><head><meta charset="UTF-8">
 <style>
 body{font:16px/1.5 system-ui;max-width:720px;margin:48px auto;padding:24px;color:#182b2b}
@@ -38,11 +62,12 @@ form{margin-top:42px;border:1px solid #d9dedc;border-radius:24px;padding:8px}
 article{padding:8px} button{position:absolute} p{white-space:pre-wrap}
 [contenteditable],textarea{min-height:38px;width:90%;display:block}
 </style></head><body>
-<article @@message@@><p id="answer">Ready</p></article>
-<form>@@editor@@<input type="file"><button type="button" @@button@@ disabled>Send</button></form>
+<article @@message@@>@@answer@@</article>
+<template id="turn">@@user@@</template>
+@@compose@@
 <script>
 const el = document.querySelector('[contenteditable],textarea')
-const button = document.querySelector('button')
+const button = document.querySelector('button[disabled]')
 const answer = document.querySelector('#answer')
 const read = () => 'value' in el ? el.value : Array.from(el.childNodes, n => n.textContent).join('\\n')
 window.sent = []
@@ -53,27 +78,84 @@ for (const name of ['input','keydown','paste','beforeinput','change','message'])
 el.oninput = () => {button.disabled = !read()}
 button.onclick = async () => {
   const text = read()
+  const gate = document.querySelector('.age-confirmation-modal')
+  if (gate) {
+    gate.hidden = false
+    return
+  }
   sent.push(text)
   if ('value' in el) el.value = ''
   else el.replaceChildren()
   button.disabled = true
   await fetch('/send', {method:'POST', body:text})
-  if (location.pathname === '/') {
-    history.pushState({}, '', '/c/first')
+  if (location.pathname === '/' || location.pathname === '/app') {
+    const gemini = location.pathname === '/app'
+    const qwen = !!document.querySelector('.message-input-container')
+    if (qwen) {
+      history.pushState({}, '', '/c/new-chat')
+      await new Promise(resolve => setTimeout(resolve, 150))
+    }
+    if (!gemini) history.pushState({}, '', qwen ? '/c/guest' : '/c/first')
     setTimeout(() => {
-      const bubble = document.createElement('p')
-      bubble.setAttribute('data-message-author-role','user')
-      bubble.textContent = text
+      const bubble = document.querySelector('#turn').content.cloneNode(true)
+      bubble.querySelector('p').textContent = text
       document.querySelector('article').after(bubble)
     }, 170)
+    if (gemini) setTimeout(() => history.pushState({}, '', '/app/first'), 360)
   }
   const out = text.match(/([A-Z0-9_]+_EMAIL_[a-zA-Z0-9]+)/)?.[0] || text
   answer.textContent = 'Reply to ' + out.slice(0, 5)
   setTimeout(() => answer.textContent += out.slice(5), 70)
   setTimeout(() => answer.textContent += '. Done.', 500)
 }
-</script></body></html>""".replace("@@editor@@", editor).replace("@@button@@", button)
-            .replace("@@message@@", message)).encode()
+</script></body></html>""".replace("@@compose@@", compose if name in ("qwen", "gemini") else f"<form>{compose}</form>")
+            .replace("@@answer@@", answer).replace("@@user@@", user).replace("@@message@@", message)).encode()
+
+
+def guest_fixture():
+    # Guest ChatGPT uses a textarea, a form submitter and a different thread URL.
+    # An overlapping label and a translated wrapper reproduce pointer hit-testing.
+    return b"""<!doctype html><meta charset="utf-8">
+<style>
+  form {position:relative;width:570px;transform:translateY(75px);margin:30px}
+  label {position:absolute;inset:0;z-index:1}
+  textarea {width:100%}
+</style>
+<ol></ol>
+<form><label for="mobile-composer-prompt"></label>
+  <textarea id="mobile-composer-prompt" data-octane-input></textarea>
+  <button type="submit" disabled>Send</button><button type="button" aria-label="Start dictation">Voice</button>
+  <a href="#voice" data-start-voice>Start Voice</a>
+</form>
+<script>
+const field = document.querySelector('textarea')
+const form = document.querySelector('form')
+const submit = document.querySelector('button')
+const list = document.querySelector('ol')
+window.calls = 0
+window.events = []
+field.oninput = () => { events.push(field.value); submit.disabled = !field.value }
+function turn(role, text) {
+  const li = document.createElement('li')
+  li.dataset.messageRole = role
+  const p = document.createElement('p')
+  p.textContent = text
+  li.append(p)
+  list.append(li)
+}
+form.onsubmit = event => {
+  event.preventDefault()
+  calls++
+  const text = field.value
+  field.value = ''
+  submit.disabled = true
+  if (window.ignore) return
+  fetch('/send', {method:'POST', body:text})
+  history.pushState({}, '', '/uc/example-1')
+  setTimeout(() => turn('user', text), 150)
+  setTimeout(() => turn('assistant', 'Reply to ' + text), 250)
+}
+</script>"""
 
 
 @contextmanager
@@ -87,7 +169,7 @@ def chat(name):
             if name == "claude":
                 self.send_header("Content-Security-Policy", "frame-src 'self'; object-src 'none'; base-uri 'none'")
             self.end_headers()
-            self.wfile.write(fixture(name))
+            self.wfile.write(guest_fixture() if name == "chatgpt" and self.path == "/?guest" else fixture(name))
 
         def do_POST(self):
             sent.append(self.rfile.read(int(self.headers.get("Content-Length"))).decode())
@@ -190,7 +272,8 @@ def save(browser):
 
 
 def configure(browser, service, home, native):
-    wait(lambda: browser.js("return document.querySelectorAll('#sites input:checked').length === 3"), "site list")
+    wait(lambda: browser.js("return document.querySelectorAll('#sites input:checked').length === arguments[0]",
+                            len(SITES)), "site list")
     if native:
         env = dict(BASE, HOME=str(home))
         setup(home, service, env)
@@ -231,14 +314,143 @@ def enter(browser, kind):
     return False
 
 
+def click_send(browser):
+    # Marionette's ElementClick can count a translated iframe's offset twice.
+    # Hit the actual button via viewport coordinates, including the host offset.
+    if isinstance(browser, Chromium):
+        browser.active.locator('#send').click(timeout=3000)
+        return
+    x, y = browser.js("""const r = document.querySelector('#send').getBoundingClientRect()
+        return [r.x + r.width / 2, r.y + r.height / 2]""")
+    browser.frame()
+    left, top = browser.js("""const r = document.querySelector('[data-kaponir-host=compose]').getBoundingClientRect()
+        return [r.x, r.y]""")
+    browser.call("WebDriver:PerformActions", actions=[{
+        "type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"},
+        "actions": [
+            {"type": "pointerMove", "origin": "viewport", "duration": 80,
+             "x": round(left + x), "y": round(top + y)},
+            {"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0},
+        ]
+    }])
+
+
+def exercise_guest(b, page):
+    url, sent = page
+    start = len(sent)
+    b.go(url + "/?guest")
+    wait(lambda: b.js("return document.readyState === 'complete'"), "guest page load")
+    assert b.js("""const field = document.querySelector('textarea')
+        return !document.querySelector('[data-kaponir-host]') &&
+            !field.dispatchEvent(new InputEvent('beforeinput', {bubbles:true, cancelable:true, data:'test'}))""")
+    b.js("document.documentElement.setAttribute('data-octane-home-behavior-ready', '1')")
+    wait(lambda: enter(b, "compose"), "guest editor")
+    b.frame()
+    assert b.js("""return document.querySelector('#mobile-composer-prompt').inert &&
+        getComputedStyle(document.querySelector('[aria-label="Start dictation"]')).visibility === 'hidden' &&
+        getComputedStyle(document.querySelector('[data-start-voice]')).visibility === 'hidden'""")
+    assert b.js("""const voice = document.querySelector('[data-start-voice]')
+        return !voice.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true}))""")
+
+    def draft(value):
+        assert enter(b, "compose")
+        b.js("""const draft = document.getElementById('draft')
+            draft.value = arguments[0]
+            draft.dispatchEvent(new Event('input'))""", value)
+
+    # Masking succeeds, but the second submit button makes delivery unsafe.
+    # A later successful send must not authorize this abandoned replacement.
+    b.js("""const other = document.createElement('button')
+        other.type = 'submit'
+        other.id = 'ambiguous'
+        document.querySelector('form').append(other)""")
+    draft("unsent@example.org")
+    b.js("document.getElementById('send').click()")
+    wait(lambda: b.js("return document.getElementById('status').className === 'error'"), "ambiguous submit")
+    b.frame()
+    assert b.js("return calls === 0 && events[0].includes('ANON_EMAIL_') && !events[0].includes('@')")
+    refused = b.js("return events[0]")
+    b.js("document.getElementById('ambiguous').remove()")
+    draft(EMAIL)
+    click_send(b)
+    b.frame()
+    wait(lambda: len(sent) > start, "guest POST")
+    wait(lambda: b.js("return document.querySelectorAll('[data-kaponir-host=view]:not([hidden])').length === 2"),
+         "guest restoration")
+    assert len(sent) == start + 1 and "ANON_EMAIL_" in sent[-1]
+    assert b.js("return location.pathname === '/uc/example-1' && calls === 1")
+    assert EMAIL not in sent[-1] + b.js("return JSON.stringify(events)+document.documentElement.outerHTML")
+    b.js("document.querySelector('li p').textContent += ' ' + arguments[0]", refused)
+    wait(lambda: enter(b, "text") and b.js("return document.getElementById('text').innerText") ==
+         EMAIL + " " + refused, "only confirmed values restored")
+    b.frame()
+    b.js("document.querySelector('li p').textContent = arguments[0]", sent[-1])
+    # A previous identical bubble and a cleared input cannot confirm a new send.
+    b.js("window.ignore = true")
+    draft(EMAIL)
+    b.js("document.getElementById('send').click()")
+    wait(lambda: b.js("return document.getElementById('status').className === 'error'"), "unconfirmed send")
+    assert "не подтверждена" in b.js("return document.getElementById('status').innerText")
+    assert b.js("return document.getElementById('draft').value") == EMAIL
+    b.frame()
+    assert len(sent) == start + 1 and b.js("return calls === 2")
+    b.js("history.pushState({}, '', '/uc/unrelated')")
+    wait(lambda: b.js("return !document.querySelector('[data-kaponir-host=view]')"), "scope release")
+    assert not enter(b, "text")
+    b.frame()
+    print("PASS guest click, /uc/ handoff, abandoned mask, missing confirmation and scope release", flush=True)
+
+
+def assert_native_blocked(b):
+    # The warning must also prevent a native submission, even before the
+    # observer runs on a newly inserted composer. Keep login / search usable.
+    assert b.js("""const editor = document.getElementById('changed-editor')
+        editor.focus()
+        return editor.inert && document.activeElement !== editor""")
+    assert b.js("""const btn = document.querySelector('form button')
+        btn.disabled = false
+        btn.click()
+        return sent.length === 0""")
+    assert b.js("""const form = document.createElement('form')
+        const box = document.createElement('div')
+        box.contentEditable = 'true'
+        const button = document.createElement('button')
+        button.type = 'submit'
+        let runs = 0
+        form.onsubmit = e => { runs++; e.preventDefault() }
+        button.onclick = () => { runs++ }
+        form.append(box, button)
+        document.body.append(form)
+        const denied = ['beforeinput', 'paste', 'drop', 'compositionstart'].every(name =>
+          !box.dispatchEvent(new Event(name, {bubbles:true, cancelable:true})))
+        const enter = !box.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true}))
+        button.click()
+        form.requestSubmit(button)
+        const search = document.createElement('input')
+        search.type = 'search'
+        search.setAttribute('role', 'textbox')
+        document.body.append(search)
+        const allowed = search.dispatchEvent(new Event('beforeinput', {bubbles:true, cancelable:true}))
+        return denied && enter && runs === 0 && allowed""")
+    wait(lambda: b.js("return document.querySelector('[contenteditable=true]').inert"), "unknown editor lock")
+    assert b.js("return !document.querySelector('input[type=search]').inert")
+
+
 def exercise(b, service, name, page, output):
     url, sent = page
-    b.go(url + ("/" if name == "chatgpt" else "/chat/test"))
+    b.go(url + {"chatgpt": "/", "qwen": "/", "gemini": "/app"}.get(name, "/chat/test"))
+    if name == "qwen":
+        # A server-rendered Qwen textarea is replaced if modified before React mounts.
+        wait(lambda: b.js("return document.readyState === 'complete'"), "Qwen page load")
+        assert b.js("""const input = document.querySelector('textarea')
+            return !document.querySelector('[data-kaponir-host]') &&
+                !input.dispatchEvent(new InputEvent('beforeinput', {bubbles:true, cancelable:true, data:'test'}))""")
+        b.js("document.querySelector('textarea').style.height='40px'")
     try:
         wait(lambda: enter(b, "compose"), "composer " + name, 6)
     except Exception:
         b.frame()
-        print("available frames", b.js("return [window.length, document.querySelector('form').innerHTML]"))
+        print("available frames", b.js("return [window.length, document.querySelector('form')?.innerHTML]"))
         if isinstance(b, Chromium):
             for frame in b.page.main_frame.child_frames:
                 print(frame.url[:65], frame.is_detached())
@@ -263,6 +475,24 @@ def exercise(b, service, name, page, output):
         input.dispatchEvent(new Event('input'))
         document.getElementById('send').click()""", TEXT)
     b.frame()
+    if name in ("qwen", "gemini"):
+        assert b.js("""return ['voice','upload'].every(id => {
+            const el = document.getElementById(id)
+            return getComputedStyle(el).visibility === 'hidden' &&
+                !el.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true}))
+        })""")
+    if name == "qwen":
+        wait(lambda: enter(b, "compose") and b.js(
+            "return document.getElementById('status').textContent.includes('возраст')"), "age check")
+        assert b.js("return document.getElementById('draft').value") == TEXT
+        b.frame()
+        assert not sent and b.js("""return document.querySelector('.age-confirmation-modal').offsetWidth > 0 &&
+            !document.querySelector('textarea').value""")
+        b.js("document.querySelector('.age-confirmation-modal').remove()")
+        time.sleep(.25)
+        assert not sent and enter(b, "compose")
+        click_send(b)
+        b.frame()
     try:
         wait(lambda: sent, "sent")
         assert len(sent) == 1 and "ANON_EMAIL_" in sent[0] and "ANON_SECRET_" in sent[0], "no masks"
@@ -273,6 +503,10 @@ def exercise(b, service, name, page, output):
             print("composer status", b.js("return document.getElementById('status').textContent"))
         raise
     b.frame()
+    if name in ("qwen", "gemini"):
+        expected = "/c/guest" if name == "qwen" else "/app/first"
+        assert b.js("return location.pathname") == expected
+        assert b.js("return document.querySelectorAll('[data-kaponir-host=view]:not([hidden])').length") == 2
     if name == "chatgpt":
         assert b.js("return location.pathname") == "/c/first"
         if isinstance(b, Chromium):
@@ -290,7 +524,7 @@ def exercise(b, service, name, page, output):
     assert all(secret not in evidence for secret in [EMAIL, SECRET, service[1]]), "clear text in website"
     if isinstance(b, Chromium) and output:
         b.page.screenshot(path=str(output / (name + '.png')), full_page=True)
-    b.js("history.pushState({},'', '/chat/other')")
+    b.js("history.pushState({},'',arguments[0])", {"gemini": "/app/other", "qwen": "/c/other"}.get(name, "/chat/other"))
     time.sleep(.65)
     assert not enter(b, 'text'), "restored in different conversation"
     b.frame()
@@ -331,8 +565,10 @@ def guardrails(b, service, page, settings, native):
     wait(lambda: enter(b, "compose") and
          "Редактор не распознан" in b.js("return document.getElementById('status').textContent"), "warning")
     assert b.js("return document.getElementById('draft').disabled")
-    print("PASS media paste, file attachment, ambiguous send and unsupported editor", flush=True)
     b.frame()
+    assert_native_blocked(b)
+    assert len(sent) == 1
+    print("PASS media paste, file attachment, ambiguous send and blocked unknown editors", flush=True)
     b.go(url + "/chat/test")
     wait(lambda: enter(b, "compose"), "connected composer")
     b.frame()
@@ -383,6 +619,8 @@ def run(args):
             browser.call("WebDriver:SwitchToWindow", handle=handle)
         for name, page in pages.items():
             exercise(browser, service, name, page, args.screenshots)
+        exercise_guest(browser, pages["chatgpt"])
+        browser.go(pages["deepseek"][0] + "/chat/test")
         guardrails(browser, service, pages["deepseek"], settings, args.native)
         gateway.close()
         assert_withheld(browser, pages["deepseek"][1], "Нет связи")

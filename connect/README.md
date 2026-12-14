@@ -26,8 +26,12 @@ Run `kpn config mcp --root /selected/directory` for read-only text tools.
 
 `kpn install chromium firefox` prepares two unpacked browser extensions. Load
 the chosen build in a browser and use its settings to connect. Only text
-entered in the Kaponir field is covered. Site changes may break an adapter.
-Unsigned Firefox test builds are temporary.
+entered in the Kaponir field is covered. The adapters for ChatGPT, Qwen and
+Gemini support guest chats. If Qwen prompts for age, confirm it on the site
+and press Send again. Connect keeps the draft and never retries automatically.
+If the editor changes, Connect blocks detected native chat
+fields. Wait for the Kaponir field before typing. Check the chat before
+retrying an unconfirmed send. Unsigned Firefox test builds are temporary.
 
 Hook installation cannot guarantee full coverage. Verify the actual client
 version, provider route and tool paths with synthetic data. Use `kpn remove all`

@@ -35,6 +35,8 @@ test('UTF-8 byte offsets, session, profile and kind are verified before display'
   const masked = await p.mask(text, { display: true })
   assert.equal(masked, 'По адресу ANON_EMAIL_1\npassword: ANON_SECRET_1')
   assert.equal(await p.display(masked), 'По адресу ' + EMAIL + '\npassword: ANON_SECRET_1')
+  assert.equal(await p.display(masked, new Set()), masked)
+  assert.equal(await p.display(masked, new Set([contact])), 'По адресу ' + EMAIL + '\npassword: ANON_SECRET_1')
   assert.equal(await p.display(contact + '0'), contact + '0')
   assert.equal(await protect('other', p.receipts).display(contact), contact)
   assert.equal(await protector(fixture, SESSION, KEY + '2', p.receipts).display(contact), contact)

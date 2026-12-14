@@ -27,7 +27,7 @@ export async function dispatch(data, connect = connection) {
     return { ok: true, text, tokens: [...p.receipts.keys()] }
   }
   check(data.action === 'display', 'invalid_action')
-  return { ok: true, text: await p.display(data.text) }
+  return { ok: true, text: await p.display(data.text, new Set(data.tokens)) }
 }
 
 // Native Messaging uses a four-byte native-endian length, not JSON lines.

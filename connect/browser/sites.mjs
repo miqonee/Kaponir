@@ -1,7 +1,9 @@
 export const sites = [
   { id: 'chatgpt', name: 'ChatGPT', origin: 'https://chatgpt.com' },
   { id: 'claude', name: 'Claude', origin: 'https://claude.ai' },
-  { id: 'deepseek', name: 'DeepSeek', origin: 'https://chat.deepseek.com' }
+  { id: 'deepseek', name: 'DeepSeek', origin: 'https://chat.deepseek.com' },
+  { id: 'qwen', name: 'Qwen', origin: 'https://chat.qwen.ai' },
+  { id: 'gemini', name: 'Gemini', origin: 'https://gemini.google.com' }
 ]
 export const firefoxId = 'connect@kaponir.community'
 export const nativeName = 'org.kaponir.connect'

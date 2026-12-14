@@ -69,6 +69,12 @@ test('Browser manifests use exact frame matches, optional hosts and no persisten
   }
   assert.ok(!siteFor('https://claude.ai.example.org'))
   assert.ok(!siteFor('http://chatgpt.com'))
+  assert.equal(siteFor('https://chat.qwen.ai/c/guest')?.id, 'qwen')
+  assert.equal(siteFor('https://gemini.google.com/app/test')?.id, 'gemini')
+  for (const url of ['https://qwen.ai', 'https://chat.qwen.ai.example.org', 'http://chat.qwen.ai',
+    'https://accounts.google.com', 'https://gemini.google.com.example.org', 'http://gemini.google.com']) {
+    assert.ok(!siteFor(url))
+  }
   assert.ok(location('firefox','darwin','/test').path.includes('Mozilla'))
   assert.ok(location('chrome','win32','/test').registry.startsWith('HKCU\\Software\\Google\\Chrome\\'))
 })
@@ -119,7 +125,8 @@ test('CLI previews, configuration snippets and multiple dsh profiles work withou
 })
 
 test('Enterprise browser restrictions require an explicit server, boolean and list when present', () => {
-  for (const policy of [{}, { Sites: [] }, { Sites: ['chatgpt','claude'], Server: 'https://example.org', NativeOnly: true }]) {
+  for (const policy of [{}, { Sites: [] }, { Sites: ['qwen', 'gemini'] },
+    { Sites: ['chatgpt','claude'], Server: 'https://example.org', NativeOnly: true }]) {
     assert.equal(validPolicy(policy), true)
   }
   for (const policy of [null, [], { Sites: 'chatgpt' }, { Sites: ['unknown'] }, { Server: '' }, { NativeOnly: 'false' }]) {
