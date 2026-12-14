@@ -63,7 +63,8 @@ def check_dashboard_filters(browser, base, traffic):
     hour = latest['time_ms'] // hour_ms
     current = {**latest, 'time_ms': hour * hour_ms + 2_000}
     error = {**older, 'time_ms': hour * hour_ms, 'outcome': 'error', 'status': 502}
-    previous = {**older, 'id': latest['id'] + 1, 'time_ms': hour * hour_ms - 1, 'outcome': 'cancelled'}
+    previous = {**older, 'id': latest['id'] + 1, 'time_ms': hour * hour_ms - 1,
+                'streaming': True, 'outcome': 'cancelled'}
     usage = traffic['hours'][-1]['usage']
     buckets = [
         {'hour': hour, 'requests': 2, 'errors': 1, 'usage': usage},
@@ -83,6 +84,7 @@ def check_dashboard_filters(browser, base, traffic):
 
     try:
         page.route('**/api/v1/ui/metrics', metrics_with_history)
+        page.route(f'**/api/v1/ui/events/{previous["id"]}', lambda route: route.fulfill(json=previous))
         page.goto(base + '/ui/#overview')
         current_bar = page.locator(f'#traffic-bar-hour-{hour}')
         previous_bar = page.locator(f'#traffic-bar-hour-{hour - 1}')
@@ -116,6 +118,14 @@ def check_dashboard_filters(browser, base, traffic):
         errors.click()
         expect(summary).to_contain_text('Детали доступны для 1 из 4')
         expect(results.locator('[data-request-detail]')).to_have_count(1)
+        assert results.evaluate('el => el.scrollWidth <= el.clientWidth + 1')
+        results.get_by_role('button', name='Подробности').click()
+        inspector = page.locator('#inspector-dialog')
+        expect(inspector.locator('[data-key=diagnostics]')).to_have_attribute('aria-pressed', 'true')
+        expect(inspector).to_contain_text('Завершение не подтверждено')
+        expect(inspector).to_contain_text('Kaponir не зафиксировал конец потока SSE')
+        expect(inspector).not_to_contain_text('Ошибок не зарегистрировано')
+        page.keyboard.press('Escape')
 
         page.locator('.chart-data summary').click()
         page.locator(f'#traffic-table #traffic-table-hour-{hour}').click()
@@ -229,6 +239,7 @@ def check_session_conversation(page, api, session_id, output):
     steps.locator(':scope > summary').focus()
     page.keyboard.press('Enter')
     expect(steps.get_by_text('Результат инструмента', exact=True)).to_have_count(5)
+    expect(steps.locator('tbody th code')).to_have_text(['read_file'] * 5)
     expect(steps.get_by_role('columnheader')).to_have_text(['Запрос','Начало','Состояние','Замены'])
     steps.locator('tbody').last.get_by_role('button', name=f'Запрос {latest["id"]}', exact=True).click()
     wire = page.locator('#inspector-dialog .inspector-pane').last.locator('.inspector-pane-content')
@@ -273,6 +284,18 @@ def check_replayed_question(page, api, output):
     tool.locator('summary').focus()
     page.keyboard.press('Enter')
     expect(tool.locator('pre')).to_have_text(['{"path":"values.yaml"}','resources.limits.memory = 512Mi'])
+    expect(tool.locator('.tool-source')).to_have_text(['Аргументы', 'Результат'])
+    # The call comes from the previous response, the result from the next request.
+    ids = sorted(row['id'] for row in api('/api/v1/ui/events')['events'] if row['session_id']==latest['session_id'])
+    inspector = page.locator('#inspector-dialog')
+    for label, ident, tab in [('Аргументы', ids[1], 'response'), ('Результат', ids[2], 'request')]:
+        source = tool.get_by_role('button', name=re.compile('^' + label))
+        source.press('Enter')
+        expect(inspector.locator('.inspector-header h3')).to_contain_text(f'Запрос {ident} ·')
+        expect(inspector.locator(f'[data-key="{tab}"]')).to_have_attribute('aria-pressed', 'true')
+        page.keyboard.press('Escape')
+        expect(source).to_be_focused()
+    tool.locator('summary').focus()
     send()  # replay a tool callback while its details are open
     expect(dialog.locator('.conversation-totals')).to_have_text('Сообщений пользователя · 1 · Вызовов в переписке · 4',timeout=15000)
     expect(replies).to_have_text([first['content'],second['content'],'Лимит памяти задан.','Проверка завершена.'])
@@ -300,6 +323,29 @@ def check_replayed_question(page, api, output):
         return conversationActivity(rows,details).map(a=>[a.row.id,a.kind]);
     }''')
     assert activity == [[1,'result'],[2,'result'],[2,'text'],[1,'text'],[3,'status']], activity
+    # Retention notices must never split a run of tools or separate a call from its result.
+    clipped = page.evaluate('''() => {
+        const rows=[1,2,3,4].map(id=>({id,started_at_ms:id*10,time_ms:id*10+1,outcome:"ok"}));
+        const call=id=>({kind:"call",id,name:id,text:"args-"+id});
+        const result=id=>({id,result:"output-"+id,failed:id==="b"});
+        const details=new Map([
+          [1,{reply:{parts:[call("a"),call("b")],truncated:true}}],
+          [2,{tools:[result("b"),result("a")],reply:{parts:[call("c")],truncated:true}}],
+          [3,{tools:[result("c")],reply:{parts:[],truncated:true}}],
+          [4,{reply:{parts:[{kind:"text",text:"partial"}],truncated:true}}]
+        ]);
+        const view=activityTimeline(rows,details);
+        return {
+          kinds:[...view.children].map(el=>el.dataset.kind),
+          errors:view.querySelector(".conversation-tool-group > summary small")?.textContent,
+          tools:[...view.querySelectorAll(".conversation-tool")].map(el=>[
+            ...[...el.querySelectorAll("pre")].map(pre=>pre.textContent),el.querySelectorAll(".reply-limit").length]),
+          partial:view.querySelector(".reply .reply-limit")?.textContent
+        };
+    }''')
+    assert clipped == {'kinds':['tools','text'], 'errors':'Ошибок · 1',
+                       'tools':[['args-a','output-a',0],['args-b','output-b',1],['args-c','output-c',1]],
+                       'partial':'Ответ сохранён частично'}, clipped
     return latest['session_id']
 
 
@@ -722,6 +768,11 @@ def check_inline_decisions(page, api, output):
     assert 'review_items' not in api(batch_url,{'ids':[ident],'previews_only':True})[0]
     choose_preference(page,'theme','light')
     page.locator('#events-refresh').click()
+    page.locator(f'#events-table [data-session-issues="{latest["session_id"]}"]').click()
+    page.locator(f'#events-table [data-request-review="{ident}"]').press('Enter')
+    expect(page.locator('#inspector-dialog [data-key=review]')).to_have_attribute('aria-pressed', 'true')
+    expect(page.locator('#inspector-dialog .review-card').first).to_contain_text('Спорное решение детектора')
+    page.keyboard.press('Escape')
     page.locator('#events-table [data-session-open="'+latest['session_id']+'"]').click()
     dialog = page.locator('#session-dialog')
     expect(dialog.locator('.session-message:not(.reply) .message-content')).to_have_text(question)
@@ -963,6 +1014,9 @@ def main():
                 wait_for(lambda: api('/api/v1/metrics')['traffic']['active'])
                 page.locator('#tab-overview [data-go="events"]').first.click()
                 page.locator('#events-table .event-status.in_progress').first.wait_for()
+                activity = page.locator('#events-table .session-toggle .activity-dot')
+                expect(activity).to_have_attribute('data-active', 'true')
+                expect(activity).to_have_attribute('aria-label', 'Есть активные запросы')
                 thread.join(timeout=20)
                 assert not thread.is_alive()
                 second = {'model': 'fixture-model', 'messages': [*first['messages'], {'role': 'assistant', 'content': 'Готово 📄'}, {'role': 'user', 'content': 'Проверь смету. Бюджет 125 000 ₽.'}]}
@@ -976,7 +1030,10 @@ def main():
                 assert 'ConsoleFixture_47!Secret' not in json.dumps(traffic)
                 page.locator('#events-refresh').click()
                 wait_for(lambda: page.locator('#events-table .session-row').count() == 1)
+                expect(activity).to_have_attribute('data-active', 'false')
+                expect(activity).to_have_attribute('aria-label', 'Нет активных запросов')
                 page.locator('#events-table .session-toggle').first.click()
+                expect(page.locator('#events-table .request-leaf .activity-dot[data-active=false]')).to_have_count(2)
                 latest_id = max(e['id'] for e in traffic['events'])
                 page.locator(f'#events-table .session-children [data-request-id="{latest_id}"]').click()
                 viewer = page.locator('#inspector-dialog[open]')

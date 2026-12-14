@@ -544,9 +544,16 @@ function renderCategories(buckets) {
 
 function outcomeLabel(e) {
   if (isStopPhraseBlock(e)) return tr("Заблокирован стоп-фразой");
+  if (e.outcome === "cancelled" && e.streaming) return tr("Завершение не подтверждено");
   const label = {ok:"Ответ получен", error:"Ошибка запроса", restore_error:"Сбой восстановления ответа",
     cancelled:"Прерван до завершения", in_progress:"Выполняется", needs_review:"Требует проверки"};
   return tr(label[e.outcome] || "Состояние неизвестно") + (e.status >= 400 ? " · HTTP " + e.status : "");
+}
+function activityDot(running, outcome) {
+  const title = outcome || tr(running ? "Есть активные запросы" : "Нет активных запросов");
+  // Individual requests already have their outcome in the status column.
+  return h("span", {class:"activity-dot", "data-active":String(running), title,
+    ...(outcome ? {"aria-hidden":"true"} : {role:"img", "aria-label":title})});
 }
 const collapsedRequestGroups = new Set(), issueGroups = new Set();
 function toggleGroup(key, expanded, collapsed, selectedIssues) {
@@ -558,16 +565,19 @@ function toggleGroup(key, expanded, collapsed, selectedIssues) {
 }
 function requestRow(event, prefix) {
   const notes = requestNotes(event), outcome = outcomeLabel(event);
-  const format = event.request_kind === "count_tokens" ? tr("Подсчёт токенов") : event.streaming ? "SSE" : "";
+  const format = event.request_kind === "count_tokens" ? tr("Подсчёт токенов") : event.streaming ? tr("Потоковый ответ (SSE)") : "";
   const open = () => openInspector(event.id, isStopPhraseBlock(event) || ["error","restore_error","cancelled"].includes(event.outcome) ? "diagnostics" :
     notes.length ? "review" : "request");
   const state = h("td", {class:"traffic-status"}, h("span", {class:"event-status " + event.outcome}, outcome));
   const reasons = notes.filter(note => note !== outcome);
-  if (reasons.length) state.append(h("small", {class:"request-reasons"}, reasons.join(" · ")));
-  const action = h("button", {class:"text-button", "data-request-detail":event.id, onclick:open}, tr("Подробности"));
+  if (reasons.length) state.append(h("button", {type:"button", class:"text-button request-reasons",
+    "data-request-review":event.id, onclick:()=>openInspector(event.id,"review")}, reasons.join(" · ")));
+  const details = tr("Подробности");
+  const action = h("button", {class:"text-button", "data-request-detail":event.id, onclick:open,
+    title:details, "aria-label":details}, h("span", {}, details), icon("arrow"));
   return h("tr", {class:"session-children", id:prefix + "-request-" + event.id},
     h("th", {scope:"row"}, h("button", {class:"request-leaf", "data-request-id":event.id, onclick:open},
-      tr("Запрос {{0}}", [event.id]))),
+      activityDot(event.outcome==="in_progress",outcome), tr("Запрос {{0}}", [event.id]))),
     h("td", {class:"traffic-time"}, time(event.started_at_ms || event.time_ms)),
     h("td", {class:"traffic-model"}, event.model || event.provider, format ? h("small", {class:"request-format"}, format) : null),
     h("td", {class:"num traffic-count"}, "—"),
@@ -602,6 +612,9 @@ function sessionFamilyRows(entries) {
   return rows;
 }
 function sessionsTable(events, { compact = false, filtered = false, emptyLabel } = {}) {
+  // A search or historical interval can hide the running request in a live session.
+  const liveSessions = new Set((dashboard?.traffic?.active || [])
+    .filter(e=>e.session_id && e.request_kind!=="session_title").map(e=>e.session_id));
   const groups = new Map();
   for (const e of events) {
     if (e.request_kind === "session_title" && !isStopPhraseBlock(e)) continue;
@@ -639,7 +652,8 @@ function sessionsTable(events, { compact = false, filtered = false, emptyLabel }
       const trigger = h("button", {class:"session-toggle", "data-session-key":key, "aria-expanded":String(expanded),
         onclick:()=>toggleGroup(key,!expanded,collapsed,selectedIssues), onkeydown:e=>{
           if (e.key === "ArrowRight" || e.key === "ArrowLeft") { e.preventDefault(); toggleGroup(key,e.key === "ArrowRight",collapsed,selectedIssues); }
-        }}, icon("chevron"), h("span", {class:"session-label"}, name, context ? h("small", {}, context) : null));
+        }}, icon("chevron"), activityDot(active>0 || liveSessions.has(latest.session_id)),
+        h("span", {class:"session-label"}, name, context ? h("small", {}, context) : null));
       const summary = h("td", {class:"traffic-status"});
       if (active) summary.append(h("span", {class:"event-status in_progress"}, tr("Выполняется · {{0}}", [active])));
       if (issues.length) {
@@ -716,7 +730,7 @@ function renderEventViews(buckets = periodBuckets(), groups = chartGroups(bucket
   if ($("#session-dialog").open) { refreshOpenSession?.(); return; }
   const focused = document.activeElement;
   const origin = focused?.closest("#recent-events,#events-table");
-  const attribute = ["data-request-id", "data-request-detail", "data-session-open", "data-session-issues", "data-session-key"]
+  const attribute = ["data-request-id", "data-request-detail", "data-request-review", "data-session-open", "data-session-issues", "data-session-key"]
     .find(attr => focused?.hasAttribute(attr));
   const value = attribute && focused.getAttribute(attribute);
   $("#events-filter-note").hidden = eventFilter !== "issues";
@@ -1120,7 +1134,7 @@ function inspectorComparison(insp,usage,response) {
 }
 
 let inspectorGeneration=0;
-function requestErrorBanner(ev) {
+function requestNotice(ev) {
   if (isStopPhraseBlock(ev)) {
     const name = ev.stop_phrase?.rule_name;
     return h("div", { class: "event-error-banner stop-phrase-banner" },
@@ -1128,6 +1142,9 @@ function requestErrorBanner(ev) {
       h("p", {}, name ? tr("Запрос заблокирован политикой «{{0}}» и не был отправлен модели.", [name]) :
         tr("Запрос заблокирован стоп-фразой и не был отправлен модели. Название политики не сохранено.")));
   }
+  if (ev.outcome==="cancelled" && !ev.error) return h("p", {class:"hint"}, tr(ev.streaming ?
+    "Kaponir не зафиксировал конец потока SSE. Клиент мог остановить генерацию или закрыть соединение, уже получив ответ. На вкладке «Ответ» можно проверить, что сохранилось." :
+    "Обработка запроса прервалась. Точная причина неизвестна."));
   return ev.error ? h("div", { class: "event-error-banner" },
     h("strong", {}, ev.error.kind), h("p", {}, ev.error.message)) : null;
 }
@@ -1160,12 +1177,12 @@ async function openInspector(id, initialTab = null, target = null) {
           h("code", {}, reference.value), h("p", {}, `${kindLabel(reference.kind)} · ${tr("Оценка детектора")}: ${(reference.probability * 100).toFixed(1)}%`),
           h("p", { class: "hint" }, tr(reference.applied === "mask" ? "В этом запросе значение замаскировано по политике." : "В этом запросе значение осталось в тексте.")),
           h("blockquote", { class: "candidate-fragment" }, candidateExcerpt(reference.context, reference.value, reference.context_span))));
-        const error = requestErrorBanner(ev);
-        if (error) nodes.push(error);
+        const notice = requestNotice(ev);
+        if (notice) nodes.push(notice);
         body.replaceChildren(...(nodes.length ? nodes : [h("p", { class: "hint" }, tr("Причин для проверки не зарегистрировано"))]));
       },
       request: () => {
-        if (isStopPhraseBlock(ev)) { body.replaceChildren(requestErrorBanner(ev)); return; }
+        if (isStopPhraseBlock(ev)) { body.replaceChildren(requestNotice(ev)); return; }
         const previous=inspectorPreviousRequest(ev,dashboard?.traffic), usage=ev.usage || {};
         const view=inspectorComparison(insp,usage,false);
         body.replaceChildren(view.el);
@@ -1180,7 +1197,7 @@ async function openInspector(id, initialTab = null, target = null) {
       },
       images: () => body.replaceChildren(ocrAttachmentCards(insp.images,ev) ||
         h("p",{class:"hint"},tr("Данные об обработке изображения отсутствуют"))),
-      response: () => body.replaceChildren(isStopPhraseBlock(ev) ? requestErrorBanner(ev) : inspectorComparison(insp,ev.usage || {},true).el),
+      response: () => body.replaceChildren(isStopPhraseBlock(ev) ? requestNotice(ev) : inspectorComparison(insp,ev.usage || {},true).el),
       replacements: () => {
         const items = ev.usage?.masked_items || [];
         body.replaceChildren(
@@ -1290,7 +1307,7 @@ async function openInspector(id, initialTab = null, target = null) {
               ["Попытки", (ev.attempts || []).join(" → ") || "—"],
             ].flatMap(([k, v]) => [h("dt", {}, tr(k)), h("dd", {}, v)]),
           ),
-          requestErrorBanner(ev) || h("p", { class: "hint" }, tr("Ошибок не зарегистрировано")),
+          requestNotice(ev) || h("p", { class: "hint" }, tr("Ошибок не зарегистрировано")),
         ),
     };
     function select(key) {

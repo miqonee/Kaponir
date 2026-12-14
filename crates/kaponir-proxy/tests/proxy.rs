@@ -438,6 +438,89 @@ async fn streaming_traffic_includes_restoration_and_bad_requests_are_blocked() {
 }
 
 #[tokio::test]
+async fn sse_client_close_after_final_event_is_not_a_cancellation() {
+    use axum::body::{Body, Bytes};
+    use futures_util::{StreamExt, stream};
+
+    // Keep the upstream HTTP body open. The client stops reading at the SSE
+    // event, so the proxy cannot use transport EOF to classify the request.
+    async fn provider(Json(body): Json<Value>) -> Response {
+        let data = match body["model"].as_str().unwrap() {
+            "done" => "[DONE]",
+            "stop" => r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            "tool" => r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "both" => {
+                r#"{"choices":[{"index":1,"finish_reason":"stop"},{"index":0,"finish_reason":"stop"}]}"#
+            }
+            "duplicate" => {
+                r#"{"choices":[{"index":0,"finish_reason":"stop"},{"index":0,"finish_reason":"stop"}]}"#
+            }
+            "partial" => r#"{"choices":[{"delta":{"content":"[DONE]"},"finish_reason":null}]}"#,
+            "delta" => r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
+            "message" => r#"{"type":"message_stop"}"#,
+            "block" => r#"{"type":"content_block_stop","index":0}"#,
+            "response" => r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+            "item" => r#"{"type":"response.output_item.done","output_index":0}"#,
+            _ => unreachable!(),
+        };
+        let bytes = Bytes::from(format!("data: {data}\n\n"));
+        let stream =
+            stream::iter([Ok::<_, std::convert::Infallible>(bytes)]).chain(stream::pending());
+        Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(Body::from_stream(stream))
+            .unwrap()
+    }
+
+    let upstream = spawn(
+        Router::new()
+            .route("/v1/chat/completions", post(provider))
+            .route("/v1/messages", post(provider))
+            .route("/v1/responses", post(provider)),
+    )
+    .await;
+    let base = spawn(kaponir_proxy::router(state(&upstream, None))).await;
+    let mut cancelled = 0;
+    for (i, (route, model, n, outcome)) in [
+        ("chat/completions", "done", 1, "ok"),
+        ("chat/completions", "stop", 1, "ok"),
+        ("chat/completions", "tool", 1, "ok"),
+        ("chat/completions", "stop", 2, "cancelled"),
+        ("chat/completions", "both", 2, "ok"),
+        ("chat/completions", "duplicate", 2, "cancelled"),
+        ("chat/completions", "partial", 1, "cancelled"),
+        ("messages", "delta", 1, "ok"),
+        ("messages", "message", 1, "ok"),
+        ("messages", "block", 1, "cancelled"),
+        ("responses", "response", 1, "ok"),
+        ("responses", "item", 1, "cancelled"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut request = json!({"model":model,"stream":true});
+        if route == "responses" {
+            request["input"] = json!("Hello");
+        } else {
+            request["messages"] = json!([{"role":"user","content":"Hello"}]);
+            if n > 1 {
+                request["n"] = json!(n);
+            }
+        }
+        let mut response = post_json(format!("{base}/v1/{route}"), &request, &[]).await;
+        assert_eq!(response.status(), 200);
+        assert!(response.chunk().await.unwrap().is_some());
+        drop(response);
+        let snapshot = traffic_snapshot(&base, i as u64 + 1).await;
+        let traffic = &snapshot["traffic"];
+        assert_eq!(traffic["events"][0]["outcome"], outcome, "{model} n={n}");
+        cancelled += u64::from(outcome == "cancelled");
+        assert_eq!(traffic["total"]["cancelled"], cancelled);
+        assert_eq!(traffic["total"]["errors"], 0);
+    }
+}
+
+#[tokio::test]
 async fn managed_provider_routes_keys_models_and_preserves_masking() {
     use axum::http::HeaderMap;
     use axum::routing::get;

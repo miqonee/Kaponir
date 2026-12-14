@@ -177,13 +177,24 @@ impl Block {
 #[derive(Default)]
 pub struct StreamRewriter {
     blocks: BTreeMap<u64, (Block, StreamRestorer)>,
+    done: bool,
 }
 
 impl Rewriter for StreamRewriter {
+    fn completed(&self) -> bool {
+        self.done
+    }
+
     fn event(&mut self, ev: Event, cx: &mut Cx<'_>) -> anyhow::Result<Vec<String>> {
+        self.done |= ev.event.as_deref() == Some("message_stop");
         let Ok(mut v) = serde_json::from_str::<Value>(&ev.data) else {
             return Ok(vec![ev.raw]);
         };
+        self.done |= v["type"] == "message_stop"
+            || (v["type"] == "message_delta"
+                && v["delta"]["stop_reason"]
+                    .as_str()
+                    .is_some_and(|r| !r.is_empty()));
         cx.record_token_usage(&v);
         cx.reply();
         let index = v.get("index").and_then(Value::as_u64);

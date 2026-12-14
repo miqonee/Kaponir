@@ -6,7 +6,7 @@
 
 use kaponir_core::{Escape, StreamRestorer};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::sse::{Event, Rewriter, encode};
 use crate::state::Cx;
@@ -170,11 +170,21 @@ fn record_call(call: &Value, slot: [u64; 2], cx: &mut Cx<'_>) {
 #[derive(Default)]
 pub struct StreamRewriter {
     restorers: BTreeMap<(u64, Slot), StreamRestorer>,
+    expected_choices: u64,
+    finished_choices: BTreeSet<u64>,
+    done: bool,
     /// Поля чанка (id, model, created) для синтетического чанка с хвостами.
     template: Option<Value>,
 }
 
 impl StreamRewriter {
+    pub(crate) fn for_request(request: &Value) -> Self {
+        Self {
+            expected_choices: request["n"].as_u64().unwrap_or(1),
+            ..Self::default()
+        }
+    }
+
     fn flush_all(&mut self, cx: &mut Cx<'_>) -> anyhow::Result<Vec<String>> {
         let mut choices: BTreeMap<u64, Value> = BTreeMap::new();
         for ((ci, slot), mut r) in std::mem::take(&mut self.restorers) {
@@ -203,8 +213,13 @@ impl StreamRewriter {
 }
 
 impl Rewriter for StreamRewriter {
+    fn completed(&self) -> bool {
+        self.done
+    }
+
     fn event(&mut self, ev: Event, cx: &mut Cx<'_>) -> anyhow::Result<Vec<String>> {
         if ev.data.trim() == "[DONE]" {
+            self.done = true;
             cx.finish_stream();
             let mut out = self.flush_all(cx)?;
             out.push(ev.raw);
@@ -262,6 +277,20 @@ impl Rewriter for StreamRewriter {
                 }
             }
             if ch.get("finish_reason").is_some_and(|f| !f.is_null()) {
+                // A tool call also completes this API request, even though
+                // the agent will need another request to answer the user.
+                let expected = self.expected_choices.max(1);
+                if ci < expected
+                    && matches!(
+                        ch["finish_reason"].as_str(),
+                        Some("stop" | "tool_calls" | "function_call" | "length" | "content_filter")
+                    )
+                {
+                    if expected > 1 {
+                        self.finished_choices.insert(ci);
+                    }
+                    self.done |= expected == 1 || self.finished_choices.len() as u64 == expected;
+                }
                 let keys: Vec<_> = self
                     .restorers
                     .keys()

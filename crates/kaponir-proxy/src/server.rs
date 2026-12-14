@@ -972,7 +972,7 @@ async fn proxy_request(
     if is_sse && status.is_success() {
         let rw: Box<dyn Rewriter> = match api {
             Api::Anthropic => Box::<anthropic::StreamRewriter>::default(),
-            Api::OpenAi => Box::<openai::StreamRewriter>::default(),
+            Api::OpenAi => Box::new(openai::StreamRewriter::for_request(&json)),
             Api::Responses => Box::new(crate::responses::StreamRewriter::new(
                 reply_scope.expect("Responses target"),
             )),
@@ -1131,7 +1131,9 @@ impl StreamState {
             eprintln!("kaponir: stream restore failed, events passed with placeholders: {e:#}");
             raw
         });
-        if end {
+        // Clients can disconnect as soon as they receive the final SSE event.
+        // Mark the span before yielding it, but keep forwarding trailing usage.
+        if end || self.rw.completed() {
             self.span.finish();
         }
         out

@@ -215,6 +215,10 @@ function conversationTurns(rows) {
   return groups;
 }
 
+function visibleReplyParts(reply) {
+  return (reply?.parts || []).filter(part=>part.kind==="call" || part.text);
+}
+
 // A result arrives on the next API request. Histories can replay it many times.
 // Preserve receive order, including overlapping calls with different completion times.
 function conversationActivity(rows, details) {
@@ -222,33 +226,64 @@ function conversationActivity(rows, details) {
   for (const row of rows.filter(r=>r.request_kind!=="count_tokens")) {
     const step=details.get(row.id), start=row.started_at_ms || row.time_ms;
     const append=(at,kind,part,key)=>events.push({at,kind,part,key,row});
-    for (const tool of step?.tools || []) append(start,"result",tool,"result-"+row.id+"-"+events.length);
+    for (const [index,tool] of (step?.tools || []).entries()) append(start,"result",tool,"result-"+row.id+"-"+index);
     const reply=step?.reply, end=row.outcome==="in_progress" ? Infinity : row.time_ms;
-    for (const [index,part] of (reply?.parts || []).entries()) {
-      if (part.kind==="call" || part.text) append(end,part.kind,part,"reply-"+row.id+"-"+index);
+    const parts=visibleReplyParts(reply);
+    for (const [index,part] of parts.entries()) append(end,part.kind,part,"reply-"+row.id+"-"+index);
+    // The retention limit applies to the whole reply. A separate event would
+    // split the tool call from its result on the next request.
+    if (parts.length && reply.truncated) events.at(-1).truncated=true;
+    const clippedToolStep=step?.tools?.length && reply?.truncated;
+    if (row.outcome!=="ok" || (!parts.length && !clippedToolStep)) {
+      append(end,"status",null,"status-"+row.id);
     }
-    if (reply?.truncated) append(end,"truncated",null,"truncated-"+row.id);
-    if (row.outcome!=="ok" || !reply?.parts.length) append(end,"status",null,"status-"+row.id);
   }
   events.sort((a,b)=>a.at-b.at || a.row.id-b.row.id);
-  const activity=[], results=new Set();
+  const activity=[], results=new Set(), calls=new Map();
   for (const item of events) {
-    if (item.kind==="result") {
+    if (item.kind==="call") {
+      if (item.part.id) calls.set(item.part.id,item);
+    } else if (item.kind==="result") {
       const images=details.get(item.row.id)?.images?.attachments
         .filter(attachment=>attachment.tool_id===item.part.id).map(attachment=>attachment.id);
       const resultKey=JSON.stringify([item.part.id,item.part.result,item.part.failed,images]);
       if (results.has(resultKey)) continue;
       results.add(resultKey);
-      const last=activity.at(-1);
-      if (last?.kind==="call" && last.part.id && last.part.id===item.part.id) {
-        last.result=item.part;
-        last.resultRow=item.row;
+      // Parallel calls can return in any order within a group of tools.
+      const tool=calls.get(item.part.id) || item;
+      tool.result=item.part;
+      tool.resultRow=item.row;
+      if (tool!==item) {
+        calls.delete(item.part.id);
         continue;
       }
-    }
+    } else calls.clear();
     activity.push(item);
   }
   return activity;
+}
+
+function conversationTool(item, details) {
+  const {kind,part,row,key,result,resultRow}=item;
+  const name=part.name || result?.name;
+  const attachments=result && ocrAttachmentCards(details.get(resultRow.id)?.images,resultRow,
+    attachment=>attachment.tool_id===result.id);
+  function section(label,text,source,tab,partial=false) {
+    const title=tr(label);
+    return h("div",{class:"tool-section"},
+      h("button",{type:"button",class:"text-button tool-source","data-session-focus":key+"-"+tab,
+        "aria-label":[title,name,tr("Запрос {{0}}",[source.id])].filter(Boolean).join(" · "),
+        onclick:()=>openInspector(source.id,tab)},title,icon("arrow")),
+      partial ? h("small",{class:"reply-limit"},tr("Ответ сохранён частично")) : null,
+      text ? h("pre",{},text) : null);
+  }
+  return h("details",{class:"conversation-tool","data-activity":key},
+    h("summary",{},icon("chevron"),
+      name ? h("code",{},name) : tr(result ? "Результат инструмента" : "Вызов инструмента"),
+      result?.failed ? h("small",{},tr("Ошибка инструмента")) : null),
+    kind==="call" ? section(part.text ? "Аргументы" : "Вызов инструмента",part.text,row,"response",item.truncated) : null,
+    result ? section("Результат",result.result || tr("Текст не сохранён."),resultRow,"request") : null,
+    attachments);
 }
 
 function activityTimeline(rows, details) {
@@ -257,13 +292,17 @@ function activityTimeline(rows, details) {
   let tools=[];
   function appendTools() {
     if (!tools.length) return;
-    const results=tools.filter(({item})=>item.kind==="result" || item.result).length;
-    const label=results ? tr("Результаты инструментов · {{0}}", [number(results)]) :
-      tr("Вызовы инструментов · {{0}}", [number(tools.length)]);
-    const list=h("ol", {class:"conversation-tool-list", role:"list"}, tools.map(({node})=>h("li", {}, node)));
+    const results=tools.filter(item=>item.result);
+    const failed=results.filter(item=>item.result.failed).length;
+    const count=number(tools.length);
+    const label=!results.length ? tr("Вызовы инструментов · {{0}}",[count]) :
+      results.length===tools.length ? tr("Результаты инструментов · {{0}}",[count]) :
+      tr("Результаты инструментов · {{0}} из {{1}}",[number(results.length),count]);
+    const list=h("ol", {class:"conversation-tool-list", role:"list"}, tools.map(item=>h("li", {}, conversationTool(item,details))));
     timeline.append(h("li", {"data-kind":"tools"},
-      h("details", {class:"conversation-tool-group", "data-activity":"tools-"+tools[0].item.key},
-        h("summary", {}, label), list)));
+      h("details", {class:"conversation-tool-group", "data-activity":"tools-"+tools[0].key},
+        h("summary", {}, icon("chevron"),h("span",{},label),
+          failed ? h("small",{},tr("Ошибок · {{0}}",[number(failed)])) : null), list)));
     tools=[];
   }
   for (const item of conversationActivity(rows,details)) {
@@ -275,28 +314,14 @@ function activityTimeline(rows, details) {
       const model=row.model || row.provider;
       if (ranges.length) node.append(dialogueLegend(ranges));
       if (model) node.querySelector("h3").append(h("span",{class:"reply-model"},model));
+      if (item.truncated) node.append(h("button",{type:"button",class:"text-button reply-limit",
+        "data-session-focus":key+"-response",onclick:()=>openInspector(row.id,"response")},
+        tr("Ответ сохранён частично"),icon("arrow")));
     } else if (kind==="call" || kind==="result") {
-      const result=kind==="result" ? part : item.result;
-      const label=kind==="call" ? "Вызов инструмента" : "Результат инструмента";
-      const name=part.name || result?.name;
-      const resultRow = item.resultRow || row;
-      const attachments = result && ocrAttachmentCards(details.get(resultRow.id)?.images,resultRow,
-        attachment => attachment.tool_id === result.id);
-      node=h("details",{class:"conversation-tool","data-activity":key},
-        h("summary",{},icon("chevron"),h("span",{},tr(label)),name ? h("code",{},name) : null,
-          result?.failed ? h("small",{},tr("Ошибка инструмента")) : null),
-        kind==="call" && part.text ? h("div",{},h("strong",{},tr("Аргументы")),h("pre",{},part.text)) : null,
-        result ? h("div",{},h("strong",{},tr("Результат инструмента")),h("pre",{},result.result || tr("Текст не сохранён."))) : null,
-        attachments,
-        h("div",{class:"tool-sources"},h("button",{type:"button",class:"text-button",onclick:()=>openInspector(row.id,kind==="call" ? "response" : "request")},
-          tr(kind==="call" ? "Вызов · запрос {{0}}" : "Результат · запрос {{0}}",[row.id])),
-          item.resultRow ? h("button",{type:"button",class:"text-button",onclick:()=>openInspector(item.resultRow.id,"request")},
-             tr("Результат · запрос {{0}}",[item.resultRow.id])) : null));
-      tools.push({item,node});
+      tools.push(item);
       continue;
     } else {
-      const state=kind==="truncated" ? tr("Показана сохранённая часть ответа.") :
-        row.outcome==="in_progress" ? tr("Ожидаем ответ поставщика…") :
+      const state=row.outcome==="in_progress" ? tr("Ожидаем ответ поставщика…") :
         row.outcome==="ok" ? tr("Текст ответа не сохранён.") : outcomeLabel(row);
       node=h("div",{class:"conversation-outcome"},state,h("button",{type:"button",class:"text-button",
         onclick:()=>openInspector(row.id,"response")},tr("Запрос {{0}}",[row.id])));
@@ -517,23 +542,29 @@ function openSession(event) {
       h("thead",{},h("tr",{},["Запрос","Начало","Состояние","Замены"].map(label=>h("th",{scope:"col"},tr(label))))));
     const fullDates=new Set(group.rows.map(r=>new Date(r.started_at_ms || r.time_ms).toDateString())).size>1;
     for (const row of group.rows) {
-      const refs=row.id===question?.id ? question.usage?.review_items || [] : details.get(row.id)?.review_items;
+      const step=details.get(row.id);
+      const refs=row.id===question?.id ? question.usage?.review_items || [] : step?.review_items;
       const decision=sessionDecision(row,refs,decisionMemory,"log",null,onChoose);
       const outcome=outcomeLabel(row);
       const notes=requestNotes(row).filter(note=>note!==outcome && note!==tr(reviewReasonLabels.detector_uncertain) && note!==tr(reviewReasonLabels.legacy_uncertain));
+      const toolNames=[...new Set((step?.tools || []).map(tool=>tool.name).filter(Boolean))];
+      const missingReply=step?.reply?.truncated && !visibleReplyParts(step.reply).length;
       const stamp=row.started_at_ms || row.time_ms;
       const masks=(row.usage?.replacements || 0)+(row.usage?.cached_replacements || 0);
       totalMasks+=masks;
       const body=h("tbody",{"data-log-request":row.id},h("tr",{},
-        h("th",{scope:"row"},h("strong",{},conversationStep(row)),
+        h("th",{scope:"row"},h("strong",{},h("span",{},conversationStep(row)),
+          toolNames.length ? h("code",{},toolNames.join(", ")) : null),
           h("button",{type:"button",class:"text-button log-request","data-session-focus":"raw-"+row.id,onclick:()=>openInspector(row.id,"request")},
             tr("Запрос {{0}}",[row.id]),icon("arrow")),
-          (question?.id === row.id ? question.inspector?.images : details.get(row.id)?.images)
+          (question?.id === row.id ? question.inspector?.images : step?.images)
             ? h("button",{type:"button",class:"text-button log-request",
                 "data-session-focus":"images-"+row.id,onclick:()=>openInspector(row.id,"images")},
                 tr("Изображения")) : null),
         h("td",{class:"log-time"},stamp ? h("time",{datetime:new Date(stamp).toISOString(),title:sessionTime(stamp)},fullDates ? sessionTime(stamp) : time(stamp)) : "—"),
         h("td",{},h("span",{class:"event-status "+row.outcome},outcome),
+          missingReply ? h("button",{type:"button",class:"text-button log-note","data-session-focus":"limit-"+row.id,
+            onclick:()=>openInspector(row.id,"response")},tr("Ответ сохранён частично")) : null,
           notes.length ? h("button",{type:"button",class:"text-button log-note","data-session-focus":"note-"+row.id,
             onclick:()=>openInspector(row.id,"review")},notes.join(" · ")) : null),
         h("td",{class:"num"},number(masks))));
@@ -682,7 +713,8 @@ function openSession(event) {
       .filter(r=>target.session ? r.session_id===target.session : r.id===target.request)
       .sort((a,b)=>(a.started_at_ms || a.time_ms)-(b.started_at_ms || b.time_ms) || a.id-b.id);
     const relation=sessionRelation(event.session_id);
-    heading.textContent=relation ? sessionName(event) : sessionTitle(event.session_id) || tr("Переписка");
+    const running=rows.some(r=>r.outcome==="in_progress" && r.request_kind!=="session_title");
+    heading.replaceChildren(activityDot(running),relation ? sessionName(event) : sessionTitle(event.session_id) || tr("Переписка"));
     parentLabel.hidden=!relation;
     parentLabel.textContent=sessionParentLabel(relation);
     const key=JSON.stringify(rows.map(r=>[r.id,r.request_kind,r.turn,r.outcome,r.status,r.review_reasons,r.usage?.replacements,r.usage?.cached_replacements,r.usage?.completion_tokens,r.image_progress]));

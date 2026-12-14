@@ -88,6 +88,10 @@ pub fn encode(event: Option<&str>, data: &str) -> String {
 /// придержанные хвосты перед концом блока.
 pub trait Rewriter: Send {
     fn event(&mut self, ev: Event, cx: &mut Cx<'_>) -> anyhow::Result<Vec<String>>;
+    /// Провайдер завершил ответ. После него ещё могут прийти счётчики токенов.
+    fn completed(&self) -> bool {
+        false
+    }
     /// Поток закончился: отдать всё придержанное.
     fn end(&mut self, cx: &mut Cx<'_>) -> anyhow::Result<Vec<String>>;
 }

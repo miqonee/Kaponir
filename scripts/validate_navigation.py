@@ -110,8 +110,10 @@ def use_sample_traffic(page):
                        outcome='ok', status=200, review_reasons=[], usage={'replacements': 3})
             if index in (0, 1):
                 row.update(outcome='error', status=502)
-            elif index in (2, 3):
-                row.update(outcome='cancelled', status=0)
+            elif index == 2:
+                row.update(outcome='cancelled', streaming=False, status=0)
+            elif index == 3:
+                row.update(outcome='cancelled', streaming=True, status=200)
             elif index in (4, 5):
                 row['review_reasons'] = [{'code':'detector_uncertain', 'count':4, 'state':'pending'}]
             elif index == 6:
@@ -228,7 +230,8 @@ def check_navigation(page, output):
         issue.click()
         expect(root.locator('.session-children')).to_have_count(6)
         expect(root.locator('.session-children').filter(has_text='HTTP 502')).to_have_count(2)
-        expect(root.locator('.session-children').filter(has_text='Прерван до завершения')).to_have_count(2)
+        expect(root.locator('.session-children').filter(has_text='Прерван до завершения')).to_have_count(1)
+        expect(root.locator('.session-children').filter(has_text='Завершение не подтверждено')).to_have_count(1)
         expect(root.locator('.session-children').filter(has_text='Спорное решение детектора')).to_have_count(2)
         page.locator('#events-view [data-view=requests]').click()
         expect(root.locator('.session-children')).to_have_count(23)

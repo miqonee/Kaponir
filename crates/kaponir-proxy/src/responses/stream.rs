@@ -62,6 +62,7 @@ pub(crate) struct StreamRewriter {
     pending: BTreeMap<Slot, Pending>,
     next_sequence: u64,
     scope: [u8; 32],
+    done: bool,
 }
 impl StreamRewriter {
     pub(crate) fn new(scope: [u8; 32]) -> Self {
@@ -69,6 +70,7 @@ impl StreamRewriter {
             pending: BTreeMap::new(),
             next_sequence: 0,
             scope,
+            done: false,
         }
     }
     fn emit(&mut self, event: Option<&str>, data: &mut Value) -> String {
@@ -113,9 +115,15 @@ impl StreamRewriter {
     }
 }
 impl Rewriter for StreamRewriter {
+    fn completed(&self) -> bool {
+        self.done
+    }
+
     fn event(&mut self, ev: Event, cx: &mut Cx<'_>) -> anyhow::Result<Vec<String>> {
         let mut out = Vec::new();
+        self.done |= ev.event.as_deref() == Some("response.completed");
         if ev.data.trim() == "[DONE]" {
+            self.done = true;
             self.flush(cx, |_| true, &mut out)?;
             out.push(ev.raw);
             return Ok(out);
@@ -124,6 +132,7 @@ impl Rewriter for StreamRewriter {
             return Ok(vec![ev.raw]);
         };
         let kind = v["type"].as_str().unwrap_or_default().to_owned();
+        self.done |= kind == "response.completed";
         let oi = v["output_index"].as_u64().unwrap_or(0);
         let ci = v["content_index"].as_u64().unwrap_or(0);
         if let Some((lane, done)) = Lane::classify(&kind) {
