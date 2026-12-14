@@ -72,9 +72,33 @@ async function readJson(response) {
   }
 }
 
-export function sidecar({ server, key, timeout = 8000, fetcher = fetch }) {
+export const connectVersion = '0.3.0'
+
+// Only the trusted setup UI may exchange a one-use code. Agent messages and
+// restored text cannot select the server, operation or device credentials.
+export async function activate(server, key, fetcher = fetch, { client, sites } = {}) {
+  if (!key?.startsWith('ki.')) return key
+  const base = serverAddress(server)
+  check(base.startsWith('https://') && /^ki\.[a-f0-9-]{36}\.[a-f0-9-]{36}\.[a-f0-9]{64}$/.test(key), 'invalid_pairing')
+  try {
+    const response = await fetcher(base + '/api/v1/connect/activate', {
+      method: 'POST', redirect: 'error', cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer',
+      signal: AbortSignal.timeout(8000), headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ connect_version: connectVersion, connect_client: client, connect_sites: sites })
+    })
+    if (response.status === 403) throw new Closed('device_policy')
+    const data = await readJson(response)
+    check(typeof data?.key === 'string' && /^kc\.[a-f0-9-]{36}\.[a-f0-9-]{36}\.[a-f0-9]{64}$/.test(data.key) &&
+      data.key.slice(2, -64) === key.slice(2, -64), 'invalid_pairing')
+    return data.key
+  } catch (err) { throw new Closed(fault(err) === 'device_policy' ? 'device_policy' : 'invalid_pairing') }
+}
+
+export function sidecar({ server, key, timeout = 8000, fetcher = fetch, client = 'probe', site, agent }) {
   const base = serverAddress(server)
   check(typeof key === 'string' && key.length <= 4096 && /^[!-~]+$/.test(key), 'key_required')
+  check(!key.startsWith('ki.'), 'invalid_pairing')
+  check(!key.startsWith('kc.') || base.startsWith('https://'), 'https_required')
   return async function request(operation, payload) {
     check(['anonymize', 'deanonymize'].includes(operation))
     try {
@@ -82,7 +106,8 @@ export function sidecar({ server, key, timeout = 8000, fetcher = fetch }) {
         method: 'POST', redirect: 'error', cache: 'no-store', credentials: 'omit',
         referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(timeout),
         headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(key.startsWith('kc.') ? { ...payload, connect_version: connectVersion,
+          connect_client: client, connect_site: site, connect_agent: agent } : payload)
       })
       return await readJson(response)
     } catch (err) {
@@ -177,13 +202,35 @@ export function protector(request, session, binding, receipts = new Map()) {
   return { mask, display, receipts }
 }
 
-export async function probe(request) {
+export async function probe(request, browser) {
   const id = crypto.randomUUID()
-  const p = protector(request, id, id)
+  const p = protector(async (...args) => {
+    const data = await request(...args)
+    if (browser && (data?.connect_clients || data?.connect_sites)) {
+      check(Array.isArray(data.connect_clients) && data.connect_clients.includes(browser.client) &&
+        Array.isArray(data.connect_sites) && browser.sites.every(site => data.connect_sites.includes(site)), 'device_policy')
+    }
+    return data
+  }, id, id)
   const email = 'kpn-test-' + id.slice(0, 8) + '@example.org'
   const masked = await p.mask(email)
   check(masked !== email && !masked.includes(email), 'probe_failed')
   return true
+}
+
+// Ask for capabilities only with the same synthetic message used by check.
+// A device response missing policy must not be interpreted as unrestricted.
+export async function probeClients(request, device) {
+  let clients
+  await probe(async (...args) => {
+    const result = await request(...args)
+    if (device || result?.connect_clients !== undefined) {
+      check(Array.isArray(result?.connect_clients) && result.connect_clients.every(id => typeof id === 'string'), 'device_policy')
+      clients = result.connect_clients
+    }
+    return result
+  })
+  return clients
 }
 
 // A data tree, not a protocol envelope. Check keys too. Refuse lossy schema changes,

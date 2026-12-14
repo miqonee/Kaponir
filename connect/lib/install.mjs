@@ -1,11 +1,13 @@
 // Never write a workspace config. A plan includes only user-selected clients and
 // absolute user-level paths. Merge shared files and remember the exact contributions.
-import { delimiter, dirname, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { readFile, readdir, open, unlink } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 import { check, Closed, digest, isObject } from './core.mjs'
 import { atomic, cli, exists, home, json, privateDir, readOptional, readPrivate, root } from './files.mjs'
+import { editorEntry, executable, mergeEditor, runnable } from './editor.mjs'
+import { defaultMode, selection } from './selection.mjs'
 
 export const clients = ['claude', 'codex', 'copilot', 'antigravity', 'opencode', 'dsh', 'chromium', 'firefox']
 const ledger = () => join(home(), 'installations.json')
@@ -22,9 +24,10 @@ export async function detect() {
   const ids = []
   for (const [client, dir] of Object.entries(dirs)) {
     const command = client === 'antigravity' ? 'agy' : client
-    const bins = (process.env.PATH || '').split(delimiter).filter(Boolean)
-    if (await exists(dir) || (await Promise.all(bins.map(p =>
-      exists(join(p, command + (process.platform === 'win32' ? '.exe' : '')))))).some(s => s)) ids.push(client)
+    if (await exists(dir) || await executable(command) || (client === 'codex' && await executable('codex-acp'))) ids.push(client)
+  }
+  for (const [id, programs] of [['chromium', ['google-chrome', 'chromium', 'chrome', 'brave', 'msedge']], ['firefox', ['firefox', 'firefox-esr']]]) {
+    if ((await Promise.all(programs.map(executable))).some(Boolean)) ids.push(id)
   }
   return ids
 }
@@ -97,6 +100,7 @@ async function definitions(id, opts) {
 
 const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 function merge(text, entry, add) {
+  if (entry.kind === 'zed') return mergeEditor(text, entry, add)
   if (entry.kind === 'dsh') {
     const empty = /^(\s*(?:#.*\n\s*)*)\[\]\s*$/u
     if (add) {
@@ -176,6 +180,16 @@ export async function installed() {
   return result
 }
 
+export async function configuredChoices(allowed) {
+  return Promise.all(Object.entries(await records()).map(async ([id, entries]) => {
+    if (allowed && !allowed.includes(id)) return selection(id, 'denied')
+    const editor = entries.find(e => e.kind === 'zed')
+    if (editor && allowed && !allowed.includes('acp')) return selection(id, 'guard', 'editor_policy')
+    if (editor && !await runnable(editor.entry.args.at(-1))) return selection(id, 'guard', 'adapter_unavailable')
+    return selection(id, editor ? 'editor' : defaultMode(id))
+  }))
+}
+
 async function dshProfiles(requested, previous, action) {
   const selected = new Set(previous?.map(item => item.profile) ?? [])
   if (action === 'install') {
@@ -200,9 +214,17 @@ async function dshProfiles(requested, previous, action) {
 async function plan(action, selected, opts) {
   const db = await records()
   const found = selected.includes('all') ? Object.keys(db) : selected
-  const ids = selected.includes('all') && action === 'install'
-    ? [...new Set([...found, ...await detect()])] : found
-  check(ids.length && ids.every(id => clients.includes(id)), 'select_client')
+  const requested = [...new Set(selected.includes('all') && action === 'install'
+    ? [...found, ...await detect()] : found)]
+  check(requested.length && requested.every(id => clients.includes(id)), 'select_client')
+  const choices = []
+  const ids = requested.filter(id => {
+    if (action === 'remove' || !opts.allowed || opts.allowed.includes(id)) return true
+    check(selected.includes('all'), 'device_policy')
+    choices.push(selection(id, 'denied'))
+    return false
+  })
+  check(ids.length, 'device_policy')
   const changes = new Map()
   async function file(path) {
     check(resolve(path) === path, 'absolute_path_required')
@@ -213,14 +235,16 @@ async function plan(action, selected, opts) {
     }
     return changes.get(path)
   }
-  for (const id of new Set(ids)) {
+  const existing = { ...db }
+  for (const id of ids) {
     for (const entry of db[id] ?? []) {
       const change = await file(entry.path)
       change.after = await removeEntry(entry, change.after)
     }
-    const previous = db[id]
     delete db[id]
-    if (action === 'remove') continue
+  }
+  for (const id of action === 'remove' ? [] : ids) {
+    const previous = existing[id]
     if (action !== 'install') check(previous, 'not_installed')
     const options = id === 'dsh' ? { profiles: await dshProfiles(opts.profile, previous, action) } : opts
     const list = []
@@ -236,11 +260,36 @@ async function plan(action, selected, opts) {
         list.push(item)
       }
     }
+    let mode = defaultMode(id), reason
+    if (mode === 'guard') {
+      if (opts.allowed && !opts.allowed.includes('acp')) reason = 'editor_policy'
+      else {
+        try {
+          const candidate = await editorEntry(id)
+          reason = candidate.reason
+          if (candidate.item) {
+            const item = candidate.item
+            const change = await file(item.path)
+            const siblings = Object.values(db).flat().find(e => e.kind === 'zed' && e.path === item.path)
+            item.fresh = siblings?.fresh ?? (change.after === undefined)
+            change.after = mergeEditor(change.after, item, true)
+            if (siblings) item.created = siblings.created
+            list.push(item)
+            mode = 'editor'
+          }
+        } catch (err) {
+          // A foreign or unreadable editor file must never be overwritten.
+          if (previous?.some(e => e.kind === 'zed')) throw err
+          reason = 'editor_config'
+        }
+      }
+    }
+    choices.push(selection(id, mode, reason))
     db[id] = list
   }
   const state = await file(ledger())
   state.after = json(db)
-  return { ids, changes: [...changes.values()].filter(f => f.before !== f.after) }
+  return { ids, choices, changes: [...changes.values()].filter(f => f.before !== f.after) }
 }
 
 async function writeFile(change, value) {
@@ -251,15 +300,15 @@ async function writeFile(change, value) {
 export async function apply(action, selected, opts = {}) {
   check(['install','remove','update','repair'].includes(action))
   if (opts.dryRun) {
-    const { ids, changes } = await plan(action, selected, opts)
-    return { clients: ids, files: changes.map(c => c.path), applied: false }
+    const { ids, changes, choices } = await plan(action, selected, opts)
+    return { clients: ids, choices, files: changes.map(c => c.path), applied: false }
   }
   await privateDir(home())
   const lock = join(home(), 'install.lock')
   const guard = await open(lock, 'wx', 0o600).catch(() => { throw new Closed('installer_busy') })
   try {
-    const { ids, changes } = await plan(action, selected, opts)
-    const result = { clients: ids, files: changes.map(c => c.path), applied: false }
+    const { ids, changes, choices } = await plan(action, selected, opts)
+    const result = { clients: ids, choices, files: changes.map(c => c.path), applied: false }
     if (!opts.yes && !await opts.confirm?.(result)) return result
     const written = []
     try {

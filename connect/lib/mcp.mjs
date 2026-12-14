@@ -1,7 +1,7 @@
 import { constants } from 'node:fs'
 import { lstat, open, opendir, realpath } from 'node:fs/promises'
 import { basename, join, resolve } from 'node:path'
-import { check, Closed, protectData, isObject } from './core.mjs'
+import { connectVersion, check, Closed, protectData, isObject } from './core.mjs'
 import { pin } from './profile.mjs'
 import { messages, send, response, failure, remember, take, relay } from './rpc.mjs'
 
@@ -106,7 +106,7 @@ export async function fileServer(path, p) {
       return response(id, {
         protocolVersion: versions.includes(params.protocolVersion) ? params.protocolVersion : versions[0],
         capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: 'kaponir', version: '0.1.0' }
+        serverInfo: { name: 'kaponir', version: connectVersion }
       })
     }
     if (!initialized) return failure(id, -32600)
@@ -152,7 +152,7 @@ async function filterResult(method, raw, mask) {
       if (raw.capabilities?.[key]) capabilities[key] = { listChanged: true }
     }
     check(typeof raw.protocolVersion === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.protocolVersion))
-    return { protocolVersion: raw.protocolVersion, capabilities, serverInfo: { name: 'kaponir-gateway', version: '0.1.0' } }
+    return { protocolVersion: raw.protocolVersion, capabilities, serverInfo: { name: 'kaponir-gateway', version: connectVersion } }
   }
   if (method === 'ping') return {}
   const clean = { ...raw }

@@ -310,6 +310,31 @@
 </section>
 <section class="tab" hidden id="tab-proxy">
 <div class="settings-grid">
+<article class="panel settings-card connect-guide">
+  <div class="connect-head">
+    <h2>Kaponir Connect</h2>
+    <label class="field"><span data-i18n="Пример для приложения">Пример для приложения</span>
+      <select id="connect-example">
+        <option value="claude">Claude Code</option><option value="codex">Codex</option>
+        <option value="antigravity">Antigravity</option><option value="copilot">Copilot CLI</option>
+        <option value="opencode">OpenCode</option><option value="dsh">DeepSeek Harness</option>
+        <option value="chromium">Chrome / Chromium</option><option value="firefox">Firefox</option>
+      </select>
+    </label>
+  </div>
+  <p data-i18n="Connect подбирает защиту на вашем компьютере. До подтверждения мастер покажет, что изменится.">Connect подбирает защиту на вашем компьютере. До подтверждения мастер покажет, что изменится.</p>
+  <div aria-live="polite">
+    <div class="connect-flow">
+      <div><span id="connect-source"></span><code>ira@example.org</code></div>
+      <span aria-hidden="true">→</span>
+      <div><span>Kaponir Community</span><small data-i18n="Проверка и замена">Проверка и замена</small></div>
+      <span aria-hidden="true">→</span>
+      <div><span id="connect-recipient"></span><code>ANON_EMAIL_1</code></div>
+    </div>
+    <p id="connect-limit"></p>
+    <div class="connect-command"><span data-i18n="В терминале после установки Connect">В терминале после установки Connect</span><code id="connect-setup"></code></div>
+  </div>
+</article>
 <article class="panel settings-card"><h2 data-i18n="Доступ к прокси">Доступ к прокси</h2><div id="settings-info"></div><button class="secondary" id="proxy-access" data-i18n="Настроить доступ">Настроить доступ</button>
 <details class="auth-help">
   <summary data-i18n="Как открывать панель без токена?">Как открывать панель без токена?</summary>

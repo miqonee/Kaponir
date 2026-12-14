@@ -13,28 +13,38 @@
       <span id="state">Нет подключения</span>
     </header>
     <h1>Защита в чатах</h1>
-    <p class="lead">Напишите сообщение в поле Kaponir. Чат получит текст после маскирования. Разрешённые имена и контакты в ответе появятся в отдельном поле расширения.</p>
+    <p class="lead">Напишите сообщение в поле Kaponir. Разрешённые контакты в ответе видны только в области расширения.</p>
+    <div class="route" aria-label="Пример передачи сообщения">
+      <div>Поле Kaponir<strong>ira@example.org</strong></div><span aria-hidden="true">→</span>
+      <div id="stage">Служба Kaponir</div><span aria-hidden="true">→</span>
+      <div>Веб-чат<strong>ANON_EMAIL_1</strong></div>
+    </div>
     <form id="setup">
       <section>
         <fieldset>
           <legend>Подключение</legend>
           <div class="switch">
-            <label><input name="mode" type="radio" value="server" checked><span>По API-ключу</span></label>
+            <label><input name="mode" type="radio" value="server" checked><span>По коду или ключу</span></label>
             <label><input name="mode" type="radio" value="native"><span>Через приложение</span></label>
           </div>
         </fieldset>
+        <p id="suggestion" role="status"></p>
         <div id="manual">
           <label for="server">Адрес Kaponir</label>
           <input type="url" id="server" autocomplete="off" spellcheck="false" placeholder="https://kaponir.example.org" required>
           <p>Корпоративный HTTPS-сервер или локальная служба Community. Сюда поступает исходный текст.</p>
-          <label for="key">Личный API-ключ Kaponir</label>
+          <label for="key">API-ключ или одноразовый код Connect</label>
+          <p>Для входа через компанию получите код в разделе Connect корпоративного портала. Код действует пять минут.</p>
           <input type="password" id="key" autocomplete="off" spellcheck="false" placeholder="Введите ключ" required>
           <p>Ключ действует до закрытия браузера. Для постоянного подключения используйте приложение.</p>
         </div>
         <div id="native" hidden>
-          <p>Расширение использует профиль Kaponir Connect на этом компьютере. Ключ остаётся в приложении. Для привязки выполните в терминале команду</p>
+          <p>Ключ остаётся в приложении.</p>
+          <div id="binding">
+          <p>Если приложение ещё не привязано, выполните команду в терминале</p>
           <code id="command"></code>
           <p id="native-note"></p>
+          </div>
         </div>
         <div class="notice" id="policy" hidden>Организация управляет частью настроек.</div>
       </section>

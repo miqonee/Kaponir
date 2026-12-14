@@ -2,6 +2,7 @@
 // client or a different provider has loaded a hook. Do not persist URLs or text.
 import { join } from 'node:path'
 import { atomic, home, json, readPrivate } from './files.mjs'
+import { explainChoice } from './selection.mjs'
 
 export const capabilities = {
   claude: 'rewrite_prompt_and_tool_result',
@@ -67,6 +68,8 @@ export function summary(status, command) {
   for (const client of ids) {
     const state = installation[status.installations[client]]
     lines.push('', client + (state ? '  ·  ' + state : ''))
+    const choice = status.choices?.find(c => c.id === client)
+    if (choice && status.installations[client] === 'configured') lines.push('  ' + explainChoice(choice))
     const recent = status.lastActivity[client]
     if (recent) {
       for (const [mode, at] of Object.entries(recent.seen)) {

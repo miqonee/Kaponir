@@ -2091,3 +2091,24 @@ function relocalizeConstants() {
   Object.assign(VERDICTS, { mask: tr("маскировать"), keep: tr("оставить"), uncertain: tr("спорно") });
 
 }
+
+// A server-side console cannot inspect the workstation. The local wizard checks
+// the available applications before offering to write any configuration.
+function renderConnectGuide() {
+  const select = $('#connect-example')
+  const id = select.value
+  const editor = ['antigravity', 'codex'].includes(id)
+  const web = ['chromium', 'firefox'].includes(id)
+  const provider = ['opencode', 'dsh'].includes(id)
+  const name = select.selectedOptions[0].textContent
+  $('#connect-source').textContent = editor ? tr('Чат Zed') : web ? tr('Поле расширения') : name
+  $('#connect-recipient').textContent = editor ? name : web ? tr('Веб-чат') : tr('Внешняя модель')
+  $('#connect-limit').textContent = editor
+    ? tr('Если Zed и программа запуска агента доступны, откройте новый чат Kaponir в Zed. В обычном терминале запрос с заменами останавливается.')
+    : web ? tr('Загрузите расширение в браузер. Вводите текст в поле Kaponir. Разрешённые контакты видны в расширении, в чате остаются маски.')
+    : provider ? tr('Через API Kaponir достаточно настроить адрес и ключ шлюза. Для других поставщиков Connect проверяет поддерживаемые запросы в приложении.')
+    : tr('Connect заменяет распознанные данные до отправки. Вы входите в модель через само приложение.')
+  $('#connect-setup').textContent = 'kpn setup --client ' + id
+}
+$('#connect-example').addEventListener('change', renderConnectGuide)
+renderConnectGuide()

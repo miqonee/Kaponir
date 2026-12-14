@@ -255,9 +255,14 @@ class Chromium:
 
 def find_options(browser):
     for handle in browser.call("WebDriver:GetWindowHandles"):
-        browser.call("WebDriver:SwitchToWindow", handle=handle)
-        if browser.call("WebDriver:GetCurrentURL").endswith("/options.html"):
-            return True
+        try:
+            browser.call("WebDriver:SwitchToWindow", handle=handle)
+            if browser.call("WebDriver:GetCurrentURL").endswith("/options.html"):
+                return True
+        except RuntimeError as exc:
+            # Firefox can discard the initial blank tab while opening the extension.
+            if "Browsing context has been discarded" not in str(exc):
+                raise
 
 
 def save(browser):
@@ -280,8 +285,14 @@ def configure(browser, service, home, native):
         args = browser.js("return document.getElementById('command').textContent").split()
         assert args[:2] == ["kpn", "native-install"]
         subprocess.run(["node", CLI, *args[1:], "--yes"], check=True, env=env, capture_output=True)
-        browser.js('document.querySelector("input[value=native]").click()')
+        if isinstance(browser, Firefox):
+            browser.call("WebDriver:Refresh")
+        else:
+            browser.page.reload()
+        wait(lambda: browser.js("return document.querySelector('input[value=native]')?.checked"), "automatic profile")
+        assert service[0] in browser.js("return document.getElementById('suggestion').textContent")
     else:
+        assert browser.js("return document.querySelector('input[value=server]').checked")
         browser.js("""
         document.getElementById('server').value=arguments[0]
         document.getElementById('key').value=arguments[1]

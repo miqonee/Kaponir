@@ -1,4 +1,5 @@
-import { check, isObject, bytes } from './core.mjs'
+import { connectVersion, check, isObject, bytes } from './core.mjs'
+import { basename, isAbsolute } from 'node:path'
 import { connection, pin } from './profile.mjs'
 import { sessionRegistry } from './sessions.mjs'
 import { failure, response, relay, remember, take } from './rpc.mjs'
@@ -73,7 +74,7 @@ function fragment(sessionId, text) {
   } }
 }
 
-export function bridge(connect = connection, registry) {
+export function bridge(connect = connection, registry, agent) {
   const opened = new Set()
   const waiting = new Map()
   const requests = new Map()
@@ -94,7 +95,7 @@ export function bridge(connect = connection, registry) {
         if (method === 'fs/read_text_file') {
           try {
             check(!msg.error && typeof msg.result?.content === 'string')
-            const p = await (await current()).session('acp', sessionId)
+            const p = await (await current()).session('acp', sessionId, { agent })
             return input(response(msg.id, { content: await p.mask(msg.result.content) }))
           } catch { return input(failure(msg.id)) }
         }
@@ -112,7 +113,7 @@ export function bridge(connect = connection, registry) {
           check(opened.has(sessionId), 'unknown_session')
           check(id !== undefined && !sessions.has(sessionId) && sessions.size < 32, 'session_busy')
           const svc = await current()
-          const p = await svc.session('acp', sessionId)
+          const p = await svc.session('acp', sessionId, { agent })
           const display = svc.config.display === true
           const blocks = await prompt(params.prompt, p, display)
           msg.params = { sessionId, prompt: blocks }
@@ -126,7 +127,7 @@ export function bridge(connect = connection, registry) {
           msg.params = {
             protocolVersion: 1,
             clientCapabilities: readTextFile ? { fs: { readTextFile: true, writeTextFile: false } } : {},
-            clientInfo: { name: 'kaponir-connect', version: '0.1.0' }
+            clientInfo: { name: 'kaponir-connect', version: connectVersion }
           }
         } else {
           check(['authenticate','session/new','session/load','session/list','session/resume',
@@ -209,7 +210,13 @@ export function bridge(connect = connection, registry) {
 }
 
 export async function run(args) {
-  const cmd = args[0] === '--' ? args.slice(1) : args.length === 1 && programs.get(args[0])
+  const agent = args[0] === '--' ? undefined : args[0]
+  const cmd = !agent ? args.slice(1) : programs.get(agent)?.slice()
   check(cmd && cmd.length, 'select_agent')
-  await relay(cmd, bridge(connection, sessionRegistry(cmd)))
+  if (agent && args.length !== 1) {
+    check(args.length === 3 && args[1] === '--program' && isAbsolute(args[2]) &&
+      basename(args[2]) === cmd[0] + (process.platform === 'win32' ? '.exe' : ''), 'select_agent')
+    cmd[0] = args[2]
+  }
+  await relay(cmd, bridge(connection, sessionRegistry(cmd), agent))
 }

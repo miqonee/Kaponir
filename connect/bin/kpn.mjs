@@ -4,9 +4,10 @@ import { parseArgs } from 'node:util'
 import { createInterface } from 'node:readline/promises'
 import { Writable } from 'node:stream'
 import { resolve, join } from 'node:path'
-import { check, Closed, fault, probe, route, serverAddress } from '../lib/core.mjs'
-import { configure, connection, description, forget, settings } from '../lib/profile.mjs'
-import { apply, clients, detect, installed } from '../lib/install.mjs'
+import { check, Closed, fault, probeClients, route, serverAddress } from '../lib/core.mjs'
+import { configure, connection, description, forget, installPolicy, settings } from '../lib/profile.mjs'
+import { apply, clients, configuredChoices, detect, installed } from '../lib/install.mjs'
+import { explainChoice } from '../lib/selection.mjs'
 import { activity, capabilities, summary } from '../lib/activity.mjs'
 import { home, json, cli } from '../lib/files.mjs'
 
@@ -14,7 +15,7 @@ const help = `Kaponir Connect ${pkg.version}  |  Node.js 22.13+
   kpn setup --server URL [--client NAME] [--env | --key-file PATH] [--display]
   kpn status [--target URL] [--client NAME] [--json]
   kpn check | kpn rules | kpn forget
-  kpn install|update|repair|remove NAME... [--dry-run | --yes] [--profile web,headless,acp]
+  kpn install|update|repair|remove [NAME...] [--dry-run | --yes] [--profile web,headless,acp]
   kpn config mcp --root DIRECTORY  Print a user-level MCP configuration
   kpn config acp NAME               Print a Zed-compatible ACP configuration
   kpn mask                         Read stdin, output only masked text
@@ -25,6 +26,7 @@ const help = `Kaponir Connect ${pkg.version}  |  Node.js 22.13+
   kpn native-remove BROWSER [--yes]
 
 Clients: ${clients.join(', ')}, all
+Install selects the connection automatically. Preview it with kpn install NAME --dry-run.
 The default key store is the OS keyring. --env reads KAPONIR_CONNECT_KEY.
 OpenCode and dsh need no plugin for requests already routed via Kaponir.
 --display is opt-in. Use it only in a trusted text UI. Keep tokens in automation.
@@ -43,7 +45,12 @@ async function prompt(label, secret = false) {
   }
 }
 const confirm = async plan => {
-  process.stderr.write(json(plan))
+  if (plan.choices?.length) {
+    process.stderr.write(plan.choices.map(explainChoice).join('\n\n') + '\n')
+    if (plan.files.length) process.stderr.write('\nФайлы для изменения\n' + plan.files.map(f => JSON.stringify(f)).join('\n') + '\n')
+  } else if (plan.server) {
+    process.stderr.write('Показ разрешённых контактов в редакторе ' + (plan.display ? 'включён' : 'выключен') + '.\n')
+  } else process.stderr.write(json(plan))
   return /^(?:yes|y|да|д)$/iu.test(await prompt('Применить изменения? [y/N] '))
 }
 
@@ -76,7 +83,7 @@ async function main(argv) {
     const info = { version: pkg.version, ...status }
     console.log(process.stdout.isTTY && !values.json ? summary(info, cmd) : json(info))
   }
-  const opts = { confirm, yes: values.yes, dryRun: values['dry-run'], profile: values.profile }
+  const opts = { confirm, yes: values.yes, dryRun: values['dry-run'], profile: values.profile, json: values.json }
   if (cmd === 'setup') {
     check(!opts.dryRun && !(values.env && values['key-file']) &&
       (!values.client || [...clients, 'all'].includes(values.client)), 'invalid_arguments')
@@ -86,18 +93,24 @@ async function main(argv) {
       process.exitCode = 2
       return
     }
-    const key = values.env || values['key-file'] ? undefined : await prompt('API-ключ Kaponir (скрыт): ', true)
+    const key = values.env || values['key-file'] ? undefined : await prompt('API-ключ или одноразовый код Connect (скрыт): ', true)
     check(key !== '', 'key_required')
-    const cfg = await configure({ server, key, keyFile: values['key-file'] && resolve(values['key-file']), display: !!values.display })
-    console.log(json({ ...description(cfg), probe: 'ok' }))
+    const cfg = await configure({ server, key, client: values.client, keyFile: values['key-file'] && resolve(values['key-file']),
+      display: !!values.display, onPolicy: allowed => { opts.allowed = allowed } })
+    if (process.stdout.isTTY && !values.json) console.log('Сервер проверен на тестовом адресе. Маскирование работает.')
+    else console.log(json({ ...description(cfg), probe: 'ok' }))
     if (values.client) await manage('install', [values.client], opts)
+    else if (!values.yes && process.stdin.isTTY) {
+      const found = (await detect()).filter(id => !opts.allowed || opts.allowed.includes(id))
+      if (found.length) await manage('install', found, { ...opts, optional: true })
+    }
   } else if (cmd === 'status' || cmd === 'rules') {
     const cfg = await settings().catch(err => {
       if (fault(err) !== 'profile_required') throw err
     })
     const state = await installed()
     const out = { configured: !!cfg, ...(cfg && description(cfg)), detected: await detect(), installations: state,
-      lastActivity: await activity(cfg), capabilities,
+      lastActivity: await activity(cfg), capabilities, choices: await configuredChoices(),
       policy: 'server', textBytes: 32768, uncertain: 'stop_unmasked', credentials: 'never_display' }
     if (values.target) {
       // A file on disk cannot establish that the host granted trust or loaded the plugin.
@@ -106,9 +119,10 @@ async function main(argv) {
     }
     report(out)
   } else if (cmd === 'check') {
-    const { config, request } = await connection()
-    await probe(request)
-    report({ ...description(config), probe: 'ok', installations: await installed(), lastActivity: await activity(config) })
+    const { config, request, device } = await connection()
+    const allowed = await probeClients(request, device)
+    report({ ...description(config), probe: 'ok', installations: await installed(),
+      choices: await configuredChoices(allowed), lastActivity: await activity(config) })
   } else if (cmd === 'forget') {
     if (opts.yes || await confirm({ forget: true })) await forget()
   } else if (cmd === 'mask') {
@@ -117,7 +131,7 @@ async function main(argv) {
     const { read } = await import('../lib/io.mjs')
     process.stdout.write(await p.mask(await read(process.stdin, 32768)))
   } else if (['install','update','repair','remove'].includes(cmd)) {
-    await manage(cmd, positionals.length ? positionals : cmd === 'install' ? [] : ['all'], opts)
+    await manage(cmd, positionals.length ? positionals : ['all'], opts)
   } else if (['native-install','native-remove'].includes(cmd)) {
     const { register } = await import('../lib/native.mjs')
     await register(cmd, positionals, opts)
@@ -130,15 +144,20 @@ async function manage(action, ids, opts) {
     throw err
   })
   const display = cfg?.display === true
+  if (cfg?.id && !Object.hasOwn(opts, 'allowed')) opts.allowed = await installPolicy(cfg)
   const result = await apply(action, ids, { ...opts, display })
-  console.log(json(result))
+  if (process.stdout.isTTY && !opts.json && result.choices.length) {
+    if (opts.dryRun || opts.yes) console.log(result.choices.map(explainChoice).join('\n\n'))
+    if (opts.dryRun) for (const file of result.files) console.log(JSON.stringify(file))
+    console.log(opts.dryRun ? 'Предпросмотр. Файлы не изменены.' : result.applied ? 'Настройки записаны.' : 'Установка отменена.')
+  } else console.log(json(result))
   if (!result.applied) {
-    if (!opts.dryRun) process.exitCode = 2
+    if (!opts.dryRun && !opts.optional) process.exitCode = 2
     return
   }
   if (action !== 'remove') {
     console.error('Перезапустите клиенты. Проверьте разрешения и доверие к обработчикам.')
-    if (result.clients.includes('codex')) console.error('Codex: подтвердите доверие через /hooks. Чувствительный ввод блокируется. Для замены текста используйте kpn acp codex.')
+    if (result.clients.includes('codex')) console.error('Для командной строки Codex проверьте доверие через /hooks.')
     if (result.clients.some(c => c.startsWith('opencode') || c === 'dsh')) console.error('Для запросов через шлюз в этом клиенте плагин необязателен.')
     for (const name of result.clients.filter(c => ['chromium','firefox'].includes(c))) {
       console.error('Подключите расширение в браузере из ' + join(home(), 'browser', name))
@@ -147,6 +166,8 @@ async function manage(action, ids, opts) {
 }
 
 main(process.argv.slice(2)).catch(err => {
+  if (fault(err) === 'device_policy') console.error('Правила команды не разрешают это подключение. Проверьте приложения и версию Connect в портале.')
+  if (fault(err) === 'select_client') console.error('Приложения не найдены. Укажите название, например kpn install claude.')
   console.error('Kaponir Connect: ' + fault(err))
   process.exitCode = 1
 })

@@ -2548,5 +2548,17 @@
   "Проверяем обновления…": "Checking for updates…",
   "Доступна версия v{{0}}.": "Version v{{0}} is available.",
   "Обновления через веб-интерфейс выключены.": "Updates from the web interface are turned off.",
-  "Обновление отменено до начала установки.": "The update was cancelled before installation."
+  "Обновление отменено до начала установки.": "The update was cancelled before installation.",
+  "Пример для приложения": "Example for an app",
+  "Connect подбирает защиту на вашем компьютере. До подтверждения мастер покажет, что изменится.": "Connect chooses protection on your computer. Review the changes before you confirm.",
+  "Проверка и замена": "Check and mask",
+  "В терминале после установки Connect": "In a terminal after installing Connect",
+  "Чат Zed": "Zed chat",
+  "Поле расширения": "Extension input",
+  "Веб-чат": "Web chat",
+  "Внешняя модель": "External model",
+  "Если Zed и программа запуска агента доступны, откройте новый чат Kaponir в Zed. В обычном терминале запрос с заменами останавливается.": "If Zed and the agent launcher are available, open a new Kaponir chat in Zed. The regular terminal stops prompts that need masking.",
+  "Загрузите расширение в браузер. Вводите текст в поле Kaponir. Разрешённые контакты видны в расширении, в чате остаются маски.": "Load the extension and type in the Kaponir field. Permitted contacts appear in the extension. The chat keeps the masks.",
+  "Через API Kaponir достаточно настроить адрес и ключ шлюза. Для других поставщиков Connect проверяет поддерживаемые запросы в приложении.": "For the Kaponir API, the gateway address and key are enough. For other providers, Connect checks supported requests in the app.",
+  "Connect заменяет распознанные данные до отправки. Вы входите в модель через само приложение.": "Connect masks detected data before sending. Keep signing in to the model in your app."
 }

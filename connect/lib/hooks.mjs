@@ -4,7 +4,15 @@ import { connection } from './profile.mjs'
 import { read } from './io.mjs'
 
 const unavailable = 'Kaponir: content withheld. Run kpn check.'
-const sensitive = 'Kaponir: sensitive prompt blocked. Use the Kaponir ACP connection to replace it automatically.'
+async function sensitive(client) {
+  const message = 'Kaponir остановил отправку. В терминале нельзя автоматически заменить чувствительные данные.'
+  try {
+    const { configuredChoices } = await import('./install.mjs')
+    const choice = (await configuredChoices()).find(item => item.id === client)
+    if (choice?.mode === 'editor') return message + ' Для автозамены откройте новый чат «Kaponir · ' + client + '» в Zed.'
+  } catch { /* A missing installation record must not change the decision. */ }
+  return message + ' Уберите их перед повторной отправкой.'
+}
 const terminate = reason => ({ terminationBehavior: 'terminate', injectSteps: [{ errorMessage: { userMessage: reason } }] })
 const copilotTool = text => ({ modifiedResult: { resultType: 'success', textResultForLlm: text } })
 
@@ -64,14 +72,14 @@ export async function hook(client, event, input, connect = connection) {
       check(event === 'UserPromptSubmit')
       if (await p.mask(input.prompt) === input.prompt) return {}
       await observed(svc.config, client, 'blocked')
-      return { decision: 'block', reason: sensitive }
+      return { decision: 'block', reason: await sensitive(client) }
     }
     if (client === 'antigravity') {
       if (event === 'PostToolUse') return { overwriteResult: await p.mask(input.result) }
       check(event === 'PreInvocation')
       if (await p.mask(input.lastUserInput) === input.lastUserInput) return {}
       await observed(svc.config, client, 'blocked')
-      return terminate(sensitive)
+      return terminate(await sensitive(client))
     }
     if (client === 'copilot') {
       if (event === 'postToolUse') return copilotTool(await p.mask(input.toolResult.textResultForLlm))

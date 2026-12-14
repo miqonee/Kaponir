@@ -4,11 +4,10 @@ Pilot integrations for coding agents, MCP, ACP and browser chats. Requires
 Node.js 22.13+ for the CLI. No production npm dependencies.
 
 ```sh
-npm install -g ./kaponir-connect-0.1.0.tgz
-kpn setup --server https://gateway.example.org
+npm install -g ./kaponir-connect-0.3.0.tgz
+kpn setup --server https://gateway.example.org --client claude
 kpn check
-kpn install claude --dry-run
-kpn install claude
+kpn install all --dry-run
 kpn status
 ```
 
@@ -18,10 +17,19 @@ text. Enter the Kaponir API token at the hidden prompt. Provider login stays
 in the client. The default credential store uses macOS Keychain, Windows DPAPI
 or Linux Secret Service with `secret-tool`. A private `--key-file` also works.
 
+For Enterprise device enrollment, open Kaponir Connect in the portal and request
+a one-time device code. Enter it at the hidden HTTPS setup prompt or in the
+extension settings. It expires in five minutes and is exchanged for a separate
+masking credential. Never put the code in a chat, command, environment or file.
+A direct browser connection lasts until restart. Native mode uses the system
+credential store. Revoke old devices in the portal.
+
 Choose `claude`, `codex`, `copilot`, `antigravity`, `opencode` or `dsh`. Restart
-the client and verify hook trust. Native Codex and Antigravity stop sensitive
-prompts. Use `kpn config acp codex` for automatic prompt replacement in an
-ACP editor. OpenCode and dsh need no plugin for calls already routed via Kaponir.
+the client and verify hook trust. Setup selects the route locally and previews
+the changes. Codex and Antigravity keep their terminal guard. With Zed, a
+launcher (codex-acp or agy) and permission to use the editor, Connect also
+registers a separate Kaponir agent. Select it in a new Zed chat for automatic
+prompt replacement. Other editors can use `kpn config acp codex` manually. OpenCode and dsh need no plugin for calls already routed via Kaponir.
 Run `kpn config mcp --root /selected/directory` for read-only text tools.
 
 `kpn install chromium firefox` prepares two unpacked browser extensions. Load

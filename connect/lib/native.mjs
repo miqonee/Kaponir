@@ -4,23 +4,32 @@ import { unlink } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { check, digest, fault, probe } from './core.mjs'
-import { connection } from './profile.mjs'
+import { connection, settings } from './profile.mjs'
 import { atomic, cli, exists, home, json, privateDir, readOptional, readPrivate } from './files.mjs'
-import { firefoxId, nativeName } from '../browser/sites.mjs'
+import { firefoxId, nativeName, sites } from '../browser/sites.mjs'
 
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/
 const windows = process.platform === 'win32'
 const run = promisify(execFile)
 
 export async function dispatch(data, connect = connection) {
+  // Options can suggest an already registered host without accessing the keyring
+  // or making a network request before the user has seen the destination.
+  if (data?.action === 'describe') {
+    const cfg = await settings()
+    return { ok: true, profile: cfg.id, server: cfg.server }
+  }
   const svc = await connect()
   const profile = svc.config.id
   if (data?.action === 'probe') {
-    await probe(svc.request)
+    await probe(svc.request, data.client && { client: data.client, sites: data.sites })
     return { ok: true, profile, server: svc.config.server }
   }
   check(data?.profile === profile && uuid.test(data.session), 'profile_changed')
-  const p = await svc.session('browser', data.session, { persist: true })
+  const client = data.client || 'browser'
+  if (client !== 'browser') check(['chromium', 'firefox'].includes(client) &&
+    sites.some(s => s.id === data.site), 'invalid_site')
+  const p = await svc.session(client, data.session, { persist: true, site: data.site })
   if (data.action === 'mask') {
     const text = await p.mask(data.text, { display: true })
     await p.save()

@@ -1,6 +1,6 @@
 {
   "name": "@kaponir/connect",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "Kaponir Community and Enterprise adapters for coding agents and browser chats",
   "license": "Apache-2.0",
   "type": "module",

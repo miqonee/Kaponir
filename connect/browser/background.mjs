@@ -1,7 +1,8 @@
-import { check, Closed, digest, fault, probe, protector, serverAddress, sidecar } from './lib/core.mjs'
+import { activate, check, Closed, digest, fault, probe, protector, serverAddress, sidecar } from './lib/core.mjs'
 import { match, nativeName, sites, siteFor, validPolicy } from './sites.mjs'
 
 const api = globalThis.browser?.runtime?.getBrowserInfo ? globalThis.browser : chrome
+const client = api.runtime.getURL('').startsWith('moz-extension:') ? 'firefox' : 'chromium'
 const local = api.storage.local
 const memory = api.storage.session
 const plugin = 'kaponir-connect'
@@ -69,16 +70,19 @@ async function inject(profile) {
 async function configure(data) {
   const profile = { id: crypto.randomUUID(), native: data.native === true, sites: data.sites }
   if (profile.native) {
-    const info = await native({ action: 'probe' })
+    const info = await native({ action: 'probe', client, sites: profile.sites })
+    if (data.expected) check(data.expected.profile === info.profile && data.expected.server === info.server, 'profile_changed')
     profile.server = info.server
     profile.host = info.profile
   } else profile.server = serverAddress(data.server)
   await validate(profile)
   await access(profile)
-  if (!profile.native) await probe(sidecar({ server: profile.server, key: data.key }))
+  const selected = { client, sites: profile.sites }
+  const key = !profile.native && await activate(profile.server, data.key, fetch, selected)
+  if (!profile.native) await probe(sidecar({ server: profile.server, key }), selected)
   await inject(profile)
   await memory.clear()
-  if (!profile.native) await memory.set({ sessionKey: { id: profile.id, key: data.key } })
+  if (!profile.native) await memory.set({ sessionKey: { id: profile.id, key } })
   await local.set({ profile })
   return { profile }
 }
@@ -87,7 +91,20 @@ async function settings(data) {
   if (data.action === 'settings') {
     const { profile } = await local.get('profile')
     const { sessionKey } = await memory.get('sessionKey')
-    return { profile, policy: await policy(), connected: !!profile && (profile.native || profile.id === sessionKey?.id) }
+    const rules = await policy()
+    let host
+    if (!profile || profile.native || rules.NativeOnly) {
+      try {
+        const info = await native({ action: 'describe' })
+        const server = serverAddress(info.server)
+        if (uuid.test(info.profile) && (!rules.Server || server === serverAddress(rules.Server))) {
+          host = { profile: info.profile, server }
+        }
+      } catch { /* Optional application not registered. Never switch an existing connection. */ }
+    }
+    const connected = !!profile && (profile.native
+      ? profile.host === host?.profile && profile.server === host?.server : profile.id === sessionKey?.id && !rules.NativeOnly)
+    return { profile, policy: rules, connected, host }
   }
   if (data.action === 'configure') return configure(data)
   if (data.action === 'disconnect') {
@@ -103,14 +120,14 @@ async function settings(data) {
 // web messages or page event handlers. Only the extension document gets display().
 const receiptKey = (tab, scope) => 'receipts-' + tab + '-' + scope
 
-async function transform(profile, tab, scope, action, text, tokens) {
-  if (profile.native) return native({ action, session: scope, profile: profile.host, text, tokens })
+async function transform(profile, tab, scope, action, text, tokens, site) {
+  if (profile.native) return native({ action, session: scope, profile: profile.host, text, tokens, client, site })
   const { sessionKey } = await memory.get('sessionKey')
   check(sessionKey?.id === profile.id, 'setup_required')
   const binding = await digest(JSON.stringify([profile.id, profile.server, sessionKey.key]))
   const store = receiptKey(tab, scope)
   const receipts = new Map((await memory.get(store))[store] ?? [])
-  const p = protector(sidecar({ server: profile.server, key: sessionKey.key }),
+  const p = protector(sidecar({ server: profile.server, key: sessionKey.key, client, site }),
     'browser-' + scope, binding, receipts)
   if (action === 'display') return { text: await p.display(text, new Set(tokens)) }
   const masked = await p.mask(text, { display: true })
@@ -170,7 +187,7 @@ async function handler(data, sender) {
   }
   check(ctx.kind === 'compose' && data.action === 'mask' ||
     ctx.kind === 'view' && data.action === 'display', 'access_denied')
-  const result = await transform(p, tab, ctx.scope, data.action, ctx.kind === 'compose' ? data.text : ctx.text, ctx.tokens)
+  const result = await transform(p, tab, ctx.scope, data.action, ctx.kind === 'compose' ? data.text : ctx.text, ctx.tokens, ctx.site)
   const active = await read()
   check(active?.active && active.scope === ctx.scope && active.profile === p.id &&
     active.text === ctx.text && (await current()).id === p.id, 'chat_changed')

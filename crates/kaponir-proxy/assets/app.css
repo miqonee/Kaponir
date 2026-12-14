@@ -2298,3 +2298,23 @@ button.inline-decision { display:inline; border:0; border-radius:0; min-height:0
   :focus-visible, .choice-switch input:focus-visible + span, .seg input:focus-visible + label { outline-color: CanvasText; }
 }
 }
+
+@layer screens {
+  .connect-guide { grid-column: 1 / -1; }
+  .connect-head, .connect-command { display:flex; align-items:center; flex-wrap:wrap; justify-content:space-between; gap:var(--space-3); }
+  .connect-head .field { display:flex; flex-direction:row; align-items:center; gap:var(--space-3); flex-wrap:wrap; }
+  .connect-flow { display:grid; grid-template-columns:1fr auto 1fr auto 1fr; gap:var(--space-3); align-items:center; margin-block:var(--space-3); }
+  .connect-flow > div { display:grid; gap:var(--space-2); padding:var(--space-4); text-align:center; border-radius:var(--radius-control); background:var(--surface-subtle); }
+  .connect-flow > div:nth-of-type(2) { background:var(--surface-selected); color:var(--action-primary); }
+  .connect-flow > span { color:var(--action-primary); font-size:var(--type-stat); }
+  .connect-flow code, .connect-flow small, .connect-command { font-size:var(--type-label); color:var(--text-secondary); }
+  .connect-command { margin-top:var(--space-4); border-top:1px solid var(--border); padding-top:var(--space-3); }
+  .connect-command code { color:var(--text-primary); user-select:all; overflow-wrap:anywhere; }
+}
+@layer responsive {
+  @media(max-width:960px) {
+    .connect-flow { grid-template-columns:1fr; gap:var(--space-1); }
+    .connect-flow > span { justify-self:center; transform:rotate(90deg); }
+    .connect-flow > div { padding:var(--space-3); }
+  }
+}

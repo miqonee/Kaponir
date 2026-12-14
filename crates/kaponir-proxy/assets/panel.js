@@ -1942,6 +1942,7 @@ $("#language-switch").addEventListener("change", async (e) => {
   relocalizeConstants();
   localizeReviewKinds();
   I18N.apply();
+  renderConnectGuide();
   CommunityUpdates.render();
   refreshFilePickers();
   renderAdhoc();

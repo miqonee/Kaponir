@@ -3,7 +3,7 @@ import { observed } from './activity.mjs'
 import { execFile } from 'node:child_process'
 import { unlink } from 'node:fs/promises'
 import { atomic, exists, home, json, privateDir, readPrivate } from './files.mjs'
-import { check, Closed, digest, local, probe, protector, serverAddress, sidecar } from './core.mjs'
+import { activate, check, Closed, digest, local, probeClients, protector, serverAddress, sidecar } from './core.mjs'
 
 function system(bin, args, input = '') {
   return new Promise((resolve, reject) => {
@@ -62,13 +62,18 @@ async function credential(cfg) {
   return process.env.KAPONIR_CONNECT_KEY
 }
 
-export async function configure({ server, key, keyFile, display = false, required = true }) {
+export async function configure({ server, key, keyFile, client, display = false, required = true, onPolicy }) {
   const address = serverAddress(server)
   const cfg = { version: 1, id: crypto.randomUUID(), server: address,
     source: keyFile ? 'file' : key ? 'keychain' : 'environment', keyFile, display, required }
-  const secret = key ?? await credential(cfg)
+  const input = key ?? await credential(cfg)
+  check(typeof input === 'string' && input.length > 0, 'key_required')
+  check(!input.startsWith('ki.') || cfg.source === 'keychain', 'pairing_requires_keychain')
+  const secret = await activate(address, input, fetch, { client: client === 'all' ? undefined : client })
   const request = sidecar({ server: address, key: secret })
-  await probe(request)
+  const allowed = await probeClients(request, secret.startsWith('kc.'))
+  check(!client || client === 'all' || !allowed || allowed.includes(client), 'device_policy')
+  onPolicy?.(allowed)
   await privateDir(home())
   const old = await exists(path()) && await settings()
   if (cfg.source === 'keychain') {
@@ -89,6 +94,12 @@ export async function forget() {
   await unlink(path())
 }
 
+export async function installPolicy(cfg) {
+  const key = await credential(cfg)
+  check(typeof key === 'string' && key.length > 0, 'key_required')
+  if (key?.startsWith('kc.')) return probeClients(sidecar({ server: cfg.server, key }), true)
+}
+
 export function description(cfg) {
   return { server: cfg.server, source: cfg.source, display: cfg.display === true,
     location: local(new URL(cfg.server).hostname) ? 'loopback' : 'remote' }
@@ -100,10 +111,10 @@ export async function connection() {
   const request = sidecar({ server: config.server, key })
   const binding = await digest(JSON.stringify([key, config.server, config.id]))
   return {
-    config, request, identity: binding,
-    async session(client, id, { persist = false } = {}) {
+    config, request, identity: binding, device: key.startsWith('kc.'),
+    async session(client, id, { persist = false, site, agent } = {}) {
       check(typeof id === 'string' && id.length > 0 && id.length <= 2048, 'session_required')
-      const name = await digest(JSON.stringify([binding, client, id]))
+      const name = await digest(JSON.stringify(site || agent ? [binding, client, id, site || agent] : [binding, client, id]))
       const file = join(home(), 'receipts', name + '.json')
       const receipts = new Map()
       async function merge() {
@@ -114,7 +125,8 @@ export async function connection() {
         }
       }
       if (persist) await merge()
-      const p = protector(request, 'connect-' + name, binding, receipts)
+      const transport = sidecar({ server: config.server, key, client, site, agent })
+      const p = protector(transport, 'connect-' + name, binding, receipts)
       let reported
       return {
         ...p,

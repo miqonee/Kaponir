@@ -5,6 +5,7 @@ const api = globalThis.browser?.runtime?.getBrowserInfo ? globalThis.browser : c
 const $ = id => document.getElementById(id)
 const form = $('setup')
 const key = $('key')
+let host
 const browser = api.runtime.getURL('').startsWith('moz-extension:') ? 'firefox' : 'chrome'
 $('command').textContent = 'kpn native-install ' + browser + ' ' + api.runtime.id
 $('native-note').textContent = browser === 'firefox' ? 'Для Firefox используйте идентификатор подписанной сборки.' :
@@ -12,11 +13,14 @@ $('native-note').textContent = browser === 'firefox' ? 'Для Firefox испо�
 
 function error(err) {
   const messages = {
+    invalid_pairing: 'Проверьте адрес сервера и версию расширения. Получите новый код в портале Connect.',
+    device_policy: 'Проверьте разрешённые для команды браузеры, чаты и минимальную версию расширения в портале Connect.',
     invalid_server: 'Проверьте адрес сервера, включая протокол.',
     https_required: 'Для удалённого сервера требуется HTTPS.',
     access_denied: 'Сервер отклонил ключ. Проверьте права и срок действия.',
     permission_required: 'Для подключения разрешите доступ к выбранным адресам.',
     native_unavailable: 'Проверьте установку локального приложения и его привязку к браузеру.',
+    profile_changed: 'Профиль приложения изменился. Обновите настройки и проверьте адрес.',
     managed_policy: 'Параметры не соответствуют настройкам организации.',
     invalid_policy: 'Не удалось прочитать настройки организации.',
     invalid_sites: 'Выберите хотя бы один сайт.',
@@ -34,6 +38,11 @@ async function request(data) {
 
 function choose() {
   const native = form.elements.mode.value === 'native'
+  $('binding').hidden = !!host
+  $('stage').textContent = native ? 'Приложение → Kaponir' : 'Служба Kaponir'
+  $('suggestion').textContent = native
+    ? host ? 'Найден профиль. Исходный текст получит ' + host.server : 'Для подключения требуется приложение на компьютере.'
+    : 'Введите адрес и код или ключ. Приложение на компьютере не требуется.'
   $('manual').hidden = native
   $('native').hidden = !native
   $('server').required = key.required = !native
@@ -41,12 +50,13 @@ function choose() {
 }
 
 async function load() {
-  const { policy, profile, connected } = await request({ action: 'settings' })
-  $('state').textContent = connected ? 'Настроено' : profile ? 'Нужен ключ' : 'Нет подключения'
+  const { policy, profile, connected, host: detectedHost } = await request({ action: 'settings' })
+  host = detectedHost
+  $('state').textContent = connected ? 'Настроено' : profile ? 'Подключите заново' : 'Нет подключения'
   $('state').className = connected ? 'online' : ''
   $('policy').hidden = !Object.keys(policy).length
   $('disconnect').hidden = !profile
-  form.elements.mode.value = policy.NativeOnly || profile?.native ? 'native' : 'server'
+  form.elements.mode.value = policy.NativeOnly || profile?.native || (!profile && host) ? 'native' : 'server'
   form.elements.mode[0].disabled = !!policy.NativeOnly
   $('server').value = policy.Server || profile?.server || ''
   $('server').readOnly = !!policy.Server
@@ -93,7 +103,7 @@ form.addEventListener('submit', async event => {
     const server = native ? undefined : serverAddress($('server').value.trim())
     if (!native) origins.push(match(server))
     check(await api.permissions.request({ origins }), 'permission_required')
-    const { profile } = await request({ action: 'configure', native, sites: selected, server, key: key.value.trim() })
+    const { profile } = await request({ action: 'configure', native, sites: selected, server, expected: native ? host : undefined, key: key.value.trim() })
     key.value = ''
     await revokeUnused(origins)
     await load()
