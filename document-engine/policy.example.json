@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "scope": "community",
+      "connection": "default",
+      "endpoint": "https://provider.example/v1/chat/completions",
+      "model": "example-chat",
+      "formats": ["docx", "xlsx", "csv", "tsv", "txt", "md"],
+      "allow": ["tools", "native"],
+      "verified": ["tools"],
+      "prefer": "native",
+      "native_max_bytes": 1048576
+    }
+  ]
+}

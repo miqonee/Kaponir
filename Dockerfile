@@ -6,6 +6,9 @@ ARG KAPONIR_UPDATE_COMPAT_EPOCH=
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY document-engine/Cargo.toml ./document-engine/
+COPY document-engine/src ./document-engine/src
+COPY document-engine/worker ./document-engine/worker
 COPY packs ./packs
 COPY scripts ./scripts
 COPY deploy/community-trust ./deploy/community-trust
@@ -20,7 +23,7 @@ COPY target/release/kaponir /out/kaponir
 FROM ${KAPONIR_BUILD} AS selected
 
 FROM python:3.13-slim-trixie AS ocr-runtime
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libgomp1 libstdc++6 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libgomp1 libstdc++6 libseccomp2 && rm -rf /var/lib/apt/lists/*
 COPY scripts/requirements-ocr.txt scripts/requirements-worker.txt scripts/kaponir_rapidocr.py /tmp/
 RUN pip install --no-cache-dir -r /tmp/requirements-worker.txt \
     && python -I /tmp/kaponir_rapidocr.py --install-cyrillic \

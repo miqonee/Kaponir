@@ -64,6 +64,8 @@ jobs:
             node --check "$script"
           done
       - run: cargo build --locked --release -p kaponir-cli
+      - name: Check document isolation, tool calling and Office round trips
+        run: KAPONIR_TEST_BINARY="$PWD/target/release/kaponir" python3 -B -m unittest discover -s document-engine/tests -v
       - run: python3 connect/test/live_mcp.py --community "$PWD/target/release/kaponir"
       - run: python3 -B tests/community_release_identity_check.py target/release/kaponir
       - name: OCR proxy regression

@@ -1247,6 +1247,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaponir-documents"
+version = "0.1.0"
+dependencies = [
+ "http",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "kaponir-lang-ru"
 version = "0.1.0"
 dependencies = [
@@ -1279,6 +1288,7 @@ dependencies = [
  "getrandom 0.4.3",
  "image",
  "kaponir-core",
+ "kaponir-documents",
  "kaponir-packs",
  "kaponir-recognizers",
  "kaponir-s1",

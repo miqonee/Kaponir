@@ -510,6 +510,7 @@ The [documentation index](docs/README.md) groups Community guides by task.
 - [CLI reference](docs/COMMANDS.md) — commands, flags, formats, and examples.
 - [Control panel](docs/CONTROL_PANEL.md) — UI, providers, pools, and events.
 - [Image and PDF protection](docs/IMAGE_PROTECTION.md) — RapidOCR setup, PDF handling, and inspection of processed attachments.
+- [Document editing](document-engine/README.md) — Auto, Tools and Native modes for Office files and text. Guide in Russian.
 - [Discover](docs/DISCOVERY.md) — suggestions, collection, confirmations, and API.
 - [Worker](docs/WORKER.md) — queue, OCR, PDF, and Docker Compose.
 - [S1](docs/S1.md) — L0/L1/L2 disclosure, shadow/active modes, HTTP, and training.

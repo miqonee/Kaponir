@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 aho-corasick = "1.1.5"
 kaponir-core = { version = "0.1.0", path = "../kaponir-core" }
+kaponir-documents = { path = "../../document-engine" }
 kaponir-recognizers = { version = "0.1.0", path = "../kaponir-recognizers" }
 kaponir-s1 = { version = "0.1.0", path = "../kaponir-s1" }
 kaponir-vault = { version = "0.1.0", path = "../kaponir-vault" }

@@ -240,6 +240,9 @@ impl IntoResponse for ApiError {
         let mut body = json!({"type": "error", "error": {
             "type": "kaponir_proxy_error", "message": self.message
         }});
+        if let Some(code) = self.details.as_ref().and_then(|d| d.get("document_code")) {
+            body["error"]["code"] = code.clone();
+        }
         if let Some(details) = self.details {
             body["error"]["details"] = details;
         }
@@ -363,6 +366,9 @@ const HOP: &[&str] = &[
     "x-kaponir-token",
     "x-kaponir-session",
     "x-kaponir-turn",
+    "x-kaponir-document-mode",
+    "x-kaponir-document-range",
+    "x-kaponir-document-reason",
 ];
 
 fn forward_headers(h: &HeaderMap) -> HeaderMap {
@@ -517,6 +523,14 @@ async fn proxy(
     result
 }
 
+fn document_error(failure: crate::documents::Failure) -> ApiError {
+    error(
+        StatusCode::from_u16(failure.0).unwrap_or(StatusCode::BAD_GATEWAY),
+        failure.message(),
+    )
+    .with_details(json!({"document_code":failure.1}))
+}
+
 async fn proxy_request(
     st: Shared,
     api: Api,
@@ -538,6 +552,21 @@ async fn proxy_request(
             format!("request body is not JSON: {e}"),
         )
     })?;
+    let mut document = if crate::documents::requested(&headers, &json) {
+        if api != Api::OpenAi || uri.query().is_some() {
+            return Err(error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "unsupported_document_request",
+            ));
+        }
+        Some(
+            crate::documents::Job::open(&headers, &mut json)
+                .await
+                .map_err(document_error)?,
+        )
+    } else {
+        None
+    };
     if api == Api::Responses {
         if uri.query().is_some() {
             return Err(error(
@@ -578,8 +607,7 @@ async fn proxy_request(
     if let Some(response) = crate::stop_phrases::gate(&st, &span, &json, api) {
         return Ok(response);
     }
-    let original = span
-        .retain_inspector_text()
+    let original = (document.is_none() && span.retain_inspector_text())
         .then(|| crate::conversation::Transcript::capture(&json));
     let (session, source) = session_id(&headers, client.id, api, &json);
     let (session, source) = if api == Api::Responses
@@ -717,9 +745,10 @@ async fn proxy_request(
         .responses_recipient
         .as_ref()
         .map(|key| crate::responses::id_scope(&chat, key));
-    let mut learning = (!title_call && !count_tokens && st.learning.enabled())
-        .then(|| json.get("messages").map(crate::learning::question::capture))
-        .flatten();
+    let mut learning =
+        (document.is_none() && !title_call && !count_tokens && st.learning.enabled())
+            .then(|| json.get("messages").map(crate::learning::question::capture))
+            .flatten();
     let mask_started = std::time::Instant::now();
     let (disclosed, usage) = st
         .with_mask_usage(&session, &span, |cx| {
@@ -868,6 +897,21 @@ async fn proxy_request(
         entry.masked_payload_json = crate::traffic::cap_str(&masked_payload_json, 32_768);
     }
     span.add(&usage);
+    if let Some(job) = document.as_mut() {
+        if disclosed || title_call {
+            return Err(error(StatusCode::FORBIDDEN, "document_route_denied"));
+        }
+        job.prepare(
+            &mut json,
+            "community",
+            provider.as_ref().map_or("default", |p| p.id.as_str()),
+            &target.url,
+            true,
+            "auto",
+        )
+        .await
+        .map_err(document_error)?;
+    }
     let body = Bytes::from(serde_json::to_vec(&json).map_err(|e| internal(e.into()))?);
 
     // Reuse exactly the same masked bytes. Never retry after forwarding response data,
@@ -904,14 +948,17 @@ async fn proxy_request(
         crate::image_protection::upstream_stage(&span, crate::image_protection::Stage::Sending);
         span.sent.store(true, Relaxed);
         let up_started = std::time::Instant::now();
-        let send_res = st
+        let mut request = st
             .http
             .post(&target_url)
             .headers(outgoing_headers)
             .header(header::CONTENT_TYPE, "application/json")
-            .body(body.clone())
-            .send()
-            .await;
+            .body(body.clone());
+        // A stuck non-streaming provider must not retain a worker indefinitely.
+        if document.is_some() {
+            request = request.timeout(std::time::Duration::from_secs(120));
+        }
+        let send_res = request.send().await;
         span.upstream_us
             .fetch_add(up_started.elapsed().as_micros() as u64, Relaxed);
         let resp = send_res.map_err(|e| {
@@ -923,12 +970,19 @@ async fn proxy_request(
                 "network_error"
             };
             span.set_error(target_url.clone(), None, err_kind, e.to_string());
+            if document.is_some() {
+                return document_error(crate::documents::Failure(
+                    if e.is_timeout() { 504 } else { 502 },
+                    "document_provider_error",
+                ));
+            }
             error(
                 StatusCode::BAD_GATEWAY,
                 format!("upstream ({target_url}): {e}"),
             )
         })?;
         if resp.status() != StatusCode::TOO_MANY_REQUESTS
+            || document.is_some()
             || disclosed
             || connection_id(&uri).is_some()
             || provider.as_ref().is_none_or(|p| !p.retry_on_429)
@@ -968,6 +1022,53 @@ async fn proxy_request(
         .unwrap_or_default();
     let is_sse = content_type.starts_with("text/event-stream");
     let is_json = content_type.contains("json");
+
+    if let Some(job) = document {
+        let upstream_error = |code| document_error(crate::documents::Failure(502, code));
+        if !status.is_success() || !is_json || is_sse {
+            return Err(upstream_error("document_provider_error"));
+        }
+        let mut resp = resp;
+        let mut payload = Vec::new();
+        let started = std::time::Instant::now();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|_| upstream_error("document_provider_error"))?
+        {
+            if payload.len() + chunk.len() > 4 * 1024 * 1024 {
+                return Err(upstream_error("invalid_document_reply"));
+            }
+            payload.extend_from_slice(&chunk);
+        }
+        span.upstream_us
+            .fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+        let mut reply: Value = serde_json::from_slice(&payload)
+            .map_err(|_| upstream_error("invalid_document_reply"))?;
+        let (_, usage) = st
+            .with_reply_usage(&session, &span, |cx| {
+                cx.record_token_usage(&reply);
+                Ok(())
+            })
+            .map_err(internal)?;
+        span.add(&usage);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        let started = std::time::Instant::now();
+        job.finish(&mut reply, &mut headers)
+            .await
+            .map_err(document_error)?;
+        span.restore_us
+            .fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+        return Ok(respond(
+            status,
+            headers,
+            Body::from(serde_json::to_vec(&reply).map_err(|e| internal(e.into()))?),
+        ));
+    }
 
     if is_sse && status.is_success() {
         let rw: Box<dyn Rewriter> = match api {
