@@ -121,9 +121,7 @@ impl Rewriter for StreamRewriter {
 
     fn event(&mut self, ev: Event, cx: &mut Cx<'_>) -> anyhow::Result<Vec<String>> {
         let mut out = Vec::new();
-        self.done |= ev.event.as_deref() == Some("response.completed");
         if ev.data.trim() == "[DONE]" {
-            self.done = true;
             self.flush(cx, |_| true, &mut out)?;
             out.push(ev.raw);
             return Ok(out);
@@ -132,7 +130,6 @@ impl Rewriter for StreamRewriter {
             return Ok(vec![ev.raw]);
         };
         let kind = v["type"].as_str().unwrap_or_default().to_owned();
-        self.done |= kind == "response.completed";
         let oi = v["output_index"].as_u64().unwrap_or(0);
         let ci = v["content_index"].as_u64().unwrap_or(0);
         if let Some((lane, done)) = Lane::classify(&kind) {
@@ -197,6 +194,12 @@ impl Rewriter for StreamRewriter {
                     }
                     if let Some(response) = v.get_mut("response") {
                         snapshot(response, cx, false, &self.scope)?;
+                        self.done |= kind == "response.completed"
+                            && ev.event.as_deref().is_none_or(|name| name == kind)
+                            && response["status"] == "completed"
+                            && response["error"].is_null()
+                            && response["incomplete_details"].is_null()
+                            && v["error"].is_null();
                     }
                 }
                 "error" => {

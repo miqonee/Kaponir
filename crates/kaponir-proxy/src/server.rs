@@ -1117,26 +1117,26 @@ impl StreamState {
             .fetch_add(restore_started.elapsed().as_micros() as u64, Relaxed);
         let r = r.map(|(out, usage)| {
             self.span.add(&usage);
+            // Confirm only a fully framed, restored event, before yielding it.
+            // EOF can flush a partial frame but cannot confirm generation.
+            let confirmed = !end && rw.completed() && !self.span.restore_failed.load(Relaxed);
+            if confirmed {
+                self.span.finish();
+            }
             if let Some(success) = title_end
                 && let Some(api) = self.title_api.take()
                 && success
-                && !self.span.restore_failed.load(Relaxed)
+                && confirmed
             {
                 crate::opencode::capture_title(&st, &self.session, &self.span, api == Api::OpenAi);
             }
             out
         });
-        let out = r.unwrap_or_else(|e| {
+        r.unwrap_or_else(|e| {
             self.span.restore_failed.store(true, Relaxed);
             eprintln!("kaponir: stream restore failed, events passed with placeholders: {e:#}");
             raw
-        });
-        // Clients can disconnect as soon as they receive the final SSE event.
-        // Mark the span before yielding it, but keep forwarding trailing usage.
-        if end || self.rw.completed() {
-            self.span.finish();
-        }
-        out
+        })
     }
 }
 

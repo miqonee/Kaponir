@@ -175,6 +175,8 @@ async fn anthropic_stream_and_session_memory() {
     assert_eq!(text, ORIGINAL);
     let args: Value = serde_json::from_str(&args).expect("tool input stays valid JSON");
     assert_eq!(args["cmd"], ORIGINAL);
+    let snapshot = traffic_snapshot(&proxy, 1).await;
+    assert_eq!(snapshot["traffic"]["events"][0]["outcome"], "ok");
     assert_eq!(
         thinking, "ANON_PROJ_1",
         "thinking is signed and must pass unchanged"
@@ -250,6 +252,8 @@ async fn openai_stream_and_buffered() {
             }
             assert!(done);
             assert_eq!(reasoning, ORIGINAL, "reasoning_content is restored too");
+            let snapshot = traffic_snapshot(&proxy, 1).await;
+            assert_eq!(snapshot["traffic"]["events"][0]["outcome"], "ok");
             (text, args)
         } else {
             let v: Value = resp.json_or_panic().await;
@@ -483,6 +487,7 @@ async fn sse_client_close_after_final_event_is_not_a_cancellation() {
     let mut cancelled = 0;
     for (i, (route, model, n, outcome)) in [
         ("chat/completions", "done", 1, "ok"),
+        ("chat/completions", "done", 2, "cancelled"),
         ("chat/completions", "stop", 1, "ok"),
         ("chat/completions", "tool", 1, "ok"),
         ("chat/completions", "stop", 2, "cancelled"),
@@ -517,6 +522,123 @@ async fn sse_client_close_after_final_event_is_not_a_cancellation() {
         cancelled += u64::from(outcome == "cancelled");
         assert_eq!(traffic["total"]["cancelled"], cancelled);
         assert_eq!(traffic["total"]["errors"], 0);
+    }
+}
+
+#[tokio::test]
+async fn sse_eof_requires_a_valid_final_event_and_keeps_trailing_usage() {
+    const DONE: &str = "data: [DONE]\n\n";
+    let event = |data: Value| format!("data: {data}\n\n");
+    let finish = |index: u64, reason: Value| {
+        event(json!({"choices":[{"index":index,"delta":{},"finish_reason":reason}]}))
+    };
+    let stop = finish(0, json!("stop"));
+    let usage = event(json!({"choices":[],"usage":{"prompt_tokens":30,"completion_tokens":10}}));
+    let failed = event(json!({"type":"response.completed","response":{"status":"failed"}}));
+    let wire = Arc::new(Mutex::new(String::new()));
+    let provider = post(|Axs(wire): Axs<Arc<Mutex<String>>>| async move {
+        sse_response(wire.lock().unwrap().clone())
+    });
+    let upstream = spawn(
+        Router::new()
+            .route("/v1/chat/completions", provider.clone())
+            .route("/v1/messages", provider.clone())
+            .route("/v1/responses", provider)
+            .with_state(wire.clone()),
+    )
+    .await;
+    let base = spawn(kaponir_proxy::router(state(&upstream, None))).await;
+    for (i, (route, n, input, outcome)) in [
+        ("chat/completions", 1, format!("{stop}{usage}{DONE}"), "ok"),
+        ("chat/completions", 1, format!("{stop}{usage}"), "ok"),
+        ("chat/completions", 1, usage.clone(), "cancelled"),
+        ("chat/completions", 1, stop.trim_end().into(), "cancelled"),
+        (
+            "chat/completions",
+            2,
+            format!("{stop}{stop}{DONE}"),
+            "cancelled",
+        ),
+        (
+            "chat/completions",
+            2,
+            format!("{stop}{}{usage}", finish(1, json!("tool_calls"))),
+            "ok",
+        ),
+        (
+            "chat/completions",
+            2,
+            format!("{stop}{}{DONE}", finish(2, json!("stop"))),
+            "cancelled",
+        ),
+        (
+            "chat/completions",
+            1,
+            format!("{}{DONE}", finish(0, json!(true))),
+            "cancelled",
+        ),
+        (
+            "chat/completions",
+            1,
+            format!("event: error\n{stop}{DONE}"),
+            "cancelled",
+        ),
+        (
+            "messages",
+            1,
+            "event: message_stop\ndata: {\n\n".into(),
+            "cancelled",
+        ),
+        (
+            "messages",
+            1,
+            format!("event: ping\n{}", event(json!({"type":"message_stop"}))),
+            "cancelled",
+        ),
+        (
+            "messages",
+            1,
+            event(json!({"type":"message_delta","delta":{"stop_reason":""}})),
+            "cancelled",
+        ),
+        (
+            "responses",
+            1,
+            "event: response.completed\ndata: {}\n\n".into(),
+            "cancelled",
+        ),
+        ("responses", 1, format!("{failed}{DONE}"), "cancelled"),
+        (
+            "responses",
+            1,
+            event(json!({"type":"response.output_text.delta","delta":"hello"})),
+            "cancelled",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        *wire.lock().unwrap() = input.clone();
+        let request = match route {
+            "responses" => json!({"model":"m","stream":true,"input":"Hello"}),
+            "messages" => {
+                json!({"model":"m","stream":true,"messages":[{"role":"user","content":"Hello"}]})
+            }
+            _ => {
+                json!({"model":"m","stream":true,"n":n,"messages":[{"role":"user","content":"Hello"}]})
+            }
+        };
+        let response = post_json(format!("{base}/v1/{route}"), &request, &[]).await;
+        assert_eq!(response.status(), 200);
+        let raw = response.text().await.unwrap();
+        let snapshot = traffic_snapshot(&base, i as u64 + 1).await;
+        let event = &snapshot["traffic"]["events"][0];
+        assert_eq!(event["outcome"], outcome, "{input}");
+        if input.contains(&usage) {
+            assert!(raw.contains(&usage));
+            assert_eq!(event["usage"]["total_tokens"], 40);
+        }
+        assert_eq!(raw.ends_with(DONE), input.ends_with(DONE));
     }
 }
 

@@ -172,6 +172,7 @@ pub struct StreamRewriter {
     restorers: BTreeMap<(u64, Slot), StreamRestorer>,
     expected_choices: u64,
     finished_choices: BTreeSet<u64>,
+    invalid_finish: bool,
     done: bool,
     /// Поля чанка (id, model, created) для синтетического чанка с хвостами.
     template: Option<Value>,
@@ -218,21 +219,28 @@ impl Rewriter for StreamRewriter {
     }
 
     fn event(&mut self, ev: Event, cx: &mut Cx<'_>) -> anyhow::Result<Vec<String>> {
+        self.invalid_finish |= ev.event.as_deref() == Some("error");
         if ev.data.trim() == "[DONE]" {
-            self.done = true;
-            cx.finish_stream();
             let mut out = self.flush_all(cx)?;
+            // A bare sentinel cannot account for missing choices.
+            self.done |= !self.invalid_finish && self.expected_choices <= 1;
+            if self.done {
+                cx.finish_stream();
+            }
             out.push(ev.raw);
             return Ok(out);
         }
         let Ok(mut v) = serde_json::from_str::<Value>(&ev.data) else {
+            self.invalid_finish |= !ev.data.is_empty();
             return Ok(vec![ev.raw]);
         };
+        self.invalid_finish |= !v["error"].is_null() || v["type"] == "error";
         cx.record_token_usage(&v);
         let Some(choices) = v.get_mut("choices").and_then(Value::as_array_mut) else {
             return Ok(vec![ev.raw]);
         };
         cx.reply();
+        let mut finished = false;
         for ch in choices.iter_mut() {
             let ci = ch.get("index").and_then(Value::as_u64).unwrap_or(0);
             if let Some(delta) = ch.get_mut("delta") {
@@ -279,18 +287,6 @@ impl Rewriter for StreamRewriter {
             if ch.get("finish_reason").is_some_and(|f| !f.is_null()) {
                 // A tool call also completes this API request, even though
                 // the agent will need another request to answer the user.
-                let expected = self.expected_choices.max(1);
-                if ci < expected
-                    && matches!(
-                        ch["finish_reason"].as_str(),
-                        Some("stop" | "tool_calls" | "function_call" | "length" | "content_filter")
-                    )
-                {
-                    if expected > 1 {
-                        self.finished_choices.insert(ci);
-                    }
-                    self.done |= expected == 1 || self.finished_choices.len() as u64 == expected;
-                }
                 let keys: Vec<_> = self
                     .restorers
                     .keys()
@@ -307,8 +303,21 @@ impl Rewriter for StreamRewriter {
                         append(ch, k.1, &rest);
                     }
                 }
+                let expected = self.expected_choices.max(1);
+                self.invalid_finish |= ci >= expected
+                    || ch["index"].as_u64().is_none()
+                    || ch.get("delta").is_some_and(|d| !d.is_object())
+                    || !matches!(
+                        ch["finish_reason"].as_str(),
+                        Some("stop" | "tool_calls" | "function_call" | "length" | "content_filter")
+                    );
+                if !self.invalid_finish && expected > 1 {
+                    self.finished_choices.insert(ci);
+                }
+                finished = expected == 1 || self.finished_choices.len() as u64 == expected;
             }
         }
+        self.done |= !self.invalid_finish && finished;
         if self.template.is_none() {
             let mut t = v.clone();
             if let Some(o) = t.as_object_mut() {

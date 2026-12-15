@@ -186,15 +186,9 @@ impl Rewriter for StreamRewriter {
     }
 
     fn event(&mut self, ev: Event, cx: &mut Cx<'_>) -> anyhow::Result<Vec<String>> {
-        self.done |= ev.event.as_deref() == Some("message_stop");
         let Ok(mut v) = serde_json::from_str::<Value>(&ev.data) else {
             return Ok(vec![ev.raw]);
         };
-        self.done |= v["type"] == "message_stop"
-            || (v["type"] == "message_delta"
-                && v["delta"]["stop_reason"]
-                    .as_str()
-                    .is_some_and(|r| !r.is_empty()));
         cx.record_token_usage(&v);
         cx.reply();
         let index = v.get("index").and_then(Value::as_u64);
@@ -259,6 +253,25 @@ impl Rewriter for StreamRewriter {
                 }
                 out.push(ev.raw);
                 Ok(out)
+            }
+            ("message_delta" | "message_stop", _) => {
+                self.done |= self.blocks.is_empty()
+                    && v["error"].is_null()
+                    && ev.event.as_deref().is_none_or(|name| v["type"] == name)
+                    && (v["type"] == "message_stop"
+                        || matches!(
+                            v["delta"]["stop_reason"].as_str(),
+                            Some(
+                                "end_turn"
+                                    | "stop_sequence"
+                                    | "tool_use"
+                                    | "max_tokens"
+                                    | "pause_turn"
+                                    | "refusal"
+                                    | "model_context_window_exceeded"
+                            )
+                        ));
+                Ok(vec![ev.raw])
             }
             _ => Ok(vec![ev.raw]),
         }

@@ -921,10 +921,10 @@ impl Span {
             "in_progress"
         } else if self.failed.load(Relaxed) || status >= 400 {
             "error"
-        } else if !self.complete.load(Relaxed) {
-            "cancelled"
         } else if self.restore_failed.load(Relaxed) {
             "restore_error"
+        } else if !self.complete.load(Relaxed) {
+            "cancelled"
         } else {
             "ok"
         };
@@ -1131,6 +1131,15 @@ mod tests {
         assert_ne!(id, insp.retained_turn("elsewhere").unwrap().id);
         insp.masked_request.push_str("… [truncated]");
         assert!(insp.retained_turn("session").is_none());
+    }
+
+    #[test]
+    fn restore_failure_before_stream_completion_is_not_a_client_cancellation() {
+        let span = Span::new(Arc::new(Traffic::default()), "openai");
+        span.streaming.store(true, Relaxed);
+        span.status.store(200, Relaxed);
+        span.restore_failed.store(true, Relaxed);
+        assert_eq!(span.event(true).outcome, "restore_error");
     }
 
     #[test]
