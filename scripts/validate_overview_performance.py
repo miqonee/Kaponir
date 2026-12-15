@@ -340,6 +340,65 @@ def check_traffic(browser, lang, theme, screenshots):
         page.close()
 
 
+def check_session_models(browser):
+    traffic = sample_traffic()
+    long_name = "provider/" + "long-model-" * 12
+    # Newest first. Repeated names affect rank, but only distinct names count as more.
+    names = ["recent", long_name, "other", long_name, "recent", long_name] + [f"model-{i}" for i in range(15)]
+    events = []
+    for session, models in [("many", names), ("pair", ["first", "second"]), ("single", ["", ""])]:
+        for name in models:
+            row = event(100 - len(events), CURRENT_HOUR)
+            row.update(session_id=session, model=name)
+            events.append(row)
+    traffic["events"] = events
+    page = dashboard(browser, "ru-RU", 1440, traffic=traffic, touch=True)
+    try:
+        rows = page.locator("#recent-events .session-row")
+        expect(rows.nth(1).locator(".session-model-name")).to_have_text(["first", "second"])
+        expect(rows.nth(2).locator(".traffic-model")).to_have_text("fixture")
+        expect(rows.nth(2).locator("[data-session-models]")).to_have_count(0)
+        main = rows.first.locator(".session-model-name")
+        expect(main).to_have_text(long_name)
+        assert main.evaluate("el => el.scrollWidth > el.clientWidth")
+        height = rows.first.bounding_box()["height"]
+        assert height <= rows.nth(1).bounding_box()["height"] + 4
+        toggle = rows.first.locator("[data-session-models]:visible")
+        expect(toggle).to_contain_text("и ещё 17")
+        toggle.press("Enter")
+        popup = page.get_by_role("dialog", name="Модели · 18")
+        expect(popup.locator("li")).to_have_count(18)
+        expect(popup.locator("li span:first-child")).to_have_text([long_name, "recent", "other", *names[6:]])
+        expect(popup.locator("li .num").first).to_have_text("3")
+        assert rows.first.bounding_box()["height"] == height
+        popup.locator("ol").evaluate("el => el.scrollTop = 100")
+        page.evaluate("loadDashboard()")
+        assert popup.locator("ol").evaluate("el => el.scrollTop") == 100
+        page.keyboard.press("Escape")
+        expect(popup).to_be_hidden()
+        expect(toggle).to_be_focused()
+        page.evaluate("loadDashboard()")
+        expect(toggle).to_be_focused()
+
+        page.evaluate('showTab("events")')
+        page.set_viewport_size({"width": 320, "height": 700})
+        table = page.locator("#events-table")
+        mobile = table.locator('[data-session-models="many"]:visible')
+        expect(mobile).to_have_text("Модели · 18")
+        mobile.tap()
+        expect(popup).to_be_visible()
+        assert popup.evaluate("el => el.getBoundingClientRect().right <= innerWidth")
+        page.touchscreen.tap(5, 5)
+        expect(popup).to_be_hidden()
+        page.set_viewport_size({"width": 1440, "height": 900})
+        page.locator("#events-search").fill("model-14")
+        expect(table.locator(".session-row .traffic-model")).to_have_text("model-14")
+        table.locator(".session-toggle").click()
+        expect(table.locator(".session-children .traffic-model")).to_have_text("model-14")
+    finally:
+        page.close()
+
+
 def check_touch(browser):
     page = dashboard(browser, "ru-RU", 320, traffic=sample_traffic(), theme="dark", touch=True)
     try:
@@ -372,6 +431,7 @@ def main():
         check_theme(browser)
         check_week(browser)
         check_touch(browser)
+        check_session_models(browser)
         page = dashboard(browser, "ru-RU", 1440)
         check_curves(page)
         expect(page.get_by_role("heading", name="Производительность")).to_be_visible()

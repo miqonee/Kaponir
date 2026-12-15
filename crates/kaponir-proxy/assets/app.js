@@ -287,8 +287,9 @@ function showTab(name, push = true) {
   if (location.hash !== hash) history[push ? 'pushState' : 'replaceState'](null, '', hash);
   if (typeof panelHeading === 'function') panelHeading(name, nav);
   if (typeof setSidebar === 'function' && (changed || push || !document.activeElement.closest('.sidebar-preferences'))) setSidebar(false);
-  const preview = $('#job-preview');
-  if (preview?.matches('[popover]') && preview.hidePopover) preview.hidePopover();
+  if ('hidePopover' in HTMLElement.prototype) {
+    for (const preview of document.querySelectorAll(':popover-open')) preview.hidePopover();
+  }
   if (changed && push) {
     window.scrollTo(0, 0);
     $('#page-title').focus({preventScroll:true});

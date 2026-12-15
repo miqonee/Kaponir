@@ -611,6 +611,41 @@ function sessionFamilyRows(entries) {
   }
   return rows;
 }
+function sessionModels(rows, key, prefix) {
+  const counts = new Map();
+  for (const row of rows) {
+    const model = row.model || row.provider;
+    if (model) counts.set(model, (counts.get(model) || 0) + 1);
+  }
+  // Rows are newest first, so a stable sort breaks ties by last use.
+  const models = [...counts].sort((a, b) => b[1] - a[1]);
+  const label = model => h("span", {class:"session-model-name", title:model}, model);
+  if (!models.length) return {preview:"—"};
+  if (models.length === 1) return {preview:label(models[0][0])};
+
+  const id = prefix + "-models-" + rows[0].id;
+  const title = tr("Модели · {{0}}", [number(models.length)]);
+  const list = h("dialog", {id, class:"session-model-list", popover:"auto", title:"", "aria-label":title,
+    onkeydown:event => { if (event.key === "Tab") list.hidePopover?.(); }});
+  function showModels() {
+    if (!list.hasChildNodes()) {
+      list.append(h("div", {class:"session-model-heading"}, h("strong", {}, title), tr("Запросы")),
+        h("ol", {tabindex:"0", autofocus:true}, models.map(([model, count]) =>
+          h("li", {}, h("span", {}, model), h("span", {class:"num"}, number(count))))));
+      if (!list.showPopover)
+        list.append(h("button", {type:"button", onclick:() => list.close()}, tr("Закрыть")));
+    }
+    if (!list.showPopover) list.showModal();
+  }
+  const toggle = {type:"button", "data-session-models":key, "aria-haspopup":"dialog", popovertarget:id, onclick:showModels};
+  const badge = text => h("span", {class:"session-model-more"}, text, icon("chevron"));
+  return {
+    preview:h("button", {...toggle, class:"session-model-toggle"}, label(models[0][0]),
+      models.length === 2 ? label(models[1][0]) : badge(tr("и ещё {{0}}", [number(models.length - 1)]))),
+    mobile:h("button", {...toggle, class:"session-model-toggle mobile-models"}, badge(title)),
+    list,
+  };
+}
 function sessionsTable(events, { compact = false, filtered = false, emptyLabel } = {}) {
   // A search or historical interval can hide the running request in a live session.
   const liveSessions = new Set((dashboard?.traffic?.active || [])
@@ -648,6 +683,7 @@ function sessionsTable(events, { compact = false, filtered = false, emptyLabel }
       const issueOnly = onlyIssues || selectedIssues.has(key);
       const title = sessionTitle(latest.session_id);
       const name = sessionName(latest);
+      const models = sessionModels(rows, key, prefix);
       const context = sessionParentLabel(sessionRelation(key)) || (title ? "ID · " + key.slice(0,8) : "");
       const trigger = h("button", {class:"session-toggle", "data-session-key":key, "aria-expanded":String(expanded),
         onclick:()=>toggleGroup(key,!expanded,collapsed,selectedIssues), onkeydown:e=>{
@@ -669,9 +705,10 @@ function sessionsTable(events, { compact = false, filtered = false, emptyLabel }
       const open = h("button", {class:"session-open", "data-session-open":key, title:tr("Открыть переписку"),
         "aria-label":tr("Открыть переписку") + " · " + name, onclick:()=>openSession(latest)}, icon("chat"), h("span", {},tr("Переписка")));
       return h("tbody", depth ? {class:"session-branch", style:"--session-depth:" + Math.min(depth, 5)} : {}, h("tr", {class:"session-row"},
-        h("th", {scope:"row", title:latest.session_source==="inferred" ? tr("Сгруппировано автоматически по началу переписки") : name},trigger),
+        h("th", {scope:"row", title:latest.session_source==="inferred" ? tr("Сгруппировано автоматически по началу переписки") : name},
+          trigger, models.mobile, models.list),
         h("td", {class:"traffic-time"}, sessionTime(latest.time_ms)),
-        h("td", {class:"traffic-model"}, [...new Set(rows.map(e=>e.model||e.provider))].join(", ")),
+        h("td", {class:"traffic-model"}, models.preview),
         h("td", {class:"num traffic-count"}, number(rows.length),
           messages ? h("small",{class:"request-format"},tr("Сообщений пользователя · {{0}}",[messages])) : null), h("td", {class:"num traffic-masks"},
           number(rows.reduce((n,e)=>n+(e.usage?.replacements||0),0))), summary, h("td", {class:"traffic-action"}, open)),
@@ -728,9 +765,11 @@ function renderOverviewEvents(events, groups) {
 function renderEventViews(buckets = periodBuckets(), groups = chartGroups(buckets), events = periodEvents(buckets[0].hour)) {
   if ($("#inspector-dialog").open) return;
   if ($("#session-dialog").open) { refreshOpenSession?.(); return; }
+  // Keep the list and its scroll position intact during dashboard polling.
+  if ($(".session-model-list:is(:popover-open, [open])")) return;
   const focused = document.activeElement;
   const origin = focused?.closest("#recent-events,#events-table");
-  const attribute = ["data-request-id", "data-request-detail", "data-request-review", "data-session-open", "data-session-issues", "data-session-key"]
+  const attribute = ["data-request-id", "data-request-detail", "data-request-review", "data-session-open", "data-session-issues", "data-session-key", "data-session-models"]
     .find(attr => focused?.hasAttribute(attr));
   const value = attribute && focused.getAttribute(attribute);
   $("#events-filter-note").hidden = eventFilter !== "issues";
@@ -744,7 +783,7 @@ function renderEventViews(buckets = periodBuckets(), groups = chartGroups(bucket
   if (origin && value) {
     const target = [
       ...origin.querySelectorAll("[" + attribute + "]"),
-    ].find((el) => el.getAttribute(attribute) === value);
+    ].find((el) => el.getAttribute(attribute) === value && el.getClientRects().length);
     (target || (origin.id === "recent-events" ? $("#recent-events-title") : $("#events-refresh"))).focus({ preventScroll: true });
   }
 }

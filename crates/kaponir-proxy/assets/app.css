@@ -1238,6 +1238,31 @@ button.btn-reject:hover:not(:disabled) { background: var(--status-danger); color
 .sessions-table .num,.sessions-table thead th:nth-child(4),.sessions-table thead th:nth-child(5) {text-align:center}
 .sessions-table .traffic-action {text-align:end; width:1%; white-space:nowrap}
 .sessions-table .traffic-model {overflow-wrap:anywhere; white-space:normal; max-width:26ch}
+.session-model-name {display:block; max-inline-size:min(23ch,17cqi); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.session-model-toggle {display:block; min-height:32px; padding:0; border:0; background:transparent; font:inherit; text-align:start}
+.session-model-toggle:hover .session-model-name {color:var(--action-primary)}
+.session-model-more {display:inline-flex; align-items:center; gap:2px; padding:2px 6px; border-radius:var(--radius-sm);
+  color:var(--action-primary); background:var(--surface-selected); font-size:var(--type-caption); font-weight:600; white-space:nowrap}
+.session-model-toggle:hover .session-model-more,.session-model-toggle:focus-visible .session-model-more {background:var(--surface-emphasis)}
+.session-model-more svg {width:14px; height:14px}
+.session-row:has(.session-model-list:popover-open) .session-model-more svg {transform:rotate(180deg)}
+.mobile-models {display:none}
+.session-model-list {width:min(23rem,92vw); padding:0; overflow:hidden; font-weight:400; white-space:normal}
+.session-model-list:popover-open::backdrop {background:transparent; backdrop-filter:none}
+.session-model-heading,.session-model-list li {display:flex; justify-content:space-between; gap:var(--space-3);
+  padding:var(--space-2) var(--space-3); border-bottom:1px solid var(--border)}
+.session-model-heading {align-items:center; background:var(--surface-subtle); color:var(--text-secondary); font-size:var(--type-caption)}
+.session-model-heading strong {color:var(--text-primary); font-size:var(--type-label)}
+.session-model-list ol {margin:0; padding:0; max-height:min(20rem,38vh); overflow:auto; overscroll-behavior:contain; outline-offset:-2px}
+.session-model-list li {overflow-wrap:anywhere}
+.session-model-list li:last-child {border-bottom:0}
+.session-model-list .num {color:var(--text-secondary); font-variant-numeric:tabular-nums}
+@supports (position-area:block-end) {
+  @container (min-width:611px) {
+    .session-model-list:popover-open {inset:auto; margin:var(--space-1) 0; position-area:block-end;
+      position-try-fallbacks:flip-block; position-try-order:most-height}
+  }
+}
 .sessions-table .session-open,.session-toggle,.request-leaf {display:inline-flex; align-items:center; margin:0; gap:6px; white-space:nowrap; color:var(--text-primary)}
 .sessions-table .session-open {background:transparent; color:var(--action-primary); min-height:32px; padding:3px 9px}
 .session-open svg,.issue-button svg {width:15px; height:15px; flex:none}
@@ -1279,8 +1304,11 @@ body:has(#connection-state.offline) .activity-dot { visibility:hidden; }
   .sessions-table :is(th,td):nth-child(2),.sessions-table :is(th,td):nth-child(3) {display:none}
   .sessions-table :is(th,td) {padding-inline:5px;white-space:normal}
   .sessions-table .session-toggle,.sessions-table .issue-button {white-space:normal}
+  .mobile-models {display:block}
 }
 @container (max-width:370px) {
+  .mobile-models .session-model-more {padding-inline:var(--space-1)}
+  .mobile-models svg {display:none}
   .sessions-table .session-toggle {gap:3px; font-size:var(--type-caption)}
   .sessions-table .session-label {min-inline-size:9ch}
   .sessions-table .session-children > th {padding-inline-start:12px}
