@@ -57,6 +57,99 @@ export function mountDocuments(
     ['native', 'Native'],
   ];
   const modeName = (key) => (key === 'native' ? 'Native' : 'Tools');
+  let guideOpen = false;
+  function modeGuide(mode) {
+    const methods = el('div', 'kd-guide');
+    for (const [key, label, text] of [
+      [
+        'auto',
+        'Auto',
+        t(
+          'Kaponir учитывает результаты проверки модели, формат, размер и содержимое файла. Если подходят и Tools, и Native, действует приоритет маршрута.',
+          'Kaponir considers the model checks, file format, size and contents. If both Tools and Native qualify, the route preference decides.',
+        ),
+      ],
+      [
+        'tools',
+        'Tools',
+        t(
+          'Модель получает замаскированные поля без файла и вызывает функцию со списком правок.',
+          'The model receives masked fields without the file and calls a function with a list of edits.',
+        ),
+      ],
+      [
+        'native',
+        'Native',
+        t(
+          'Kaponir маскирует данные и создаёт новый файл того же формата. Модель редактирует этот файл и возвращает его в Kaponir.',
+          'Kaponir masks the data and builds a new file in the same format. The model edits that file and sends it back to Kaponir.',
+        ),
+      ],
+    ]) {
+      methods.append(
+        el('div', key === mode ? 'kd-current' : '', el('h4', '', label), el('p', '', text)),
+      );
+    }
+    const details = el(
+      'details',
+      'kd-details',
+      el('summary', '', t('Как Auto выбирает способ', 'How Auto chooses a method')),
+      el(
+        'ol',
+        '',
+        el(
+          'li',
+          '',
+          t(
+            'До отправки Kaponir оставляет только разрешённые способы, которые прошли проверку для этого подключения, модели и формата.',
+            'Before sending anything, Kaponir keeps only methods allowed and verified for this connection, model and format.',
+          ),
+        ),
+        el(
+          'li',
+          '',
+          t(
+            'Native подходит для простых файлов, если оригинал и копия укладываются в лимит. Для Excel с формулами, файлов с изображениями и выбранных диапазонов доступен только Tools, даже при приоритете Native.',
+            'Excel formulas, embedded images and selected ranges require Tools, even if Native is preferred. Native requires a simple layout and both files must fit the size limit.',
+          ),
+        ),
+        el(
+          'li',
+          '',
+          t(
+            'Если подходит один способ, Kaponir использует его. Если ни один не подходит, Kaponir отклоняет запрос до отправки документа.',
+            'If just one method qualifies, Kaponir uses it. If neither qualifies, Kaponir rejects the request before sending the document.',
+          ),
+        ),
+      ),
+      el(
+        'p',
+        '',
+        t(
+          'После ошибки у провайдера Kaponir не отправляет документ повторно. В режимах Tools и Native используется только указанный способ.',
+          'Kaponir never resends the document after a provider error. Tools and Native modes use only the specified method.',
+        ),
+      ),
+    );
+    details.open = guideOpen;
+    details.ontoggle = () => {
+      if (details.isConnected) guideOpen = details.open;
+    };
+    return el(
+      'div',
+      'kd-explainer',
+      methods,
+      el(
+        'p',
+        'kd-local',
+        t(
+          'Оригинал остаётся в Kaponir. В обоих режимах шлюз проверяет правки и вносит их в оригинал, сохраняя защищённые данные, форматирование, формулы и изображения.',
+          'The original stays in Kaponir. With either method, Kaponir validates the edits and applies them to the original, preserving protected data, formatting, formulas and images.',
+        ),
+      ),
+      details,
+    );
+  }
   const errors = {
     document_tool_not_called: t(
       'Модель ответила без вызова функции',
@@ -76,7 +169,10 @@ export function mountDocuments(
       'Проверьте ключ и доступ к модели',
       'Check provider credentials and model access',
     ),
-    document_provider_busy: t('Провайдер ограничил частоту запросов', 'Provider rate limit reached'),
+    document_provider_busy: t(
+      'Провайдер ограничил частоту запросов',
+      'Provider rate limit reached',
+    ),
     document_worker_unavailable: t(
       'Обработчик недоступен. Проверьте Python и версию шлюза.',
       'Worker unavailable. Check Python and the gateway version.',
@@ -85,7 +181,10 @@ export function mountDocuments(
       'Для изоляции нужны Linux и libseccomp2',
       'Isolation requires Linux and libseccomp2',
     ),
-    document_policy_invalid: t('Проверьте внешнюю политику установки', 'Check the installation policy'),
+    document_policy_invalid: t(
+      'Проверьте внешнюю политику установки',
+      'Check the installation policy',
+    ),
     document_capacity: t('Все обработчики заняты', 'All workers are busy'),
     document_route_denied: t(
       'Маршрут запрещён политикой установки',
@@ -104,6 +203,11 @@ export function mountDocuments(
       'Settings changed. Reload the page.',
     ),
     document_check_busy: t('Проверка уже выполняется', 'A check is already in progress'),
+    provider_auth_failed: t('Проверьте ключ подключения', 'Check the connection credentials'),
+    provider_models_unsupported: t(
+      'У провайдера нет каталога. Введите ID модели для проверки.',
+      'No provider catalog. Enter a model ID to test.',
+    ),
     probe_worker_timeout: t(
       'Истекло время проверки. Попробуйте повторить позже.',
       'Check timed out. Please retry later.',
@@ -116,12 +220,22 @@ export function mountDocuments(
     dirty = false,
     busy = false,
     stop = false;
+  // Catalogs and the model being inspected are UI state, never route permissions.
+  const catalogs = new Map();
+  const inspecting = new Map();
+  const validModel = (id) =>
+    id &&
+    id !== '*' &&
+    id.trim() === id &&
+    !/[\u0000-\u001f\u007f-\u009f]/.test(id) &&
+    new TextEncoder().encode(id).length <= 240;
   const editor = el('div', 'kd-editor');
   const status = el('div', 'kd-status');
   status.setAttribute('role', 'status');
   const form = el('fieldset', 'kd-form');
   const reload = button(t('Обновить', 'Reload'), () => {
-    if (!dirty || confirm(t('Сбросить несохранённые изменения?', 'Discard unsaved changes?'))) load();
+    if (!dirty || confirm(t('Сбросить несохранённые изменения?', 'Discard unsaved changes?')))
+      load();
   });
   const save = button(t('Сохранить настройки', 'Save settings'), persist, 'kd-primary');
   const stopBtn = button(t('Остановить после текущей проверки', 'Stop after this check'), () => {
@@ -140,7 +254,9 @@ export function mountDocuments(
     reload.disabled = busy;
     stopBtn.hidden = !busy || !testing;
     form.disabled = busy || !editable;
-    form.querySelectorAll('[data-check]').forEach((b) => (b.disabled = dirty));
+    form
+      .querySelectorAll('[data-check]')
+      .forEach((b) => (b.disabled = dirty || b.dataset.check === 'blocked'));
   }
   function mark() {
     dirty = true;
@@ -154,7 +270,7 @@ export function mountDocuments(
     changed(false);
     render();
   }
-  async function perform(task, isCheck = false) {
+  async function perform(task, isCheck = false, fallback) {
     if (busy || !live) return;
     busy = true;
     testing = isCheck;
@@ -167,6 +283,7 @@ export function mountDocuments(
       if (live)
         info(
           errors[e.code || e.messageKey || e.message] ||
+            fallback ||
             t(
               'Не удалось выполнить запрос. Обновите данные и повторите.',
               'Request failed. Reload and try again.',
@@ -174,6 +291,7 @@ export function mountDocuments(
           true,
         );
     } finally {
+      if (live && isCheck) render();
       busy = false;
       if (live) controls();
     }
@@ -183,6 +301,8 @@ export function mountDocuments(
       info(t('Загружаем настройки…', 'Loading settings…'));
       const result = await request('');
       if (!live) return;
+      catalogs.clear();
+      inspecting.clear();
       accept(result);
       info(editable ? '' : t('Доступно только чтение', 'Read only'));
     });
@@ -192,7 +312,9 @@ export function mountDocuments(
     const { mode, jobs, revision, routes } = state.settings;
     const rules = routes.map((r) => r.rule);
     if (
-      rules.some((r) => !r.formats.length || !r.allow.length || !r.model.trim()) ||
+      rules.some(
+        (r) => !r.formats.length || !r.allow.length || (!r.all_models && !validModel(r.model)),
+      ) ||
       (!rules.length && mode !== 'disabled')
     )
       return info(
@@ -202,6 +324,31 @@ export function mountDocuments(
         ),
         true,
       );
+    for (const [index, r] of rules.entries()) {
+      const other = rules.findIndex(
+        (s, i) =>
+          i < index &&
+          s.connection === r.connection &&
+          (s.all_models || r.all_models || s.model === r.model) &&
+          r.formats.some((f) => s.formats.includes(f)),
+      );
+      if (other >= 0)
+        return info(
+          t(
+            'Маршруты ' +
+              (other + 1) +
+              ' и ' +
+              (index + 1) +
+              ' пересекаются. Оставьте каждый формат для одной модели только в одном маршруте.',
+            'Routes ' +
+              (other + 1) +
+              ' and ' +
+              (index + 1) +
+              ' overlap. Use only one route per connection, model and format.',
+          ),
+          true,
+        );
+    }
     return perform(async () => {
       const result = await request('', { mode, jobs, revision, rules });
       if (!live) return;
@@ -210,18 +357,26 @@ export function mountDocuments(
       info(t('Настройки сохранены', 'Settings saved'));
     });
   }
-  function checkButton(text, tasks) {
+  function checkButton(text, tasks, bulk = false) {
     const btn = button(
       text,
       () =>
         perform(async () => {
           const count = tasks.reduce((n, p) => n + (p.mode === 'tools' ? 2 : 1), 0);
           if (
-            count > 2 &&
+            (bulk || count > 2) &&
             !confirm(
               t(
-                'Отправить до ' + count + ' платных тестовых запросов?',
-                'Send up to ' + count + ' potentially billable test requests?',
+                (bulk
+                  ? 'Моделей в проверке — ' + new Set(tasks.map((p) => p.model)).size + '. '
+                  : '') +
+                  'Отправить до ' +
+                  count +
+                  ' тестовых запросов? Провайдер может списать оплату.',
+                (bulk ? 'Models to test — ' + new Set(tasks.map((p) => p.model)).size + '. ' : '') +
+                  'Send up to ' +
+                  count +
+                  ' potentially billable test requests?',
               ),
             )
           )
@@ -232,6 +387,7 @@ export function mountDocuments(
             if (!live || stop || !root.isConnected) break;
             info(
               t('Проверяем ', 'Testing ') +
+                (task.model ? task.model + ' · ' : '') +
                 task.format.toUpperCase() +
                 ' · ' +
                 modeName(task.mode) +
@@ -243,9 +399,12 @@ export function mountDocuments(
             );
             const next = await request('/check', { ...task, revision: state.settings.revision });
             if (!live) return;
-            accept(next);
+            state = next;
             const proof = state.settings.routes[task.index].checks.find(
-              (c) => c.format === task.format && c.mode === task.mode,
+              (c) =>
+                (!task.model || c.model === task.model) &&
+                c.format === task.format &&
+                c.mode === task.mode,
             );
             done++;
             if (proof?.ok) passed++;
@@ -261,8 +420,189 @@ export function mountDocuments(
         }, true),
       'kd-test',
     );
-    btn.dataset.check = '';
+    btn.dataset.check = tasks.length ? '' : 'blocked';
     return btn;
+  }
+  function loadCatalog(conn) {
+    return perform(
+      async () => {
+        info(t('Запрашиваем список моделей…', 'Loading model catalog…'));
+        const catalog = await request('/models', { connection: conn.id });
+        if (!live) return;
+        if (catalog.endpoint !== conn.endpoint) throw new Error('document_settings_changed');
+        catalogs.set(conn.id, catalog);
+        render();
+        info(
+          catalog.models.length
+            ? t('Моделей в каталоге — ', 'Catalog size — ') + catalog.models.length
+            : t(
+                'Каталог пуст. Введите ID модели для проверки.',
+                'Catalog empty. Enter a model ID to test.',
+              ),
+        );
+      },
+      false,
+      t(
+        'Не удалось получить список. Введите ID модели для проверки.',
+        'Could not load the list. Enter a model ID to test.',
+      ),
+    );
+  }
+  function compatibility(binding, index, conn, ids, stale) {
+    const r = binding.rule;
+    const container = el('div', 'kd-compat');
+    const tests = el('div', 'kd-tests');
+    const title = el(
+      'h4',
+      '',
+      r.all_models
+        ? t('Совместимость моделей', 'Model compatibility')
+        : t('Совместимость модели', 'Model compatibility'),
+    );
+    const noTools = new Set(conn?.no_tools);
+    const pairs = r.formats.flatMap((format) => r.allow.map((mode) => ({ index, format, mode })));
+    const canCheck = (model, mode) => mode !== 'tools' || !noTools.has(model);
+    const catalog = new Set(ids);
+    const usable = (id) =>
+      !!conn && !stale && validModel(id) && (conn.all_models || catalog.has(id));
+    const tasksFor = (model) =>
+      pairs.filter((p) => canCheck(model, p.mode)).map((p) => (r.all_models ? { ...p, model } : p));
+    const proofs = new Map();
+    if (!dirty && !stale)
+      for (const check of binding.checks) {
+        const id = check.model || (r.all_models ? '' : r.model);
+        if (!id) continue;
+        if (!proofs.has(id)) proofs.set(id, []);
+        proofs.get(id).push(check);
+      }
+    let model = r.model;
+    if (r.all_models) {
+      const row = el('div', 'kd-row', title);
+      if (!team && conn?.all_models)
+        row.append(button(t('Загрузить модели', 'Load models'), () => loadCatalog(conn)));
+      const checked = [...proofs.keys()].filter(usable);
+      const choices = [...new Set([...ids, ...checked])];
+      const last = inspecting.get(index);
+      model = usable(last) ? last : choices[0] || '';
+      if (model) inspecting.set(index, model);
+      const picker = el('select');
+      for (const id of choices) {
+        const count = (proofs.get(id) || []).filter((c) => c.ok && canCheck(id, c.mode)).length;
+        const total = pairs.filter((p) => canCheck(id, p.mode)).length;
+        picker.add(
+          new Option(
+            id +
+              ' · ' +
+              (total ? count + '/' + total : t('Нет доступных способов', 'No eligible methods')),
+            id,
+          ),
+        );
+      }
+      const manual = el('input');
+      manual.type = 'text';
+      manual.maxLength = 240;
+      manual.placeholder = t('Введите ID модели для проверки', 'Enter a model ID to test');
+      if (conn?.all_models) picker.add(new Option(t('Ввести ID модели', 'Enter a model ID'), ''));
+      picker.value = choices.includes(model) ? model : '';
+      const controlsRow = el('div', 'kd-list kd-inspect');
+      const manualField = field(t('ID модели для проверки', 'Model ID to test'), manual);
+      manualField.hidden = !conn?.all_models || !!picker.value;
+      manual.value = manualField.hidden ? '' : model;
+      function inspect(id) {
+        model = id;
+        inspecting.set(index, id);
+        showResults();
+      }
+      picker.onchange = () => {
+        manualField.hidden = !!picker.value;
+        inspect(picker.value || manual.value.trim());
+        if (!picker.value) manual.focus();
+      };
+      manual.oninput = () => inspect(manual.value.trim());
+      if (choices.length)
+        controlsRow.append(field(t('Результаты по модели', 'Results by model'), picker));
+      controlsRow.append(manualField);
+      if (ids.length && !stale) {
+        const bulk = ids.flatMap(tasksFor);
+        const count = new Set(bulk.map((task) => task.model)).size;
+        controlsRow.append(
+          checkButton(
+            t('Проверить все модели', 'Test all models') + ' (' + count + ')',
+            bulk,
+            true,
+          ),
+        );
+      }
+      container.append(row, controlsRow);
+      if (!ids.length && conn?.all_models)
+        container.append(
+          el(
+            'p',
+            '',
+            t(
+              'Загрузите список у провайдера для общей проверки или введите ID одной модели. Загрузка списка не запускает тесты.',
+              'Load the provider catalog to test all models or enter a single ID. Loading the list does not run tests.',
+            ),
+          ),
+        );
+      if (noTools.size && r.allow.includes('tools'))
+        container.append(
+          el(
+            'p',
+            '',
+            t(
+              'Для моделей без поддержки функций проверка Tools пропускается.',
+              'Tools checks skip models with function calling disabled.',
+            ),
+          ),
+        );
+    }
+    function showResults() {
+      const ready = usable(model);
+      const tasks = ready ? tasksFor(model) : [];
+      const check = checkButton(t('Проверить совместимость', 'Check compatibility'), tasks);
+      const subtitle = r.all_models ? el('strong', 'kd-model-name', model) : title;
+      const matrix = el('div', 'kd-matrix');
+      for (const { format, mode } of pairs) {
+        const task = tasks.find((p) => p.mode === mode && p.format === format);
+        const proof =
+          task && proofs.get(model)?.find((c) => c.mode === mode && c.format === format);
+        const label = el('strong', '', format.toUpperCase() + ' · ' + modeName(mode));
+        const result = el(
+          'span',
+          'kd-proof',
+          !canCheck(model, mode)
+            ? t('Функции отключены', 'Tools disabled')
+            : !proof
+              ? t('Не проверено', 'Not tested')
+              : proof.ok
+                ? t('Совместимо', 'Compatible')
+                : errors[proof.error] || t('Не подтверждено', 'Unconfirmed'),
+        );
+        if (proof) {
+          result.classList.add(proof.ok ? 'kd-ok' : 'kd-error');
+          result.append(
+            el(
+              'small',
+              '',
+              String(proof.latency_ms) +
+                t(' мс · ', ' ms · ') +
+                new Date(proof.at * 1000).toLocaleString(locale),
+            ),
+          );
+        }
+        const one = checkButton(t('Проверить', 'Test'), task ? [task] : []);
+        one.setAttribute('aria-label', one.textContent + ' ' + label.textContent);
+        matrix.append(el('div', 'kd-result', label, result, one));
+      }
+      tests.replaceChildren(el('div', 'kd-row', subtitle, check), matrix);
+      tests
+        .querySelectorAll('[data-check]')
+        .forEach((b) => (b.disabled = dirty || b.dataset.check === 'blocked'));
+    }
+    showResults();
+    container.append(tests);
+    return container;
   }
   function routePanel(binding, index) {
     const r = binding.rule,
@@ -274,44 +614,92 @@ export function mountDocuments(
       t('Удалить', 'Remove'),
       () => {
         state.settings.routes.splice(index, 1);
+        inspecting.clear();
         mark();
         render();
       },
       'kd-delete',
     );
     panel.append(el('div', 'kd-row', title, del));
-    const choices = connections.map((c) => [c.id, c.name === c.id ? c.name : c.name + ' · ' + c.id]);
-    if (!conn) choices.unshift([r.connection, r.connection + ' · ' + t('Недоступно', 'Unavailable')]);
+    const choices = connections.map((c) => [
+      c.id,
+      c.name === c.id ? c.name : c.name + ' · ' + c.id,
+    ]);
+    if (!conn)
+      choices.unshift([r.connection, r.connection + ' · ' + t('Недоступно', 'Unavailable')]);
     const connection = select(choices, r.connection, (id) => {
+      inspecting.delete(index);
       r.connection = id;
       r.model = '';
       binding.checks = [];
     });
-    const model = el('input');
-    model.required = true;
-    model.maxLength = 240;
-    model.value = r.model;
-    model.placeholder = t('Выберите или введите ID модели', 'Select or enter model ID');
-    const list = el('datalist');
-    list.id = 'kd-models-' + index;
-    for (const id of conn?.models || []) list.append(new Option(id, id));
-    model.setAttribute('list', list.id);
-    model.oninput = () => {
-      r.model = model.value.trim();
-      model.setCustomValidity(
-        conn && !conn.all_models && !conn.models.includes(r.model)
-          ? t('Выберите доступную модель', 'Select an available model')
-          : '',
-      );
+    const cached = catalogs.get(r.connection);
+    const ids = (
+      cached && cached.endpoint === conn?.endpoint ? cached.models : conn?.models || []
+    ).filter(validModel);
+    const all = el('input');
+    all.type = 'checkbox';
+    all.checked = !!r.all_models;
+    all.onchange = () => {
+      if (all.checked && r.model) inspecting.set(index, r.model);
+      r.all_models = all.checked;
+      r.model = all.checked ? '' : inspecting.get(index) || '';
       mark();
-      panel.querySelectorAll('.kd-proof').forEach((n) => {
-        n.textContent = '—';
-        n.className = 'kd-proof';
-      });
+      render();
     };
-    const modelField = field(t('Модель', 'Model'), model);
-    modelField.append(list);
-    panel.append(el('div', 'kd-grid', field(t('Подключение', 'Connection'), connection), modelField));
+    const modelField = el('div', 'kd-field');
+    const scope = el(
+      'label',
+      'kd-check',
+      all,
+      t('Все модели подключения', 'All models on this connection'),
+    );
+    if (r.all_models) {
+      modelField.append(
+        scope,
+        el(
+          'p',
+          '',
+          t(
+            'Маршрут охватывает и новые доступные модели. Для каждой нужна отдельная успешная проверка.',
+            'This includes newly available models. Each must pass its own compatibility check.',
+          ),
+        ),
+      );
+    } else {
+      const model = el('input');
+      model.required = true;
+      model.maxLength = 240;
+      model.value = r.model;
+      model.placeholder = t('Выберите или введите ID модели', 'Select or enter model ID');
+      const list = el('datalist');
+      list.id = 'kd-models-' + index;
+      for (const id of ids) list.append(new Option(id, id));
+      model.setAttribute('list', list.id);
+      model.oninput = () => {
+        r.model = model.value.trim();
+        model.setCustomValidity(
+          (conn && !conn.all_models && !ids.includes(r.model)) || !validModel(r.model)
+            ? t('Выберите доступную модель', 'Select an available model')
+            : '',
+        );
+        mark();
+        panel.querySelectorAll('.kd-proof').forEach((n) => {
+          n.textContent = '—';
+          n.className = 'kd-proof';
+        });
+      };
+      modelField.append(
+        el('div', 'kd-row', el('label', '', t('Модель', 'Model')), scope),
+        model,
+        list,
+      );
+      model.id = 'kd-model-' + index;
+      modelField.querySelector('label').htmlFor = model.id;
+    }
+    panel.append(
+      el('div', 'kd-grid kd-target', field(t('Подключение', 'Connection'), connection), modelField),
+    );
     if (conn) panel.append(el('div', 'kd-endpoint', conn.endpoint));
     const stale = binding.endpoint && binding.endpoint !== conn?.endpoint;
     if (stale)
@@ -358,7 +746,12 @@ export function mountDocuments(
       (v) => (r.prefer = v),
     );
     preference.disabled = r.allow.length < 2;
-    const limit = number(r.native_max_bytes / 1024, 0, 2048, (v) => (r.native_max_bytes = v * 1024));
+    const limit = number(
+      r.native_max_bytes / 1024,
+      0,
+      2048,
+      (v) => (r.native_max_bytes = v * 1024),
+    );
     limit.disabled = !r.allow.includes('native');
     const formatRow = el('div', 'kd-list');
     for (const f of formats) formatRow.append(toggle(f, f.toUpperCase(), r.formats));
@@ -369,10 +762,7 @@ export function mountDocuments(
       field(t('Лимит Native, КиБ', 'Native limit, KiB'), limit),
     );
     panel.append(methods);
-    const matrix = el('div', 'kd-matrix'),
-      tasks = [];
-    const toolsOff = conn?.no_tools.includes(r.model);
-    if (toolsOff && r.allow.includes('tools'))
+    if (!r.all_models && conn?.no_tools.includes(r.model) && r.allow.includes('tools'))
       panel.append(
         el(
           'div',
@@ -383,45 +773,8 @@ export function mountDocuments(
           ),
         ),
       );
-    for (const format of r.formats)
-      for (const mode of r.allow) {
-        const task = { index, format, mode };
-        tasks.push(task);
-        const proof =
-          stale || dirty ? null : binding.checks.find((c) => c.mode === mode && c.format === format);
-        const label = el('strong', '', format.toUpperCase() + ' · ' + modeName(mode));
-        const result = el(
-          'span',
-          'kd-proof',
-          !proof
-            ? t('Не проверено', 'Not tested')
-            : proof.ok
-              ? t('Совместимо', 'Compatible')
-              : errors[proof.error] || t('Не подтверждено', 'Unconfirmed'),
-        );
-        if (proof) {
-          result.classList.add(proof.ok ? 'kd-ok' : 'kd-error');
-          result.append(
-            el(
-              'small',
-              '',
-              String(proof.latency_ms) +
-                t(' мс · ', ' ms · ') +
-                new Date(proof.at * 1000).toLocaleString(locale),
-            ),
-          );
-        }
-        const check = checkButton(t('Проверить', 'Test'), [task]);
-        check.setAttribute('aria-label', check.textContent + ' ' + label.textContent);
-        matrix.append(el('div', 'kd-result', label, result, check));
-      }
-    if (tasks.length) {
-      const all = checkButton(t('Проверить совместимость', 'Check compatibility'), tasks);
-      panel.append(
-        el('div', 'kd-row', el('h4', '', t('Совместимость модели', 'Model compatibility')), all),
-        matrix,
-      );
-    }
+    if (r.formats.length && r.allow.length)
+      panel.append(compatibility(binding, index, conn, ids, stale));
     return panel;
   }
   function render() {
@@ -452,20 +805,13 @@ export function mountDocuments(
           jobs,
         ),
       ),
+      modeGuide(settings.mode),
       el(
         'p',
         '',
         t(
-          'Auto выбирает подтверждённый способ для выбранной модели и формата. Tools применяет правки локально. Native отправляет упрощённую замаскированную копию.',
-          'Auto picks a verified method for the model and format. Tools applies edits locally. Native sends a simplified masked copy.',
-        ),
-      ),
-      el(
-        'p',
-        '',
-        t(
-          'Формулы и изображения остаются локально и требуют Tools. Один файл без стриминга, до 2 МиБ целиком или до 4 МиБ при выборе диапазона Word или Excel.',
-          'Formulas and images remain local and require Tools. One file without streaming, up to 2 MiB or 4 MiB with a Word or Excel range.',
+          'Один файл без стриминга, до 2 МиБ целиком или до 4 МиБ при выборе диапазона Word или Excel.',
+          'One file without streaming, up to 2 MiB or 4 MiB with a Word or Excel range.',
         ),
       ),
     );
@@ -504,11 +850,27 @@ export function mountDocuments(
       );
     if (
       settings.mode !== 'disabled' &&
-      !settings.routes.some(
-        (b) =>
-          connections.some((c) => c.id === b.rule.connection && c.endpoint === b.endpoint) &&
-          b.checks.some((c) => c.ok && (settings.mode === 'auto' || c.mode === settings.mode)),
-      )
+      !settings.routes.some((b) => {
+        const conn = connections.find(
+          (c) => c.id === b.rule.connection && c.endpoint === b.endpoint,
+        );
+        return (
+          conn &&
+          b.checks.some((c) => {
+            const id = c.model || b.rule.model;
+            return (
+              c.ok &&
+              id &&
+              (b.rule.all_models || b.rule.model === id) &&
+              (conn.all_models || conn.models.includes(id)) &&
+              (c.mode !== 'tools' || !conn.no_tools.includes(id)) &&
+              b.rule.formats.includes(c.format) &&
+              b.rule.allow.includes(c.mode) &&
+              (settings.mode === 'auto' || c.mode === settings.mode)
+            );
+          })
+        );
+      })
     ) {
       intro.append(
         el(

@@ -84,6 +84,7 @@ jobs:
           browser_python="$browser_venv/bin/python"
           "$browser_python" -m pip install playwright
           "$browser_python" -m playwright install --with-deps chromium firefox
+          KAPONIR_TEST_BINARY="$PWD/target/release/kaponir" "$browser_python" -B document-engine/tests/browser_editor.py -v
           for family in chromium firefox; do
             binary=$("$browser_python" -c "from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.$family.executable_path); p.stop()")
             "$browser_python" connect/test/live_browser.py --family "$family" --binary "$binary" --community "$PWD/target/release/kaponir"

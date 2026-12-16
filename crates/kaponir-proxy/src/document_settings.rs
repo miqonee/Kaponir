@@ -98,6 +98,56 @@ async fn save(
     let connections = targets(&st)?;
     change(&st, |old| old.update(draft, &connections))
 }
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogRequest {
+    connection: String,
+}
+
+// Unrestricted connections may have no local catalog. Fetch it only on an explicit
+// request, using the same endpoint and credentials as a compatibility probe.
+async fn models(
+    State(st): State<Shared>,
+    h: HeaderMap,
+    Json(q): Json<CatalogRequest>,
+) -> Result<Json<Value>, ApiError> {
+    edit(&st, &h)?;
+    let target = targets(&st)?
+        .into_iter()
+        .find(|t| t.id == q.connection && t.all_models)
+        .ok_or_else(|| {
+            error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_document_settings",
+            )
+        })?;
+    let models = if target.id == "default" {
+        providers::fetch_catalog(
+            &st,
+            st.cfg.openai_upstream.trim_end_matches('/'),
+            HeaderMap::new(),
+        )
+        .await
+    } else {
+        let provider = providers::by_id(&st, &target.id)?;
+        if !provider.enabled
+            || provider.kind != "openai"
+            || !provider.all_models
+            || format!(
+                "{}/v1/chat/completions",
+                provider.base_url.trim_end_matches('/')
+            ) != target.endpoint
+        {
+            return Err(error(StatusCode::CONFLICT, "document_settings_changed"));
+        }
+        providers::fetch_models(&st, &provider).await
+    }
+    .map_err(|code| error(StatusCode::BAD_GATEWAY, code))?;
+    Ok(Json(
+        serde_json::json!({"models":models, "endpoint":target.endpoint}),
+    ))
+}
 async fn check(
     State(st): State<Shared>,
     h: HeaderMap,
@@ -174,5 +224,6 @@ async fn check(
 pub(crate) fn routes() -> Router<Shared> {
     Router::new()
         .route("/api/v1/ui/documents", get(view).post(save))
+        .route("/api/v1/ui/documents/models", post(models))
         .route("/api/v1/ui/documents/check", post(check))
 }

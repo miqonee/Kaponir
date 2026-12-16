@@ -23,22 +23,58 @@ pub struct Target {
     pub no_tools: Vec<String>,
 }
 impl Target {
+    fn permits(&self, model: &str, mode: &str) -> bool {
+        (self.all_models || self.models.iter().any(|m| m == model))
+            && (mode != "tools" || !self.no_tools.iter().any(|m| m == model))
+    }
+
     fn accepts(&self, rule: &Rule) -> bool {
         self.id == rule.connection
-            && (self.all_models || self.models.contains(&rule.model))
-            && !(rule.allow.iter().any(|s| s == "tools") && self.no_tools.contains(&rule.model))
+            && if rule.all_models {
+                self.all_models || !self.models.is_empty()
+            } else {
+                rule.allow.iter().all(|m| self.permits(&rule.model, m))
+            }
     }
+}
+
+fn valid_model(model: &str) -> bool {
+    !model.is_empty()
+        && model != "*"
+        && model.len() <= 240
+        && model.trim() == model
+        && !model.chars().any(char::is_control)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
     pub connection: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_models: bool,
+    #[serde(default)]
     pub model: String,
     pub formats: Vec<String>,
     pub allow: Vec<String>,
     pub prefer: String,
     pub native_max_bytes: usize,
+}
+impl Rule {
+    fn matches(&self, model: &str) -> bool {
+        if self.all_models {
+            valid_model(model)
+        } else {
+            self.model == model
+        }
+    }
+
+    fn probe_model<'a>(&'a self, q: &'a CheckRequest) -> Result<&'a str> {
+        let id = q.model.as_deref().unwrap_or(&self.model);
+        if !valid_model(id) || !self.matches(id) {
+            return Err(BAD);
+        }
+        Ok(id)
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,12 +92,24 @@ pub struct Binding {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Check {
+    // Old single-model bindings stored the model only on the rule.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
     pub format: String,
     pub mode: String,
     pub ok: bool,
     pub error: Option<String>,
     pub latency_ms: u64,
     pub at: u64,
+}
+impl Binding {
+    fn checked_model<'a>(&'a self, check: &'a Check) -> &'a str {
+        if check.model.is_empty() && !self.rule.all_models {
+            &self.rule.model
+        } else {
+            &check.model
+        }
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Settings {
@@ -85,6 +133,8 @@ impl Default for Settings {
 pub struct CheckRequest {
     pub revision: u64,
     pub index: usize,
+    #[serde(default)]
+    pub model: Option<String>,
     pub mode: String,
     pub format: String,
 }
@@ -127,14 +177,11 @@ impl Settings {
         {
             return Err(BAD);
         }
-        let mut routes = vec![];
-        let mut seen = HashSet::new();
+        let mut routes: Vec<Binding> = vec![];
         for rule in draft.rules {
             let target = targets.iter().find(|t| t.accepts(&rule)).ok_or(BAD)?;
-            if rule.model.is_empty()
-                || rule.model.len() > 240
-                || rule.model.trim() != rule.model
-                || rule.model.chars().any(char::is_control)
+            if (rule.all_models && !rule.model.is_empty())
+                || (!rule.all_models && !valid_model(&rule.model))
                 || rule.formats.is_empty()
                 || rule.allow.is_empty()
                 || rule.allow.len() > 2
@@ -145,9 +192,13 @@ impl Settings {
                     .all(|v| matches!(v.as_str(), "tools" | "native"))
                 || !rule.allow.contains(&rule.prefer)
                 || rule.native_max_bytes > 2 * 1024 * 1024
-                || !rule.formats.iter().all(|f| {
-                    FORMATS.contains(&f.as_str())
-                        && seen.insert((rule.connection.clone(), rule.model.clone(), f.clone()))
+                || rule.formats.len() > FORMATS.len()
+                || !rule.formats.iter().all(|f| FORMATS.contains(&f.as_str()))
+                || rule.formats.iter().collect::<HashSet<_>>().len() != rule.formats.len()
+                || routes.iter().any(|b| {
+                    b.rule.connection == rule.connection
+                        && (rule.all_models || b.rule.all_models || b.rule.model == rule.model)
+                        && b.rule.formats.iter().any(|f| rule.formats.contains(f))
                 })
             {
                 return Err(BAD);
@@ -155,14 +206,18 @@ impl Settings {
             let checks = self
                 .routes
                 .iter()
-                .filter(|b| {
-                    b.rule.connection == rule.connection
-                        && b.rule.model == rule.model
-                        && b.endpoint == target.endpoint
+                .filter(|b| b.rule.connection == rule.connection && b.endpoint == target.endpoint)
+                .flat_map(|b| b.checks.iter().map(move |c| (b.checked_model(c), c)))
+                .filter(|(model, c)| {
+                    rule.matches(model)
+                        && target.permits(model, &c.mode)
+                        && rule.formats.contains(&c.format)
+                        && rule.allow.contains(&c.mode)
                 })
-                .flat_map(|b| b.checks.iter())
-                .filter(|c| rule.formats.contains(&c.format) && rule.allow.contains(&c.mode))
-                .cloned()
+                .map(|(model, c)| Check {
+                    model: model.to_owned(),
+                    ..c.clone()
+                })
                 .collect();
             routes.push(Binding {
                 rule,
@@ -183,18 +238,19 @@ impl Settings {
         }
         let binding = self.routes.get(q.index).ok_or(BAD)?;
         let r = &binding.rule;
+        let model = r.probe_model(q)?;
         if !r.allow.contains(&q.mode)
             || !r.formats.contains(&q.format)
-            || !targets
-                .iter()
-                .any(|t| t.accepts(r) && t.endpoint == binding.endpoint)
+            || !targets.iter().any(|t| {
+                t.id == r.connection && t.endpoint == binding.endpoint && t.permits(model, &q.mode)
+            })
         {
             return Err(BAD);
         }
         Ok(Probe {
             scope,
             connection: r.connection.clone(),
-            model: r.model.clone(),
+            model: model.to_owned(),
             endpoint: binding.endpoint.clone(),
             format: q.format.clone(),
             mode: q.mode.clone(),
@@ -207,15 +263,19 @@ impl Settings {
             return Err(STALE);
         }
         let b = self.routes.get_mut(q.index).ok_or(BAD)?;
-        if check.format != q.format
+        if check.model != b.rule.probe_model(q)?
+            || check.format != q.format
             || check.mode != q.mode
             || !b.rule.formats.contains(&q.format)
             || !b.rule.allow.contains(&q.mode)
         {
             return Err(BAD);
         }
-        b.checks
-            .retain(|c| c.mode != q.mode || c.format != q.format);
+        b.checks.retain(|c| {
+            c.mode != q.mode
+                || c.format != q.format
+                || (b.rule.all_models && c.model != check.model)
+        });
         b.checks.push(check);
         self.revision += 1;
         Ok(())
@@ -233,14 +293,14 @@ impl Settings {
             .find(|b| {
                 b.rule.connection == connection
                     && b.endpoint == endpoint
-                    && b.rule.model == model
+                    && b.rule.matches(model)
                     && b.rule.formats.iter().any(|f| f == fmt)
             })
             .ok_or(Failure(403, "document_route_denied"))?;
         let verified: Vec<_> = b
             .checks
             .iter()
-            .filter(|c| c.ok && c.format == fmt)
+            .filter(|c| c.ok && c.format == fmt && b.checked_model(c) == model)
             .map(|c| &c.mode)
             .collect();
         Ok(
@@ -327,6 +387,7 @@ impl Probe {
             Ok(())
         }.await;
         Check {
+            model: self.model.clone(),
             mode: self.mode.clone(),
             format: self.format.clone(),
             ok: result.is_ok(),
@@ -337,5 +398,123 @@ impl Probe {
                 .unwrap_or_default()
                 .as_secs(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn catalog() -> [Target; 1] {
+        [Target {
+            id: "local".into(),
+            name: "Local".into(),
+            endpoint: "https://example.invalid/v1/chat/completions".into(),
+            all_models: false,
+            models: vec!["alpha".into(), "beta".into()],
+            no_tools: vec!["beta".into()],
+        }]
+    }
+    fn draft(revision: u64, selection: Value) -> Draft {
+        let mut rule = json!({"connection":"local","formats":["txt"],"allow":["tools","native"],
+                              "prefer":"tools","native_max_bytes":1000});
+        rule.as_object_mut()
+            .unwrap()
+            .extend(selection.as_object().unwrap().clone());
+        serde_json::from_value(json!({"rules":[rule],"revision":revision,"jobs":1,"mode":"auto"}))
+            .unwrap()
+    }
+    #[test]
+    fn wildcard_does_not_override_the_catalog_or_share_checks() {
+        let targets = catalog();
+        let mut settings = Settings::default()
+            .update(draft(0, json!({"all_models":true})), &targets)
+            .unwrap();
+        let query = |id: &str, mode: &str| CheckRequest {
+            model: Some(id.into()),
+            format: "txt".into(),
+            mode: mode.into(),
+            revision: 1,
+            index: 0,
+        };
+        for (id, mode) in [("unknown", "native"), ("beta", "tools"), ("*", "native")] {
+            assert!(
+                settings
+                    .probe(&query(id, mode), &targets, "team".into())
+                    .is_err()
+            );
+        }
+        let q = query("beta", "native");
+        let probe = settings.probe(&q, &targets, "team".into()).unwrap();
+        assert_eq!(probe.model, "beta");
+        let check = Check {
+            model: probe.model,
+            format: q.format.clone(),
+            mode: q.mode.clone(),
+            ok: true,
+            error: None,
+            latency_ms: 10,
+            at: 1,
+        };
+        assert!(
+            settings
+                .record(&query("alpha", "native"), check.clone())
+                .is_err()
+        );
+        settings.record(&q, check).unwrap();
+        let policy = |model| {
+            settings
+                .policy("local", &targets[0].endpoint, model, "txt")
+                .unwrap()
+        };
+        assert_eq!(policy("beta")["verified"], json!(["native"]));
+        assert_eq!(policy("alpha")["verified"], json!([]));
+        assert!(
+            settings
+                .policy("local", "https://changed.invalid", "beta", "txt")
+                .is_err()
+        );
+        let mut restricted = catalog();
+        restricted[0].models.retain(|id| id != "beta");
+        let updated = settings
+            .update(draft(2, json!({"all_models":true})), &restricted)
+            .unwrap();
+        assert!(updated.routes[0].checks.is_empty());
+    }
+
+    #[test]
+    fn legacy_proof_keeps_its_exact_model_when_scope_changes() {
+        let targets = catalog();
+        let rule = &draft(0, json!({"model":"alpha"})).rules[0];
+        let old: Settings = serde_json::from_value(json!({
+            "revision":2,"mode":"auto","jobs":1,"routes":[{
+                "rule":rule,"endpoint":targets[0].endpoint,
+                "checks":[{"format":"txt","mode":"native","ok":true,"at":1,"latency_ms":3}]}]
+        }))
+        .unwrap();
+        let settings = old
+            .update(draft(2, json!({"all_models":true})), &targets)
+            .unwrap();
+        assert_eq!(settings.routes[0].checks[0].model, "alpha");
+        assert_eq!(
+            settings
+                .policy("local", &targets[0].endpoint, "beta", "txt")
+                .unwrap()["verified"],
+            json!([])
+        );
+        let single = settings
+            .update(draft(3, json!({"model":"alpha"})), &targets)
+            .unwrap();
+        assert_eq!(single.routes[0].checks.len(), 1);
+        let mut moved = catalog();
+        moved[0].endpoint.push_str("/other");
+        assert!(
+            settings
+                .update(draft(3, json!({"all_models":true})), &moved)
+                .unwrap()
+                .routes[0]
+                .checks
+                .is_empty()
+        );
     }
 }

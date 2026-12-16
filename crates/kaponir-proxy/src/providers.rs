@@ -695,12 +695,19 @@ async fn refresh_connection(
     Ok(Json(summary(&by_id(&st, &id)?)))
 }
 pub(crate) async fn fetch_models(st: &Shared, p: &Provider) -> Result<Vec<String>, &'static str> {
+    fetch_catalog(st, &p.base_url, headers(HeaderMap::new(), &p.kind, p)).await
+}
+pub(crate) async fn fetch_catalog(
+    st: &Shared,
+    base_url: &str,
+    auth: HeaderMap,
+) -> Result<Vec<String>, &'static str> {
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         let mut models = std::collections::BTreeSet::new();
         let mut after = None::<String>;
         let mut total = 0usize;
         for _ in 0..20 {
-            let mut url = reqwest::Url::parse(&format!("{}/v1/models", p.base_url))
+            let mut url = reqwest::Url::parse(&format!("{base_url}/v1/models"))
                 .map_err(|_| "provider_invalid_url")?;
             if let Some(cursor) = &after {
                 url.query_pairs_mut().append_pair("after_id", cursor);
@@ -708,7 +715,7 @@ pub(crate) async fn fetch_models(st: &Shared, p: &Provider) -> Result<Vec<String
             let mut resp = st
                 .http
                 .get(url)
-                .headers(headers(HeaderMap::new(), &p.kind, p))
+                .headers(auth.clone())
                 .send()
                 .await
                 .map_err(|_| "provider_unreachable")?;

@@ -88,6 +88,63 @@
   grid-template-columns: repeat(auto-fit, minmax(min(235px, 100%), 1fr));
   gap: 14px;
 }
+.kd-editor .kd-guide {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+  gap: 14px 22px;
+}
+.kd-editor .kd-guide > div {
+  border-inline-start: 3px solid var(--kd-line);
+  padding-inline-start: 12px;
+}
+.kd-editor .kd-guide .kd-current {
+  border-color: var(--kd-accent);
+}
+.kd-editor .kd-guide h4 {
+  margin-bottom: 4px;
+}
+.kd-editor .kd-explainer,
+.kd-editor .kd-compat,
+.kd-editor .kd-tests {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.kd-editor .kd-local {
+  color: inherit;
+}
+.kd-editor .kd-details {
+  font-size: 13px;
+}
+.kd-editor .kd-details summary {
+  cursor: pointer;
+  font-weight: 600;
+  width: fit-content;
+}
+.kd-editor .kd-details ol {
+  padding-inline-start: 22px;
+  margin: 8px 0;
+}
+.kd-editor .kd-details li + li {
+  margin-top: 5px;
+}
+.kd-editor .kd-target {
+  align-items: start;
+}
+.kd-editor .kd-target .kd-check {
+  min-height: 20px;
+}
+.kd-editor .kd-target p {
+  font-weight: 400;
+}
+.kd-editor .kd-inspect {
+  align-items: end;
+}
+.kd-editor .kd-model-name {
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
 .kd-editor .kd-field {
   min-width: 0;
   display: grid;
@@ -121,6 +178,7 @@
   accent-color: var(--kd-accent);
 }
 .kd-editor :is(input:not([type='checkbox']), select, button) {
+  max-width: 100%;
   min-height: 38px;
   font: inherit;
   font-weight: 450;
@@ -150,7 +208,7 @@
   border-color: var(--kd-accent);
   filter: brightness(0.94);
 }
-.kd-editor :is(input, select, button):focus-visible {
+.kd-editor :is(input, select, button, summary):focus-visible {
   outline: 2px solid var(--kd-focus);
   outline-offset: 2px;
 }
@@ -167,6 +225,7 @@
   padding: 9px 0;
 }
 .kd-editor .kd-proof {
+  overflow-wrap: anywhere;
   font-size: 13px;
 }
 .kd-editor .kd-proof small {
@@ -187,6 +246,9 @@
   color: inherit;
 }
 @media (max-width: 640px) {
+  .kd-editor .kd-guide {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .kd-editor .kd-card {
     padding: 14px;
   }
@@ -197,7 +259,7 @@
     flex-basis: 100%;
   }
   .kd-editor .kd-result {
-    grid-template-columns: 1fr auto;
+    grid-template-columns: minmax(0, 1fr) auto;
   }
   .kd-editor .kd-proof {
     grid-row: 2;

@@ -24,6 +24,15 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_GET(self):
+        if self.path != "/v1/models":
+            return self.send_error(404)
+        self.server.catalog_headers = self.headers
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"data":[{"id":"fixture-chat"},{"id":"second"}]}')
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
         self.server.received.append((body, self.headers))
@@ -391,6 +400,72 @@ class Gateway(unittest.TestCase):
         ).json()
         self.assertFalse(changed["settings"]["routes"][0]["checks"])
 
+    def test_all_models_require_independent_checks(self):
+        api = "/api/v1/ui/documents"
+        self.p.stop()
+        self.p.env.pop("KAPONIR_DOCUMENT_POLICY")
+        self.p.start()
+        req = {"connection": "default"}
+        self.assertEqual(
+            self.p.call(api + "/models", req).json()["models"],
+            ["fixture-chat", "second"],
+        )
+        self.assertIsNone(self.server.catalog_headers.get("Authorization"))
+        self.assertEqual(
+            self.p.call(
+                api + "/models", {**req, "endpoint": "https://invalid.example"}
+            ).status,
+            422,
+        )
+        rule = {
+            **req,
+            "all_models": True,
+            "formats": ["txt", "md"],
+            "allow": ["tools", "native"],
+            "prefer": "native",
+            "native_max_bytes": 1048576,
+        }
+        draft = {"mode": "auto", "revision": 0, "jobs": 1, "rules": [rule]}
+        single = {**rule, "all_models": False, "model": "fixture-chat"}
+        for rules in (
+            [rule, rule],
+            [single, rule],
+            [rule, single],
+            [{**rule, "model": "second"}],
+        ):
+            self.assertEqual(self.p.call(api, {**draft, "rules": rules}).status, 422)
+        self.assertEqual(self.p.call(api, draft).status, 200)
+        q = {"revision": 1, "index": 0, "mode": "native", "format": "txt"}
+        for invalid in (q, {**q, "model": "*"}, {**q, "model": ""}):
+            self.assertEqual(self.p.call(api + "/check", invalid).status, 422)
+        self.assertFalse(self.server.received)
+
+        def check(rev, model, ok):
+            query = {**q, "revision": rev, "model": model}
+            data = self.p.call(api + "/check", query).json()["settings"]
+            checks = data["routes"][0]["checks"]
+            self.assertEqual(checks[-1]["model"], model)
+            self.assertEqual(checks[-1]["ok"], ok)
+            self.assertEqual(self.server.received[-1][0]["model"], model)
+            return checks
+
+        check(1, "fixture-chat", True)
+        self.assertEqual(self.call("auto", model="second").status, 422)
+        self.assertEqual(self.call("auto", ext="md").status, 422)
+        self.assertEqual(self.call("tools").status, 422)
+        self.assertEqual(len(self.server.received), 1)
+        self.assertEqual(len(check(2, "second", True)), 2)
+        self.server.forced = ("stop", {"role": "assistant", "content": "no file"})
+        self.assertEqual(len(check(3, "fixture-chat", False)), 2)
+        self.server.forced = None
+        self.p.stop()
+        self.p.start()
+        self.assertEqual(self.call("auto").status, 422)
+        self.assertEqual(self.call("auto", model="new-model").status, 422)
+        self.assertEqual(len(self.server.received), 3)
+        self.output(self.call("auto", model="second"), "native")
+        self.assertEqual(self.server.received[-1][0]["model"], "second")
+
     def test_checks_obey_installed_policy_and_use_only_saved_credentials(self):
         api = "/api/v1/ui/documents"
         key = "mock-provider-key"
@@ -406,6 +481,10 @@ class Gateway(unittest.TestCase):
         )
         self.assertEqual(conn.status, 200, conn.body[:180])
         connection = conn.json()["id"]
+        self.assertEqual(
+            self.p.call(api + "/models", {"connection": connection}).status, 422
+        )
+        self.assertFalse(hasattr(self.server, "catalog_headers"))
         route = {
             k: v
             for k, v in self.rule.items()
