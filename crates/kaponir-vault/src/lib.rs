@@ -291,6 +291,17 @@ impl SqliteVault {
         h.finalize().as_bytes().to_vec()
     }
 
+    /// Opaque application key for an exact conflict receipt. Like other blind
+    /// indexes, it is vault-local and resistant to offline guesses without the key.
+    pub fn review_conflict_fingerprint(&self, parts: &[&str]) -> String {
+        let mut key = Vec::with_capacity(parts.len() + 1);
+        key.push("review-conflict-memory-v1");
+        key.extend_from_slice(parts);
+        blake3::Hash::from_bytes(self.blind(&key).try_into().expect("32 byte blind digest"))
+            .to_hex()
+            .to_string()
+    }
+
     fn seal(&self, plaintext: &[u8], aad: &[u8]) -> Result<(Vec<u8>, Vec<u8>), VaultError> {
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).map_err(|e| VaultError::Crypto(e.to_string()))?;

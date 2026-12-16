@@ -37,7 +37,10 @@ const reviewReasons = {
   path_group_changed: "Состав группы изменился. Обновите находки и проверьте каталог ещё раз.",
   invalid_scope: "Выберите контур правила.",
 };
-function reviewError(code) { return tr(reviewReasons[code] || learningErrors[code] || code); }
+function reviewError(code) { return tr(reviewReasons[code] || learningErrors[code] || ({
+  review_mask_edit_rule:"Действующее правило имеет приоритет. Откройте его для проверки; ничего не было изменено.",
+  review_memory_full:"Список запомненных решений заполнен. Удалите ненужные отметки в «Разобранных».",
+})[code] || code); }
 function reviewState(item) {
   if (item.document_rule?.path_prefix && item.value.startsWith(item.document_rule.path_prefix)) return tr("Скрывается начало пути");
   if (item.state === "rejected" && item.reason === "human_keep") return tr("Оставлено открытым");
@@ -908,6 +911,59 @@ async function inspectReviewFailure(item, card) {
   showFinding(current);
 }
 
+let rememberHintSequence = 0;
+const rememberDialog = $("#review-remembered");
+$("#review-close-remembered").onclick = () => rememberDialog.close();
+$("#review-open-remembered").onclick = () => {
+  rememberDialog.showModal();
+  void loadRememberedConflicts();
+};
+
+async function loadRememberedConflicts(focus = false) {
+  const list = $("#review-remembered-list");
+  const status = $("#review-remembered-status");
+  status.textContent = tr("Загружаем находки…");
+  try {
+    const {items} = await api("/api/v1/ui/review/remembered");
+    if (!rememberDialog.open) return;
+    const fragment = document.createDocumentFragment();
+    for (const row of items) {
+      const forget = workButton("Снова спрашивать", async () => {
+        const result = await api(`/api/v1/ui/review/remembered/${encodeURIComponent(row.id)}/forget`, {
+          method:"POST", body:{version:row.version},
+        });
+        if (result?.ok !== true) throw new Error(tr("Результат не подтверждён"));
+        await loadRememberedConflicts(true);
+        status.textContent = tr("Запоминание отменено. Правило не изменилось.");
+      }, "secondary");
+      const open = row.finding_key && workButton("Открыть находку", async () => {
+        rememberDialog.close();
+        const data = await openFindingSet(null, row.finding_key);
+        const item = data?.items?.find(item => item.key === row.finding_key);
+        if (!item || location.hash !== "#review" || data !== ReviewUI.data) {
+          if (location.hash === "#review" && data) throw new Error(reviewError("entry_not_found"));
+          return;
+        }
+        revealReviewRow(item.key);
+        showFinding(item);
+      }, "secondary");
+      fragment.append(h("li", {class:"review-remembered-row"},
+        h("div", {}, h("strong", {}, [kindLabel(row.kind), scopeLabel(row.scope),
+          tr(row.action === "mask" ? "Маскировать" : "Оставлять открытым")].join(" · ")),
+        h("p", {class:"hint"}, new Date(row.created).toLocaleString(I18N.language === "en" ? "en" : "ru")),
+        h("p", {class:"hint"}, row.current
+          ? tr("Подтверждённых защищённых повторов: {{0}}", [number(row.protected_repeats)])
+          : tr("Правила или настройки изменились. Повторы нужно проверять снова."))),
+        h("div", {class:"rule-conflict"}, open, forget)));
+    }
+    list.replaceChildren(fragment);
+    status.textContent = items.length ? "" : tr("Запомненных решений пока нет.");
+    if (focus) $("#review-close-remembered").focus();
+  } catch {
+    status.textContent = tr("Не удалось прочитать запомненные решения.");
+  }
+}
+
 function actionConflictCard(item, details, attempted) {
   const rule = details?.active_rule;
   const action = details?.requested_action || attempted;
@@ -916,6 +972,55 @@ function actionConflictCard(item, details, attempted) {
   // A bare index can be reused after a rule edit. If there is no durable address
   // (e.g. a legacy domain), re-read the finding instead of guessing a target.
   const direct = scope && rule.id && Number.isInteger(rule.index) && rule.index >= 0;
+  const proof = item.key && item.id && details?.resolution?.ticket ? details.resolution : null;
+  const hintId = `remember-conflict-hint-${++rememberHintSequence}`;
+  const remember = proof && h("input", {type:"checkbox", "aria-describedby":hintId});
+  const issue = h("p", {class:"hint", role:"status", hidden:true});
+  const hide = () => {
+    const next = card.nextElementSibling || card.previousElementSibling;
+    card.remove();
+    syncReviewFeedback();
+    if (reviewErrors.open) (next?.querySelector("button,summary") || $("#review-close-errors")).focus();
+  };
+  let busy = false, uncertain = false;
+  async function resolve(choice) {
+    if (busy || uncertain || !card.isConnected) return;
+    if (choice === "keep_current" && !remember?.checked) { hide(); return; }
+    if (!proof) return;
+    busy = true;
+    remember.disabled = true;
+    try {
+      const result = await api(`/api/v1/ui/review/${item.origin}/${encodeURIComponent(item.id)}/resolve-conflict`, {
+        method:"POST", body:{ticket:proof.ticket, attempt:proof.attempt, choice, remember:remember.checked},
+      });
+      if (result?.ok !== true || !["mask", "keep"].includes(result.action)
+          || choice === "mask" && result.action !== "mask"
+          || !["personal", "team", "global"].includes(result.scope)
+          || typeof result.kind !== "string" || !result.kind
+          || [result.created_rule, result.remembered, result.remember_error].some(v => typeof v !== "boolean")
+          || Number(result.remembered) + Number(result.remember_error) !== Number(remember.checked))
+        throw new TypeError("unconfirmed");
+      const message = result.remember_error ? "Правило проверено, но запомнить решение не удалось."
+        : result.remembered ? "Решение запомнено. Отменить запоминание можно в «Разобранных»."
+        : "Правило маскирования действует для подходящих новых запросов.";
+      $("#review-error-note").textContent = tr(message);
+      $("#review-error-note").hidden = false;
+      hide();
+      // Re-read, never re-submit, if the response confirmed a change.
+      if (result.created_rule) void loadReview();
+    } catch (error) {
+      const unknown = error.status >= 500 || error instanceof TypeError || ["TimeoutError","AbortError"].includes(error.name);
+      uncertain = unknown || error.messageKey === "review_stale";
+      issue.classList.add("err");
+      issue.hidden = false;
+      issue.textContent = unknown
+        ? tr("Результат не подтверждён. Откройте находку перед повторным действием.")
+        : reviewError(error.messageKey || error.message);
+    } finally {
+      remember.disabled = uncertain;
+      busy = false;
+    }
+  }
   const card = h("div", {class:"review-failure review-action-conflict", role:"listitem"},
     h("h3", {}, tr("Решение не применено: уже действует другое правило")),
     h("dl", {class:"review-action-pair"},
@@ -926,18 +1031,22 @@ function actionConflictCard(item, details, attempted) {
       : "Откройте находку, чтобы проверить действующее правило.")),
     item.value && h("details", {}, h("summary", {}, tr("Показать значение")), h("code", {dir:"auto"}, item.value)),
     typeof conflictOccurrences === "function" && conflictOccurrences(item),
+    proof && h("div", {class:"review-remember-option"},
+      h("label", {class:"review-remember-check"}, remember, h("span", {}, tr("Запомнить для таких же случаев"))),
+      h("p", {class:"review-remember-warning", id:hintId},
+        tr("Это не исключение. Если защита нового запроса не подтверждена, он по-прежнему требует проверки.")),
+      proof.domain && h("p", {class:"hint"}, tr("Правило домена может охватывать его поддомены.")),
+      proof.can_mask && rule?.action === "keep" && h("p", {class:"hint"},
+        tr("Маскирование добавит точное правило в области «{{0}}», только если оно может действовать. Текущее правило не удаляется.", [scopeLabel(proof.attempt.scope)]))),
+    issue,
     h("div", {class:"rule-conflict"},
       direct && workButton("Открыть правило", () => {
         reviewErrors.close();
         return openFindingRule({document_rule:rule});
       }, "secondary"),
       item.key && workButton("Открыть находку", () => inspectReviewFailure(item, card), "secondary"),
-      workButton(rule?.action ? "Оставить правило" : "Скрыть сообщение", () => {
-        const next = card.nextElementSibling || card.previousElementSibling;
-        card.remove();
-        syncReviewFeedback();
-        if (reviewErrors.open) (next?.querySelector("button,summary") || $("#review-close-errors")).focus();
-      })));
+      proof?.can_mask && workButton("Маскировать", () => resolve("mask"), "secondary"),
+      workButton(rule?.action ? "Оставить правило" : "Скрыть сообщение", () => resolve("keep_current"))));
   return card;
 }
 
@@ -1396,7 +1505,7 @@ async function applyReview(entries, fromCard = false, seen = fromCard ? displaye
   setReviewBusy(true);
   const failures = [], snapshot = ReviewUI.snapshot;
   let checked = 0, drafts = 0, captureError = false;
-  let applied = 0, covered = 0, lastProgress = performance.now();
+  let applied = 0, covered = 0, remembered = 0, lastProgress = performance.now();
   renderReview(true);
   for (const entry of entries) {
     const item = entry.item;
@@ -1408,7 +1517,7 @@ async function applyReview(entries, fromCard = false, seen = fromCard ? displaye
       drafts += result.dataset?.drafts || 0;
       if (result.dataset?.error) captureError = true;
       if (result.state === "conflict") throw new Error(reviewError("existing_rule"));
-      if (result.already_covered) covered++; else applied++;
+      if (result.state === "remembered_conflict") remembered++; else if (result.already_covered) covered++; else applied++;
       ReviewUI.drafts.delete(item.key);
       const acted = result.closed_keys || (entry.action==="decline-proposal" ? [item.key] : entry.keys || reviewMembers(item));
       reconcileReviewPick(item,acted,snapshot);
@@ -1416,7 +1525,7 @@ async function applyReview(entries, fromCard = false, seen = fromCard ? displaye
       const attempted = entry.action === "accept-proposal" ? item.proposal?.action : entry.action;
       failures.push(reviewFailure(item, error, attempted));
     }
-    const processed = applied + covered + failures.length;
+    const processed = applied + covered + remembered + failures.length;
     if (processed < entries.length && performance.now() - lastProgress >= 1000) {
       lastProgress = performance.now();
       $("#review-result").textContent = tr("Обработано {{0}} из {{1}}", [processed, entries.length]);
@@ -1432,8 +1541,9 @@ async function applyReview(entries, fromCard = false, seen = fromCard ? displaye
     dismiss: "Закрыто без правила",
     reject: "Находка отклонена",
   }[single?.action];
-  const message = actionMessage ? tr(actionMessage) : applied || !covered && !failures.length ? tr("Применено: {{0}}", [applied]) : "";
+  const message = actionMessage ? tr(actionMessage) : applied || !covered && !remembered && !failures.length ? tr("Применено: {{0}}", [applied]) : "";
   const summary = [message, covered ? tr("Уже учтено правилами · {{0}}", [number(covered)]) : "",
+    remembered ? tr("Уже разобрано · {{0}}", [number(remembered)]) : "",
     checked || drafts ? tr("В датасет · проверено {{0}}, черновиков {{1}}", [checked,drafts]) : "",
     captureError ? tr("Решение сохранено. Добавьте пример из разобранных находок в датасете.") : ""].filter(Boolean).join(" · ");
   if (correcting) {
@@ -1509,6 +1619,43 @@ function lockReviewResults(locked) {
   for (const id of ["review-pagination","review-list","review-selection","review-quick-actions","review-select-all"]) $("#" + id).inert=locked;
   for (const name of ["#review-select-page","#review-groups"]) $(name).disabled=locked || !ReviewUI.data?.items.length;
 }
+let reviewConflictActivitySignature = "";
+function renderReviewConflictActivity(rows = []) {
+  const section = $("#review-conflict-activity");
+  const list = $("#review-conflict-activity-list");
+  if (!section || !list) return;
+  const history = ReviewUI.view === "history";
+  const title = $("#review-conflict-activity-title");
+  const hint = $("#review-conflict-activity-hint");
+  const filtered = rows.filter(row => row.state === (history ? "mask_confirmed" : "requires_review"));
+  const signature = JSON.stringify([I18N.language, ReviewUI.view, filtered]);
+  if (signature === reviewConflictActivitySignature) return;
+  reviewConflictActivitySignature = signature;
+  const focused = list.contains(document.activeElement) ? document.activeElement : null;
+  section.hidden = !filtered.length;
+  if (!filtered.length) {
+    list.replaceChildren();
+    return;
+  }
+  title.textContent = tr(history ? "Подтверждённые повторы · {{0}}" : "Повторы для проверки · {{0}}", [number(filtered.length)]);
+  hint.textContent = tr(history
+    ? "В этих запросах замена подтверждена. Отдельные находки по-прежнему разбираются в списке ниже."
+    : "Запомненное решение не подтверждено для этих запросов. Откройте отправленный текст и проверьте результат.");
+  list.replaceChildren(...filtered.map(row => {
+    const button = workButton(tr("Открыть запрос {{0}}", [row.event_id]),
+      () => openInspector(row.event_id, "request"), "secondary");
+    button.dataset.conflictActivity = row.event_id + ":" + row.kind + ":" + row.scope;
+    return h("li", {class:"review-remembered-row"},
+      h("div", {}, h("strong", {}, [kindLabel(row.kind), scopeLabel(row.scope)].join(" · ")),
+        h("p", {class:"hint"}, new Date(row.time_ms).toLocaleString(I18N.language === "en" ? "en" : "ru"))),
+      button);
+  }));
+  if (focused) {
+    const replacement = Array.from(list.querySelectorAll("button")).find(b =>
+      b.dataset.conflictActivity === focused.dataset.conflictActivity);
+    (replacement || title).focus({preventScroll:true});
+  }
+}
 function reviewLoadState(message) {
   const state=$("#review-load-state");
   state.textContent=message ? tr(message) : ""; state.hidden=!message;
@@ -1523,6 +1670,7 @@ async function loadReview(options) {
   for (const button of document.querySelectorAll("[data-review-view]"))
     button.setAttribute("aria-pressed",String(button.dataset.reviewView===ReviewUI.view));
   $("#review-advice-filter").hidden=ReviewUI.view!=="pending";
+  $("#review-open-remembered").hidden=ReviewUI.view!=="history";
   if (!background) {
     lockReviewResults(true); $("#finding-detail").inert=true;
     reviewLoadState(same?"Обновляем находки…":"Загружаем находки…");
@@ -1532,6 +1680,7 @@ async function loadReview(options) {
       $("#review-list").replaceChildren();$("#review-pagination").replaceChildren();
       $("#review-match-count").textContent="";
       $("#review-selection").hidden=true;$("#review-quick-actions").hidden=true;
+      renderReviewConflictActivity();
     }
   }
   $("#review-list").setAttribute("aria-busy","true");
@@ -1551,6 +1700,7 @@ async function loadReview(options) {
     if (preferenceVersion===captureVersion) syncCapturePreference(data.capture_review,data.editable);
     ReviewUI.data=data;ReviewUI.offset=data.offset;ReviewUI.browseSet=data.snapshot;ReviewUI.signature=signature;
     ReviewUI.stale=false;reviewLoadState("");
+    renderReviewConflictActivity(data.conflict_activity);
     $("#review-badge").textContent=data.pending||"";$("#review-badge").hidden=!data.pending;
     const focus=background ? document.activeElement : null;
     const rowId=focus?.closest("#review-list tr")?.querySelector(".finding-value")?.id;

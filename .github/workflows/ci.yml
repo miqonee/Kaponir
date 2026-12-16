@@ -96,6 +96,7 @@ jobs:
           "$browser_python" scripts/validate_model_transition.py target/release/kaponir --output artifacts/model-transition
           "$browser_python" scripts/validate_models.py target/release/kaponir --output artifacts/models
           "$browser_python" scripts/validate_review.py target/release/kaponir --output artifacts/review
+          "$browser_python" scripts/validate_review_conflict_memory.py target/release/kaponir --output artifacts/review/conflict-memory
           "$browser_python" scripts/validate_review_dataset.py target/release/kaponir
           "$browser_python" scripts/validate_ocr_timeouts.py target/release/kaponir
           "$browser_python" scripts/validate_release_notes.py target/release/kaponir

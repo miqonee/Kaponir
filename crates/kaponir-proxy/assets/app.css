@@ -1148,6 +1148,16 @@ button.btn-reject:hover:not(:disabled) { background: var(--status-danger); color
 .review-action-pair dt {color:var(--text-secondary);font-size:var(--type-caption)}
 .review-action-pair dd {margin:2px 0 0;font-weight:600}
 .review-action-conflict details code {white-space:pre-wrap;overflow-wrap:anywhere}
+.review-remember-option {border:1px solid var(--border);border-radius:var(--radius-sm);padding:0 var(--space-3) var(--space-2)}
+.review-remember-option > p,.review-remembered-row p {margin:0}
+.review-remember-warning {color:var(--text-secondary);font-size:var(--type-label)}
+.review-remember-check {display:flex;align-items:center;gap:var(--space-2);min-block-size:44px;cursor:pointer}
+.review-remember-check input[type=checkbox] {inline-size:1rem;block-size:1rem;min-height:0;margin:0;padding:0;flex:none;accent-color:var(--action-primary)}
+#review-remembered-list,#review-conflict-activity-list {list-style:none;padding-inline-start:0}
+.review-conflict-activity {margin-block-end:var(--space-3)}
+.review-conflict-activity > summary {cursor:pointer}
+#review-conflict-activity-list {margin-block-end:0}
+.review-remembered-row {display:flex;justify-content:space-between;flex-wrap:wrap;align-items:center;gap:var(--space-2)}
 .review-failure > code {font-weight:600}
 .review-failure > p {margin:0;color:var(--text-secondary)}
 .review-failure summary {cursor:pointer;color:var(--action-primary);font-size:var(--type-label)}

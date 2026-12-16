@@ -293,6 +293,14 @@ pub(crate) fn load(v: &SqliteVault) -> Result<Active> {
     Ok(RwLock::new(Arc::new(Policy::compile(stored(v)?)?)))
 }
 
+pub(crate) fn revision(st: &Shared) -> u64 {
+    st.stop_phrases
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .config
+        .revision
+}
+
 pub(crate) fn active_rule_count(st: &Shared) -> usize {
     st.stop_phrases
         .read()

@@ -18,14 +18,28 @@ pub(crate) struct Capture {
 }
 
 impl Capture {
+    pub(crate) fn record_plain_user(&mut self) {
+        if let Some(input) = self.messages.as_object_mut() {
+            input.insert("exact_openai_user".into(), Value::Bool(true));
+        }
+    }
+
     pub(crate) fn into_input(mut self) -> Value {
         if self.messages.is_object() {
+            let mut exact = self.messages["exact_openai_user"] == true;
             if let Some(parts) = self.messages["parts"].as_array_mut() {
                 for part in parts {
                     if let Some(Value::String(s)) = part.get_mut("content") {
+                        exact &= !exact || !self.commands.may_match(s);
                         self.commands.redact_for_learning(s);
                     }
                 }
+            }
+            if !exact || self.commands.may_match(&self.answer.text) {
+                self.messages
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("exact_openai_user");
             }
             self.commands.redact_for_learning(&mut self.answer.text);
             self.messages["answer"] = Value::String(self.answer.text);
@@ -154,6 +168,11 @@ pub(super) fn complete_capture(input: &Value) -> bool {
 struct Piece {
     event: u64,
     text: String,
+    // Old jobs deliberately cannot attest to an incoming user text.
+    #[serde(default)]
+    user: bool,
+    #[serde(default)]
+    review_eligible: bool,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -179,6 +198,11 @@ pub(super) struct Question {
     reviewed: BTreeSet<i64>,
     // Byte boundaries in Job.source for the current batch, used by findings.
     origins: Vec<(usize, u64)>,
+    #[serde(default)]
+    user_origins: Vec<(usize, usize, u64)>,
+    /// Uniqueness in the deduplicated source is not enough across roles/events.
+    #[serde(default)]
+    ambiguous_review_provenance: bool,
     pub(super) deadline: u64,
     release: Option<Release>,
     current_release: Option<Release>,
@@ -215,20 +239,26 @@ impl Question {
             "detector_findings":self.reviewed.len()+self.current_review.len()})
     }
 
-    fn add(&mut self, event: u64, text: &str) {
+    fn add(&mut self, event: u64, text: &str, user: bool, review_eligible: bool) {
         let normalized = text.trim();
         if !normalized.is_empty() && self.seen.insert(digest(normalized)) {
             self.pending.push(Piece {
                 event,
                 text: text.into(),
+                user,
+                review_eligible,
             });
-        } else if self.events.last().is_some_and(|latest| *latest > event)
-            && let Some(part) = self
-                .pending
-                .iter_mut()
-                .find(|p| p.event > event && p.text.trim() == normalized)
-        {
-            part.event = event;
+        } else if !normalized.is_empty() {
+            self.ambiguous_review_provenance = true;
+            if self.events.last().is_some_and(|latest| *latest > event)
+                && let Some(part) = self
+                    .pending
+                    .iter_mut()
+                    .find(|p| p.event > event && p.user == user && p.text.trim() == normalized)
+            {
+                part.event = event;
+                part.review_eligible = review_eligible;
+            }
         }
     }
 
@@ -237,6 +267,21 @@ impl Question {
         self.pending_review.clear();
         self.current_review.clear();
         self.origins.clear();
+        self.user_origins.clear();
+    }
+
+    pub(super) fn user_origin(
+        &self,
+        start: usize,
+        end: usize,
+        event: u64,
+    ) -> Option<(usize, usize)> {
+        if self.ambiguous_review_provenance {
+            return None;
+        }
+        self.user_origins.iter().find_map(|&(lo, hi, id)| {
+            (id == event && lo <= start && start < end && end <= hi).then_some((lo, hi))
+        })
     }
 
     pub(super) fn origin_at(&self, offset: usize) -> Option<u64> {
@@ -314,6 +359,8 @@ pub(super) fn collect(
                 current_review: BTreeSet::new(),
                 reviewed: BTreeSet::new(),
                 origins: Vec::new(),
+                user_origins: Vec::new(),
+                ambiguous_review_provenance: false,
                 deadline: now + IDLE_MS,
                 release: None,
                 current_release: None,
@@ -347,14 +394,20 @@ pub(super) fn collect(
             if matches!(part["role"].as_str(), Some("user" | "tool" | "function"))
                 && let Some(text) = part["content"].as_str()
             {
-                q.add(event.id, text);
+                let user = part["role"] == "user";
+                q.add(
+                    event.id,
+                    text,
+                    user,
+                    user && input["exact_openai_user"] == true,
+                );
             }
         }
         q.capture_complete &= complete_capture(input);
         q.partial |=
             input["partial"] == true || final_answer.is_some() && input["answer_truncated"] == true;
         if let Some(text) = final_answer {
-            q.add(event.id, text);
+            q.add(event.id, text, false, false);
         }
     }
     if q.events.last() == Some(&event.id) && (q.has_pending() || final_answer.is_some()) {
@@ -441,6 +494,7 @@ pub(super) fn claim(job: &mut Job) {
     q.current_review = std::mem::take(&mut q.pending_review);
     q.pending.sort_by_key(|part| part.event);
     q.origins.clear();
+    q.user_origins.clear();
     for part in &q.pending {
         if job.source.len() + usize::from(!job.source.is_empty()) + part.text.len() > MAX_SOURCE {
             break;
@@ -448,8 +502,12 @@ pub(super) fn claim(job: &mut Job) {
         if !job.source.is_empty() {
             job.source.push('\n');
         }
+        let start = job.source.len();
         job.source.push_str(&part.text);
         q.origins.push((job.source.len(), part.event));
+        if part.user && part.review_eligible {
+            q.user_origins.push((start, job.source.len(), part.event));
+        }
     }
     q.pending.drain(..q.origins.len());
     job.source_complete = q.capture_complete
@@ -486,6 +544,7 @@ pub(super) fn finish(
     q.counted = job.extracted;
     q.passes += 1;
     q.origins.clear();
+    q.user_origins.clear();
     if q.has_pending() {
         if q.deadline <= job.updated && q.release.is_none() {
             q.release = Some(Release::Inactivity);

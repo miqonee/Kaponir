@@ -443,6 +443,12 @@ struct Job {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Entry {
+    // A vault-keyed tag of the actual incoming user text. Never a tag of
+    // the assistant reply, the joined transcript, or a guessed position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_ingress: Option<crate::review::remember::Ingress>,
+    #[serde(skip)]
+    review_user_text: Option<(usize, usize, usize)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     event_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2491,6 +2497,8 @@ fn new_entry(
         digest(&format!("{job_id}:{}", value.to_lowercase()))
     );
     Entry {
+        review_ingress: None,
+        review_user_text: None,
         event_id: None,
         scenario_result: None,
         id: id.clone(),
@@ -3399,6 +3407,10 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
     }
     let mut analysis = document_settings(&s.analysis, &job.name);
     let source_complete = job.source_complete;
+    let folded_source = (source_complete
+        && job.question.is_some()
+        && job.source.len() <= crate::review::remember::MAX_PROVENANCE_SOURCE)
+        .then(|| job.source.to_lowercase());
     let line_quotes = diagnostics::LineQuotes::new(&job.source);
     let original_digest = digest(&job.source);
     let paths = path_review::Paths::new(&filtered, engine.codec(), engine.lexicon());
@@ -3618,8 +3630,9 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
             entry.path_suffix = at.is_some_and(|p| paths.in_suffix(p));
             if let Some(q) = &job.question {
                 let pos = at.or_else(|| chunk.find(&entry.value).map(|p| offset + p));
-                entry.event_id = pos
-                    .and_then(|p| source_offset(&job.source, &filtered, p, p + entry.value.len()))
+                let exact = pos
+                    .and_then(|p| source_offset(&job.source, &filtered, p, p + entry.value.len()));
+                entry.event_id = exact
                     .and_then(|original| q.origin_at(original))
                     .or_else(|| {
                         let mut hits = job.source.match_indices(&entry.value);
@@ -3632,6 +3645,22 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
                     });
                 if let Some(id) = entry.event_id {
                     entry.source = format!("{} · {id}", job.name);
+                    // Learning entries coalesce spellings across the *whole* job.
+                    // Never elevate a single anchor if another role or later piece
+                    // can represent the same entry.
+                    if let Some(at) = exact
+                        && let Some((lo, hi)) = q.user_origin(at, at + entry.value.len(), id)
+                        && hi - lo <= crate::review::remember::MAX_TEXT
+                        && folded_source.as_ref().is_some_and(|all| {
+                            let needle = entry.value.to_lowercase();
+                            all.find(&needle).is_some_and(|start| {
+                                let next = start + needle.chars().next().map_or(0, char::len_utf8);
+                                !needle.is_empty() && !all[next..].contains(&needle)
+                            })
+                        })
+                    {
+                        entry.review_user_text = Some((lo, hi, at - lo));
+                    }
                 }
             }
             if kaponir_core::kinds::financial_value(&entry.value)
@@ -3984,6 +4013,12 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
             && e.confidence.is_some_and(|p| p > policy.threshold)
             && policy.auto_apply;
         st.with_vault(|_, v| {
+            if let Some((lo, hi, at)) = e.review_user_text
+                && let Some(text) = job.source.get(lo..hi)
+            {
+                e.review_ingress =
+                    crate::review::remember::ingress(v, st.owner(), &e.value, text, &e.kind, at);
+            }
             if policy.auto_review
                 && !e.id.starts_with("learning:entry:gliner:")
                 && !(policy.review_after_answer() && job.question.is_some())
@@ -4433,6 +4468,9 @@ async fn history(AxumState(st): AxumState<Shared>, h: HeaderMap) -> Result<Json<
             let mut projected = Vec::with_capacity(entries.len());
             for entry in entries {
                 let mut item = serde_json::to_value(entry)?;
+                item.as_object_mut()
+                    .expect("entry object")
+                    .remove("review_ingress");
                 rules.project(&mut item);
                 projected.push(item);
             }

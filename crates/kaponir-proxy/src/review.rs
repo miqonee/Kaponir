@@ -6,6 +6,7 @@ pub(crate) mod domains;
 mod path_prefixes;
 pub(crate) mod paths;
 mod read_page;
+pub(crate) mod remember;
 use crate::{
     Shared, learning,
     server::{ApiError, authorized, error, internal},
@@ -511,6 +512,9 @@ fn page_details(st: &Shared, rows: &mut [Value]) -> anyhow::Result<()> {
     st.with_vault(|_, v| {
         let enabled = crate::dataset::enabled(v)?;
         for item in rows {
+            if let Some(object) = item.as_object_mut() {
+                object.remove("review_ingress");
+            }
             // Display-only path groups already carry the original representative signature.
             if item["path_group"].is_object() {
                 continue;
@@ -544,6 +548,15 @@ pub(crate) fn routes() -> Router<Shared> {
         .route("/api/v1/ui/review/jobs", post(submit))
         .route("/api/v1/ui/review/from-event", post(from_event))
         .route("/api/v1/ui/review/jobs/{id}", get(job))
+        .route("/api/v1/ui/review/remembered", get(remember::list))
+        .route(
+            "/api/v1/ui/review/remembered/{id}/forget",
+            post(remember::forget),
+        )
+        .route(
+            "/api/v1/ui/review/{origin}/{id}/resolve-conflict",
+            post(remember::resolve),
+        )
         .route("/api/v1/ui/review/{origin}/{id}/{action}", post(apply))
 }
 
@@ -1415,8 +1428,31 @@ async fn list(
     let sample = engine
         .codec()
         .format("PATH", &sample_id, kaponir_core::TokenForm::Snake);
+    // Fresh wire results are independent of retrospective rule coverage or
+    // any conflicting recommendation inferred later. They never delete findings.
+    let conflict_activity = if offset == 0
+        && q.keys.is_none()
+        && q.source
+            .as_deref()
+            .is_none_or(|source| matches!(source, "" | "all" | "session"))
+        && q.q.as_deref().is_none_or(|query| query.trim().is_empty())
+        && q.job_id.is_none()
+        && q.learning_job.is_none()
+        && q.selection_snapshot.is_none()
+    {
+        let kind = q.kind.as_deref().filter(|k| !k.is_empty());
+        match q.status.as_deref() {
+            Some("history") => st.traffic.recent_conflict_activity(Some(true), kind),
+            Some("pending" | "proposals" | "without_proposals") | None => {
+                st.traffic.recent_conflict_activity(Some(false), kind)
+            }
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
     Ok(Json(
-        json!({"path_token_example":sample,"model_count":model_count,"capture_review":capture_review,"snapshot":snapshot,"items":page,"total":total,"pending":pending,"offset":offset,"limit":limit,"sources":sources,"jobs":jobs,"editable":st.control.is_some()}),
+        json!({"path_token_example":sample,"model_count":model_count,"capture_review":capture_review,"snapshot":snapshot,"items":page,"total":total,"pending":pending,"offset":offset,"limit":limit,"sources":sources,"jobs":jobs,"editable":st.control.is_some(),"conflict_activity":conflict_activity}),
     ))
 }
 pub(crate) fn random_id() -> anyhow::Result<String> {
@@ -2816,6 +2852,22 @@ async fn apply(
         .map_err(internal)?;
         return paths::apply_directory(&st, sources, prefix, scope, seen.then_some(key.as_str()));
     }
+    let single = !req.occurrences.iter().any(|member| member != &key);
+    let active = &item["document_rule"];
+    if single
+        && matches!(action.as_str(), "mask" | "keep")
+        && !active.is_null()
+        && active["action"] != action
+    {
+        let (remembered, details) = remember::conflict(&st, &item, &action, &kind, scope)
+            .unwrap_or_else(|_| (false, action_conflict_details(active, &action)));
+        if remembered {
+            return Ok(Json(
+                json!({"ok":true,"state":"remembered_conflict","closed_keys":[key]}),
+            ));
+        }
+        return Err(bad("rule_action_conflict").with_details(details));
+    }
     let mut result = apply_effect(
         &st,
         &item,
@@ -2825,8 +2877,10 @@ async fn apply(
         req.use_recommendation,
         false,
     )?;
-    if result["state"] != "conflict"
-        && matches!(action.as_str(), "mask" | "keep" | "dismiss" | "reject")
+    if !matches!(
+        result["state"].as_str(),
+        Some("conflict" | "remembered_conflict")
+    ) && matches!(action.as_str(), "mask" | "keep" | "dismiss" | "reject")
     {
         let rule = &result["rule"];
         let applied_kind = if action == "mask" {

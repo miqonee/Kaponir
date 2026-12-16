@@ -198,6 +198,7 @@ pub struct State {
     pub(crate) provider_refresh: tokio::sync::Mutex<()>,
     pub(crate) review_queue: tokio::sync::Mutex<()>,
     pub(crate) rule_changes: tokio::sync::Mutex<()>,
+    pub(crate) review_memory_enabled: std::sync::atomic::AtomicBool,
     pub(crate) worker_actions: tokio::sync::Mutex<()>,
     pub(crate) provider_affinity: Mutex<HashMap<[u8; 32], crate::providers::Binding>>,
     pub(crate) traffic: Arc<Traffic>,
@@ -241,6 +242,10 @@ impl State {
         let learning = crate::learning::Learning::load(&vault)?;
         let images = crate::image_protection::Service::load(&vault, &cfg.ocr)?;
         let stop_phrases = crate::stop_phrases::load(&vault)?;
+        let remember = vault
+            .app_record_count(crate::review::remember::RECORD)
+            .unwrap_or(0)
+            > 0;
         let inner = Arc::new(Mutex::new(Inner {
             vault,
             sessions: HashMap::new(),
@@ -267,6 +272,10 @@ impl State {
                         .vault
                         .set_private_setting("traffic:archive:v1", &aggregate)?;
                     crate::learning::enqueue_event(&guard.vault, &learning_sink, event, messages)?;
+                    // A diagnostic receipt must never abort ordinary traffic or learning persistence.
+                    if crate::review::remember::record_deliveries(&guard.vault, event).is_err() {
+                        eprintln!("kaponir: review conflict receipt count not recorded");
+                    }
                     guard.vault.commit()?;
                     Ok(())
                 })();
@@ -287,6 +296,7 @@ impl State {
             review_queue: tokio::sync::Mutex::new(()),
             api_slots: ApiSlots::default(),
             rule_changes: tokio::sync::Mutex::new(()),
+            review_memory_enabled: remember.into(),
             worker_actions: tokio::sync::Mutex::new(()),
             provider_affinity: Mutex::new(HashMap::new()),
             traffic,

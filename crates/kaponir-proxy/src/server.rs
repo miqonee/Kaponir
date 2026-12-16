@@ -716,6 +716,15 @@ async fn proxy_part(
         span.set_error("", Some(400), "invalid_chat_command", e.0);
         error(StatusCode::BAD_REQUEST, e.0)
     };
+    // Keep private matching anchored to the client input, not the text
+    // remaining after a directive was stripped by Request::read.
+    let check_repeat = api == Api::OpenAi && document.is_none() && !title_call && !count_tokens;
+    let original_plain = (check_repeat && st.learning.enabled())
+        .then(|| crate::review::remember::plain_user(&json).map(str::to_owned))
+        .flatten();
+    let remembered_input = check_repeat
+        .then(|| crate::review::remember::capture(&st, &json, &span))
+        .flatten();
     let commands = crate::chat_commands::Request::read(
         tag.as_deref().unwrap_or(&session),
         &mut json,
@@ -806,9 +815,21 @@ async fn proxy_part(
         .responses_recipient
         .as_ref()
         .map(|key| crate::responses::id_scope(&chat, key));
+    let exact_plain_user = !has_images
+        && original_plain
+            .as_deref()
+            .is_some_and(|original| crate::review::remember::plain_user(&json) == Some(original));
     let mut learning =
         (document.is_none() && !title_call && !count_tokens && st.learning.enabled())
-            .then(|| json.get("messages").map(crate::learning::question::capture))
+            .then(|| {
+                json.get("messages").map(|messages| {
+                    let mut capture = crate::learning::question::capture(messages);
+                    if exact_plain_user {
+                        capture.record_plain_user();
+                    }
+                    capture
+                })
+            })
             .flatten();
     let mask_started = std::time::Instant::now();
     let (disclosed, usage) = st
@@ -1068,6 +1089,15 @@ async fn proxy_part(
         target = outgoing(&st, &uri, &headers, api, base, provider.as_ref());
     };
     let status = resp.status();
+    if status.is_success()
+        && !disclosed
+        && !has_images
+        && let Some(capture) = remembered_input
+    {
+        // The acknowledged request used the serialized `json` above, not
+        // the capped or sanitized UI inspector transcript.
+        crate::review::remember::confirmed(&st, capture, &json, &usage, &span);
+    }
     crate::image_protection::upstream_stage(
         &span,
         if status.is_success() {

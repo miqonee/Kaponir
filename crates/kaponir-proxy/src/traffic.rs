@@ -436,6 +436,8 @@ impl Usage {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Event {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) review_memory: Vec<crate::review::remember::Observation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) stop_phrase: Option<crate::stop_phrases::Hit>,
     pub id: u64,
@@ -731,6 +733,7 @@ impl Traffic {
         let mut snapshot = self.snapshot();
         for event in snapshot.events.iter_mut().chain(snapshot.active.iter_mut()) {
             event.inspector = None;
+            event.review_memory.clear();
             if let Some(hit) = &mut event.stop_phrase {
                 hit.rule_name = None;
             }
@@ -746,6 +749,25 @@ impl Traffic {
             }
         }
         snapshot
+    }
+
+    pub(crate) fn recent_conflict_activity(
+        &self,
+        confirmed: Option<bool>,
+        kind: Option<&str>,
+    ) -> Vec<serde_json::Value> {
+        self.history.lock().unwrap_or_else(std::sync::PoisonError::into_inner).events.iter().rev()
+            .flat_map(|event| event.review_memory.iter().filter_map(move |row| {
+                if confirmed.is_some_and(|expected| row.confirmed != expected)
+                    || kind.is_some_and(|expected| row.kind != expected)
+                {
+                    return None;
+                }
+                Some(serde_json::json!({
+                    "event_id": event.id, "time_ms": event.time_ms, "kind": row.kind, "scope": row.scope,
+                    "state": if row.confirmed { "mask_confirmed" } else { "requires_review" },
+                }))
+            })).take(20).collect()
     }
 
     pub fn event_by_id(&self, id: u64) -> Option<Event> {
@@ -771,6 +793,7 @@ pub(crate) struct SessionInfo {
 }
 
 pub struct Span {
+    pub(crate) review_memory: Mutex<Vec<crate::review::remember::Observation>>,
     pub(crate) stop_phrase: Mutex<Option<crate::stop_phrases::Hit>>,
     history: Arc<Traffic>,
     pub(crate) turn: Mutex<Option<crate::conversation::Turn>>,
@@ -805,6 +828,7 @@ impl Span {
         history.in_flight.fetch_add(1, Relaxed);
         let id = history.next.fetch_add(1, Relaxed) + 1;
         let span = Arc::new(Self {
+            review_memory: Default::default(),
             stop_phrase: Default::default(),
             history: history.clone(),
             provider,
@@ -990,6 +1014,19 @@ impl Span {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let mut event = Event {
+            review_memory: if final_event {
+                let mut rows = self
+                    .review_memory
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                for row in &mut rows {
+                    row.confirmed &= outcome == "ok" && self.sent.load(Relaxed);
+                }
+                rows
+            } else {
+                Vec::new()
+            },
             stop_phrase,
             image_progress: inspector
                 .as_ref()
