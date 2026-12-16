@@ -35,6 +35,28 @@ def wait_for_review_ready(page):
     """, timeout=15000)
 
 
+def visible_activity(result, view):
+    # An ordinary finding with the same receipt removes the request-only
+    # row. An async discovery can make that transition before GET returns
+    # or afterwards. Assert the visible outcome across both, never twice.
+    expected = "mask_confirmed" if view == "history" else "requires_review"
+    state = "remembered_conflict" if view == "history" else "pending"
+    flag = "same_mask" if view == "history" else "requires_review"
+    request_only = result["conflict_activity"]
+    assert VALUE not in json.dumps(request_only, ensure_ascii=False), request_only
+    observed = []
+    for row in request_only:
+        assert row["state"] == expected, row
+        observed.append(row["event_id"])
+    for item in result["items"]:
+        assert "review_evidence" not in item, "private proof metadata leaked"
+        if item.get("repeat_review") == flag:
+            assert item["state"] == state, item
+            observed.append(item["event_id"])
+    assert len(observed) == len(set(observed)), (view, observed)
+    return sorted(observed, reverse=True)
+
+
 def exercise(binary, output):
     from playwright.sync_api import expect, sync_playwright
 
@@ -107,16 +129,14 @@ def exercise(binary, output):
 
         def activity(view):
             result = api(f"/api/v1/ui/review?status={view}&source=all&kind=&stable=true")
-            report = result["conflict_activity"]
-            assert VALUE not in json.dumps(report, ensure_ascii=False), report
-            return report
+            return visible_activity(result, view)
 
         def fresh_activity(view, after):
-            expected = "mask_confirmed" if view == "history" else "requires_review"
-            row = wait_for(lambda: next((r for r in activity(view) if r["event_id"] > after), None))
-            assert row["state"] == expected, row
-            assert row["event_id"] > after
-            return row["event_id"]
+            event = wait_for(lambda: next((event for event in activity(view) if event > after), None))
+            assert event > after
+            other = "pending" if view == "history" else "history"
+            assert event not in activity(other), (event, view)
+            return event
 
         def finding(excerpt):
             return wait_for(lambda: next((r for r in rows()
@@ -235,13 +255,13 @@ def exercise(binary, output):
                 # operator action. The original raw occurrence is not upgraded.
                 first_repeat = fresh_activity("history", first["event_id"])
                 assert not activity("pending")
-                assert all(r["event_id"] != first["event_id"] for r in activity("history"))
+                assert first["event_id"] not in activity("history")
                 assert VALUE not in gateway("fixture-warm")
                 second_repeat = fresh_activity("history", first_repeat)
                 assert memory()[0]["protected_repeats"] == 2
                 assert VALUE not in gateway("fixture-context-change", OTHER)
                 assert memory()[0]["protected_repeats"] == 2
-                assert activity("history")[0]["event_id"] == second_repeat
+                assert activity("history")[0] == second_repeat
                 assert VALUE not in gateway("fixture-unsupported", user="fixture")
                 unsupported = fresh_activity("pending", second_repeat)
                 assert memory()[0]["protected_repeats"] == 2
@@ -254,7 +274,7 @@ def exercise(binary, output):
                 assert VALUE not in deliveries[-1]["messages"][-1]["content"]
                 failed = fresh_activity("pending", changed_model)
                 assert len({first["event_id"], first_repeat, second_repeat, unsupported, changed_model, failed}) == 6
-                assert not any(r["event_id"] in (unsupported, changed_model, failed) for r in activity("history"))
+                assert not set((unsupported, changed_model, failed)).intersection(activity("history"))
                 assert memory()[0]["protected_repeats"] == 2
 
                 page.keyboard.press("Escape")
@@ -338,13 +358,13 @@ def exercise(binary, output):
                 # The original returns to the real provider after revocation.
                 # This exact fresh event is shown under Needs review, never Verified.
                 raw_event = fresh_activity("pending", failed)
-                assert raw_event not in {r["event_id"] for r in activity("history")}
+                assert raw_event not in activity("history")
                 assert memory()[0]["protected_repeats"] == 2
                 api("/api/v1/rules",{"scope":"team","rule":{"id":"fixture-different-winner","kind":"CUSTOM",
                         "value":VALUE,"action":"mask","case_sensitive":True}})
                 assert VALUE not in gateway("fixture-other-rule")
                 other_rule = fresh_activity("pending", raw_event)
-                assert other_rule not in {r["event_id"] for r in activity("history")}
+                assert other_rule not in activity("history")
                 assert memory()[0]["protected_repeats"] == 2
                 remove("team","fixture-different-winner")
                 changed = attempt(finding(TEXT))
@@ -367,10 +387,10 @@ def exercise(binary, output):
             item = finding(TEXT)
             keep_allow = resolve(item,attempt(item),"keep_current",True)
             assert keep_allow["remembered"] and not keep_allow["created_rule"] and keep_allow["action"] == "keep"
-            last_known = max(r["event_id"] for view in ("pending", "history") for r in activity(view))
+            last_known = max(event for view in ("pending", "history") for event in activity(view))
             assert gateway("fixture-keep-still-visible") == TEXT
             kept_raw = fresh_activity("pending", last_known)
-            assert kept_raw not in {r["event_id"] for r in activity("history")}
+            assert kept_raw not in activity("history")
             assert memory()[0]["protected_repeats"] == 0
             assert attempt(finding(TEXT))["error"]["message"] == "rule_action_conflict"
 

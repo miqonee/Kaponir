@@ -1241,12 +1241,15 @@ mod tests {
         let text = "Internal project CedarQueueFixture.";
         let value = "CedarQueueFixture";
         let at = text.find(value).unwrap();
+        // These are live records served by the normal router, which runs
+        // retention cleanup on startup. A small ordinal is not an epoch clock.
+        let fixture_time = now_ms();
         let base = json!({
             "id":"learning:entry:fixture", "job_id":"learning:job:question:fixture",
             "quote":text, "value":value, "context_span":[at,at+value.len()],
             "kind":"PROJ", "scope":"team", "state":"pending", "reason":"",
             "model":"fixture","classifier":"", "source":"fixture", "rule_id":"", "automatic":false,
-            "created":2, "updated":2, "categorization_state":"disabled",
+            "created":fixture_time, "updated":fixture_time, "categorization_state":"disabled",
             "validation_reason":"", "proposed_kind":"PROJ","classification_proposed_kind":"",
             "confidence":0.60,
         });
@@ -1345,7 +1348,7 @@ mod tests {
                 let id = format!("learning:entry:{suffix}");
                 row["id"] = json!(id);
                 row["event_id"] = json!(event);
-                row["updated"] = json!(event);
+                row["updated"] = json!(fixture_time.saturating_add(event));
                 row["scope"] = json!(scope);
                 row["confidence"] = json!(0.7);
                 row["review_evidence"] = json!(seal_finding(&st, v, event, &wire));
@@ -1376,33 +1379,35 @@ mod tests {
         };
         let history = get("history").await;
         let pending = get("pending").await;
-        let row = |view: &Value, id: u64| {
-            view["items"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|item| item["event_id"] == id)
-                .cloned()
-                .unwrap()
+        let row = |view_name: &str, view: &Value, id: u64| {
+            let items = view["items"].as_array().expect("review items array");
+            items.iter().find(|item| item["event_id"] == id).cloned().unwrap_or_else(|| {
+                let returned: Vec<_> = items.iter().map(|item|
+                    (item["event_id"].as_u64(), item["state"].as_str())).collect();
+                panic!("event {id} absent from {view_name}; returned event/state pairs: {returned:?}");
+            })
         };
-        assert_eq!(row(&history, safe)["state"], "remembered_conflict");
         assert_eq!(
-            row(&history, prior)["state"],
+            row("history", &history, safe)["state"],
+            "remembered_conflict"
+        );
+        assert_eq!(
+            row("history", &history, prior)["state"],
             "covered",
             "old occurrence was not reclassified as remembered"
         );
         assert_eq!(
-            row(&pending, changed)["state"],
+            row("pending", &pending, changed)["state"],
             "pending",
             "changed scope remains a real finding"
         );
         assert_eq!(
-            row(&pending, raw)["state"],
+            row("pending", &pending, raw)["state"],
             "pending",
             "raw occurrence masked by legacy coverage only"
         );
         assert!(
-            row(&pending, raw)["occurrence_keys"]
+            row("pending", &pending, raw)["occurrence_keys"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -1457,8 +1462,11 @@ mod tests {
             .json::<Value>()
             .await
             .unwrap();
-        assert_eq!(row(&changed_risk, safe)["state"], "pending");
-        assert_eq!(row(&changed_risk, safe)["recommendation"]["kind"], "CUSTOM");
+        assert_eq!(row("changed risk", &changed_risk, safe)["state"], "pending");
+        assert_eq!(
+            row("changed risk", &changed_risk, safe)["recommendation"]["kind"],
+            "CUSTOM"
+        );
         assert!(
             get("history").await["items"]
                 .as_array()
@@ -1466,7 +1474,7 @@ mod tests {
                 .iter()
                 .all(|item| item["event_id"] != safe)
         );
-        let raw_row = row(&pending, raw);
+        let raw_row = row("pending", &pending, raw);
         let endpoint = format!("{url}/learning/{}", raw_row["id"].as_str().unwrap());
         let action = json!({"occurrences":raw_row["occurrence_keys"], "expected_excerpt":raw_row["excerpt_id"]});
         let refused = client
@@ -1480,7 +1488,28 @@ mod tests {
             refused.json::<Value>().await.unwrap()["error"]["message"],
             "review_repeat_inspect"
         );
-        assert_eq!(row(&get("pending").await, raw)["state"], "pending");
+        // The new recommendation legitimately makes 'safe' the group
+        // representative. Prove 'raw' is still a member, then check its own
+        // row rather than requiring it to be the unscoped representative.
+        let regrouped = get("pending").await;
+        assert!(
+            row("regrouped pending", &regrouped, safe)["occurrence_keys"]
+                .as_array()
+                .unwrap()
+                .contains(&raw_row["key"]),
+            "raw occurrence disappeared when another member entered the group"
+        );
+        let exact_raw = client
+            .get(format!("{url}?status=pending&keys=learning:learning:entry:raw"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(row("pending after close attempt", &exact_raw, raw)["state"], "pending");
         let legacy = url.strip_suffix("/review").unwrap().to_owned() + "/learning/";
         for action in ["reject", "keep"] {
             let refused = client
@@ -1559,7 +1588,7 @@ mod tests {
             .json::<Value>()
             .await
             .unwrap();
-        assert!(row(&single, raw)["deferred_at"].is_u64());
+        assert!(row("pending after defer", &single, raw)["deferred_at"].is_u64());
         server.abort();
     }
 }
