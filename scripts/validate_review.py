@@ -816,10 +816,10 @@ def main():
                     page.locator('[id=' + json.dumps('finding-' + original_key) + ']').click()
                     learning_card = page.locator('#finding-detail [data-review-key=' + json.dumps(original_key) + ']')
                     expect(learning_card.locator('#finding-effect-keep')).to_have_text(
-                        'Фоновый поиск больше не предложит это значение. Правила маскирования не изменятся.')
+                        'Фоновый поиск запомнит это значение без учёта регистра, типа и области. Правила не изменятся.')
                     choose_preference(page, 'language', 'en')
                     expect(learning_card.locator('#finding-effect-keep')).to_have_text(
-                        'Background discovery will not suggest this value again. Masking rules will not change.')
+                        'Background search remembers this value regardless of case, type or scope. No rules change.')
                     no_new_rules = api('/api/v1/rules')
                     expect(page.locator('#finding-detail')).to_have_js_property('inert', False)
                     learning_button = learning_card.get_by_role('button',name='Keep unmasked',exact=True)
