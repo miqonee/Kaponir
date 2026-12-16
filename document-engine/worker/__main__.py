@@ -1,4 +1,4 @@
-"""Protocol v2. One child, three bounded frames, no server credentials."""
+"""Protocol v2. One child, bounded frames, no server credentials."""
 
 import json
 import sys
@@ -24,12 +24,13 @@ def send(payload):
 
 
 def run():
+    large = sys.argv[2:] == ["--chunks"]
     if sys.platform.startswith("linux"):
         import resource
 
         for name, maximum in [
-            (resource.RLIMIT_AS, 256 * 1024 * 1024),
-            (resource.RLIMIT_CPU, 16),
+            (resource.RLIMIT_AS, (1536 if large else 256) * 1024 * 1024),
+            (resource.RLIMIT_CPU, 120 if large else 16),
             (resource.RLIMIT_CORE, 0),
             (resource.RLIMIT_FSIZE, 0),
         ]:
@@ -57,39 +58,66 @@ def run():
                 fmt, b"draft\n"
             )
         first["file"] = attachment(fmt, blob)
-    session = Session(config, first["file"], first.get("range"))
+    limits = first.get("limits")
+    require(
+        large == (limits is not None) and (not large or managed),
+        "document_worker_incompatible",
+    )
+    if large:
+        size = first["attachment_bytes"]
+        require(
+            type(size) is int and 0 < size <= (100 << 20) * 4 // 3 + 256,
+            "document_limit",
+        )
+        first["file"]["file_data"] = sys.stdin.buffer.read(size).decode("ascii")
+        require(len(first["file"]["file_data"]) == size)
+    session = Session(config, first["file"], first.get("range"), limits)
     del first
     send(
         {
             "version": PROTOCOL,
             "managed": managed,
-            "projection": session.doc.projection(),
+            "projection": session.projection(),
+            "parts": len(session.groups),
             "range": session.selection,
         }
     )
-    target = read()
-    if managed:
-        # Only the authenticated proxy supplies this frame. A mounted operator
-        # policy remains an upper bound, even for a synthetic check.
-        route = tuple(
-            target[k] for k in ("scope", "endpoint", "connection", "model")
-        ) + (session.doc.fmt,)
-        rule = target["managed"]
-        if config is not None:
-            require(route in config, "document_route_denied")
-            ceiling = config[route]
-            for field in ("allow", "verified"):
-                rule[field] = [mode for mode in rule[field] if mode in ceiling[field]]
-            rule["native_max_bytes"] = min(
-                rule["native_max_bytes"], ceiling["native_max_bytes"]
-            )
-        session.config = {route: rule}
-    send(session.prepare(target))
-    result = session.finish(read())
+    for _ in range(len(session.groups)):
+        target = read()
+        if managed:
+            # Only the authenticated proxy supplies this frame. A mounted operator
+            # policy remains an upper bound, even for a synthetic check.
+            route = tuple(
+                target[k] for k in ("scope", "endpoint", "connection", "model")
+            ) + (session.doc.fmt,)
+            rule = target["managed"]
+            if config is not None:
+                require(route in config, "document_route_denied")
+                ceiling = config[route]
+                for field in ("allow", "verified"):
+                    rule[field] = [
+                        mode for mode in rule[field] if mode in ceiling[field]
+                    ]
+                rule["native_max_bytes"] = min(
+                    rule["native_max_bytes"], ceiling["native_max_bytes"]
+                )
+            session.config = {route: rule}
+        send(session.prepare(target))
+        result = session.finish(read())
+        if "projection" in result:
+            send(result)
     if probe:
         expected = {} if probe["unchanged"] else {key: "approved"}
         require(session.applied == expected, "invalid_document_reply")
-    send(result)
+    if large:
+        data = result["file"].pop("file_data")
+        result["attachment_bytes"] = len(data)
+        send(result)
+        for start in range(0, len(data), 65536):
+            sys.stdout.buffer.write(data[start : start + 65536].encode("ascii"))
+        sys.stdout.buffer.flush()
+    else:
+        send(result)
 
 
 if __name__ == "__main__":

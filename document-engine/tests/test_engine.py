@@ -67,6 +67,72 @@ def tool_reply(*items, name=NAME):
     }
 
 
+class Chunking(unittest.TestCase):
+    def setUp(self):
+        self.limits = {
+            "file_mib": 25,
+            "chunk_fields": 1,
+            "chunk_kib": 1,
+            "max_parts": 10,
+        }
+
+    def test_preflight_utf8_budget_and_text_formats(self):
+        for fmt, raw, ids in [
+            ("txt", b"one\r\ntwo\r\n", ["L1", "L2"]),
+            ("md", b"one\ntwo", ["L1", "L2"]),
+            ("csv", b'"one";"two"\r\n', ["R1C1", "R1C2"]),
+            ("tsv", b"one\ttwo\n", ["R1C1", "R1C2"]),
+        ]:
+            s = Session(policy(), attachment(fmt, raw), limits=self.limits)
+            for i, key in enumerate(ids):
+                self.assertEqual(s.projection(), ("one", "two")[i])
+                plan = s.prepare(dict(TARGET, masked=s.projection()))
+                self.assertEqual(plan["reason"], "local_chunks")
+                result = s.finish(tool_reply((key, "new")))
+                if not i:
+                    self.assertNotIn("file", result)
+            self.assertEqual(
+                file_bytes(result["file"], fmt),
+                raw.replace(b"one", b"new").replace(b"two", b"new"),
+            )
+        with self.assertRaisesRegex(Rejected, "document_field_limit"):
+            Session(
+                policy(), attachment("txt", ("я" * 513).encode()), limits=self.limits
+            )
+        with self.assertRaisesRegex(Rejected, "document_parts_limit"):
+            Session(policy(), attachment("txt", b"a\n" * 11), limits=self.limits)
+
+    def test_streaming_sheet_protects_hidden_rows_and_removes_all_formula_caches(self):
+        path = "xl/worksheets/sheet1.xml"
+        parts = unpack(
+            office(
+                "xlsx",
+                {"S1:A1": "one", "S1:B1": "7", "S1:A2": "hidden", "S1:A3": "three"},
+            )
+        )
+        parts[path] = parts[path].replace(
+            b'<row r="2">', b'<row r="2" hidden="1"><c r="B2"><f>B1*2</f><v>14</v></c>'
+        )
+        parts["xl/media/image1.png"] = b"private"
+        source = pack(parts)
+        s = Session(policy(), attachment("xlsx", source), limits=self.limits)
+        self.assertEqual(s.groups, [["S1:A1"], ["S1:B1"], ["S1:A3"]])
+        for i, (key, value) in enumerate(
+            [("S1:A1", "first"), ("S1:B1", "9"), ("S1:A3", "last")]
+        ):
+            plan = s.prepare(dict(TARGET, masked=s.projection()))
+            self.assertNotIn("hidden", str(plan))
+            self.assertNotIn("private", str(plan))
+            out = s.finish(tool_reply((key, value)))
+        after = unpack(file_bytes(out["file"], "xlsx"))
+        self.assertEqual(after["xl/media/image1.png"], b"private")
+        self.assertIn(b"hidden", after[path])
+        self.assertIn(b"<f>B1*2</f>", after[path])
+        self.assertNotIn(b"<v>14</v>", after[path])
+        ranged = Session(policy(), attachment("xlsx", source), "S1:1-1", self.limits)
+        self.assertEqual(ranged.groups, [["S1:A1"], ["S1:B1"]])
+
+
 class Decisions(unittest.TestCase):
     def test_matrix(self):
         def decide(options=None, target=None, size=5, complex_=False):

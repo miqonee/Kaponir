@@ -76,6 +76,32 @@ impl Rule {
         Ok(id)
     }
 }
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    pub enabled: bool,
+    pub file_mib: usize,
+    pub chunk_kib: usize,
+    pub chunk_fields: usize,
+    pub max_parts: usize,
+}
+
+pub const COMMUNITY_MIB: usize = 25;
+pub const ENTERPRISE_MIB: usize = 100;
+
+impl Limits {
+    pub(crate) fn validate(&self, ceiling: usize) -> Result<()> {
+        if !(1..=ceiling.min(ENTERPRISE_MIB)).contains(&self.file_mib)
+            || !(1..=30).contains(&self.chunk_kib)
+            || !(1..=2048).contains(&self.chunk_fields)
+            || !(1..=4096).contains(&self.max_parts)
+        {
+            return Err(BAD);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Draft {
@@ -83,6 +109,7 @@ pub struct Draft {
     pub mode: String,
     jobs: usize,
     rules: Vec<Rule>,
+    limits: Option<Limits>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Binding {
@@ -117,6 +144,8 @@ pub struct Settings {
     pub mode: String,
     pub jobs: usize,
     pub routes: Vec<Binding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Limits>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -125,6 +154,7 @@ impl Default for Settings {
             mode: "disabled".into(),
             jobs: 4.min(limit().max(1)),
             routes: vec![],
+            limits: None,
         }
     }
 }
@@ -161,10 +191,21 @@ pub fn external() -> bool {
 
 impl Settings {
     pub fn view(&self, connections: &[Target]) -> Value {
-        json!({"settings":self,"connections":connections,"max_jobs":limit(),
+        self.view_with_limit(connections, COMMUNITY_MIB)
+    }
+    pub fn view_with_limit(&self, connections: &[Target], ceiling: usize) -> Value {
+        json!({"settings":self,"connections":connections,"max_jobs":limit(),"max_file_mib":ceiling,
           "external":external(),"formats":FORMATS})
     }
     pub fn update(&self, draft: Draft, targets: &[Target]) -> Result<Self> {
+        self.update_with_limit(draft, targets, COMMUNITY_MIB)
+    }
+    pub fn update_with_limit(
+        &self,
+        draft: Draft,
+        targets: &[Target],
+        ceiling: usize,
+    ) -> Result<Self> {
         if draft.revision != self.revision {
             return Err(STALE);
         }
@@ -176,6 +217,11 @@ impl Settings {
             || (draft.mode != "disabled" && draft.rules.is_empty())
         {
             return Err(BAD);
+        }
+        // Old clients omit limits and must not silently erase a saved team policy.
+        let limits = draft.limits.or_else(|| self.limits.clone());
+        if let Some(ref limits) = limits {
+            limits.validate(ceiling)?;
         }
         let mut routes: Vec<Binding> = vec![];
         for rule in draft.rules {
@@ -229,6 +275,7 @@ impl Settings {
             revision: self.revision + 1,
             mode: draft.mode,
             jobs: draft.jobs,
+            limits,
             routes,
         })
     }

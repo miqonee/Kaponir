@@ -64,34 +64,61 @@ def attachment(fmt, blob, limit=LIMIT):
 
 
 class Session:
-    def __init__(self, config, file, selection=None):
+    def __init__(self, config, file, selection=None, limits=None):
         fmt = file["filename"].rsplit(".", 1)[-1].lower()
         require(fmt in MIME, "unsupported_document")
         self.selection = selection
-        self.doc = Document(
-            fmt,
-            file_bytes(file, fmt, RANGE_LIMIT if selection is not None else LIMIT),
-            selection,
-        )
+        limit = RANGE_LIMIT if selection is not None else LIMIT
+        if limits is not None:
+            require(
+                set(limits) == {"file_mib", "chunk_fields", "chunk_kib", "max_parts"}
+                and all(
+                    type(limits[k]) is int and 1 <= limits[k] <= v
+                    for k, v in (
+                        ("file_mib", 100),
+                        ("chunk_fields", 2048),
+                        ("chunk_kib", 30),
+                        ("max_parts", 4096),
+                    )
+                ),
+                "document_limit",
+            )
+            limit = limits["file_mib"] << 20
+        blob = file_bytes(file, fmt, limit)
+        file.clear()
+        self.doc = Document(fmt, blob, selection, limits)
         self.config = config
+        self.groups = self.doc.segments()
+        self.part = 0
+        self.applied = {}
+        self.edit_size = 0
+
+    def projection(self):
+        return "\n".join(self.doc.fields[k] for k in self.groups[self.part])
 
     def prepare(self, target):
         doc = self.doc
         text = target["masked"]
         require(type(text) is str and len(text.encode()) <= MAX_TEXT, "document_limit")
         rows = text.split("\n")
-        require(len(rows) == len(doc.fields), "document_alignment")
-        self.values = dict(zip(doc.fields, rows))
-        self.allowed = {k for k in doc.writable if doc.fields[k] == self.values[k]}
+        keys = self.groups[self.part]
+        require(len(rows) == len(keys), "document_alignment")
+        self.values = dict(zip(keys, rows))
+        self.allowed = {
+            k for k in keys if k in doc.writable and doc.fields[k] == self.values[k]
+        }
         self.locked = {
             self.values[k]
-            for k in doc.fields
+            for k in keys
             if doc.fields[k] != self.values[k] and self.values[k]
         }
         mode, reason = choose(self.config, target, doc.fmt, len(doc.blob), doc.complex)
         if self.selection is not None:
             require(mode == "tools", "document_mode_unavailable")
             reason = "local_range"
+        if len(self.groups) > 1:
+            require(mode == "tools", "document_mode_unavailable")
+            reason = "local_chunks"
         if mode == "native":
             blob = make(doc, self.values)
             require(Document(doc.fmt, blob).fields == self.values, "document_alignment")
@@ -191,15 +218,26 @@ class Session:
                 "invalid_document_edit",
             )
         edits = {k: v for k, v in edits.items() if self.doc.fields[k] != v}
-        self.applied = edits
-        output = self.doc.apply(edits)
-        if edits:
+        self.doc.validate(edits)
+        self.edit_size += sum(len(v.encode()) for v in edits.values())
+        require(self.edit_size <= 16 << 20, "document_limit")
+        self.applied.update(edits)
+        if self.part + 1 < len(self.groups):
+            self.part += 1
+            return {"projection": self.projection(), "part": self.part + 1}
+
+        fmt, limit, limits = self.doc.fmt, self.doc.limit, self.doc.limits
+        output = self.doc.apply(self.applied)
+        expected = self.doc.fields
+        # Release locators and uncompressed entries before the validation pass.
+        del self.doc, self.groups
+        if self.applied:
+            expected.update(self.applied)
             require(
-                Document(self.doc.fmt, output, self.selection).fields
-                == {**self.doc.fields, **edits},
+                Document(fmt, output, self.selection, limits).fields == expected,
                 "document_alignment",
             )
         return {
-            "file": attachment(self.doc.fmt, output, self.doc.limit),
-            "edits": len(edits),
+            "file": attachment(fmt, output, limit),
+            "edits": len(self.applied),
         }

@@ -47,6 +47,10 @@ class Handler(BaseHTTPRequestHandler):
         elif body.get("tools"):
             finish = "tool_calls"
             edits = self.server.edits
+            if callable(edits):
+                edits = edits(
+                    json.loads(body["messages"][-2]["content"].split("\n", 1)[1])
+                )
             if getattr(self.server, "probe", False):
                 row = json.loads(body["messages"][-2]["content"].split("\n", 1)[1])[0]
                 edits = (
@@ -88,6 +92,8 @@ class Handler(BaseHTTPRequestHandler):
             "object": "chat.completion",
             "choices": [{"index": 0, "finish_reason": finish, "message": msg}],
         }
+        if hasattr(self.server, "usage"):
+            reply["usage"] = self.server.usage
         self.send_response(self.server.status)
         self.send_header("Content-Type", self.server.mime)
         self.end_headers()
@@ -334,6 +340,139 @@ class Gateway(unittest.TestCase):
                 self.output(first.result(), "tools"), b"approved\nalice@example.org\n"
             )
         self.assertEqual(len(self.server.received), 1)
+
+    def test_chunked_end_to_end(self):
+        self.p.stop()
+        self.p.env.pop("KAPONIR_DOCUMENT_POLICY")
+        self.p.start()
+        api = "/api/v1/ui/documents"
+        self.assertEqual(self.p.call(api).json()["max_file_mib"], 25)
+        rule = {
+            k: v
+            for k, v in self.rule.items()
+            if k not in ("scope", "endpoint", "verified")
+        }
+        limits = {
+            "enabled": True,
+            "file_mib": 25,
+            "chunk_fields": 2,
+            "chunk_kib": 1,
+            "max_parts": 3,
+        }
+        draft = {
+            "revision": 0,
+            "mode": "auto",
+            "jobs": 1,
+            "rules": [rule],
+            "limits": limits,
+        }
+        for key, bad in [
+            ("file_mib", 26),
+            ("chunk_kib", 0),
+            ("chunk_fields", 2049),
+            ("max_parts", 4097),
+        ]:
+            self.assertEqual(
+                self.p.call(api, {**draft, "limits": {**limits, key: bad}}).status, 422
+            )
+        saved = self.p.call(api, draft).json()["settings"]
+        self.assertEqual(saved["limits"], limits)
+        self.server.probe = True
+        for fmt in ["txt", "docx", "xlsx"]:
+            q = {
+                "index": 0,
+                "revision": saved["revision"],
+                "mode": "tools",
+                "format": fmt,
+            }
+            saved = self.p.call(api + "/check", q).json()["settings"]
+            self.assertTrue(saved["routes"][0]["checks"][-1]["ok"])
+        self.server.probe = False
+        self.server.received.clear()
+        self.server.usage = {
+            "total_tokens": 42,
+            "prompt_tokens_details": {"cached_tokens": 4},
+        }
+        self.server.edits = lambda rows: [{"id": rows[0]["id"], "value": "approved"}]
+        raw = b"draft\nalice@example.org\ndraft\nbob@example.org\ndraft\n"
+        for content in [b"too many\n" * 7, b"oversize" * 140]:
+            r = self.call("auto", content)
+            self.assertEqual(r.status, 413)
+        self.assertEqual(self.call("native", raw).status, 422)
+        self.assertFalse(self.server.received)
+        for fmt in ("txt", "docx", "xlsx"):
+            with self.subTest(fmt=fmt):
+                self.server.received.clear()
+                if fmt == "txt":
+                    blob = raw
+                else:
+                    fields = {
+                        ("P" if fmt == "docx" else "S1:A") + str(i): v
+                        for i, v in enumerate(raw.decode().splitlines(), 1)
+                    }
+                    blob = make(SimpleNamespace(fmt=fmt, numeric=set()), fields)
+                r = self.call("auto", blob, fmt)
+                result = self.output(r, "tools")
+                if fmt == "txt":
+                    self.assertEqual(result, raw.replace(b"draft", b"approved"))
+                else:
+                    self.assertEqual(
+                        Document(fmt, result).fields,
+                        {
+                            k: ("approved" if v == "draft" else v)
+                            for k, v in fields.items()
+                        },
+                    )
+                self.assertEqual(r.headers["x-kaponir-document-parts"], "3")
+                self.assertEqual(r.headers["x-kaponir-document-reason"], "local_chunks")
+                self.assertEqual(r.json()["choices"][0]["kaponir_document"]["edits"], 3)
+                self.assertEqual(
+                    r.json()["usage"],
+                    {
+                        "total_tokens": 126,
+                        "prompt_tokens_details": {"cached_tokens": 12},
+                    },
+                )
+                self.assertEqual(len(self.server.received), 3)
+                self.assertNotIn("example.org", str(self.server.received))
+                self.assertNotIn("file_data", str(self.server.received))
+        # A valid first edit cannot escape when a later part targets the wrong id.
+        self.server.received.clear()
+        self.server.edits = [{"id": "L1", "value": "approved"}]
+        failure = self.call("tools", raw)
+        self.assertEqual(failure.status, 502)
+        self.assertNotIn(b"file_data", failure.body)
+        self.assertEqual(len(self.server.received), 2)
+        self.server.received.clear()
+
+        def stop_after_first(rows):
+            self.server.forced = (
+                "stop",
+                {"role": "assistant", "content": "not a tool"},
+            )
+            return []
+
+        self.server.edits = stop_after_first
+        refused = self.call("tools", raw)
+        self.assertEqual(refused.status, 422)
+        self.assertIn(b"document_tool_not_called", refused.body)
+        self.assertEqual(len(self.server.received), 2)
+        self.server.forced = None
+        self.server.edits = []
+        self.assertEqual(self.output(self.call("auto", raw), "tools"), raw)
+        # Per-file size is enforced even for inline range requests.
+        self.assertEqual(
+            self.p.call(
+                api,
+                {
+                    **draft,
+                    "revision": saved["revision"],
+                    "limits": {**limits, "file_mib": 1},
+                },
+            ).status,
+            200,
+        )
+        self.assertEqual(self.call("auto", b"x" * 1048577, "docx", "P1-1").status, 413)
 
     def test_managed_settings_and_live_checks(self):
         self.p.stop()

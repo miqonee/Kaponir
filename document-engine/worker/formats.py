@@ -16,6 +16,7 @@ SHEET = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 W, X = "{" + WORD + "}", "{" + SHEET + "}"
 MAX_TEXT = 30 * 1024
 MAX_ROWS = 2048
+MAX_FIELDS = 524288
 RANGE_LIMIT = 4 * 1024 * 1024
 
 
@@ -24,7 +25,7 @@ def escape(text):
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def delimited(text, fmt):
+def delimited(text, fmt, max_rows=MAX_ROWS):
     """Track exact positions, including quotes. Leave untouched cells and line endings intact."""
     delimiter = "\t" if fmt == "tsv" else ","
     if fmt == "csv":
@@ -37,7 +38,7 @@ def delimited(text, fmt):
     rows, positions = [], {}
     cursor = 0
     for i, line in enumerate(io.StringIO(text, newline="")):
-        require(i < MAX_ROWS, "document_limit")
+        require(i < max_rows, "document_limit")
         raw = line.rstrip("\r\n")
         row = next(csv.reader([raw], delimiter=delimiter, strict=True))
         require(len(row) <= 256, "document_limit")
@@ -49,6 +50,10 @@ def delimited(text, fmt):
             require(
                 raw[offset:end] == token and (end == len(raw) or raw[end] == delimiter)
             )
+            require(
+                len(positions) < max_rows,
+                "document_limit",
+            )
             positions[(i, j)] = (cursor + offset, cursor + end, quoted)
             offset = end + 1
         rows.append(row)
@@ -56,13 +61,13 @@ def delimited(text, fmt):
     return delimiter, rows, positions
 
 
-def unpack(blob, *, large_sheet=False):
+def unpack(blob, *, large_sheet=False, expanded_mib=None):
     with zipfile.ZipFile(io.BytesIO(blob)) as z:
         entries = z.infolist()
         require(
             len(entries) <= 512
             and sum(x.file_size for x in entries)
-            <= (32 if large_sheet else 12) * 1024 * 1024,
+            <= (expanded_mib or (32 if large_sheet else 12)) * 1024 * 1024,
             "document_limit",
         )
         files = {}
@@ -209,6 +214,77 @@ def filter_rows(parser, rows, caches, raw, tree, start, end):
     parser.EndElementHandler = close
 
 
+def regions(raw, root, paths):
+    """Build only one record at a time. Paths are relative to the XML root.
+    Word paragraphs can also occur inside tables or nested text boxes.
+    """
+    parser = expat.ParserCreate("UTF-8", namespace_separator="}")
+    stack = []
+    ready = []
+    tree = None
+    nodes = 0
+
+    def start(tag, attrs):
+        nonlocal tree, offsets, depth, nodes
+        tag = "{" + tag if "}" in tag else tag
+        require(len(stack) < 96, "document_limit")
+        if not stack:
+            require(tag == root)
+        if (
+            tree is None
+            and tag in (W + "tbl", W + "fldChar", W + "instrText", W + "drawing")
+            and root == W + "document"
+        ):
+            ready.append((ET.Element(tag), {}))
+        if tree is None and (
+            tag == W + "p"
+            and root == W + "document"
+            or any(
+                path[-1] == tag
+                and len(path) == len(stack)
+                and all(stack[i + 1][0] == q for i, q in enumerate(path[:-1]))
+                for path in paths
+            )
+        ):
+            tree = ET.TreeBuilder()
+            depth = len(stack)
+            offsets = {}
+            nodes = 0
+            parser.CharacterDataHandler = tree.data
+        stack.append((tag, parser.CurrentByteIndex))
+        if tree is not None:
+            nodes += 1
+            require(nodes <= 120_000, "document_limit")
+            tree.start(tag, {("{" + k if "}" in k else k): v for k, v in attrs.items()})
+
+    def end(_):
+        nonlocal tree
+        tag, i = stack.pop()
+        if tree is None:
+            return
+        node = tree.end(tag)
+        j = parser.CurrentByteIndex
+        if tag in (W + "t", X + "t", X + "v") and raw[j : j + 2] == b"</":
+            a = raw.find(b">", i, j)
+            b = raw.find(b">", j)
+            require(i < a < j <= b and not len(node))
+            offsets[node] = (i, a + 1, j, b + 1)
+        if len(stack) == depth:
+            ready.append((tree.close(), offsets))
+            parser.CharacterDataHandler = None
+            tree = None
+
+    depth, offsets = 0, {}
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    for i in range(0, len(raw), 65536):
+        parser.Parse(raw[i : i + 65536], False)
+        yield from ready
+        ready.clear()
+    parser.Parse(b"", True)
+    yield from ready
+
+
 def selection_rows(fmt, selection):
     if selection is None:
         return None, None
@@ -237,9 +313,15 @@ def safe_number(s):
 
 
 class Document:
-    def __init__(self, fmt, blob, selection=None):
+    def __init__(self, fmt, blob, selection=None, limits=None):
         self.sheet, self.selected = selection_rows(fmt, selection)
         self.limit = RANGE_LIMIT if selection is not None else LIMIT
+        self.limits = limits
+        self.capacity = MAX_ROWS
+        self.text_size = 0
+        if limits:
+            self.limit = limits["file_mib"] << 20
+            self.capacity = MAX_FIELDS
         require(0 < len(blob) <= self.limit, "document_limit")
         self.fmt, self.blob = fmt, blob
         self.fields = {}
@@ -249,16 +331,27 @@ class Document:
         self.complex = False
         if fmt in ("docx", "xlsx"):
             self.parts = unpack(
-                blob, large_sheet=fmt == "xlsx" and selection is not None
+                blob,
+                large_sheet=fmt == "xlsx" and selection is not None,
+                expanded_mib=min(192, max(32, limits["file_mib"] * 4))
+                if limits
+                else None,
             )
-            self.complex = selection is not None or any(
-                "/media/" in p for p in self.parts
+            self.complex = (
+                selection is not None
+                or len(blob) > LIMIT
+                or any("/media/" in p for p in self.parts)
             )
             if fmt == "docx":
                 self.word()
             else:
                 self.excel()
         elif fmt in ("txt", "md"):
+            if limits:
+                require(
+                    blob.count(b"\n") + blob.count(b"\r") <= 2 * MAX_FIELDS,
+                    "document_limit",
+                )
             self.rows = lines(blob)
             for i, row in enumerate(self.rows, 1):
                 text = row.rstrip("\r\n")
@@ -266,21 +359,54 @@ class Document:
                     self.add(f"L{i}", text, i - 1)
         else:
             self.text = blob.decode("utf-8-sig")
-            self.delimiter, self.rows, spans = delimited(self.text, fmt)
+            self.delimiter, self.rows, spans = delimited(self.text, fmt, self.capacity)
             for i, row in enumerate(self.rows):
                 for j, s in enumerate(row):
                     self.add(f"R{i + 1}C{j + 1}", s, spans[(i, j)])
         require(
-            self.fields and len(self.projection().encode()) <= MAX_TEXT,
+            self.fields and (limits or len(self.projection().encode()) <= MAX_TEXT),
             "document_limit",
         )
 
     def add(self, key, s, locator=None):
         require(key not in self.fields and not any(c in s for c in "\r\n\0"))
-        require(len(self.fields) < MAX_ROWS, "document_limit")
+        self.text_size += len(s.encode()) + 1
+        require(
+            len(self.fields) < self.capacity and self.text_size <= 32 << 20,
+            "document_limit",
+        )
+        if self.limits:
+            require(
+                len(self.fields)
+                < self.limits["chunk_fields"] * self.limits["max_parts"],
+                "document_parts_limit",
+            )
         self.fields[key] = s
         if locator is not None:
             self.writable[key] = locator
+
+    def segments(self):
+        """Plan the complete job before the first billable call. Never split a value."""
+        if not self.limits:
+            return [list(self.fields)]
+        limits = self.limits
+        budget = limits["chunk_kib"] * 1024
+        groups = []
+        current = []
+        size = 0
+        for key, value in self.fields.items():
+            n = len(value.encode())
+            require(n <= budget, "document_field_limit")
+            if len(current) == limits["chunk_fields"] or size + n > budget:
+                groups.append(current)
+                require(len(groups) < limits["max_parts"], "document_parts_limit")
+                current = []
+                size = 0
+            current.append(key)
+            size += n + 1
+        groups.append(current)
+        self.complex |= len(groups) > 1 or len(self.blob) > LIMIT
+        return groups
 
     def projection(self):
         # No XML, links, filename, formula code, metadata or media is exposed.
@@ -288,41 +414,48 @@ class Document:
 
     def word(self):
         part = "word/document.xml"
-        root, offset = parse(self.parts[part])
-        require(root.tag == W + "document")
-        self.complex |= any(
-            n.tag in {W + "tbl", W + "fldChar", W + "instrText", W + "drawing"}
-            for n in root.iter()
-        )
-        for i, p in enumerate(root.iter(W + "p"), 1):
-            if self.selected is not None and i not in self.selected:
-                continue
-            if p.find(".//" + W + "p") is not None:
-                self.complex = True
-                continue
-            if any(
-                n.tag
-                in {
-                    W + "vanish",
-                    W + "webHidden",
-                    W + "fldSimple",
-                    W + "fldChar",
-                    W + "del",
-                    W + "instrText",
-                }
-                for n in p.iter()
-            ):
-                self.complex = True
-                continue
-            nodes = list(p.iter(W + "t"))
-            if not nodes:
-                continue
-            locator = None
-            if len(nodes) == 1 and nodes[0] in offset:
-                locator = (part, *offset[nodes[0]][1:3])
-            else:
-                self.complex = True
-            self.add(f"P{i}", "".join(n.text or "" for n in nodes), locator)
+        if self.limits:
+            records = regions(self.parts[part], W + "document", [])
+        else:
+            root, offset = parse(self.parts[part])
+            require(root.tag == W + "document")
+            records = [(root, offset)]
+        i = 0
+        for root, offset in records:
+            self.complex |= any(
+                n.tag in {W + "tbl", W + "fldChar", W + "instrText", W + "drawing"}
+                for n in root.iter()
+            )
+            for p in root.iter(W + "p"):
+                i += 1
+                if self.selected is not None and i not in self.selected:
+                    continue
+                if p.find(".//" + W + "p") is not None:
+                    self.complex = True
+                    continue
+                if any(
+                    n.tag
+                    in {
+                        W + "vanish",
+                        W + "webHidden",
+                        W + "fldSimple",
+                        W + "fldChar",
+                        W + "del",
+                        W + "instrText",
+                    }
+                    for n in p.iter()
+                ):
+                    self.complex = True
+                    continue
+                nodes = list(p.iter(W + "t"))
+                if not nodes:
+                    continue
+                locator = None
+                if len(nodes) == 1 and nodes[0] in offset:
+                    locator = (part, *offset[nodes[0]][1:3])
+                else:
+                    self.complex = True
+                self.add(f"P{i}", "".join(n.text or "" for n in nodes), locator)
 
     def excel(self):
         book = ET.fromstring(self.parts["xl/workbook.xml"])
@@ -336,9 +469,14 @@ class Document:
         shared_cells = {}
         strings_path = "xl/sharedStrings.xml"
         if strings_path in self.parts:
-            strings, positions = parse(self.parts[strings_path])
-            require(strings.tag == X + "sst")
-            for n in strings.findall(X + "si"):
+            if self.limits:
+                items = regions(self.parts[strings_path], X + "sst", [(X + "si",)])
+            else:
+                strings, positions = parse(self.parts[strings_path])
+                require(strings.tag == X + "sst")
+                items = ((n, positions) for n in strings.findall(X + "si"))
+            for n, positions in items:
+                require(len(shared) < MAX_FIELDS, "document_limit")
                 node = n.find(X + "t")
                 locator = (
                     (strings_path, *positions[node][1:3])
@@ -359,27 +497,56 @@ class Document:
             )
             seen.add(path)
             rows = self.selected if self.sheet in (None, index) else range(0)
-            root, offset = parse(self.parts[path], rows, self.caches[path])
-            require(root.tag == X + "worksheet")
             hidden = sheet.get("state", "visible") != "visible"
-            defaults = root.find(X + "sheetFormatPr")
-            rows_hidden = defaults is not None and defaults.get(
-                "zeroHeight", "0"
-            ) not in ("0", "false")
+            rows_hidden = False
             hidden_columns = []
-            for col in root.findall("./" + X + "cols/" + X + "col"):
-                if (
-                    col.get("hidden", "0") not in ("0", "false")
-                    or float(col.get("width", "1")) == 0
-                ):
-                    hidden_columns.append((int(col.get("min")), int(col.get("max"))))
-            for row in root.findall("./" + X + "sheetData/" + X + "row"):
+            if self.limits:
+                records = regions(
+                    self.parts[path],
+                    X + "worksheet",
+                    [
+                        (X + "sheetFormatPr",),
+                        (X + "cols", X + "col"),
+                        (X + "sheetData", X + "row"),
+                    ],
+                )
+            else:
+                root, offset = parse(self.parts[path], rows, self.caches[path])
+                require(root.tag == X + "worksheet")
+                records = (
+                    (n, offset)
+                    for query in [
+                        X + "sheetFormatPr",
+                        X + "cols/" + X + "col",
+                        X + "sheetData/" + X + "row",
+                    ]
+                    for n in root.findall(query)
+                )
+            started = False
+            for row, offset in records:
+                if row.tag == X + "sheetFormatPr":
+                    require(not started)
+                    rows_hidden |= row.get("zeroHeight", "0") not in ("0", "false")
+                    continue
+                if row.tag == X + "col":
+                    require(not started)
+                    if (
+                        row.get("hidden", "0") not in ("0", "false")
+                        or float(row.get("width", "1")) == 0
+                    ):
+                        hidden_columns.append(
+                            (int(row.get("min")), int(row.get("max")))
+                        )
+                        require(len(hidden_columns) <= 16384, "document_limit")
+                    continue
+                started = True
+                selected = rows is None or int(row.get("r")) in rows
                 for cell in row.findall(X + "c"):
                     addr = cell.get("r", "")
                     m = re.fullmatch(r"([A-Z]{1,3})([1-9][0-9]{0,6})", addr)
                     require(m)
                     if rows is not None:
-                        require(int(m[2]) in rows and row.get("r") == m[2])
+                        require(row.get("r") == m[2])
                     v = cell.find(X + "v")
                     kind = cell.get("t", "n")
                     if kind == "s":
@@ -394,6 +561,8 @@ class Document:
                         if v in offset:
                             a, _, _, b = offset[v]
                             self.caches[path].append((a, b, b""))
+                        continue
+                    if not selected:
                         continue
                     column = 0
                     for ch in m[1]:
@@ -435,9 +604,7 @@ class Document:
             if self.selected is None and locator and shared_refs[index] == 1:
                 self.writable[key] = locator
 
-    def apply(self, edits):
-        if not edits:
-            return self.blob
+    def validate(self, edits):
         for key, value in edits.items():
             require(
                 key in self.writable
@@ -457,6 +624,11 @@ class Document:
                     or safe_number(value),
                     "invalid_document_edit",
                 )
+
+    def apply(self, edits):
+        if not edits:
+            return self.blob
+        self.validate(edits)
         if self.fmt in ("txt", "md"):
             for key, value in edits.items():
                 i = self.writable[key]

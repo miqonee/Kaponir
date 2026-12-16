@@ -6,6 +6,7 @@ use std::{env, path::PathBuf, process::Stdio, sync::OnceLock, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdout, Command},
+    sync::oneshot,
     time::timeout,
 };
 
@@ -65,6 +66,15 @@ impl Failure {
                 "Нет совместимого режима обработки для этой модели и документа."
             }
             "document_route_denied" => "Политика запрещает обработку документа на этом маршруте.",
+            "document_parts_limit" => {
+                "Документ требует больше запросов, чем разрешено. Увеличьте лимиты или выберите диапазон."
+            }
+            "document_field_limit" => {
+                "Абзац, строка или ячейка больше лимита одной части. Увеличьте размер части или сократите текст."
+            }
+            "document_settings_changed" => {
+                "Настройки обработки изменились. Отправьте документ повторно."
+            }
             "document_limit" => "Превышен лимит обработки. Выберите меньший файл или диапазон.",
             "document_worker_unavailable" => {
                 "Обработчик документов недоступен. Проверьте политику, версию обработчика и Python."
@@ -91,6 +101,70 @@ pub struct Job {
     settings: Option<Settings>,
     fmt: String,
     probe_policy: Option<Value>,
+    attachment_limit: Option<usize>,
+    part: u64,
+    parts: u64,
+    recipient: Option<[String; 4]>,
+    usage: Value,
+    next: Option<oneshot::Sender<(Job, String)>>,
+}
+
+/// Only the owner of the original request can resume a validated part.
+/// Dropping the response path or the receiver also drops the child and slot.
+pub struct Continuation(oneshot::Receiver<(Job, String)>);
+impl Continuation {
+    pub fn resume(mut self, input: &mut Value) -> Result<Job> {
+        let (job, projection) = self.0.try_recv().map_err(|_| UNAVAILABLE)?;
+        let message = input["messages"]
+            .as_array_mut()
+            .and_then(|a| a.iter_mut().rev().nth(1))
+            .ok_or(INVALID)?;
+        message["content"] = Value::String(format!("{PREFIX}{projection}"));
+        Ok(job)
+    }
+}
+
+// A provider cannot grow the accumulator with new keys on each part.
+fn add_usage(total: &mut Value, current: &Value) {
+    fn sum(total: &mut Value, current: &Value, fields: &[&str]) {
+        for &key in fields {
+            if let Some(n) = current[key].as_u64() {
+                let count = total[key].as_u64().unwrap_or_default();
+                total[key] = Value::from(n.saturating_add(count));
+            }
+        }
+    }
+    sum(
+        total,
+        current,
+        &[
+            "prompt_tokens",
+            "completion_tokens",
+            "total_tokens",
+            "input_tokens",
+            "output_tokens",
+        ],
+    );
+    for key in [
+        "prompt_tokens_details",
+        "completion_tokens_details",
+        "input_tokens_details",
+        "output_tokens_details",
+    ] {
+        if current[key].is_object() {
+            sum(
+                &mut total[key],
+                &current[key],
+                &[
+                    "cached_tokens",
+                    "audio_tokens",
+                    "reasoning_tokens",
+                    "accepted_prediction_tokens",
+                    "rejected_prediction_tokens",
+                ],
+            );
+        }
+    }
 }
 
 fn attachment(v: &Value, configured: bool) -> bool {
@@ -284,10 +358,25 @@ impl Job {
             _ => return Err(INVALID),
         };
         let file = extract(input)?;
-        if file.as_object().is_none_or(|f| f.len() != 2) || !file["filename"].is_string() {
+        if file.as_object().is_none_or(|f| f.len() != 2)
+            || file["filename"].as_str().is_none_or(|s| s.len() > 1024)
+        {
             return Err(INVALID);
         }
-        if file["file_data"].as_str().ok_or(INVALID)?.len() > MAX_FRAME {
+        let mut max_data = MAX_FRAME;
+        if let Some(limits) = settings
+            .as_ref()
+            .and_then(|s| s.limits.as_ref())
+            .filter(|l| l.enabled)
+        {
+            limits.validate(if scope == "community" {
+                settings::COMMUNITY_MIB
+            } else {
+                settings::ENTERPRISE_MIB
+            })?;
+            max_data = (limits.file_mib << 20) * 4 / 3 + 256;
+        }
+        if file["file_data"].as_str().ok_or(INVALID)?.len() > max_data {
             return Err(Failure(413, "document_limit"));
         }
         Self::start(
@@ -299,6 +388,19 @@ impl Job {
         )
         .await
     }
+    pub fn continuation(&mut self) -> Option<Continuation> {
+        if self.part == self.parts {
+            return None;
+        }
+        let (tx, rx) = oneshot::channel();
+        self.next = Some(tx);
+        Some(Continuation(rx))
+    }
+
+    pub fn policy_mode(&self) -> &str {
+        self.settings.as_ref().map_or("auto", |s| s.mode.as_str())
+    }
+
     pub fn revision(&self) -> Option<u64> {
         self.settings.as_ref().map(|s| s.revision)
     }
@@ -342,12 +444,24 @@ impl Job {
         } else {
             command.arg("-c").arg(bundled_worker());
         }
+        let limits = settings
+            .as_ref()
+            .and_then(|s| s.limits.as_ref())
+            .filter(|l| l.enabled);
+        let attachment_limit = limits.map(|l| (l.file_mib << 20) * 4 / 3 + 256);
+        let max_parts = limits.map_or(1, |l| l.max_parts as u64);
+        let chunked = limits.is_some();
+        let mut frame = json!({"version":PROTOCOL,"range":selection});
+        command.arg(if managed && !settings::external() {
+            PathBuf::from("-")
+        } else {
+            path("KAPONIR_DOCUMENT_POLICY")?
+        });
+        if let Some(l) = limits {
+            command.arg("--chunks");
+            frame["limits"] = json!({"file_mib":l.file_mib,"chunk_fields":l.chunk_fields,"chunk_kib":l.chunk_kib,"max_parts":l.max_parts});
+        }
         let mut child = command
-            .arg(if managed && !settings::external() {
-                PathBuf::from("-")
-            } else {
-                path("KAPONIR_DOCUMENT_POLICY")?
-            })
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .current_dir("/")
@@ -368,8 +482,13 @@ impl Job {
             settings,
             fmt,
             probe_policy,
+            attachment_limit,
+            part: 1,
+            parts: 1,
+            recipient: None,
+            usage: Value::Null,
+            next: None,
         };
-        let mut frame = json!({"version":PROTOCOL,"range":job.selection});
         if managed {
             frame["managed"] = json!(true);
         }
@@ -378,14 +497,31 @@ impl Job {
         } else {
             frame["file"] = file;
         }
-        let reply = job.rpc(frame).await?;
+        // Keep JSON control frames small. Only the authenticated file input
+        // and the final validated output may carry a length-prefixed payload.
+        let mut payload = Value::Null;
+        if chunked {
+            payload = frame["file"]["file_data"].take();
+            frame["attachment_bytes"] = payload.as_str().ok_or(INVALID)?.len().into();
+        }
+        let reply = job.rpc(frame, payload).await?;
         if reply["version"] != PROTOCOL
             || (managed && reply["managed"] != true)
             || reply["range"].as_str() != job.selection.as_deref()
         {
             return Err(UNAVAILABLE);
         }
+        if chunked {
+            job.parts = reply["parts"]
+                .as_u64()
+                .filter(|p| (1..=max_parts).contains(p))
+                .ok_or(UNAVAILABLE)?;
+        }
         let projection = reply["projection"].as_str().ok_or(UNAVAILABLE)?;
+        // Bound history and instructions replayed with every independent part.
+        if job.parts > 1 && serde_json::to_vec(input).map_err(|_| INVALID)?.len() > 1 << 20 {
+            return Err(Failure(413, "document_limit"));
+        }
         let messages = input["messages"].as_array_mut().ok_or(INVALID)?;
         // Keep document text out of the command-bearing final user message.
         messages.insert(
@@ -395,7 +531,7 @@ impl Job {
         Ok(job)
     }
 
-    async fn rpc(&mut self, frame: Value) -> Result<Value> {
+    async fn rpc(&mut self, frame: Value, payload: Value) -> Result<Value> {
         let mut request = serde_json::to_vec(&frame).map_err(|_| INVALID)?;
         drop(frame);
         request.push(b'\n');
@@ -403,34 +539,61 @@ impl Job {
             return Err(Failure(413, "document_limit"));
         }
         let mut answer = Vec::new();
-        let deadline = if self.selection.is_some() { 15 } else { 8 };
-        timeout(Duration::from_secs(deadline), async {
-            self.child
-                .stdin
-                .as_mut()
-                .ok_or(UNAVAILABLE)?
-                .write_all(&request)
-                .await
-                .map_err(|_| UNAVAILABLE)?;
+        let deadline = if self.attachment_limit.is_some() {
+            120
+        } else if self.selection.is_some() {
+            15
+        } else {
+            8
+        };
+        let reply = timeout(Duration::from_secs(deadline), async {
+            let stdin = self.child.stdin.as_mut().ok_or(UNAVAILABLE)?;
+            stdin.write_all(&request).await.map_err(|_| UNAVAILABLE)?;
+            drop(request);
+            if let Some(data) = payload.as_str() {
+                stdin
+                    .write_all(data.as_bytes())
+                    .await
+                    .map_err(|_| UNAVAILABLE)?;
+            }
+            drop(payload);
             (&mut self.output)
                 .take(MAX_FRAME as u64)
                 .read_until(b'\n', &mut answer)
                 .await
                 .map_err(|_| UNAVAILABLE)?;
-            Ok(())
+            if answer.last() != Some(&b'\n') {
+                return Err(UNAVAILABLE);
+            }
+            let mut reply: Value = serde_json::from_slice(&answer).map_err(|_| UNAVAILABLE)?;
+            if let Some(size) = reply.get("attachment_bytes") {
+                let size = size
+                    .as_u64()
+                    .filter(|n| *n > 0 && *n <= self.attachment_limit.unwrap_or_default() as u64)
+                    .ok_or(UNAVAILABLE)?;
+                if !reply["file"].is_object() {
+                    return Err(UNAVAILABLE);
+                }
+                let mut data = vec![0; size as usize];
+                self.output
+                    .read_exact(&mut data)
+                    .await
+                    .map_err(|_| UNAVAILABLE)?;
+                reply["file"]["file_data"] =
+                    Value::String(String::from_utf8(data).map_err(|_| UNAVAILABLE)?);
+            }
+            Ok(reply)
         })
         .await
         .map_err(|_| Failure(504, "document_timeout"))??;
-        if answer.last() != Some(&b'\n') {
-            return Err(UNAVAILABLE);
-        }
-        let reply: Value = serde_json::from_slice(&answer).map_err(|_| UNAVAILABLE)?;
         if let Some(code) = reply["error"].as_str() {
             return Err(match code {
                 "document_policy_invalid" => Failure(503, "document_policy_invalid"),
                 "document_isolation_unavailable" => Failure(503, "document_isolation_unavailable"),
                 "document_route_denied" => Failure(403, "document_route_denied"),
                 "document_mode_unavailable" => Failure(422, "document_mode_unavailable"),
+                "document_field_limit" => Failure(413, "document_field_limit"),
+                "document_parts_limit" => Failure(413, "document_parts_limit"),
                 "document_limit" => Failure(413, "document_limit"),
                 "document_alignment" => Failure(422, "document_alignment"),
                 "unsupported_document" => Failure(422, "unsupported_document"),
@@ -461,6 +624,15 @@ impl Job {
         }
         .to_owned();
         let model = body["model"].as_str().ok_or(INVALID)?.to_owned();
+        let recipient = [
+            scope.to_owned(),
+            connection.to_owned(),
+            endpoint.to_owned(),
+            model.clone(),
+        ];
+        if self.recipient.get_or_insert_with(|| recipient.clone()) != &recipient {
+            return Err(Failure(409, "document_route_denied"));
+        }
         let m = body["messages"]
             .as_array_mut()
             .and_then(|ms| ms.iter_mut().rev().nth(1))
@@ -479,10 +651,10 @@ impl Job {
         } else if let Some(rule) = self.probe_policy.take() {
             target["managed"] = rule;
         }
-        let mut plan = self.rpc(target).await?;
+        let mut plan = self.rpc(target, Value::Null).await?;
         m["content"] = plan["content"].take();
         let mode = plan["mode"].as_str().ok_or(UNAVAILABLE)?;
-        if requested != "auto" && mode != requested {
+        if (requested != "auto" && mode != requested) || (self.parts > 1 && mode != "tools") {
             return Err(UNAVAILABLE);
         }
         match mode {
@@ -495,17 +667,27 @@ impl Job {
                     json!({"type":"function","function":{"name":"kaponir_edit_document"}});
                 body["tools"] = json!([plan["tool"]]);
                 body["parallel_tool_calls"] = json!(false);
+                let instruction = if self.parts > 1 {
+                    format!(
+                        "{TOOL_INSTRUCTION} This is independent part {} of {}. Only this part is visible. Do not infer or edit fields in other parts.",
+                        self.part, self.parts
+                    )
+                } else {
+                    TOOL_INSTRUCTION.into()
+                };
                 body["messages"]
                     .as_array_mut()
                     .ok_or(INVALID)?
-                    .insert(0, json!({"role":"system","content":TOOL_INSTRUCTION}));
+                    .insert(0, json!({"role":"system","content":instruction}));
             }
             "native" if m["content"].is_array() => {}
             _ => return Err(UNAVAILABLE),
         }
         self.decision = Some((
             mode.to_owned(),
-            if policy != "auto" {
+            if self.parts > 1 {
+                "local_chunks".into()
+            } else if policy != "auto" {
                 "team_policy".into()
             } else {
                 plan["reason"].as_str().ok_or(UNAVAILABLE)?.to_owned()
@@ -522,23 +704,46 @@ impl Job {
                 "id" | "model" | "object" | "created" | "usage" | "choices"
             )
         });
+        if self.parts > 1 {
+            add_usage(&mut self.usage, &reply["usage"]);
+            if self.part == self.parts && !self.usage.is_null() {
+                reply["usage"] = self.usage.take();
+            }
+        }
         let choices = reply
             .get_mut("choices")
             .and_then(Value::as_array_mut)
             .filter(|c| c.len() == 1)
             .ok_or(BAD_REPLY)?;
-        let mut result = self.rpc(choices[0].take()).await.map_err(|e| {
-            if matches!(
-                e.1,
-                "document_refused" | "document_incomplete" | "document_tool_not_called"
-            ) {
-                e
-            } else if matches!(e.0, 413 | 422) {
-                BAD_REPLY
-            } else {
-                e
+        let mut result = self
+            .rpc(choices[0].take(), Value::Null)
+            .await
+            .map_err(|e| {
+                if matches!(
+                    e.1,
+                    "document_refused" | "document_incomplete" | "document_tool_not_called"
+                ) {
+                    e
+                } else if matches!(e.0, 413 | 422) {
+                    BAD_REPLY
+                } else {
+                    e
+                }
+            })?;
+        if self.part < self.parts {
+            self.part += 1;
+            if result["part"] != self.part {
+                return Err(UNAVAILABLE);
             }
-        })?;
+            let projection = result["projection"].as_str().ok_or(UNAVAILABLE)?.to_owned();
+            self.next
+                .take()
+                .ok_or(UNAVAILABLE)?
+                .send((self, projection))
+                .map_err(|_| UNAVAILABLE)?;
+            *reply = Value::Null;
+            return Ok(());
+        }
         let status = timeout(Duration::from_secs(2), self.child.wait())
             .await
             .map_err(|_| UNAVAILABLE)?
@@ -555,8 +760,13 @@ impl Job {
         headers.insert("cache-control", HeaderValue::from_static("no-store"));
         let changed = result["edits"].as_u64().ok_or(BAD_REPLY)? > 0;
         choices[0] = json!({"index":0,"finish_reason":"stop","message":{"role":"assistant",
-            "content":if changed {"Document ready."} else {"No changes applied."},"files":[result["file"].take()]},
+            "content":if changed {"Document ready."} else {"No changes applied."},"files":[]},
             "kaponir_document":{"mode":mode,"reason":reason,"edits":result["edits"],"changed":changed}});
+        choices[0]["message"]["files"] = Value::Array(vec![result["file"].take()]);
+        if self.parts > 1 {
+            choices[0]["kaponir_document"]["parts"] = self.parts.into();
+            headers.insert("x-kaponir-document-parts", self.parts.into());
+        }
         if let Some(range) = &self.selection {
             choices[0]["kaponir_document"]["range"] = json!(range);
         }

@@ -109,8 +109,8 @@ export function mountDocuments(
           'li',
           '',
           t(
-            'Native подходит для простых файлов, если оригинал и копия укладываются в лимит. Для Excel с формулами, файлов с изображениями и выбранных диапазонов доступен только Tools, даже при приоритете Native.',
-            'Excel formulas, embedded images and selected ranges require Tools, even if Native is preferred. Native requires a simple layout and both files must fit the size limit.',
+            'Native подходит для простых файлов, если оригинал и копия укладываются в лимит. Для Excel с формулами, файлов с изображениями, выбранных диапазонов и обработки по частям доступен только Tools, даже при приоритете Native.',
+            'Excel formulas, embedded images, selected ranges and multi-part edits require Tools, even if Native is preferred. Native requires a simple layout and both files must fit the size limit.',
           ),
         ),
         el(
@@ -309,7 +309,7 @@ export function mountDocuments(
   }
   function persist() {
     if (![...form.querySelectorAll('input, select')].every((n) => n.reportValidity())) return;
-    const { mode, jobs, revision, routes } = state.settings;
+    const { mode, jobs, revision, routes, limits } = state.settings;
     const rules = routes.map((r) => r.rule);
     if (
       rules.some(
@@ -350,7 +350,7 @@ export function mountDocuments(
         );
     }
     return perform(async () => {
-      const result = await request('', { mode, jobs, revision, rules });
+      const result = await request('', { mode, jobs, revision, rules, limits });
       if (!live) return;
       accept(result);
       saved(mode);
@@ -777,6 +777,90 @@ export function mountDocuments(
       panel.append(compatibility(binding, index, conn, ids, stale));
     return panel;
   }
+  function limitPanel(settings) {
+    const ceiling = state.max_file_mib;
+    const limits = (settings.limits ??= {
+      enabled: false,
+      file_mib: ceiling,
+      chunk_kib: 16,
+      chunk_fields: 256,
+      max_parts: 32,
+    });
+    const toggle = el('input');
+    toggle.type = 'checkbox';
+    toggle.checked = limits.enabled;
+    toggle.onchange = () => {
+      limits.enabled = toggle.checked;
+      mark();
+      render();
+    };
+    const panel = el(
+      'section',
+      'kd-card',
+      el('h3', '', t('Большие документы', 'Large documents')),
+      el(
+        'label',
+        'kd-row',
+        el('span', '', t('Обрабатывать по частям', 'Process in parts')),
+        toggle,
+      ),
+    );
+    if (!limits.enabled) {
+      panel.append(
+        el(
+          'p',
+          '',
+          t(
+            'Без разбиения принимается один файл до 2 МиБ или до 4 МиБ при выборе диапазона Word или Excel. В один запрос помещается до 30 КиБ текста и 2 048 полей.',
+            'With splitting off, upload one file up to 2 MiB or 4 MiB with a Word or Excel range. A single request can include up to 30 KiB of text and 2,048 fields.',
+          ),
+        ),
+      );
+      return panel;
+    }
+    const grid = el('div', 'kd-grid');
+    for (const [key, max, label] of [
+      ['file_mib', ceiling, t('Размер файла, МиБ', 'File size, MiB')],
+      ['chunk_kib', 30, t('Текст в части, КиБ', 'Text per part, KiB')],
+      ['chunk_fields', 2048, t('Полей в части', 'Fields per part')],
+      ['max_parts', 4096, t('Запросов на файл', 'Requests per file')],
+    ]) {
+      grid.append(
+        field(
+          label + ' (1–' + max + ')',
+          number(limits[key], 1, max, (v) => (limits[key] = v)),
+        ),
+      );
+    }
+    panel.append(
+      el(
+        'p',
+        '',
+        t(
+          'Kaponir делит текст по целым абзацам, строкам или ячейкам. Модель видит одну замаскированную часть за раз. Выбирайте этот режим для независимых правок.',
+          'Kaponir keeps each paragraph, line or cell intact. The model sees one masked part at a time. Use this for independent edits.',
+        ),
+      ),
+      grid,
+      el(
+        'p',
+        'kd-notice',
+        t(
+          'Для каждой части выполняется отдельный запрос Tools. Поставщик может взимать плату. Если частей больше лимита, запросы не начнутся. При ошибке итоговый файл не выдаётся, уже выполненные запросы могут быть оплачены.',
+          'Each part is a separate, potentially billable Tools request. If the request limit would be exceeded, no requests are sent. On failure, no file is returned and completed requests may incur charges.',
+        ),
+      ),
+      el(
+        'p',
+        '',
+        t(
+          'Для разбиения нужен проверенный Tools. Auto выбирает его автоматически. Лимит Native остаётся прежним. Размер файла считается до распаковки, текст — в UTF-8 до маскирования. Лимиты модели и время ожидания действуют отдельно.',
+          'Splitting requires verified Tools. Auto selects it automatically. The Native limit stays the same. File size is measured before unpacking, text in UTF-8 before masking. Model limits and timeouts still apply.',
+        ),
+      ),
+    );
+    return panel;
+  }
   function render() {
     const { settings, connections } = state;
     const mode = select(modes, settings.mode, (v) => (settings.mode = v));
@@ -809,10 +893,7 @@ export function mountDocuments(
       el(
         'p',
         '',
-        t(
-          'Один файл без стриминга, до 2 МиБ целиком или до 4 МиБ при выборе диапазона Word или Excel.',
-          'One file without streaming, up to 2 MiB or 4 MiB with a Word or Excel range.',
-        ),
+        t('Один файл на запрос без потокового ответа.', 'One file per request with streaming off.'),
       ),
     );
     if (!settings.revision && state.external)
@@ -902,6 +983,7 @@ export function mountDocuments(
     add.disabled = !connections.length || settings.routes.length >= 64;
     form.replaceChildren(
       intro,
+      limitPanel(settings),
       el('div', 'kd-row', el('h3', '', t('Подключения и модели', 'Connections and models')), add),
     );
     if (!connections.length)

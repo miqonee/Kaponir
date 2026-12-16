@@ -370,6 +370,7 @@ const HOP: &[&str] = &[
     "x-kaponir-document-mode",
     "x-kaponir-document-range",
     "x-kaponir-document-reason",
+    "x-kaponir-document-parts",
 ];
 
 fn forward_headers(h: &HeaderMap) -> HeaderMap {
@@ -553,16 +554,13 @@ async fn proxy_request(
             format!("request body is not JSON: {e}"),
         )
     })?;
+    drop(body);
     let settings = if crate::documents::requested_with(&headers, &json, true) {
         crate::document_settings::current(&st)?
     } else {
         None
     };
     let enabled = settings.as_ref().is_some_and(|s| s.mode != "disabled");
-    let document_mode = settings
-        .as_ref()
-        .map_or("auto", |s| s.mode.as_str())
-        .to_owned();
     let mut document = if enabled || crate::documents::requested(&headers, &json) {
         if api != Api::OpenAi || uri.query().is_some() {
             return Err(error(
@@ -578,6 +576,58 @@ async fn proxy_request(
     } else {
         None
     };
+    let mut headers = headers;
+    // Keep the original user instruction and history, never the previous wire
+    // request. Every part must pass the normal mask, stop and route checks.
+    while let Some(next) = document
+        .as_mut()
+        .and_then(crate::documents::Job::continuation)
+    {
+        if !headers.contains_key("x-kaponir-session") {
+            headers.insert(
+                "x-kaponir-session",
+                HeaderValue::from_str(&format!("document-{}", span.id))
+                    .map_err(|e| internal(e.into()))?,
+            );
+        }
+        let response = proxy_part(
+            st.clone(),
+            api,
+            uri.clone(),
+            headers.clone(),
+            json.clone(),
+            span.clone(),
+            document.take(),
+        )
+        .await?;
+        if !response.status().is_success() {
+            return Ok(response);
+        }
+        let job = next.resume(&mut json).map_err(document_error)?;
+        if crate::document_settings::current(&st)?
+            .as_ref()
+            .map(|s| s.revision)
+            != job.revision()
+        {
+            return Err(document_error(crate::documents::Failure(
+                409,
+                "document_settings_changed",
+            )));
+        }
+        document = Some(job);
+    }
+    proxy_part(st, api, uri, headers, json, span, document).await
+}
+
+async fn proxy_part(
+    st: Shared,
+    api: Api,
+    uri: Uri,
+    headers: HeaderMap,
+    mut json: Value,
+    span: Arc<Span>,
+    mut document: Option<crate::documents::Job>,
+) -> Result<Response, ApiError> {
     if api == Api::Responses {
         if uri.query().is_some() {
             return Err(error(
@@ -912,6 +962,7 @@ async fn proxy_request(
         if disclosed || title_call {
             return Err(error(StatusCode::FORBIDDEN, "document_route_denied"));
         }
+        let document_mode = job.policy_mode().to_owned();
         job.prepare(
             &mut json,
             "community",
