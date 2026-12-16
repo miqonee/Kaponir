@@ -56,6 +56,19 @@ impl Measurements {
                 .starts_with("available,")
     }
 
+    /// An unquoted whole number of seconds in an explicitly named JSON
+    /// time field. Quoted identifiers, unrelated keys and 12-digit INNs
+    /// remain eligible for the regional checks.
+    pub(super) fn epoch_seconds(&self, text: &str, start: usize, end: usize) -> bool {
+        let (before, after) = window(text, start, end);
+        end - start == 10
+            && self.epoch.is_match(before)
+            && after.trim_start().starts_with([',', '}'])
+            && text[start..end]
+                .parse::<u64>()
+                .is_ok_and(|s| (1_000_000_000..4_102_444_800).contains(&s))
+    }
+
     pub(super) fn metric_or_time(&self, text: &str, start: usize, end: usize) -> bool {
         let (before, after) = window(text, start, end);
         if before.ends_with('.') {

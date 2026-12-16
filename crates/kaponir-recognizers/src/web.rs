@@ -11,6 +11,7 @@ use crate::{
 };
 
 const ID: &str = "web";
+const CLUSTER_API: &str = "kubernetes.default.svc";
 
 pub struct Web {
     url: Regex,
@@ -153,7 +154,7 @@ fn host(
 
     // In-cluster default DNS name of the Kubernetes API, with no tenant or
     // custom namespace. Explicit corporate domains above retain precedence.
-    if lower == "kubernetes.default.svc" && lex.internal_suffixes.contains("svc.cluster.local") {
+    if lower == CLUSTER_API && lex.internal_suffixes.contains("svc.cluster.local") {
         return true;
     }
     if let Some(k) = (1..=n)
@@ -409,6 +410,56 @@ fn desktop_extension(text: &str, start: usize, end: usize, local: &str, domain: 
             == 4
 }
 
+// A Mattermost permalink contains the team slug and the opaque post ID.
+// Keep the structural /pl/ segment and following query arguments intact.
+// A known-domain substitution produced by the local review step may have
+// interrupted the host, but may not span a line boundary.
+fn post_links(text: &str, out: &mut Vec<Candidate>) {
+    use std::sync::LazyLock;
+    static LINK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"\bhttps?://(?:[a-zA-Z0-9][a-zA-Z0-9.-]{0,251}[a-zA-Z0-9](?::[0-9]{1,5})?",
+            r"|(?:[a-zA-Z0-9-]+\.)?[ \t]*\[KNOWN\][ \t]*)",
+            r"/([a-z0-9][a-z0-9-]{0,62}[a-z0-9])/pl/([a-z0-9]{26})"
+        ))
+        .expect("post link")
+    });
+    for link in LINK.captures_iter(text) {
+        let team = link.get(1).expect("team");
+        let post = link.get(2).expect("post");
+        if !text[post.end()..]
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || "?&#)'\"\x60,;]>".contains(c))
+            || !post.as_str().bytes().any(|c| c.is_ascii_alphabetic())
+            || !post.as_str().bytes().any(|c| c.is_ascii_digit())
+        {
+            continue;
+        }
+        if team
+            .as_str()
+            .split('-')
+            .any(|w| matches!(w, "example" | "sample" | "demo" | "placeholder" | "your"))
+        {
+            continue;
+        }
+        let distinct = post
+            .as_str()
+            .bytes()
+            .fold(0u64, |mask, b| mask | (1u64 << (b & 63)));
+        // Lower-case ASCII letters and decimal digits have distinct low six bits.
+        if distinct.count_ones() < 8 {
+            continue;
+        }
+        for span in [team, post] {
+            out.push(
+                Candidate::new(span.start(), span.end(), "PATH", Category::Infra, ID, 0.95)
+                    .with_evidence("chat-permalink", 0.0),
+            );
+        }
+    }
+}
+
 impl Recognizer for Web {
     fn id(&self) -> &str {
         ID
@@ -417,6 +468,9 @@ impl Recognizer for Web {
     fn analyze(&self, input: &Input<'_>, ctx: &AnalyzeCtx<'_>, out: &mut Vec<Candidate>) {
         let text = input.text;
         let lex = ctx.lexicon;
+        if text.contains("/pl/") && text.contains("://") {
+            post_links(text, out);
+        }
         let mut mail_spans = Vec::new();
 
         let dotted = text.contains('.');
@@ -465,6 +519,19 @@ impl Recognizer for Web {
                 continue;
             }
             let end = rest.start() + trim_trailing(rest.as_str());
+            // An escaped line break in an encoded log must not become
+            // part of the canonical in-cluster hostname. Keep the URL
+            // parser on the normal path so corporate-domain rules win.
+            let end = if let Some(raw) = text.get(rest.start()..end)
+                && raw
+                    .get(..CLUSTER_API.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(CLUSTER_API))
+                && matches!(&raw[CLUSTER_API.len()..], "\\n" | "\\r" | "\\r\\n" | "\\t")
+            {
+                rest.start() + CLUSTER_API.len()
+            } else {
+                end
+            };
             let body = &text[rest.start()..end];
             let auth_len = body.find(['/', '?', '#']).unwrap_or(body.len());
             let authority = &body[..auth_len];
@@ -510,7 +577,15 @@ impl Recognizer for Web {
                     .filter(|&i| hostport[i + 1..].chars().all(|c| c.is_ascii_digit()))
                     .unwrap_or(hostport.len())
             };
-            if !hostport.starts_with('[') && host_end > 0 {
+            // A bare S3 template authority is not a private DNS label.
+            // Ports, userinfo, suffixes and configured domains stay eligible.
+            let s3_placeholder = cap[1].eq_ignore_ascii_case("s3")
+                && matches!(
+                    authority,
+                    "your-bucket" | "your-s3-bucket" | "your-bucket-name"
+                )
+                && !lex.corp_domains.contains(authority);
+            if !hostport.starts_with('[') && host_end > 0 && !s3_placeholder {
                 host(lex, text, hs, hs + host_end, true, out);
             }
             if auth_len < body.len() {

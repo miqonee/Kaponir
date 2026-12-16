@@ -6,6 +6,7 @@ mod cloud;
 mod delivery;
 mod inventories;
 mod revisions;
+mod runtime;
 pub(super) use cloud::storage_bucket;
 
 const ID: &str = "infra";
@@ -79,6 +80,7 @@ impl Recognizer for Infrastructure {
         inventories::analyze(text, out);
         self.delivery.analyze(text, out);
         revisions::analyze(text, out);
+        runtime::analyze(text, out);
         if text.contains("controller-uid=") {
             for cap in self.selector.captures_iter(text) {
                 let value = cap.get(1).unwrap();

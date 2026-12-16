@@ -49,6 +49,61 @@ impl Network {
     }
 }
 
+// A 20-octet X.509 extension can look like three consecutive MACs.
+// Require the complete labelled field, and never skip an adjacent address.
+fn x509_key_identifier(text: &str, start: usize, end: usize) -> bool {
+    use kaponir_core::engine::{ceil_boundary, floor_boundary};
+    let left = ceil_boundary(text, start.saturating_sub(144));
+    let right = floor_boundary(text, (end + 64).min(text.len()));
+    let line = text[left..right].split_at(start - left);
+    let mut lines = line.0.rsplit('\n');
+    let current = lines
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches([' ', '\t']);
+    // OpenSSL emits both a single line and an indented continuation.
+    // An unrelated preceding line may never provide the label.
+    let previous = lines.next().map(|v| v.trim_matches([' ', '\t', '\r']));
+    let label = |v: &str| {
+        matches!(
+            v,
+            "X509v3 Authority Key Identifier" | "X509v3 Subject Key Identifier"
+        )
+    };
+    let value = if let Some((field, part)) = current.split_once(':')
+        && label(field)
+    {
+        part.trim_start_matches([' ', '\t'])
+    } else if line
+        .0
+        .rsplit('\n')
+        .next()
+        .is_some_and(|v| v.starts_with([' ', '\t']))
+        && previous
+            .and_then(|v| v.strip_suffix(':'))
+            .is_some_and(label)
+    {
+        current
+    } else {
+        return false;
+    };
+    let rest = line
+        .1
+        .split(['\r', '\n'])
+        .next()
+        .unwrap_or_default()
+        .trim_end();
+    let head = value.strip_prefix("keyid:").unwrap_or(value);
+    head.len() + rest.len() == 59
+        && head.bytes().chain(rest.bytes()).enumerate().all(|(i, b)| {
+            if i % 3 == 2 {
+                b == b':'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
 fn is_netmask(ip: Ipv4Addr) -> bool {
     let v = u32::from(ip);
     v != 0 && v.leading_ones() + v.trailing_zeros() == 32 && ip.octets()[0] == 255
@@ -142,6 +197,9 @@ impl Recognizer for Network {
             ""
         };
         for m in self.mac.find_iter(mac_text) {
+            if x509_key_identifier(text, m.start(), m.end()) {
+                continue;
+            }
             out.push(Candidate::new(
                 m.start(),
                 m.end(),

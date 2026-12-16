@@ -482,3 +482,447 @@ fn image_revisions_and_private_forges_have_an_explicit_role() {
         );
     }
 }
+
+// Contextual exemptions must not persist to the next value, even when
+// an identical value occurs in a different field of the same document.
+#[test]
+fn same_number_as_epoch_and_identifier() {
+    let e = engine();
+    let input = r#"{"created":1672531205,"inn":1672531205}"#;
+    let value = "1672531205";
+    let masks = roundtrip(&e, input);
+    assert_eq!(
+        masks
+            .iter()
+            .filter(|(k, v)| k == "INN" && v == value)
+            .count(),
+        1
+    );
+    for t in [
+        r#"{"created_at":1672531205}"#,
+        r#"{"data":true,"timestamp" : 1672531205 }"#,
+    ] {
+        boundaries(&e, t, &[], &[value]);
+    }
+    for t in [
+        r#"{"updated":"1672531205"}"#,
+        r#"{"created_by":1672531205}"#,
+        r#"{"inn":1672531205}"#,
+        r#"{"created":1672531205"#,
+    ] {
+        exact(&roundtrip(&e, t), "INN", value);
+    }
+}
+
+#[test]
+fn version_list_requires_siblings_and_keeps_cards() {
+    let e = engine();
+    let first = "1672531200009";
+    let second = "1672531200017";
+    let t = format!(
+        "Данные 📁\r\ncache-{first}.bin\r\ncache-{second}.bin\r\ncache.bin\r\ncard: 4539148803436467"
+    );
+    boundaries(&e, &t, &["4539148803436467"], &[first, second]);
+    for text in [
+        format!("cache-{first}.bin"),
+        format!("cache-{first}.bin\ncache-{first}.bin\ncache.bin"),
+        format!("cache-{first}.bin\ncache-{second}.bin\ncloud.bin"),
+        format!("cache-{first}.bin\n# data\ncache-{second}.bin\ncache.bin"),
+        format!("cache-{first}.bin\ncache-{second}.dat\ncache.bin"),
+        format!("cache-{first}.bin\ncache-{second}.bin"),
+    ] {
+        exact(&roundtrip(&e, &text), "CARD", first);
+    }
+}
+
+#[test]
+fn x509_field_is_not_three_macs() {
+    let e = engine();
+    let id = "00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13";
+    let addr = "01:23:45:67:89:AB";
+    for field in [
+        "X509v3 Authority Key Identifier: keyid:",
+        "X509v3 Subject Key Identifier: ",
+    ] {
+        let t = format!("🔎 сертификат\r\n   {field}{id}\r\nmac: {addr}");
+        boundaries(&e, &t, &[addr], &[id]);
+        exact(&roundtrip(&e, &format!("{field}{addr}")), "MAC", addr);
+    }
+    let m = roundtrip(
+        &e,
+        &format!("X509v3 Authority Key Identifier: keyid:{id}\nMAC: 00:01:02:03:04:05"),
+    );
+    assert_eq!(m.iter().filter(|(k, _)| k == "MAC").count(), 1);
+    exact(
+        &roundtrip(&e, &format!("Data: {id}")),
+        "MAC",
+        "00:01:02:03:04:05",
+    );
+}
+
+#[test]
+fn pure_variable_paths_are_local_to_the_bucket_flag() {
+    let e = engine();
+    for value in [
+        "$APP_BUCKET/$S_PREFIX",
+        "$BUCKET_NAME/$S3_PREFIX/",
+        "$NAME/$SECOND/",
+    ] {
+        let t = format!("client --password=Ff7?0d_X1t! --bucket {value}\n--bucket loki-home-73");
+        boundaries(&e, &t, &["Ff7?0d_X1t!", "loki-home-73"], &[value]);
+    }
+    exact(
+        &roundtrip(&e, "--bucket $NAME/secret-work/"),
+        "BUCKET",
+        "$NAME/secret-work/",
+    );
+    exact(
+        &roundtrip(&e, "--bucket literal-west-82"),
+        "BUCKET",
+        "literal-west-82",
+    );
+}
+
+#[test]
+fn technical_option_is_not_a_person() {
+    let e = engine();
+    for t in [
+        "The DR Application is ready. DR. With the changes",
+        "The DR Application has one error. MR. With an update",
+        "X. It's important\nC. Minimal: choose yes",
+        "X. It’s clear.",
+    ] {
+        boundaries(&e, t, &[], &[t]);
+    }
+    let m = roundtrip(
+        &e,
+        "MR. With Jones is our client. DR. Will Smith works here.",
+    );
+    exact(&m, "LNAME", "Jones");
+    exact(&m, "LNAME", "Smith");
+    exact(
+        &roundtrip(&e, "X. It’s clear. T. Reed will reply."),
+        "LNAME",
+        "Reed",
+    );
+}
+
+#[test]
+fn canonical_cluster_endpoint_ends_before_escaped_separator() {
+    let e = engine();
+    for tail in [r"\n", r"\r\n", r"\t", r"\r"] {
+        let t = format!("https://kubernetes.default.svc{tail} https://api.blue.corp.internal");
+        boundaries(&e, &t, &["corp"], &["kubernetes.default.svc"]);
+    }
+}
+
+#[test]
+fn deployment_and_daemon_records_have_roles() {
+    let e = engine();
+    for (input, value, kind) in [
+        (
+            "Nov 19 06:34:12 ridge-09 agent[147]: rotated",
+            "ridge-09",
+            "HOST",
+        ),
+        (
+            "<54>Sep  6 00:23:10 west-24 rsync[4]: ok",
+            "west-24",
+            "HOST",
+        ),
+        (
+            "aws s3 cp ./archive.zip s3://orbital-bay-32/out",
+            "orbital-bay-32",
+            "BUCKET",
+        ),
+        (
+            "aws --endpoint-url https://store.example.org s3 sync s3://cloudcake-74/in ./",
+            "cloudcake-74",
+            "BUCKET",
+        ),
+        (
+            " access_log /var/log/nginx/analytics_27.log analytics_27;",
+            "/var/log/nginx/analytics_27.log",
+            "PATH",
+        ),
+    ] {
+        exact(&roundtrip(&e, input), kind, value);
+    }
+    for sep in ["\n", "\r\n", r"\n"] {
+        let t = format!(
+            "spec:{sep}  project: dev-nebula-four{sep}  sources:{sep}    - ok{sep}  destination:{sep}    name: cloudy-west{sep}    namespace: dev-nebula-qa"
+        );
+        let m = roundtrip(&e, &t);
+        exact(&m, "PROJ", "dev-nebula-four");
+        exact(&m, "HOST", "cloudy-west");
+    }
+    for t in [
+        "Nov 19 27:12:13 ridge-09 service[144]: bad clock",
+        "Nov 19 06:34:12 example-09 agent[147]: rotated",
+        "Nov 19 06:34:12 ridge-09 agent: no pid",
+        "spec:\n  project: demo\n  source:",
+        "no-spec:\n  project: dev-nebula-four\n  source:",
+        "destination:\n  name: in-cluster\n  namespace: dev-nebula-qa",
+        "name: cloudy-west\nnamespace: dev-nebula-qa",
+        "aws s3 cp ./archive.zip s3://your-bucket-91/out",
+        "📓 s3://orbital-bay-32/out",
+        "access_log /var/log/nginx/analytics_27.log combined;",
+    ] {
+        absent(
+            &e,
+            t,
+            &[
+                "syslog-host",
+                "deployment-destination",
+                "deployment-spec",
+                "s3-transfer",
+                "named-access-log",
+            ],
+        );
+    }
+}
+
+#[test]
+fn post_links_protect_components_without_joining_them() {
+    let e = engine();
+    let post = "7jkmiw46op5m9q23cz0f6pd24s";
+    for host in ["chat.acorn.invalid", "chat. [KNOWN] ", "[KNOWN]"] {
+        let s = format!("https://{host}/onyx-20/pl/{post}");
+        let m = roundtrip(&e, &s);
+        exact(&m, "PATH", "onyx-20");
+        exact(&m, "PATH", post);
+        boundaries(&e, &s, &["onyx-20", post], &["/pl/", "https://"]);
+        boundaries(
+            &e,
+            &format!("{s}?password=Ff7?0d_X1t!"),
+            &["onyx-20", post, "Ff7?0d_X1t!"],
+            &["/pl/"],
+        );
+    }
+    for url in [
+        format!("https://example.org/your-team/pl/{post}"),
+        format!("https://chat.acorn.invalid/onyx-20/pl/{post}7"),
+        format!("https://chat.acorn.invalid/onyx-20/posts/{post}"),
+        format!("https://chat.acorn.invalid/onyx-20/pl/{post}/more"),
+        format!("https://chat.\n[KNOWN]/onyx-20/pl/{post}"),
+        "https://chat.acorn.invalid/onyx-20/pl/aaaaaaaaaaaaa2222222222222".to_string(),
+    ] {
+        absent(&e, &url, &["chat-permalink"]);
+    }
+}
+
+#[test]
+fn three_line_login_only_protects_an_intact_record() {
+    let e = engine();
+    for input in [
+        "Тест 🚦\n7: https://portal.lab.invalid/\n8: snow_admin\n9: Mn7!rrPL\n",
+        "https://portal.lab.invalid:7443/signin\r\nsnow_admin\r\nMn7!rrPL",
+        "3: https:// [KNOWN] -east. [KNOWN] .invalid/\r\n4: snow_admin\r\n5: Mn7!rrPL\r\n",
+    ] {
+        let m = roundtrip(&e, input);
+        exact(&m, "USER", "snow_admin");
+        exact(&m, "SECRET", "Mn7!rrPL");
+        boundaries(&e, input, &["snow_admin", "Mn7!rrPL"], &["https://"]);
+    }
+    for text in [
+        "7: https://portal.lab.invalid/\n8: snow_admin\n10: Mn7!rrPL",
+        "1: https://portal.lab.invalid/\n2: snow_admin\nMt6!rrPL",
+        "https://portal.lab.invalid/ page title\nsnow_admin\nMn7!rrPL",
+        "https://example.org\nManual\nChapter1!",
+        "https://example.org\nproject\nRelease1!",
+        "https://portal.lab.invalid/\nsnow_admin\n$PASS_REF",
+        "https://portal.lab.invalid/\nsnow_admin\n2026-12-31",
+        "http://invalid../\nhelp\nPass42!x",
+        "https://portal.lab.invalid/\nsnow_admin\n\nMn7!rrPL",
+        "https://portal.lab.invalid/\nsnow_admin\nAnother line",
+        "https://portal.lab.invalid/\nsnow_admin\nMn7!rrPL ok",
+        "https://portal.lab.invalid/\nsnow_admin",
+    ] {
+        absent(&e, text, &["endpoint-login", "endpoint-login-password"]);
+    }
+}
+
+#[test]
+fn same_password_remains_a_secret_in_the_next_field() {
+    let e = engine();
+    let text = "https://panel.lab.invalid/\r\nnight_qa\r\nMt8!rrPL\r\npassword=Mt8!rrPL";
+    boundaries(&e, text, &["night_qa", "Mt8!rrPL"], &["password="]);
+    let pair = "https://panel.lab.invalid/\r\nnight_qa\r\nMt8!rrPL\r\nhttps://app.lab.invalid/signin\r\nother_qa\r\nQt5!U2lo";
+    boundaries(
+        &e,
+        pair,
+        &["night_qa", "Mt8!rrPL", "other_qa", "Qt5!U2lo"],
+        &["https://"],
+    );
+}
+
+#[test]
+fn shell_metadata_does_not_carry_to_the_password_field() {
+    let e = engine();
+    let id = "sh_8hVxwZS9EqnCtP2vQ7LbX43D9H";
+    let input = format!(
+        "<background-result kind=\"shell\" id=\"{id}\" state=\"completed\" command=\"pwd\">\npassword={id}"
+    );
+    let m = roundtrip(&e, &input);
+    assert_eq!(
+        m.iter()
+            .filter(|(kind, v)| kind == "SECRET" && v == id)
+            .count(),
+        1
+    );
+    exact(&roundtrip(&e, &format!("password={id}")), "SECRET", id);
+}
+
+#[test]
+fn certificate_continuation_must_be_complete_and_indented() {
+    let e = engine();
+    let id = "44:01:24:12:0A:87:A4:F7:01:2C:33:49:8A:39:41:0E:7B:4A:37:D4";
+    let addr = "44:01:24:12:0A:87";
+    let valid = format!("X509v3 Authority Key Identifier:\r\n   keyid:{id}\nMAC: {addr}");
+    let m = roundtrip(&e, &valid);
+    assert_eq!(m.iter().filter(|(k, _)| k == "MAC").count(), 1);
+    for t in [
+        format!("X509v3 Authority Key Identifier:\n   {addr}"),
+        format!("X509v3 Subject Key Identifier:\n{id}"),
+        format!("X509v3 Subject Key Identifier:\n\n   {id}"),
+        format!("X509v3 Subject Key Identifier:\n   {id}:AF"),
+    ] {
+        exact(&roundtrip(&e, &t), "MAC", addr);
+    }
+}
+
+#[test]
+fn a_storage_template_has_no_effect_on_real_destinations() {
+    let e = engine();
+    for x in ["your-bucket", "your-s3-bucket", "your-bucket-name"] {
+        let s = format!("aws s3 cp ./local s3://{x}/in/");
+        boundaries(&e, &s, &[], &[x]);
+    }
+    boundaries(
+        &e,
+        "aws s3 cp ./local s3://voyager-store-71/out",
+        &["voyager-store-71"],
+        &["/out"],
+    );
+    exact(&roundtrip(&e, "https://your-bucket/in/"), "HOST", "your");
+}
+
+#[test]
+fn russian_counts_and_operator_roles_are_not_global_exemptions() {
+    let e = engine();
+    for (t, open) in [
+        ("### 4. Найдено несколько архивов", "архивов"),
+        ("У админов обновили права", "админов"),
+        ("Образец:\nПрогрев кэша:\nи повтор", "Прогрев"),
+    ] {
+        boundaries(&e, t, &[], &[open]);
+    }
+    exact(&roundtrip(&e, "Фамилия: Иванов"), "LNAME", "Иванов");
+    let m = roundtrip(&e, "### 3. Проверили несколько записей. Иван Петров");
+    exact(&m, "LNAME", "Петров");
+    exact(&m, "FNAME", "Иван");
+}
+
+#[test]
+fn paired_file_references_require_a_matching_number_and_prefix() {
+    let e = engine();
+    let first = "КНД ведомость 73519812406.pdf";
+    let next = "КНД выписка расчетная 73519812406.pdf";
+    let t = format!("Отчёты 📁\r\n{first}\r\n{next}\r\n");
+    let m = roundtrip(&e, &t);
+    exact(&m, "PATH", first);
+    exact(&m, "PATH", next);
+    for other in [
+        first,
+        "АБВ выписка 73519812406.pdf",
+        "КНД выписка 73519812407.pdf",
+        "КНД выписка 73519812406.csv",
+        "\nКНД выписка 73519812406.pdf",
+    ] {
+        absent(
+            &e,
+            &format!("{first}\n{other}"),
+            &["paired-reference-documents"],
+        );
+    }
+}
+#[test]
+fn quoted_deployments_need_a_related_object_in_the_same_excerpt() {
+    let e = engine();
+    let tick = '\x60';
+    let name = "cobalt-prod-river";
+    let input = format!(
+        "Application in values.yaml chart {tick}cobalt-prod{tick}, alias {tick}{name}{tick}."
+    );
+    exact(&roundtrip(&e, &input), "PROJ", name);
+    for s in [
+        input.replace("cobalt-prod\x60,", "cobalt-qa\x60,"),
+        input.replace("chart", "description"),
+        input.replace(".yaml", ".php"),
+        input.replace("cobalt", "demo"),
+        input.replace("Application", "Example"),
+    ] {
+        absent(&e, &s, &["deployment-in-notes"]);
+    }
+}
+
+#[test]
+fn a_documentation_heading_only_qualifies_its_own_three_lines() {
+    let e = engine();
+    for (record, label, status) in [
+        (
+            "https://portal.lab.invalid/docs\nreference\nChangeLog79!",
+            "reference",
+            "ChangeLog79!",
+        ),
+        (
+            "Public tool manual\r\nhttps://portal.lab.invalid/auth\r\nclient_utility\r\nRetrying11!",
+            "client_utility",
+            "Retrying11!",
+        ),
+        (
+            "Пример вывода инструмента:\nhttps://portal.lab.invalid/jobs\nrunner_job\nCompleted38!",
+            "runner_job",
+            "Completed38!",
+        ),
+    ] {
+        boundaries(&e, record, &[], &[label, status]);
+        let more = format!("{record}\npassword={status}");
+        let masked = roundtrip(&e, &more);
+        assert_eq!(
+            masked
+                .iter()
+                .filter(|(k, v)| k == "SECRET" && v == status)
+                .count(),
+            1
+        );
+    }
+    for (record, value) in [
+        (
+            "https://portal.lab.invalid/auth\nsdk_core\nBuild22!",
+            "Build22!",
+        ),
+        (
+            "https://portal.lab.invalid/auth\nreference\nChangeLog79!",
+            "ChangeLog79!",
+        ),
+        (
+            "https://portal.lab.invalid/docs\nreference\nKw7!Rxx8",
+            "Kw7!Rxx8",
+        ),
+        (
+            "User credentials:\nhttps://portal.lab.invalid/docs\nreference\nChangeLog79!",
+            "ChangeLog79!",
+        ),
+        (
+            "Учётные данные:\nhttps://portal.lab.invalid/login\nManual\nChapter1!",
+            "Chapter1!",
+        ),
+        (
+            "Sample output\nother text\nhttps://portal.lab.invalid/auth\nclient_utility\nRetrying11!",
+            "Retrying11!",
+        ),
+    ] {
+        exact(&roundtrip(&e, record), "SECRET", value);
+    }
+}

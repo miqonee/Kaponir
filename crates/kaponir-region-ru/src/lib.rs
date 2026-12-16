@@ -100,6 +100,7 @@ pub struct RuRecognizer {
 }
 
 mod contracts;
+mod documents;
 mod measurements;
 
 impl Default for RuRecognizer {
@@ -141,6 +142,7 @@ impl Recognizer for RuRecognizer {
     fn analyze(&self, input: &Input<'_>, _ctx: &AnalyzeCtx<'_>, out: &mut Vec<Candidate>) {
         let text = input.text;
         self.contracts.analyze(text, out);
+        documents::analyze(text, out);
         let numbers: Vec<(usize, usize, Vec<u8>)> = self
             .number
             .find_iter(text)
@@ -162,14 +164,21 @@ impl Recognizer for RuRecognizer {
                 9 if d[0] == 0 && d[1] == 4 && !self.measurements.fractional_time(text, s, e) => {
                     out.push(c("BIK", Category::Financial, 0.4, "bik-format"))
                 }
-                10 if inn_valid(d) && !self.measurements.capacity(text, s, e) => {
+                10 if inn_valid(d)
+                    && !self.measurements.capacity(text, s, e)
+                    && !self.measurements.epoch_seconds(text, s, e) =>
+                {
                     out.push(c("INN", Category::Identity, 0.35, "inn-checksum"))
                 }
                 12 if inn_valid(d) => out.push(c("INN", Category::Identity, 0.6, "inn-checksum")),
                 11 if snils_valid(d) => {
                     out.push(c("SNILS", Category::Identity, 0.4, "snils-checksum"))
                 }
-                13 | 15 if ogrn_valid(d) && !self.measurements.metric_or_time(text, s, e) => {
+                13 | 15
+                    if ogrn_valid(d)
+                        && !self.measurements.metric_or_time(text, s, e)
+                        && !kaponir_core::recognizer::timestamped_listing(text, s, e) =>
+                {
                     out.push(c("OGRN", Category::Financial, 0.45, "ogrn-checksum"))
                 }
                 20 => {
@@ -276,7 +285,7 @@ impl RegionRu {
             info: PackInfo {
                 id: ID.into(),
                 kind: PackKind::Region,
-                version: "0.1.0".into(),
+                version: "5.1.0".into(),
                 api_version: kaponir_core::PACK_API_VERSION,
                 scripts: vec![],
                 license: "Apache-2.0".into(),

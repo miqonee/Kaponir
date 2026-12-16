@@ -86,6 +86,12 @@ impl KeyValue {
         if !hard && matches!(kind, "BUCKET" | "USER") && example_binding(text, kind, start, end) {
             return;
         }
+        // Shell bucket paths may consist entirely of references. Only the
+        // unquoted flag is eligible. Mixed paths, defaults and credentials stay
+        // under their normal detectors, even on the same command line.
+        if kind == "BUCKET" && !hard && !quoted && bucket_variables(text, start, end) {
+            return;
+        }
         let placeholder = if hard && (quoted || value.len() < 3) {
             credential_placeholder(value)
         } else {
@@ -96,6 +102,37 @@ impl KeyValue {
         }
         out.push(key_candidate(key, kind, start, end));
     }
+}
+
+fn bucket_variables(text: &str, start: usize, end: usize) -> bool {
+    let value = &text[start..end];
+    if !value.starts_with('$') || !text[end..].chars().next().is_none_or(char::is_whitespace) {
+        return false;
+    }
+    let prefix = text[..start].trim_end_matches([' ', '\t']);
+    let Some(before) = prefix.strip_suffix("--bucket") else {
+        return false;
+    };
+    if !before.chars().next_back().is_none_or(char::is_whitespace) || prefix.len() == start {
+        return false;
+    }
+    value
+        .strip_suffix('/')
+        .unwrap_or(value)
+        .split('/')
+        .all(|component| {
+            let Some(name) = component.strip_prefix('$') else {
+                return false;
+            };
+            let name = name
+                .strip_prefix('{')
+                .and_then(|x| x.strip_suffix('}'))
+                .unwrap_or(name);
+            name.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+                && name
+                    .bytes()
+                    .all(|ch| ch.is_ascii_uppercase() || ch == b'_' || ch.is_ascii_digit())
+        })
 }
 
 fn getter_reference(value: &str) -> bool {

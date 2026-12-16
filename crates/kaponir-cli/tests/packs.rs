@@ -13,6 +13,23 @@ fn engine() -> Engine {
     build_engine(&cfg, load_packs(&cfg).unwrap(), &[], [3; 32], None).unwrap()
 }
 
+// The catalog includes disabled builtins. Independently installed
+// directories carry their own versions and are outside this release.
+#[test]
+fn builtin_dictionaries_share_the_fast_detector_release() {
+    let expected = "5.1.0";
+    for id in kaponir_packs::builtin_ids()
+        .into_iter()
+        .chain(["region-ru"])
+    {
+        let pack = kaponir_cli::builtin_pack(id).unwrap();
+        let info = pack.info();
+        assert_eq!(info.id, id);
+        assert_eq!(info.version, expected, "outdated builtin {id}");
+        assert_eq!(info.api_version, kaponir_core::PACK_API_VERSION);
+    }
+}
+
 fn corpus(pack: &str) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../packs")

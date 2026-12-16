@@ -7,6 +7,8 @@ use regex::Regex;
 
 use crate::word_bounded;
 
+mod records;
+
 const ID: &str = "secrets";
 const RSA_END: &str = "-----END RSA PRIVATE KEY-----";
 const PASSWORD_SPECIALS: &str = "!@#$%^&*+~?";
@@ -342,6 +344,7 @@ impl Recognizer for Secrets {
 
     fn analyze(&self, input: &Input<'_>, ctx: &AnalyzeCtx<'_>, out: &mut Vec<Candidate>) {
         let text = input.text;
+        records::analyze(text, out);
         let metadata: Vec<_> = self
             .public_metadata
             .find_iter(text)

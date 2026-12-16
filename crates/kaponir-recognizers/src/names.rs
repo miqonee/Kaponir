@@ -224,6 +224,27 @@ fn title_before(text: &str, title: &Word, next: &Word, lex: &Lexicon) -> bool {
     {
         return false;
     }
+    // In a deployment description, DR can be an acronym rather than
+    // the honorific. Require the article and the grammar of an object.
+    if word == "DR"
+        && !gap.starts_with('.')
+        && (before.ends_with("The ") || before.ends_with("the "))
+        && &text[next.start..next.end] == "Application"
+        && [" is ", " has ", " was "]
+            .iter()
+            .any(|v| text[next.end..].starts_with(v))
+    {
+        return false;
+    }
+    if matches!(word, "DR" | "MR")
+        && gap.starts_with('.')
+        && &text[next.start..next.end] == "With"
+        && [" the ", " a ", " an "]
+            .iter()
+            .any(|s| text[next.end..].starts_with(s))
+    {
+        return false;
+    }
     // Technical acronyms at a sentence break, e.g. "merge the MR. The build ...".
     // Keep normal honorifics and multiword names such as "MR. Will Smith".
     !(matches!(word, "MR" | "DR")
@@ -324,6 +345,58 @@ fn alias_table(text: &str, a: usize, b: usize) -> bool {
             == 3
 }
 
+// Russian genitive plurals in counts can share the ending of a surname.
+// Only reduce a single untitled candidate. Capitalised names, initials and
+// name pairs are ineligible for the count and operator-role checks.
+fn russian_technical_phrase(text: &str, w: &Word) -> bool {
+    let value = &text[w.start..w.end];
+    if !value.ends_with("ов") && !value.ends_with("ев") {
+        return false;
+    }
+    if matches!(value, "Прогрев" | "Разогрев" | "Перегрев" | "Нагрев")
+    {
+        return [" кэша:", " кеша:", " базы:", " ядра:", " памяти:"]
+            .iter()
+            .any(|v| text[w.end..].starts_with(v));
+    }
+    if !matches!(w.tok, Tok::Lower) || !value.chars().all(|c| matches!(c, 'а'..='я' | 'ё')) {
+        return false;
+    }
+    let left = &text[..w.start];
+    let after_word = |phrase: &str| {
+        left.strip_suffix(phrase)
+            .is_some_and(|s| !s.ends_with(char::is_alphanumeric) && !s.ends_with('_'))
+    };
+    if matches!(
+        value,
+        "админов"
+            | "разрабов"
+            | "девопсов"
+            | "юзеров"
+            | "тимлидов"
+            | "тестеров"
+            | "девелов"
+            | "джунов"
+    ) {
+        return ["у ", "У ", "для ", "Для ", "от ", "От "]
+            .iter()
+            .any(|q| after_word(q));
+    }
+    if !["несколько ", "Несколько ", "сколько ", "Сколько "]
+        .iter()
+        .any(|q| after_word(q))
+    {
+        return false;
+    }
+    // Require a nearby Markdown heading or a numbered checklist.
+    let at = left.char_indices().nth_back(99).map_or(0, |(i, _)| i);
+    let line = left[at..].rsplit(['\n', '\r']).next().unwrap_or_default();
+    line.contains("## ")
+        || line.trim_start().split_once(". ").is_some_and(|(n, _)| {
+            !n.is_empty() && n.len() <= 3 && n.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
 fn lower_technical_word(text: &str, w: &Word) -> bool {
     let after = &text[w.end..];
     match &text[w.start..w.end] {
@@ -359,6 +432,23 @@ fn is_technical_heading(text: &str, ws: &[Word]) -> bool {
     let left = &text[..ws[0].start];
     let word = &text[ws[1].start..ws[1].end];
     let tail = &text[ws[1].end..];
+    // An isolated variable at a sentence boundary and a lettered
+    // technical option can both resemble an initial followed by a surname.
+    if word == "It" && (tail.starts_with("'s ") || tail.starts_with("’s ")) {
+        return true;
+    }
+    if matches!(word, "Minimal" | "Recommended" | "Advanced" | "Optional")
+        && tail
+            .strip_prefix(": ")
+            .is_some_and(|s| s.starts_with(char::is_lowercase))
+        && left
+            .trim_end_matches([' ', '\t'])
+            .chars()
+            .next_back()
+            .is_none_or(|c| "\n\r.!?".contains(c))
+    {
+        return true;
+    }
     if (matches!(word, "На" | "Для" | "При")
         && ["узле ", "сервере ", "хосте "]
             .iter()
@@ -601,7 +691,8 @@ impl Names {
         );
         if !title && !initials && ws.len() == 1 {
             let word = &ws[0];
-            if word.tok == Tok::Lower && lower_technical_word(text, word)
+            if russian_technical_phrase(text, word)
+                || word.tok == Tok::Lower && lower_technical_word(text, word)
                 || word.end - word.start <= 3
                     && in_generated_array(&text[..word.start], &text[word.end..])
                 || &text[word.start..word.end] == "Галочка"

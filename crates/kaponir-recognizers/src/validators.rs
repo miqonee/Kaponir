@@ -64,6 +64,9 @@ fn card_prefix(d: &[u8]) -> bool {
 fn numeric_metadata(text: &str, m: regex::Match<'_>) -> bool {
     let prefix = &text[..m.start()];
     let tail = &text[m.end()..];
+    if kaponir_core::recognizer::timestamped_listing(text, m.start(), m.end()) {
+        return true;
+    }
     if prefix.ends_with("/session-")
         && m.len() == 19
         && m.as_str()
