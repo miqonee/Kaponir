@@ -1500,7 +1500,9 @@ mod tests {
             "raw occurrence disappeared when another member entered the group"
         );
         let exact_raw = client
-            .get(format!("{url}?status=pending&keys=learning:learning:entry:raw"))
+            .get(format!(
+                "{url}?status=pending&keys=learning:learning:entry:raw"
+            ))
             .send()
             .await
             .unwrap()
@@ -1509,7 +1511,10 @@ mod tests {
             .json::<Value>()
             .await
             .unwrap();
-        assert_eq!(row("pending after close attempt", &exact_raw, raw)["state"], "pending");
+        assert_eq!(
+            row("pending after close attempt", &exact_raw, raw)["state"],
+            "pending"
+        );
         let legacy = url.strip_suffix("/review").unwrap().to_owned() + "/learning/";
         for action in ["reject", "keep"] {
             let refused = client
