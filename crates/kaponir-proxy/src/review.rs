@@ -172,7 +172,7 @@ pub(crate) fn active_rules(st: &crate::State) -> anyhow::Result<ActiveRules> {
 
 pub(crate) fn pending_count(st: &Shared, rules: &ActiveRules) -> anyhow::Result<usize> {
     st.with_vault(|_, v| {
-        let mut values = learning::pending_values(v, rules)?;
+        let mut values = learning::pending_values(v, rules, st.learning.snapshot().revision)?;
         for row in v.journal(Some("open"), i64::MAX as usize)? {
             let (context, span) =
                 coverage::detector_context(Some(row.count), &row.context, row.context_span);
@@ -219,7 +219,7 @@ fn detector_item(row: &kaponir_vault::JournalRow) -> anyhow::Result<Value> {
     Ok(item)
 }
 
-fn learning_item(mut entry: Value) -> Value {
+pub(crate) fn learning_item(mut entry: Value) -> Value {
     entry["key"] = json!(format!(
         "learning:{}",
         entry["id"].as_str().unwrap_or_default()
@@ -327,12 +327,107 @@ fn excerpt_signature(item: &Value) -> String {
     .to_string()
 }
 
-// Single and bulk decisions use the same projection as browsing without rereading unrelated excerpts.
+/// Only a tracked pending item needs extra read-time evidence. Keep the
+/// optimized sparse listing path for every ordinary row without a receipt.
+pub(crate) fn project_for_listing(
+    v: &kaponir_vault::SqliteVault,
+    item: &mut Value,
+    rules: &ActiveRules,
+    revision: u64,
+) -> anyhow::Result<()> {
+    project_listing_batch(v, std::slice::from_mut(item), rules, revision)
+}
+
+pub(crate) fn project_listing_batch(
+    v: &kaponir_vault::SqliteVault,
+    rows: &mut [Value],
+    rules: &ActiveRules,
+    revision: u64,
+) -> anyhow::Result<()> {
+    let tracked: HashSet<_> = rows
+        .iter()
+        .filter(|row| remember::observes_finding(row))
+        .filter_map(|row| row["key"].as_str())
+        .collect();
+    let load = |kind: &str, prefix: &str| -> anyhow::Result<HashMap<String, Value>> {
+        if tracked.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let data = if tracked.len() > 32 && v.app_record_count(kind)? <= tracked.len() {
+            v.app_records_matching(kind, |id| {
+                id.strip_prefix(prefix)
+                    .is_some_and(|key| tracked.contains(key))
+            })?
+        } else {
+            let mut data = Vec::new();
+            for key in &tracked {
+                let id = format!("{prefix}{key}");
+                if let Some(bytes) = v.app_record(&id)? {
+                    data.push((id, bytes));
+                }
+            }
+            data
+        };
+        data.into_iter()
+            .map(|(id, bytes)| Ok((id, serde_json::from_slice(&bytes)?)))
+            .collect()
+    };
+    let mut recs = load("review-recommendation", "review-rec:")?;
+    let mut declined = load("review-declined", "review-declined:")?;
+    for item in rows {
+        let remembered = remember::observes_finding(item);
+        rules.project(item);
+        if remembered {
+            let key = item["key"].as_str().unwrap_or_default().to_owned();
+            attach_proposal(
+                item,
+                revision,
+                recs.remove(&format!("review-rec:{key}")),
+                declined.remove(&format!("review-declined:{key}")),
+            );
+            remember::project_finding(v, item)?;
+        }
+    }
+    Ok(())
+}
+
+/// Protect the legacy per-entry endpoint as well as the main Findings actions.
+pub(crate) fn learning_repeat_needs_inspection(
+    st: &crate::State,
+    entry: Value,
+) -> anyhow::Result<bool> {
+    let mut item = learning_item(entry);
+    if !remember::observes_finding(&item) {
+        return Ok(false);
+    }
+    let rules = active_rules(st)?;
+    st.with_vault(|_, v| {
+        project_for_listing(v, &mut item, &rules, st.learning.snapshot().revision)?;
+        Ok(item["repeat_review"] == "requires_review")
+    })
+}
+
+// Automatic policies keep the pre-existing classification. Only manual
+// actions opt into the new per-event read projection for that one finding.
+fn operator_action_item(st: &Shared, origin: &str, id: &str) -> anyhow::Result<Option<Value>> {
+    action_item_with_receipt(st, origin, id, true)
+}
+
 fn action_item(st: &Shared, origin: &str, id: &str) -> anyhow::Result<Option<Value>> {
+    action_item_with_receipt(st, origin, id, false)
+}
+
+fn action_item_with_receipt(
+    st: &Shared,
+    origin: &str,
+    id: &str,
+    show_repeat: bool,
+) -> anyhow::Result<Option<Value>> {
     let item = st.with_vault(|_, v| raw_finding(v, origin, id))?;
     let Some(mut item) = item else {
         return Ok(None);
     };
+    let remembered = show_repeat && remember::observes_finding(&item);
     active_rules(st)?.project(&mut item);
     let key = format!("{origin}:{id}");
     attach_proposal(
@@ -341,6 +436,9 @@ fn action_item(st: &Shared, origin: &str, id: &str) -> anyhow::Result<Option<Val
         read(st, &format!("review-rec:{key}"))?,
         read(st, &format!("review-declined:{key}"))?,
     );
+    if remembered {
+        st.with_vault(|_, v| remember::project_finding(v, &mut item))?;
+    }
     Ok(Some(item))
 }
 
@@ -484,7 +582,9 @@ fn enrich(st: &Shared, all: &mut [Value], subset: bool, rules: &ActiveRules) -> 
                 records("review-deferred", "review-deferred")?,
             ))
         })?;
+    let mut tracked = Vec::new();
     for item in &mut *all {
+        let remembered = remember::observes_finding(item);
         rules.project(item);
         let key = item["key"].as_str().unwrap().to_owned();
         attach_proposal(
@@ -496,11 +596,27 @@ fn enrich(st: &Shared, all: &mut [Value], subset: bool, rules: &ActiveRules) -> 
         if let Some(decision) = decisions.remove(&format!("review-decision:{key}")) {
             item["decision"] = decision;
         }
-        if needs_decision(item)
+        if remembered {
+            tracked.push(item);
+        } else if needs_decision(item)
             && let Some(record) = deferred.remove(&format!("review-deferred:{key}"))
         {
             item["deferred_at"] = record["created"].clone();
         }
+    }
+    if !tracked.is_empty() {
+        st.with_vault(|_, v| {
+            for row in &mut tracked {
+                remember::project_finding(v, row)?;
+                if needs_decision(row)
+                    && let Some(record) = deferred
+                        .remove(&format!("review-deferred:{}", row["key"].as_str().unwrap()))
+                {
+                    row["deferred_at"] = record["created"].clone();
+                }
+            }
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -514,6 +630,7 @@ fn page_details(st: &Shared, rows: &mut [Value]) -> anyhow::Result<()> {
         for item in rows {
             if let Some(object) = item.as_object_mut() {
                 object.remove("review_ingress");
+                object.remove("review_evidence");
             }
             // Display-only path groups already carry the original representative signature.
             if item["path_group"].is_object() {
@@ -737,6 +854,7 @@ pub(crate) fn traffic_summary(st: &Shared) -> Value {
     snapshot
 }
 pub(crate) fn event_detail(st: &Shared, mut event: crate::traffic::Event) -> Value {
+    event.review_memory.clear();
     event.mark_legacy_images();
     if let Some(hit) = &mut event.stop_phrase {
         crate::stop_phrases::fill_legacy_name(st, hit);
@@ -1100,7 +1218,7 @@ fn finding_group_key(item: &Value) -> (&str, &str, &str, Scope, Option<&str>) {
 
 // Share the list's identity with the read-only comparison. The value is exact;
 // only the resolved DNS host is case-insensitive. Write validation is separate.
-fn display_group_key(item: &Value) -> (&str, &str, &str, Scope, Option<String>) {
+fn display_group_key(item: &Value) -> (&str, &str, &str, Scope, Option<String>, bool) {
     let (value, origin, kind, scope, domain) = finding_group_key(item);
     (
         value,
@@ -1108,6 +1226,7 @@ fn display_group_key(item: &Value) -> (&str, &str, &str, Scope, Option<String>) 
         kind,
         scope,
         domain.map(str::to_ascii_lowercase),
+        item["repeat_review"] == "requires_review",
     )
 }
 
@@ -1120,13 +1239,14 @@ fn group_values(rows: Vec<Value>) -> Vec<Value> {
             groups.push(row);
             continue;
         }
-        let (value, origin, kind, scope, domain) = display_group_key(&row);
+        let (value, origin, kind, scope, domain, repeat_risk) = display_group_key(&row);
         let group_key = (
             value.to_owned(),
             origin.to_owned(),
             kind.to_owned(),
             scope,
             domain,
+            repeat_risk,
         );
         if let Some(index) = positions.get(&group_key) {
             let first = &mut groups[*index];
@@ -1355,6 +1475,10 @@ async fn list(
             page,
         }
     };
+    let displayed_receipts = page
+        .iter()
+        .filter_map(remember::projected_receipt)
+        .collect();
     page_details(&st, &mut page).map_err(internal)?;
     if let Some(id) = q.selection_snapshot.as_ref().or_else(|| {
         q.snapshot
@@ -1442,10 +1566,13 @@ async fn list(
     {
         let kind = q.kind.as_deref().filter(|k| !k.is_empty());
         match q.status.as_deref() {
-            Some("history") => st.traffic.recent_conflict_activity(Some(true), kind),
-            Some("pending" | "proposals" | "without_proposals") | None => {
-                st.traffic.recent_conflict_activity(Some(false), kind)
+            Some("history") => {
+                st.traffic
+                    .recent_conflict_activity(Some(true), kind, &displayed_receipts)
             }
+            Some("pending" | "proposals" | "without_proposals") | None => st
+                .traffic
+                .recent_conflict_activity(Some(false), kind, &displayed_receipts),
             _ => Vec::new(),
         }
     } else {
@@ -2721,7 +2848,7 @@ async fn apply(
     }
     let _guard = st.rule_changes.lock().await;
     let key = format!("{origin}:{id}");
-    let item = action_item(&st, &origin, &id)
+    let item = operator_action_item(&st, &origin, &id)
         .map_err(internal)?
         .ok_or_else(|| bad("entry_not_found"))?;
     let seen = req.seen_excerpt.is_some();
@@ -2737,6 +2864,8 @@ async fn apply(
         if !needs_decision(&item) {
             return Err(bad("entry_not_pending"));
         }
+        let rules = active_rules(&st).map_err(internal)?;
+        let revision = st.learning.snapshot().revision;
         let created =
             serde_json::to_vec(&json!({"created":now_ms()})).map_err(|e| internal(e.into()))?;
         st.with_vault(|_, v| {
@@ -2752,7 +2881,14 @@ async fn apply(
                     Ok(())
                 };
                 defer(&item)?;
-                related_occurrences(v, &item, &req.occurrences, defer)
+                related_occurrences(v, &item, &req.occurrences, |other| {
+                    let mut other = other.clone();
+                    project_for_listing(v, &mut other, &rules, revision)?;
+                    if display_group_key(&item) == display_group_key(&other) {
+                        defer(&other)?;
+                    }
+                    Ok(())
+                })
             })
         })
         .map_err(internal)?;
@@ -2923,12 +3059,13 @@ fn close_group(st: &Shared, item: &Value, keys: &[String]) -> ResultJson {
         item["id"].as_str().unwrap(),
     );
     let rules = active_rules(st).map_err(internal)?;
+    let revision = st.learning.snapshot().revision;
     let closed = st
         .with_vault(|_, v| {
             learning::transaction(v, || {
                 let mut current = raw_finding(v, origin, id)?
                     .ok_or_else(|| anyhow::anyhow!("entry_not_found"))?;
-                rules.project(&mut current);
+                project_for_listing(v, &mut current, &rules, revision)?;
                 anyhow::ensure!(needs_decision(&current), "entry_not_pending");
                 anyhow::ensure!(
                     excerpt_signature(&current) == excerpt_signature(item),
@@ -2939,13 +3076,19 @@ fn close_group(st: &Shared, item: &Value, keys: &[String]) -> ResultJson {
                 related_occurrences(v, item, keys, |other| {
                     if finding_group_key(other) == finding_group_key(item) {
                         let mut other = other.clone();
-                        rules.project(&mut other);
+                        project_for_listing(v, &mut other, &rules, revision)?;
                         if needs_decision(&other) {
                             closed.push(other);
                         }
                     }
                     Ok(())
                 })?;
+                anyhow::ensure!(
+                    closed
+                        .iter()
+                        .all(|r| r["repeat_review"] != "requires_review"),
+                    "review_repeat_inspect"
+                );
                 for row in &closed {
                     let id = row["id"].as_str().unwrap();
                     if origin == "detector" {
@@ -2965,6 +3108,7 @@ fn close_group(st: &Shared, item: &Value, keys: &[String]) -> ResultJson {
             "entry_not_found" => bad("entry_not_found"),
             "entry_not_pending" => bad("entry_not_pending"),
             "review_stale" => bad("review_stale"),
+            "review_repeat_inspect" => bad("review_repeat_inspect"),
             _ => internal(error),
         })?;
     let state = if origin == "detector" {
@@ -3031,7 +3175,23 @@ async fn skip_selected(
         .map_err(|error| bad(&learning::safe_error(&error)))?;
     let mut closed = Vec::new();
     let mut failures = Vec::new();
+    // A legacy reject writes a value-wide block. If this selection includes
+    // an unresolved repeat, don't create that block indirectly via a sibling.
+    let guarded: HashSet<_> = items
+        .iter()
+        .filter(|item| item["origin"] == "learning" && item["repeat_review"] == "requires_review")
+        .filter_map(|item| item["value"].as_str())
+        .map(learning::block_id)
+        .collect();
     for item in items.into_iter().filter(needs_decision) {
+        if item["origin"] == "learning"
+            && item["value"]
+                .as_str()
+                .is_some_and(|value| guarded.contains(&learning::block_id(value)))
+        {
+            failures.push(json!({"value":item["value"],"error":"review_repeat_inspect"}));
+            continue;
+        }
         let action = if item["origin"] == "detector" {
             "dismiss"
         } else {
@@ -3087,6 +3247,11 @@ fn apply_effect(
 ) -> ResultJson {
     if automatic && action != "mask" {
         return Err(bad("automatic_mask_only"));
+    }
+    if matches!(action, "reject" | "keep") && item["repeat_review"] == "requires_review" {
+        // These legacy learning actions create a value-wide disposition.
+        // A fresh raw/unknown repeat instead stays available for exact review.
+        return Err(bad("review_repeat_inspect"));
     }
     let origin = item["origin"].as_str().unwrap_or_default();
     let id = item["id"].as_str().unwrap_or_default();

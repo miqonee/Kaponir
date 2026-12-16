@@ -2597,5 +2597,8 @@
   "Повторы для проверки · {{0}}": "Repeats to check · {{0}}",
   "В этих запросах замена подтверждена. Отдельные находки по-прежнему разбираются в списке ниже.": "Masking was verified for these requests. Separate findings can still be reviewed in the list below.",
   "Запомненное решение не подтверждено для этих запросов. Откройте отправленный текст и проверьте результат.": "The remembered decision was not verified for these requests. Open the request to check what was sent.",
-  "Уже разобрано · {{0}}": "Already reviewed · {{0}}"
+  "Уже разобрано · {{0}}": "Already reviewed · {{0}}",
+  "Разобрано по запомненному решению": "Resolved by remembered decision",
+  "Повтор требует проверки": "Repeat needs review",
+  "Откройте этот запрос отдельно. Отклонение или исключение для всего значения здесь недоступно.": "Open this request separately. Dismissing or exempting the entire value is not available here."
 }

@@ -751,15 +751,34 @@ impl Traffic {
         snapshot
     }
 
+    pub(crate) fn finding_review_evidence(
+        &self,
+        event_id: u64,
+        ingress: &crate::review::remember::Ingress,
+    ) -> Option<crate::review::remember::FindingEvidence> {
+        let history = self
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let event = history
+            .events
+            .iter()
+            .rev()
+            .find(|event| event.id == event_id)?;
+        crate::review::remember::finding_evidence(event.id, &event.review_memory, ingress)
+    }
+
     pub(crate) fn recent_conflict_activity(
         &self,
         confirmed: Option<bool>,
         kind: Option<&str>,
+        displayed: &std::collections::HashSet<(u64, String)>,
     ) -> Vec<serde_json::Value> {
         self.history.lock().unwrap_or_else(std::sync::PoisonError::into_inner).events.iter().rev()
             .flat_map(|event| event.review_memory.iter().filter_map(move |row| {
                 if confirmed.is_some_and(|expected| row.confirmed != expected)
                     || kind.is_some_and(|expected| row.kind != expected)
+                    || displayed.contains(&(event.id, row.id.clone()))
                 {
                     return None;
                 }

@@ -22,6 +22,19 @@ VALUE = "CedarFixtureReview97"
 TEXT = f"Never publish internal project {VALUE}."
 OTHER = f"Review a different internal project context containing {VALUE}."
 
+def wait_for_review_ready(page):
+    # The panel loads scripts in order. review.js defines setReviewFeedback
+    # before workspace.js provides workButton, even after the HTML has loaded.
+    # Wait for a real successful first Findings read, not a script's declaration.
+    page.locator("#tab-review").wait_for(state="visible", timeout=15000)
+    page.wait_for_function("""() =>
+        typeof setReviewFeedback === "function" &&
+        typeof workButton === "function" &&
+        typeof ReviewUI !== "undefined" && !!ReviewUI.data && !ReviewUI.stale &&
+        document.querySelector("#review-list")?.getAttribute("aria-busy") === "false"
+    """, timeout=15000)
+
+
 def exercise(binary, output):
     from playwright.sync_api import expect, sync_playwright
 
@@ -177,7 +190,7 @@ def exercise(binary, output):
                 page.on("pageerror",lambda e:errors.append(str(e)))
                 page.goto(base+"/ui/#review")
                 try:
-                    page.wait_for_function("() => typeof setReviewFeedback === 'function'",timeout=5500)
+                    wait_for_review_ready(page)
                 except Exception:
                     raise AssertionError((page.url, errors, page.locator("body").inner_text()[:800]))
                 # Show the real typed failure returned by the gateway for a stale

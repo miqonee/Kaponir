@@ -40,8 +40,10 @@ const reviewReasons = {
 function reviewError(code) { return tr(reviewReasons[code] || learningErrors[code] || ({
   review_mask_edit_rule:"Действующее правило имеет приоритет. Откройте его для проверки; ничего не было изменено.",
   review_memory_full:"Список запомненных решений заполнен. Удалите ненужные отметки в «Разобранных».",
+  review_repeat_inspect:"Откройте этот запрос отдельно. Отклонение или исключение для всего значения здесь недоступно.",
 })[code] || code); }
 function reviewState(item) {
+  if (item.state === "remembered_conflict") return tr("Разобрано по запомненному решению");
   if (item.document_rule?.path_prefix && item.value.startsWith(item.document_rule.path_prefix)) return tr("Скрывается начало пути");
   if (item.state === "rejected" && item.reason === "human_keep") return tr("Оставлено открытым");
   if (["effect-types-v1","effect-nested-types-v1"].includes(item.public_pack)) return tr("Учтено пакетом Effect");
@@ -131,6 +133,7 @@ function reviewIssue(item) {
 function decisionStatus(item) {
   if (item.path_group) return tr("Проверить общий каталог");
   if (!pendingFinding(item)) return reviewState(item);
+  if (item.repeat_review === "requires_review") return tr("Повтор требует проверки");
   const job = activeReview(item);
   if (job) return tr(job.state === "queued" ? "В очереди на проверку ИИ" : "Идёт проверка ИИ");
   if (item.proposal_conflict) return tr("Предложения ИИ различаются");
@@ -446,7 +449,8 @@ function reviewCard(item, selectedPane) {
   if (item.deferred_at) heading.append(h("small", {class:"hint"}, tr("Отложено")));
   const primary = h("div", {class:"decision-actions"});
   const choices = pending && !unmatched && !item.proposal_conflict && !currentJob
-    ? ["mask", "keep"].map(action => findingDecision(item, action, hasProposal ? proposal : null)) : [];
+    ? (item.repeat_review === "requires_review" ? ["mask"] : ["mask", "keep"])
+      .map(action => findingDecision(item, action, hasProposal ? proposal : null)) : [];
   if (unmatched) {
     verdict.append(h("p", {}, reviewError("rule_misses_occurrence")), ruleConflict(unmatched, item, ro));
   } else if (hasProposal) {
@@ -488,7 +492,12 @@ function reviewCard(item, selectedPane) {
   if (pending) {
     const later = workButton(reviewActionLabel("later"), () => applyReview([{item, action:"defer"}], true), "secondary", ro);
     later.title = reviewActionLabel("laterHint");
-    if (item.proposal_conflict) primary.append(later);
+    if (item.repeat_review === "requires_review") {
+      if (item.event_id) primary.append(workButton(tr("Открыть запрос {{0}}", [item.event_id]), () => openInspector(item.event_id,"request"), "secondary"));
+      if (item.document_rule) primary.append(workButton("Открыть правило", () => openFindingRule(item), "secondary"));
+      primary.append(workButton("Исправить", () => manualDecision(item), "secondary", ro), later);
+      closeEffect = h("p", {class:"hint"}, reviewError("review_repeat_inspect"));
+    } else if (item.proposal_conflict) primary.append(later);
     else {
       const action = closeFindingAction(item);
       const close = workButton(action === "dismiss" ? "Закрыть без правила" : "Отклонить находку",
@@ -609,7 +618,9 @@ function manualDecision(item, choice) {
   const scopeField = reviewField("decision-scope", "Область правила", scope);
   const dismiss = closeFindingAction(item);
   const options = [["mask","Скрывать значение"], ["keep",item.origin === "detector" ? "Создать исключение" : "Оставить открытым"],
-    [dismiss, item.origin === "detector" ? "Закрыть без правила" : "Отклонить находку"]].filter(([value]) => value !== "keep" || !(item.protected || reviewIssue(item) === "protected_credential"));
+    [dismiss, item.origin === "detector" ? "Закрыть без правила" : "Отклонить находку"]].filter(([value]) =>
+      (item.repeat_review !== "requires_review" || value === "mask")
+      && (value !== "keep" || !(item.protected || reviewIssue(item) === "protected_credential")));
   const action = h("select", {autofocus:true}, options.map(([value,label]) => h("option", {value}, tr(label))));
   const target = h("select", {}, h("option", {value:"directory"}, tr("Каталог учётной записи")),
     h("option", {value:"whole"}, tr("Весь путь")));

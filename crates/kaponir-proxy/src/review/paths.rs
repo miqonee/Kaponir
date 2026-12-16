@@ -5,7 +5,11 @@ use kaponir_core::rules::Rule;
 
 // A home identifies an account even when only one distinct file has been seen.
 pub(super) fn account_directory(item: &Value) -> Option<&str> {
-    if item["kind"] != "PATH" || item["protected"] == true || item["path_suffix"] == true {
+    if item["kind"] != "PATH"
+        || item["protected"] == true
+        || item["path_suffix"] == true
+        || item["repeat_review"] == "requires_review"
+    {
         return None;
     }
     let path = item["value"].as_str()?;
@@ -20,6 +24,7 @@ pub(super) fn account_directory(item: &Value) -> Option<&str> {
 
 pub(crate) fn selected_prefix<'a>(row: &Value, prefix: &'a str) -> Option<&'a str> {
     (row["kind"] == "PATH"
+        && row["repeat_review"] != "requires_review"
         && needs_decision(row)
         && directories(row["value"].as_str()?).contains(&prefix))
     .then_some(prefix)
@@ -48,6 +53,7 @@ pub(super) fn group(rows: Vec<Value>) -> Vec<Value> {
     let mut buckets: HashMap<(Scope, String), Vec<usize>> = HashMap::new();
     for (index, item) in rows.iter().enumerate() {
         if item["kind"] == "PATH"
+            && item["repeat_review"] != "requires_review"
             && item["protected"] != true
             && item["path_suffix"] != true
             && item["unmatched_rule"].is_null()

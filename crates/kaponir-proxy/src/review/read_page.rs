@@ -59,8 +59,8 @@ pub(super) fn history(st: &Shared, q: &Filters, limit: usize) -> anyhow::Result<
             .map(|(id, t)| (format!("detector:{id}"), t.saturating_mul(1000) as u64))
             .collect();
         let mut pending = HashSet::new();
-        let mut classify = |mut item: Value| {
-            rules.project(&mut item);
+        let revision = st.learning.snapshot().revision;
+        let mut classify = |item: Value| {
             if needs_decision(&item) {
                 pending.insert(paths::pending_id(
                     item["kind"].as_str().unwrap_or_default(),
@@ -75,11 +75,18 @@ pub(super) fn history(st: &Shared, q: &Filters, limit: usize) -> anyhow::Result<
             }
         };
         for row in v.journal(Some("open"), i64::MAX as usize)? {
-            classify(detector_item(&row)?);
+            let mut item = detector_item(&row)?;
+            rules.project(&mut item);
+            classify(item);
         }
         // For legacy learning records the sort clock is encrypted with the record.
-        for row in learning::review_entries(v, false)? {
-            classify(learning_item(row));
+        let mut learning: Vec<_> = learning::review_entries(v, false)?
+            .into_iter()
+            .map(learning_item)
+            .collect();
+        project_listing_batch(v, &mut learning, &rules, revision)?;
+        for item in learning {
+            classify(item);
         }
         if let Some(saved) = &saved {
             let order: HashMap<_, _> = saved

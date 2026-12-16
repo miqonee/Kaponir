@@ -447,6 +447,8 @@ pub(crate) struct Entry {
     // the assistant reply, the joined transcript, or a guessed position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     review_ingress: Option<crate::review::remember::Ingress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_evidence: Option<crate::review::remember::FindingEvidence>,
     #[serde(skip)]
     review_user_text: Option<(usize, usize, usize)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -712,7 +714,7 @@ pub(crate) fn count_applied_rule(v: &SqliteVault) -> anyhow::Result<()> {
 fn digest(text: &str) -> String {
     blake3::hash(text.as_bytes()).to_hex().to_string()
 }
-fn block_id(value: &str) -> String {
+pub(crate) fn block_id(value: &str) -> String {
     format!("learning:block:{}", digest(&value.trim().to_lowercase()))
 }
 pub(crate) fn rejected_value(v: &SqliteVault, value: &str) -> anyhow::Result<bool> {
@@ -2498,6 +2500,7 @@ fn new_entry(
     );
     Entry {
         review_ingress: None,
+        review_evidence: None,
         review_user_text: None,
         event_id: None,
         scenario_result: None,
@@ -2946,11 +2949,17 @@ pub(crate) fn retain_findings(
 pub(crate) fn pending_values(
     v: &SqliteVault,
     rules: &crate::review::coverage::ActiveRules,
+    revision: u64,
 ) -> anyhow::Result<HashSet<String>> {
     let mut values = HashSet::new();
+    let mut tracked = Vec::new();
     for kind in ["learning-entry-pending", "learning-entry-conflict"] {
         for (_, bytes) in v.app_records(kind, i64::MAX as usize)? {
             let entry: Entry = decode(&bytes)?;
+            if entry.review_evidence.is_some() {
+                tracked.push(crate::review::learning_item(serde_json::to_value(&entry)?));
+                continue;
+            }
             if (entry.state == "pending" || entry.reason == "existing_rule")
                 && rules
                     .covering_finding(
@@ -2969,6 +2978,17 @@ pub(crate) fn pending_values(
                 ));
             }
         }
+    }
+    crate::review::project_listing_batch(v, &mut tracked, rules, revision)?;
+    for item in tracked
+        .iter()
+        .filter(|item| crate::review::needs_decision(item))
+    {
+        values.insert(crate::review::paths::pending_id(
+            item["kind"].as_str().unwrap_or_default(),
+            serde_json::from_value(item["scope"].clone())?,
+            item["value"].as_str().unwrap_or_default(),
+        ));
     }
     Ok(values)
 }
@@ -4018,6 +4038,10 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
             {
                 e.review_ingress =
                     crate::review::remember::ingress(v, st.owner(), &e.value, text, &e.kind, at);
+                if let (Some(event), Some(ingress)) = (e.event_id, e.review_ingress.as_ref()) {
+                    e.review_evidence =
+                        crate::review::remember::seal_finding(st, v, event, ingress);
+                }
             }
             if policy.auto_review
                 && !e.id.starts_with("learning:entry:gliner:")
@@ -4359,6 +4383,17 @@ pub(crate) fn change_entry(
     let count = entries.len();
     let mut state = None;
     for mut entry in entries {
+        if !automatic
+            && matches!(action, "reject" | "keep")
+            && entry.review_evidence.is_some()
+            && crate::review::learning_repeat_needs_inspection(
+                st,
+                serde_json::to_value(&entry).map_err(|e| internal(e.into()))?,
+            )
+            .map_err(internal)?
+        {
+            return Err(error(StatusCode::BAD_REQUEST, "review_repeat_inspect"));
+        }
         match action {
             "approve" => {
                 let rules = crate::review::active_rules(st).map_err(internal)?;
@@ -4464,13 +4499,14 @@ async fn history(AxumState(st): AxumState<Shared>, h: HeaderMap) -> Result<Json<
             jobs.truncate(100);
             let mut entries = learning_entries(v, 500, true)?;
             entries.sort_by_key(|e| std::cmp::Reverse(e.created));
-            let pending = pending_values(v, &rules)?.len();
+            let pending = pending_values(v, &rules, st.learning.snapshot().revision)?.len();
             let mut projected = Vec::with_capacity(entries.len());
             for entry in entries {
                 let mut item = serde_json::to_value(entry)?;
                 item.as_object_mut()
                     .expect("entry object")
                     .remove("review_ingress");
+                item.as_object_mut().unwrap().remove("review_evidence");
                 rules.project(&mut item);
                 projected.push(item);
             }

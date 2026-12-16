@@ -1,6 +1,8 @@
 //! An explicit, reversible receipt for a review conflict. It is not a KEEP rule,
 //! a learning exclusion, or evidence that a request was protected.
-use super::{ResultJson, action_item, bad, coverage::ActiveRules, excerpt_signature, random_id};
+use super::{
+    ResultJson, bad, coverage::ActiveRules, excerpt_signature, operator_action_item, random_id,
+};
 use crate::{
     RuleSet, Shared,
     server::{authorized, error, internal},
@@ -166,6 +168,8 @@ struct Mark {
 pub(crate) struct Ingress {
     excerpt: String,
     source: String,
+    #[serde(default)]
+    anchor: String,
 }
 
 fn source_key(v: &SqliteVault, owner: &str, text: &str) -> String {
@@ -184,6 +188,16 @@ pub(crate) fn ingress(
     (piece.span[0] == at).then(|| Ingress {
         excerpt: piece.id(v, owner),
         source: source_key(v, owner, text),
+        // Keep the exact span comparable when the fresh assessment changes type.
+        // A value alone, even in the same event, is not evidence of identity.
+        anchor: v.review_conflict_fingerprint(&[
+            "span",
+            owner,
+            text,
+            value,
+            &at.to_string(),
+            &piece.span[1].to_string(),
+        ]),
     })
 }
 
@@ -470,7 +484,7 @@ pub(super) async fn resolve(
     authorized(&st, &headers, true)?;
     let ctl = st.control.as_deref().ok_or_else(|| bad("read_only"))?;
     let _guard = st.rule_changes.lock().await;
-    let item = action_item(&st, &origin, &id)
+    let item = operator_action_item(&st, &origin, &id)
         .map_err(internal)?
         .ok_or_else(|| bad("entry_not_found"))?;
     let piece = Excerpt::from_item(&item).ok_or_else(|| bad("review_stale"))?;
@@ -736,11 +750,125 @@ fn single_user(body: &Value) -> Option<&str> {
 /// destination appear here. A provisional row is not proof of sending anything.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Observation {
-    id: String,
+    pub(crate) id: String,
     version: String,
     pub(crate) kind: String,
     pub(crate) scope: Scope,
     pub(crate) confirmed: bool,
+    #[serde(default)]
+    anchor: String,
+    #[serde(default)]
+    risk: String,
+    #[serde(default)]
+    finding_scope: Option<Scope>,
+    #[serde(default)]
+    protected: bool,
+}
+
+/// Copied only from the particular completed event to its own present finding.
+/// This encrypted metadata is independent of ongoing analyzer or policy actions.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct FindingEvidence {
+    event_id: u64,
+    observation_id: String,
+    version: String,
+    matching_mask: bool,
+    risk: String,
+    kind: String,
+    scope: Option<Scope>,
+    protected: bool,
+}
+
+pub(crate) fn finding_evidence(
+    event_id: u64,
+    observations: &[Observation],
+    ingress: &Ingress,
+) -> Option<FindingEvidence> {
+    if ingress.anchor.is_empty() {
+        return None;
+    }
+    let mut matching = observations
+        .iter()
+        .filter(|row| row.anchor == ingress.anchor);
+    let row = matching.next()?;
+    let one = matching.next().is_none();
+    Some(FindingEvidence {
+        event_id,
+        observation_id: row.id.clone(),
+        version: row.version.clone(),
+        scope: row.finding_scope,
+        protected: row.protected,
+        risk: row.risk.clone(),
+        kind: row.kind.clone(),
+        matching_mask: one && row.confirmed && row.id == ingress.excerpt,
+    })
+}
+
+/// Called from the learning write under rule_changes. A delayed analyzer
+/// cannot adopt consent from an event that predates a forget or policy edit.
+pub(crate) fn seal_finding(
+    st: &Shared,
+    v: &SqliteVault,
+    event: u64,
+    ingress: &Ingress,
+) -> Option<FindingEvidence> {
+    let mut evidence = st.traffic.finding_review_evidence(event, ingress)?;
+    if evidence.matching_mask {
+        evidence.matching_mask = (|| -> anyhow::Result<bool> {
+            let Some(mark) = get(v, &evidence.observation_id)? else {
+                return Ok(false);
+            };
+            let Some(ctl) = st.control.as_deref() else {
+                return Ok(false);
+            };
+            Ok(mark.version == evidence.version
+                && mark.policy == policy_stamp(v, &policy(st, &ctl.rules()?)))
+        })()
+        .unwrap_or(false);
+    }
+    Some(evidence)
+}
+
+pub(crate) fn observes_finding(item: &Value) -> bool {
+    item["origin"] == "learning"
+        && item["source_type"] == "session"
+        && item["review_evidence"].is_object()
+        && (item["state"] == "pending"
+            || item["state"] == "conflict" && item["reason"] == "existing_rule")
+}
+
+pub(super) fn project_finding(v: &SqliteVault, item: &mut Value) -> anyhow::Result<()> {
+    let proof: FindingEvidence = serde_json::from_value(item["review_evidence"].clone())?;
+    if item["event_id"] != proof.event_id {
+        return Ok(());
+    }
+    let confirmed = proof.matching_mask
+        && item["kind"] == proof.kind
+        && proof.scope == Some(super::paths::scope(item))
+        && proof.protected == protectable(item)
+        && !matches!(
+            item["reason"].as_str(),
+            Some("analysis_partial" | "interrupted_application")
+        )
+        && item["categorization_state"] != "failed"
+        && item["validation_reason"].as_str().is_none_or(str::is_empty)
+        && proof.risk == risk(v, item);
+    if confirmed {
+        item["state"] = json!("remembered_conflict");
+        item["repeat_review"] = json!("same_mask");
+    } else {
+        // Legacy rule coverage is retrospective; this particular fresh event did
+        // not prove the remembered decision or its risk changed after analysis.
+        item["state"] = json!("pending");
+        item["repeat_review"] = json!("requires_review");
+    }
+    Ok(())
+}
+
+pub(super) fn projected_receipt(item: &Value) -> Option<(u64, String)> {
+    item["repeat_review"].as_str()?;
+    let proof: FindingEvidence = serde_json::from_value(item["review_evidence"].clone()).ok()?;
+    Some((proof.event_id, proof.observation_id))
 }
 
 pub(crate) struct Capture {
@@ -770,6 +898,14 @@ pub(crate) fn capture(st: &Shared, input: &Value, span: &crate::traffic::Span) -
                         kind: mark.kind,
                         scope: mark.scope,
                         confirmed: false,
+                        anchor: mark
+                            .ingress
+                            .as_ref()
+                            .map(|i| i.anchor.clone())
+                            .unwrap_or_default(),
+                        risk: mark.risk,
+                        finding_scope: Some(mark.finding_scope),
+                        protected: mark.protected,
                     });
                 }
             }
@@ -973,6 +1109,33 @@ mod tests {
     }
 
     #[test]
+    fn same_inn_digits_in_a_timestamp_are_not_the_same_anchored_repeat() {
+        let v = SqliteVault::open_in_memory(&[53; 32]).unwrap();
+        let value = "1672531205";
+        let inn = r#"{"inn":1672531205}"#;
+        let timestamp = r#"{"created":1672531205}"#;
+        let both = r#"{"created":1672531205,"inn":1672531205}"#;
+        let tag = |source: &str| {
+            ingress(
+                &v,
+                "local",
+                value,
+                source,
+                "INN",
+                source.find(value).unwrap(),
+            )
+        };
+        let identifier = tag(inn).unwrap();
+        let epoch = tag(timestamp).unwrap();
+        assert_ne!(identifier.anchor, epoch.anchor);
+        assert_ne!(identifier.source, epoch.source);
+        assert!(
+            tag(both).is_none(),
+            "identical unrelated text spans cannot be coalesced"
+        );
+    }
+
+    #[test]
     fn ticket_pins_material_changes_but_not_confidence() {
         let v = SqliteVault::open_in_memory(&[53; 32]).unwrap();
         let winner = RuleRef {
@@ -1013,5 +1176,390 @@ mod tests {
             changed[field] = value;
             assert_ne!(sign(&changed), expected, "{field}");
         }
+    }
+
+    #[tokio::test]
+    async fn fresh_repeat_findings_use_actual_event_and_current_risk_in_the_normal_queue() {
+        use crate::{Control, ProxyConfig, State, traffic::Span};
+        use kaponir_core::rules::RuleFile;
+
+        fn rules() -> Vec<RuleSet> {
+            vec![RuleSet {
+                scope: Scope::Team,
+                location: "fixture".into(),
+                file: RuleFile {
+                    rules: vec![Rule {
+                        id: "same-mask".into(),
+                        kind: "PROJ".into(),
+                        value: Some("CedarQueueFixture".into()),
+                        action: RuleAction::Mask,
+                        case_sensitive: true,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            }]
+        }
+        struct FixtureRules;
+        impl Control for FixtureRules {
+            fn rules(&self) -> anyhow::Result<Vec<RuleSet>> {
+                Ok(rules())
+            }
+            fn s1_settings(&self) -> anyhow::Result<kaponir_s1::Settings> {
+                anyhow::bail!("read-only fixture")
+            }
+            fn s1_local_model_available(&self) -> anyhow::Result<bool> {
+                Ok(false)
+            }
+            fn set_s1(&self, _: &kaponir_s1::Settings, _: Option<&str>) -> anyhow::Result<()> {
+                anyhow::bail!("read-only fixture")
+            }
+            fn add_rule(&self, _: Scope, _: Rule) -> anyhow::Result<()> {
+                anyhow::bail!("read-only fixture")
+            }
+            fn remove_rule(&self, _: Scope, _: usize) -> anyhow::Result<Rule> {
+                anyhow::bail!("read-only fixture")
+            }
+            fn set_corp_domains(&self, _: Scope, _: &[String]) -> anyhow::Result<()> {
+                anyhow::bail!("read-only fixture")
+            }
+            fn build_engine(&self) -> anyhow::Result<Engine> {
+                Ok(Engine::builder([53; 32]).build()?)
+            }
+        }
+        let v = SqliteVault::open_in_memory(&[53; 32]).unwrap();
+        let st = Arc::new(
+            State::new(
+                Engine::builder([53; 32]).build().unwrap(),
+                v,
+                "local",
+                ProxyConfig::default(),
+            )
+            .unwrap()
+            .with_control(Box::new(FixtureRules)),
+        );
+        let text = "Internal project CedarQueueFixture.";
+        let value = "CedarQueueFixture";
+        let at = text.find(value).unwrap();
+        let base = json!({
+            "id":"learning:entry:fixture", "job_id":"learning:job:question:fixture",
+            "quote":text, "value":value, "context_span":[at,at+value.len()],
+            "kind":"PROJ", "scope":"team", "state":"pending", "reason":"",
+            "model":"fixture","classifier":"", "source":"fixture", "rule_id":"", "automatic":false,
+            "created":2, "updated":2, "categorization_state":"disabled",
+            "validation_reason":"", "proposed_kind":"PROJ","classification_proposed_kind":"",
+            "confidence":0.60,
+        });
+        let (wire, stamp) = st
+            .with_vault(|_, v| {
+                Ok((
+                    ingress(v, "local", value, text, "PROJ", at).unwrap(),
+                    risk(v, &super::super::learning_item(base.clone())),
+                ))
+            })
+            .unwrap();
+        let old_mask = Observation {
+            id: wire.excerpt.clone(),
+            version: "fixture".into(),
+            kind: "PROJ".into(),
+            scope: Scope::Team,
+            confirmed: true,
+            anchor: wire.anchor.clone(),
+            risk: stamp,
+            finding_scope: Some(Scope::Team),
+            protected: false,
+        };
+        let emit = |observation: Option<Observation>, status| {
+            let span = Span::new(st.traffic.clone(), "openai");
+            let id = span.id;
+            *span.review_memory.lock().unwrap() = observation.into_iter().collect();
+            span.status.store(status, Relaxed);
+            span.sent.store(true, Relaxed);
+            span.finish();
+            drop(span);
+            id
+        };
+        let prior = emit(None, 200);
+        let safe = emit(Some(old_mask.clone()), 200);
+        let unknown = emit(Some(old_mask.clone()), 503);
+        let mut raw = old_mask.clone();
+        raw.confirmed = false;
+        let raw = emit(Some(raw), 200);
+        let changed = emit(Some(old_mask), 200);
+        assert!(prior < safe && safe < unknown && unknown < raw && raw < changed);
+        st.with_vault(|_, v| {
+            let other = ingress(
+                v,
+                "local",
+                value,
+                "An unrelated CedarQueueFixture input.",
+                "PROJ",
+                13,
+            )
+            .unwrap();
+            assert!(st.traffic.finding_review_evidence(safe, &other).is_none());
+            assert!(
+                !seal_finding(&st, v, safe, &wire).unwrap().matching_mask,
+                "completed egress cannot adopt consent revoked before the finding was written"
+            );
+            put(
+                v,
+                &wire.excerpt,
+                &Mark {
+                    version: "fixture".into(),
+                    created: 0,
+                    finding_key: "synthetic".into(),
+                    policy: policy_stamp(v, &policy(&st, &rules())),
+                    rule: rule_key(
+                        v,
+                        &RuleRef {
+                            id: "same-mask".into(),
+                            kind: "PROJ".into(),
+                            scope: Scope::Team,
+                            action: Action::Mask,
+                        },
+                    ),
+                    action: Action::Mask,
+                    kind: "PROJ".into(),
+                    scope: Scope::Team,
+                    risk: risk(v, &super::super::learning_item(base.clone())),
+                    attempt: Attempt::new("keep", "PROJ", Scope::Team).unwrap(),
+                    origin: "learning".into(),
+                    source: "session".into(),
+                    finding_scope: Scope::Team,
+                    protected: false,
+                    ingress: Some(wire.clone()),
+                    destination: None,
+                    confirmed: 0,
+                    last: None,
+                },
+            )?;
+            for (suffix, event, scope) in [
+                ("prior", prior, "team"),
+                ("safe", safe, "team"),
+                ("raw", raw, "team"),
+                ("unknown", unknown, "team"),
+                ("changed", changed, "personal"),
+            ] {
+                let mut row = base.clone();
+                let id = format!("learning:entry:{suffix}");
+                row["id"] = json!(id);
+                row["event_id"] = json!(event);
+                row["updated"] = json!(event);
+                row["scope"] = json!(scope);
+                row["confidence"] = json!(0.7);
+                row["review_evidence"] = json!(seal_finding(&st, v, event, &wire));
+                v.put_app_record(&id, "learning-entry-pending", &serde_json::to_vec(&row)?)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/v1/ui/review", endpoint.local_addr().unwrap());
+        let stored = st.clone();
+        let server =
+            tokio::spawn(async move { axum::serve(endpoint, crate::router(st)).await.unwrap() });
+        let client = reqwest::Client::new();
+        let get = |status| {
+            let req = client.get(format!("{url}?status={status}"));
+            async move {
+                req.send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap()
+            }
+        };
+        let history = get("history").await;
+        let pending = get("pending").await;
+        let row = |view: &Value, id: u64| {
+            view["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["event_id"] == id)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(row(&history, safe)["state"], "remembered_conflict");
+        assert_eq!(
+            row(&history, prior)["state"],
+            "covered",
+            "old occurrence was not reclassified as remembered"
+        );
+        assert_eq!(
+            row(&pending, changed)["state"],
+            "pending",
+            "changed scope remains a real finding"
+        );
+        assert_eq!(
+            row(&pending, raw)["state"],
+            "pending",
+            "raw occurrence masked by legacy coverage only"
+        );
+        assert!(
+            row(&pending, raw)["occurrence_keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|key| key == "learning:learning:entry:unknown"),
+            "{pending}"
+        );
+        assert!(
+            history["conflict_activity"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["event_id"] != safe)
+        );
+        assert!(
+            pending["conflict_activity"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["event_id"] != raw)
+        );
+        assert!(
+            !history.to_string().contains("review_evidence")
+                && !pending.to_string().contains("review_evidence")
+        );
+        // Later categorization/review of the exact masked occurrence can
+        // materially disagree even though the model's action stays "mask".
+        let safe_key = "learning:learning:entry:safe";
+        stored
+            .with_vault(|_, v| {
+                let safe =
+                    super::super::raw_finding(v, "learning", "learning:entry:safe")?.unwrap();
+                let revision = stored.learning.snapshot().revision;
+                v.put_app_record(
+                    &format!("review-rec:{safe_key}"),
+                    "review-recommendation",
+                    &serde_json::to_vec(
+                        &json!({"state":"succeeded","action":"mask","kind":"CUSTOM",
+                    "scope":"team","reason":"new_risk","confidence":0.70,"job_id":"fresh-review",
+                    "revision":revision,"fingerprint":super::super::fingerprint(&safe)}),
+                    )?,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let changed_risk = client
+            .get(format!("{url}?status=pending&keys={safe_key}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(row(&changed_risk, safe)["state"], "pending");
+        assert_eq!(row(&changed_risk, safe)["recommendation"]["kind"], "CUSTOM");
+        assert!(
+            get("history").await["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["event_id"] != safe)
+        );
+        let raw_row = row(&pending, raw);
+        let endpoint = format!("{url}/learning/{}", raw_row["id"].as_str().unwrap());
+        let action = json!({"occurrences":raw_row["occurrence_keys"], "expected_excerpt":raw_row["excerpt_id"]});
+        let refused = client
+            .post(format!("{endpoint}/reject"))
+            .json(&action)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            refused.json::<Value>().await.unwrap()["error"]["message"],
+            "review_repeat_inspect"
+        );
+        assert_eq!(row(&get("pending").await, raw)["state"], "pending");
+        let legacy = url.strip_suffix("/review").unwrap().to_owned() + "/learning/";
+        for action in ["reject", "keep"] {
+            let refused = client
+                .post(format!(
+                    "{legacy}{}/{action}",
+                    raw_row["id"].as_str().unwrap()
+                ))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                refused.json::<Value>().await.unwrap()["error"]["message"],
+                "review_repeat_inspect"
+            );
+        }
+        // Batch close must not install the same global block through a
+        // normal (case-variant) sibling in the operator's exact selection.
+        let sibling_key = "learning:entry:bulk-sibling";
+        stored
+            .with_vault(|_, v| {
+                let mut sibling = base.clone();
+                sibling["id"] = json!(sibling_key);
+                sibling["value"] = json!(value.to_lowercase());
+                sibling["quote"] = json!(text.replace(value, &value.to_lowercase()));
+                v.put_app_record(
+                    sibling_key,
+                    "learning-entry-pending",
+                    &serde_json::to_vec(&sibling)?,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let batch = client
+            .post(format!("{url}/skip"))
+            .json(&json!({"keys":[raw_row["key"], format!("learning:{sibling_key}")]}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(batch["skipped"], 0);
+        assert_eq!(batch["failures"].as_array().unwrap().len(), 2);
+        assert!(
+            batch["failures"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|f| f["error"] == "review_repeat_inspect")
+        );
+        assert!(
+            !stored
+                .with_vault(|_, v| crate::learning::rejected_value(v, value))
+                .unwrap()
+        );
+        let deferred = client
+            .post(format!("{endpoint}/defer"))
+            .json(&action)
+            .send()
+            .await
+            .unwrap();
+        assert!(deferred.status().is_success(), "{:?}", deferred.status());
+        let single = client
+            .get(format!(
+                "{url}?status=pending&keys=learning:learning:entry:raw"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert!(row(&single, raw)["deferred_at"].is_u64());
+        server.abort();
     }
 }
