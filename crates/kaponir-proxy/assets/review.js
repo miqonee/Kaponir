@@ -76,8 +76,12 @@ function detectorReason(item) {
   return tr("Тип предложен детектором по признакам текста. Приватность значения нужно подтвердить по контексту.");
 }
 function showReview(keys = [], view = "pending", source = "all") {
+  const returning = ReviewUI.failureKey && ReviewUI.failureKey === ReviewUI.keys;
   clearPicking(); ReviewUI.filterSet=null; ReviewUI.browseSet=null; ReviewUI.jobId=null; ReviewUI.learningJob=null; ReviewUI.detailKey=null;
-  setReviewFeedback("");
+  // The scoped recovery view has its own one-item selection; leaving it
+  // must not discard unrelated errors from the original bulk operation.
+  if (!returning) setReviewFeedback("");
+  ReviewUI.failureKey = null;
   $("#review-advice-all").checked = true;
   for(const [id,value] of [["review-source",source],["review-query",""],["review-action",""],["review-kind",""]]) $("#"+id).value=value;
   ReviewUI.keys = keys.join(","); ReviewUI.offset = 0; ReviewUI.view = view; ReviewUI.selected.clear();
@@ -160,10 +164,9 @@ function decisionEffect(item, action, prefix) {
   if (action === "mask") return tr("В будущих запросах это значение будет заменяться токеном.");
   if (action === "keep" && item.origin === "detector")
     return tr("Будет создано точное исключение для будущих запросов. Обязательная защита секретов сохранится.");
-  if (action === "keep") return tr("Фоновый поиск больше не предложит это значение. Правила маскирования не изменятся.");
-  if (action === "reject")
-    return tr("Фоновый поиск запомнит отклонение этого значения. Правила маскирования сохранятся.");
-  if (action === "dismiss") return tr("Находка перейдёт в «Разобранные». Её можно вернуть на проверку.");
+  if (action === "keep") return reviewActionLabel("keepLearning");
+  if (action === "reject") return reviewActionLabel("rejectLearning");
+  if (action === "dismiss") return reviewActionLabel("detectorDismiss");
   return tr("Созданное правило отключится. Сохранённые токены останутся доступны.");
 }
 const reviewActionLabels = Object.freeze({
@@ -171,6 +174,25 @@ const reviewActionLabels = Object.freeze({
   laterHint: ["Находка останется открытой. Правила не изменятся.", "The finding stays open. Rules will not change."],
   laterDone: ["Находка осталась открытой и перенесена в конец очереди.", "The finding stays open and moves to the end of the queue."],
   closedCount: ["Закрыто находок", "Findings closed"],
+  keepLearning: ["Фоновый поиск запомнит это значение без учёта регистра, типа и области. Правила не изменятся.","Background search remembers this value regardless of case, type or scope. No rules change."],
+  rejectLearning: ["При отклонении фоновый поиск запомнит значение без учёта регистра, типа и области. Маскирование не изменится.","Rejecting the finding affects background search regardless of case, type or scope. Masking stays unchanged."],
+  declineOnly: ["Можно отклонить только предложение ИИ и оставить находку на проверке.","You can decline just the AI suggestion and leave the finding open."],
+  batchClose: ["При закрытии фоновый поиск запомнит отклонённые значения без учёта регистра, типа и области. Правила не изменятся.","Closing makes background search remember rejected values regardless of case, type or scope. No rules change."],
+  batchMixed: ["При закрытии детектор закроет записи журнала, а фоновый поиск запомнит отклонённые значения без учёта регистра, типа и области.","Closing dismisses detector log entries. Background search remembers rejected values regardless of case, type or scope."],
+  compare: ["Сравнить вхождения","Compare occurrences"],
+  compareHelp: ["Оценки относятся к отдельным фрагментам. Сравнивайте действие, тип и область, а не выбирайте самый высокий процент.","Scores refer to individual excerpts. Compare the action, type and scope rather than picking the highest score."],
+  compareError: ["Не удалось сравнить вхождения. Решения и правила не изменились.","Could not compare occurrences. No decisions or rules changed."],
+  compareStale: ["Состав группы изменился. Откройте находку заново перед решением.","This group has changed. Reopen the finding before deciding."],
+  retryCompare: ["Повторить сравнение","Retry comparison"],
+  openOne: ["Открыть вхождение","Open occurrence"],
+  noAdvice: ["Нет актуального предложения","No current suggestion"],
+  suggestion: ["Предложение ИИ","AI suggestion"],
+  appliedRule: ["Действует","Active rule"],
+  accountedFor: ["Учтено настройками","Covered by current settings"],
+  approvalNone: ["Модель не дала оценок","No model scores"],
+  groupClose: ["«Отклонить находку» относится ко всей группе.","Rejecting the finding applies to the entire group."],
+  groupProposal: ["В карточке показано предложение для одного фрагмента. Правило затронет и другие совпадения.","The suggestion refers to one excerpt. A rule will also affect other matches."],
+  detectorDismiss: ["Закрывается запись журнала, не создаётся исключение. Запись можно вернуть на проверку.","The log entry is dismissed, not exempted. You can reopen it."],
 });
 function reviewActionLabel(key) {
   return reviewActionLabels[key][I18N.language === "en" ? 1 : 0];
@@ -281,6 +303,84 @@ function decisionChoice(item, choice, ro) {
   button.setAttribute("aria-describedby", hint.id);
   return h("div", {class:"finding-choice"}, button, hint, prefix ? directoryPreview(item, prefix) : null);
 }
+// Read-only comparison. Do not change the active filters, current selection
+// or unresolved batch errors. Only fetch a small explicit page on demand.
+function conflictOccurrences(item) {
+  const keys = item.occurrence_keys;
+  if (item.path_group || !item.key || !item.excerpt_id || !Array.isArray(keys) || keys.length < 2) return null;
+  const label = reviewActionLabel;
+  const summary = h("summary", {}, label("compare") + " · " + number(keys.length));
+  const status = h("p", {class:"hint",role:"status"});
+  const body = h("div", {});
+  const details = h("details", {class:"review-comparison"}, summary, status, body);
+  let version = 0;
+  const action = a => tr(a === "mask" ? "Маскировать" : "Оставлять открытым");
+  const valid = a => a === "mask" || a === "keep";
+  const leave = () => { details.open = false; };
+  async function load(offset) {
+    const token = ++version, ids = keys.slice(offset, offset + 10);
+    const current = () => version === token && details.open && details.isConnected;
+    body.replaceChildren();
+    status.textContent = tr("Загружаем находки…");
+    try {
+      const result = await api("/api/v1/ui/review/compare", {
+        method:"POST", body:{key:item.key, expected_excerpt:item.excerpt_id, keys:ids}
+      });
+      if (!current()) return;
+      if (!Array.isArray(result.items) || result.items.length !== ids.length) throw new Error("incomplete");
+      const list = h("ol", {start:offset+1});
+      const card = details.closest(".review-failure");
+      result.items.forEach((row,i) => {
+        const p = row.proposal;
+        const status = row.state === "covered" && !valid(row.rule) ? label("accountedFor")
+          : reviewState({state:row.state, document_rule:{action:row.rule},
+            reason:row.human_keep ? "human_keep" : undefined});
+        const issue = {stale:"Предложение устарело", failed:"Проверка не завершена",
+          needs_review:"ИИ просит решить вручную"}[row.review_state];
+        const proposal = issue ? tr(issue) : valid(p?.action)
+          ? label("suggestion") + ": " + [action(p.action), kindLabel(p.kind), scopeLabel(p.scope)].filter(Boolean).join(" · ")
+          : label("noAdvice");
+        const scores = [["Оценка детектора", row.detector], ["Оценка обнаружения", row.detection],
+          ["Оценка категоризации", row.classification], ["Оценка пересмотра", row.review]]
+          .filter(([,value]) => Number.isFinite(value) && value >= 0 && value <= 1)
+          .map(([key,value]) => tr(key) + ": " + reviewPercent(value));
+        list.append(h("li", {},
+          h("div", {}, pendingFinding(row) ? proposal : status),
+          valid(row.rule) ? h("div", {}, label("appliedRule") + ": " + action(row.rule)) : null,
+          h("small", {class:"hint"}, scores.join(" · ") || label("approvalNone")),
+          card && typeof inspectReviewFailure === "function" && workButton(
+            label("openOne") + " " + number(offset+i+1),
+            () => inspectReviewFailure({key:ids[i],fromGroup:true},card), "text-button")));
+      });
+      const end = offset + ids.length;
+      status.textContent = tr("{{0}}–{{1}} из {{2}}", [offset+1,end,keys.length]);
+      const move = next => { summary.focus(); return load(next); };
+      body.replaceChildren(h("p", {class:"hint"}, label("compareHelp")), list);
+      if (offset || end < keys.length) body.append(h("div", {class:"form-actions"},
+        workButton("Назад", () => move(offset-10), "secondary", !offset),
+        workButton("Далее", () => move(end), "secondary", end >= keys.length)));
+    } catch (e) {
+      if (!current()) return;
+      const stale = e.messageKey === "review_stale";
+      status.textContent = label(stale ? "compareStale" : "compareError");
+      if (!stale) body.replaceChildren(workButton(label("retryCompare"), () => { summary.focus(); return load(offset); }, "secondary"));
+    }
+  }
+  details.addEventListener("toggle", () => {
+    const dialog = details.closest("dialog");
+    if (details.open) {
+      dialog?.addEventListener("close", leave, {once:true});
+      void load(0);
+    } else {
+      ++version;
+      dialog?.removeEventListener("close", leave);
+      body.replaceChildren();
+      status.textContent = "";
+    }
+  });
+  return details;
+}
+
 async function openFindingOccurrences(item) {
   const nav = findingNavigation;
   const snap = await api("/api/v1/ui/review/selection", {method:"POST", body:{keys:item.occurrence_keys.join(","), status:"all"}});
@@ -374,8 +474,14 @@ function reviewCard(item, selectedPane) {
   } else if (item.document_rule || item.state === "active" || item.state === "masked" || item.state === "kept") {
     primary.append(workButton("Открыть правило", () => openFindingRule(item), "secondary"));
   }
+  const comparison = conflictOccurrences(item);
+  if (comparison) {
+    if (hasProposal) verdict.append(h("p", {class:"hint"}, reviewActionLabel("groupProposal")));
+    verdict.append(comparison);
+  }
   if (choices.length) verdict.append(h("div", {class:"finding-choices"},
     choices.map(choice => decisionChoice(item, choice, ro))));
+  let closeEffect;
   if (pending) {
     const later = workButton(reviewActionLabel("later"), () => applyReview([{item, action:"defer"}], true), "secondary", ro);
     later.title = reviewActionLabel("laterHint");
@@ -384,7 +490,10 @@ function reviewCard(item, selectedPane) {
       const action = closeFindingAction(item);
       const close = workButton(action === "dismiss" ? "Закрыть без правила" : "Отклонить находку",
         () => applyReview([{item, action}], true), "text-button", ro);
-      close.title = decisionEffect(item, action);
+      const hint = [action === "reject" && item.occurrence_keys?.length > 1 && reviewActionLabel("groupClose"),
+        decisionEffect(item, action), hasProposal && reviewActionLabel("declineOnly")].filter(Boolean);
+      closeEffect = h("p", {id:"finding-close-effect", class:"hint"}, hint.join(" "));
+      close.setAttribute("aria-describedby", closeEffect.id);
       primary.append(workButton("Исправить", () => manualDecision(item), "secondary", ro), later, close);
     }
   }
@@ -393,6 +502,7 @@ function reviewCard(item, selectedPane) {
   if (rec?.redacted_git_revision) verdict.append(h("p", {class:"hint"}, tr("Хеш ревизии заменён на [GIT_REVISION] в примере для модели.")));
   if (rec?.type_recheck) verdict.append(h("p", {class:"hint"}, tr("Исходный тип не подходил. Для этой находки использована стандартная проверка типа и решения.")));
   if (primary.childElementCount) verdict.append(primary);
+  if (closeEffect) verdict.append(closeEffect);
   if (!pending && item.in_dataset) verdict.append(h("p", {class:"hint"}, datasetMark(item)));
   const fragment=candidateExcerpt(item.context,item.value,item.context_span);
   const prefix=item.document_rule?.path_prefix;
@@ -757,9 +867,12 @@ const reviewErrors = $("#review-errors");
 $("#review-open-errors").onclick = () => reviewErrors.showModal();
 $("#review-close-errors").onclick = () => reviewErrors.close();
 
-function setReviewFeedback(summary, failures = []) {
+function setReviewFeedback(summary, failures = [], correction = "") {
+  ReviewUI.inspectedFailure = null;
   $("#review-error-list").replaceChildren(...failures);
   $("#review-errors-summary").textContent = summary;
+  $("#review-error-note").textContent = correction;
+  $("#review-error-note").hidden = !correction;
   syncReviewFeedback();
 }
 
@@ -772,12 +885,73 @@ function syncReviewFeedback() {
   }
   const summary = $("#review-errors-summary").textContent;
   const status = $("#review-result");
-  status.textContent = [summary, count ? tr("Ошибок · {{0}}", [number(count)]) : ""].filter(Boolean).join(" · ");
+  status.textContent = [$("#review-error-note").textContent, summary, count ? tr("Ошибок · {{0}}", [number(count)]) : ""].filter(Boolean).join(" · ");
   status.title = status.textContent;
   status.classList.remove("err");
 }
 
-function reviewFailure(item, error) {
+async function inspectReviewFailure(item, card) {
+  if (!item.key || !reviewErrors.open || !card.isConnected || location.hash !== "#review") return;
+  reviewErrors.close();
+  // Read only the requested key; creating a persisted bulk selection first
+  // would duplicate the server work and lose the original receipt.
+  ReviewUI.failureKey = item.key;
+  const data = await openFindingSet(null, item.key);
+  if (location.hash !== "#review" || ReviewUI.keys !== item.key || !card.isConnected || data !== ReviewUI.data) return;
+  const current = data?.items?.find(row => row.key === item.key);
+  if (!current) {
+    if (data) throw new Error(reviewError("entry_not_found"));
+    return;
+  }
+  ReviewUI.inspectedFailure = {card, key:item.key, grouped:item.fromGroup || item.occurrence_keys?.length > 1};
+  revealReviewRow(current.key);
+  showFinding(current);
+}
+
+function actionConflictCard(item, details, attempted) {
+  const rule = details?.active_rule;
+  const action = details?.requested_action || attempted;
+  const label = value => tr(value === "mask" ? "Маскировать" : value === "keep" ? "Оставлять открытым" : "Нет данных");
+  const scope = ["personal","team","global"].includes(rule?.scope) ? scopeLabel(rule.scope) : null;
+  // A bare index can be reused after a rule edit. If there is no durable address
+  // (e.g. a legacy domain), re-read the finding instead of guessing a target.
+  const direct = scope && rule.id && Number.isInteger(rule.index) && rule.index >= 0;
+  const card = h("div", {class:"review-failure review-action-conflict", role:"listitem"},
+    h("h3", {}, tr("Решение не применено: уже действует другое правило")),
+    h("dl", {class:"review-action-pair"},
+      h("div", {}, h("dt", {}, tr("Вы выбрали")), h("dd", {}, label(action))),
+      h("div", {}, h("dt", {}, [tr("Действующее правило"),scope].filter(Boolean).join(" · ")),
+        h("dd", {}, label(rule?.action)))),
+    h("p", {}, tr(direct ? "«Оставить правило» закроет только это сообщение. Изменение правила затронет и другие совпадения."
+      : "Откройте находку, чтобы проверить действующее правило.")),
+    item.value && h("details", {}, h("summary", {}, tr("Показать значение")), h("code", {dir:"auto"}, item.value)),
+    typeof conflictOccurrences === "function" && conflictOccurrences(item),
+    h("div", {class:"rule-conflict"},
+      direct && workButton("Открыть правило", () => {
+        reviewErrors.close();
+        return openFindingRule({document_rule:rule});
+      }, "secondary"),
+      item.key && workButton("Открыть находку", () => inspectReviewFailure(item, card), "secondary"),
+      workButton(rule?.action ? "Оставить правило" : "Скрыть сообщение", () => {
+        const next = card.nextElementSibling || card.previousElementSibling;
+        card.remove();
+        syncReviewFeedback();
+        if (reviewErrors.open) (next?.querySelector("button,summary") || $("#review-close-errors")).focus();
+      })));
+  return card;
+}
+
+function reviewFailure(item, error, attempted) {
+  if (error.status >= 500 || error.name === "TimeoutError" || error.name === "AbortError" || error instanceof TypeError) {
+    // A write can finish before the connection or journal update fails.
+    const card = h("div", {class:"review-failure", role:"listitem"},
+      h("strong", {}, tr("Результат не подтверждён")),
+      h("p", {}, tr("Проверьте, сохранилось ли решение, прежде чем повторять действие. Не отправляйте всю выборку заново.")),
+      item.value && h("details", {}, h("summary", {}, tr("Показать значение")), h("code", {dir:"auto"}, item.value)),
+      item.key && workButton("Открыть находку", () => inspectReviewFailure(item, card), "secondary"));
+    return card;
+  }
+  if (error.messageKey === "rule_action_conflict") return actionConflictCard(item, error.details, attempted);
   const {finding, rule, conflict} = error.details || {};
   const source = finding || item;
   const blocker = conflict?.rule;
@@ -1024,8 +1198,15 @@ function renderReviewSelection() {
     if (source) controls.append(batchButton(tr(selected || modelCount!==count ? "Проверить моделью · {{0}}" : "Проверить моделью все {{0}}", [modelCount]),
       tr("Проверить"), () => requestReview(), manualCount ? "secondary" : "primary", busy));
   }
+  let closeEffect;
   if (selected && manualCount && ReviewUI.view !== "history") {
-    controls.append(batchButton(tr("Закрыть без правила"), tr("Без правила"), closeSelectedFindings, "secondary", busy));
+    const close = batchButton(tr("Закрыть без правила"), tr("Без правила"), closeSelectedFindings, "secondary", busy);
+    if (ReviewUI.snapshot || list.some(item => item.origin === "learning" || item.path_group)) {
+      const mixed = ReviewUI.snapshot || list.some(item => item.origin !== "learning" || item.path_group);
+      closeEffect = h("small", {id:"batch-close-effect", class:"hint"}, reviewActionLabel(mixed ? "batchMixed" : "batchClose"));
+      close.setAttribute("aria-describedby", closeEffect.id);
+    }
+    controls.append(close);
   }
   if (datasetAvailable) controls.append(batchButton(modelCount!==count ? tr("Добавить примеры в датасет") : tr(selected?"В датасет · {{0}}":"В датасет все {{0}}",[count]), tr("В датасет"),async()=>collectFindings(await selectedPayload(null, true)),"secondary",busy));
   quick.replaceChildren();
@@ -1104,6 +1285,7 @@ function renderReviewSelection() {
       });
     }
     panel.append(selectionHead, controls);
+    if (closeEffect) panel.append(closeEffect);
   }
   else quick.prepend(controls);
   quick.hidden = !data.total || !quick.childElementCount;
@@ -1200,6 +1382,16 @@ async function applyReview(entries, fromCard = false, seen = fromCard ? displaye
   const advance = fromCard && entries.length === 1 && ReviewUI.detailKey === first.item.key;
   const index = advance ? page.items.findIndex(i=>i.key===first.item.key) : -1;
   const following = index >= 0 ? page.items.slice(index+1).map(i=>i.key) : [];
+  // Resolving one failed entry must not discard the other failures or submit
+  // previously successful entries a second time.
+  const inspected = ReviewUI.inspectedFailure;
+  const correcting = entries.length === 1 && inspected?.card.isConnected &&
+    inspected.key === ReviewUI.keys && inspected.key === first.item.key;
+  const originalSummary = correcting ? $("#review-errors-summary").textContent : "";
+  const retained = correcting ? [...$("#review-error-list").children].filter(row => inspected.grouped || row !== inspected.card) : [];
+  if (correcting && inspected.grouped) {
+    for (const detail of inspected.card.querySelectorAll('details[open]')) detail.open = false;
+  }
   setReviewFeedback("");
   setReviewBusy(true);
   const failures = [], snapshot = ReviewUI.snapshot;
@@ -1220,7 +1412,10 @@ async function applyReview(entries, fromCard = false, seen = fromCard ? displaye
       ReviewUI.drafts.delete(item.key);
       const acted = result.closed_keys || (entry.action==="decline-proposal" ? [item.key] : entry.keys || reviewMembers(item));
       reconcileReviewPick(item,acted,snapshot);
-    } catch (error) { failures.push(reviewFailure(item, error)); }
+    } catch (error) {
+      const attempted = entry.action === "accept-proposal" ? item.proposal?.action : entry.action;
+      failures.push(reviewFailure(item, error, attempted));
+    }
     const processed = applied + covered + failures.length;
     if (processed < entries.length && performance.now() - lastProgress >= 1000) {
       lastProgress = performance.now();
@@ -1241,7 +1436,10 @@ async function applyReview(entries, fromCard = false, seen = fromCard ? displaye
   const summary = [message, covered ? tr("Уже учтено правилами · {{0}}", [number(covered)]) : "",
     checked || drafts ? tr("В датасет · проверено {{0}}, черновиков {{1}}", [checked,drafts]) : "",
     captureError ? tr("Решение сохранено. Добавьте пример из разобранных находок в датасете.") : ""].filter(Boolean).join(" · ");
-  setReviewFeedback(summary, failures);
+  if (correcting) {
+    const correction = tr("По открытой находке · {{0}}", [summary || tr("Проверьте сообщение в списке ошибок.")]);
+    setReviewFeedback(originalSummary, [...retained, ...failures], correction);
+  } else setReviewFeedback(summary, failures);
   const sameCard = advance && !failures.length && ReviewUI.detailKey === first.item.key;
   // Refresh the list independently of the sidebar metrics. A failed GET must
   // not re-submit an already saved decision.

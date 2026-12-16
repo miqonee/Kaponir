@@ -33,6 +33,20 @@ fn finding_excerpt(item: &Value) -> Value {
     json!({"value":item["value"], "context":item["context"], "context_span":item["context_span"]})
 }
 
+// Only the rule address and actions belong in an error response. Do not copy
+// the original, surrounding text, pattern, path prefix or domain here.
+fn action_conflict_details(active: &Value, requested: &str) -> Value {
+    json!({
+        "requested_action":requested,
+        "active_rule":{
+            "action":active["action"],
+            "scope":active["scope"],
+            "id":active["id"],
+            "index":active["index"],
+        }
+    })
+}
+
 fn unmatched_rule_error(item: &Value) -> ApiError {
     bad("rule_misses_occurrence").with_details(json!({
         "rule":item["unmatched_rule"], "finding":finding_excerpt(item)
@@ -425,8 +439,9 @@ fn enrich(st: &Shared, all: &mut [Value], subset: bool, rules: &ActiveRules) -> 
     let revision = st.learning.snapshot().revision;
     let (mut recommendations, mut decisions, mut declined, mut deferred) =
         st.with_vault(|_, v| {
+            let wanted = std::cell::OnceCell::new();
             let records = |kind: &str, prefix: &str| -> anyhow::Result<HashMap<String, Value>> {
-                if subset {
+                let matching = if subset {
                     let n = v.app_record_count(kind)?;
                     if n == 0 {
                         return Ok(HashMap::new());
@@ -441,8 +456,22 @@ fn enrich(st: &Shared, all: &mut [Value], subset: bool, rules: &ActiveRules) -> 
                         }
                         return Ok(rows);
                     }
-                }
-                v.app_records(kind, i64::MAX as usize)?
+                    // A sparse set of old decisions need not overlap this queue at all.
+                    // Match metadata before decrypting, reusing the same keys for all kinds.
+                    let keys = wanted.get_or_init(|| {
+                        all.iter()
+                            .filter_map(|row| row["key"].as_str())
+                            .collect::<HashSet<_>>()
+                    });
+                    v.app_records_matching(kind, |id| {
+                        id.strip_prefix(prefix)
+                            .and_then(|s| s.strip_prefix(':'))
+                            .is_some_and(|key| keys.contains(key))
+                    })?
+                } else {
+                    v.app_records(kind, i64::MAX as usize)?
+                };
+                matching
                     .into_iter()
                     .map(|(id, bytes)| Ok((id, serde_json::from_slice(&bytes)?)))
                     .collect()
@@ -507,6 +536,7 @@ pub(crate) fn routes() -> Router<Shared> {
     Router::new()
         .route("/api/v1/ui/review", get(list))
         .route("/api/v1/ui/review/selection", post(selection))
+        .route("/api/v1/ui/review/compare", post(compare_occurrences))
         .route("/api/v1/ui/review/skip", post(skip_selected))
         .route("/api/v1/ui/review/path-prefix", post(paths::apply))
         .route("/api/v1/ui/jobs", get(jobs))
@@ -856,6 +886,10 @@ fn filtered(st: &Shared, q: &Filters) -> anyhow::Result<(usize, Vec<Value>)> {
         Some(id) => st.with_vault(|_, v| learning::question_detector_keys(v, id))?,
         None => BTreeSet::new(),
     };
+    let query =
+        q.q.as_deref()
+            .filter(|term| !term.is_empty())
+            .map(str::to_lowercase);
     let mut selected: Vec<_> = all
         .into_iter()
         .filter(|item| {
@@ -899,7 +933,7 @@ fn filtered(st: &Shared, q: &Filters) -> anyhow::Result<(usize, Vec<Value>)> {
                     .as_deref()
                     .is_none_or(|s| s.is_empty() || item["applied"] == s)
                 && keys.as_ref().is_none_or(|set| set.contains(key))
-                && q.q.as_ref().is_none_or(|s| {
+                && query.as_ref().is_none_or(|s| {
                     format!(
                         "{} {} {}",
                         item["source"].as_str().unwrap_or_default(),
@@ -907,7 +941,7 @@ fn filtered(st: &Shared, q: &Filters) -> anyhow::Result<(usize, Vec<Value>)> {
                         item["context"].as_str().unwrap_or_default()
                     )
                     .to_lowercase()
-                    .contains(&s.to_lowercase())
+                    .contains(s)
                 })
         })
         .collect();
@@ -947,7 +981,7 @@ fn filtered(st: &Shared, q: &Filters) -> anyhow::Result<(usize, Vec<Value>)> {
     }
     if let Some(keys) = snapshot {
         let order: HashMap<_, _> = keys.into_iter().enumerate().map(|(i, k)| (k, i)).collect();
-        selected.sort_by_key(|item| order.get(item["key"].as_str().unwrap()).copied());
+        selected.sort_by_cached_key(|item| order.get(item["key"].as_str().unwrap()).copied());
     }
     if !matches!(q.status.as_deref(), Some("all" | "history")) {
         if q.status.as_deref() != Some("proposals")
@@ -974,6 +1008,66 @@ fn finding_domain(item: &Value) -> Option<&str> {
     kaponir_core::rules::domain_target(item["value"].as_str()?, context, span)
 }
 
+// Compare only the requested members, even if a new rule moved them out of
+// the pending queue. No whole-vault search, saved selection or new decision.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Comparison {
+    key: String,
+    expected_excerpt: String,
+    keys: Vec<String>,
+}
+
+async fn compare_occurrences(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Json(q): Json<Comparison>,
+) -> ResultJson {
+    authorized(&st, &headers, true)?;
+    let anchor = q.key.as_str();
+    let keys = || q.keys.iter().map(String::as_str);
+    if !(1..=10).contains(&q.keys.len())
+        || keys().collect::<HashSet<_>>().len() != q.keys.len()
+        || q.expected_excerpt.len() != 64
+        || keys().chain([anchor]).any(|key| {
+            key.len() > 160
+                || !(key.starts_with("detector:") || key.starts_with("learning:learning:entry:"))
+        })
+    {
+        return Err(bad("invalid_selection"));
+    }
+    let members = items_by_keys(&st, keys().chain([anchor])).map_err(internal)?;
+    let original = members.get(anchor).ok_or_else(|| bad("review_stale"))?;
+    if original["excerpt_id"].as_str() != Some(q.expected_excerpt.as_str()) {
+        return Err(bad("review_stale"));
+    }
+    let group = display_group_key(original);
+    let mut items = Vec::with_capacity(q.keys.len());
+    for key in keys() {
+        let row = members.get(key).ok_or_else(|| bad("review_stale"))?;
+        if display_group_key(row) != group {
+            return Err(bad("review_stale"));
+        }
+        let proposal = &row["proposal"];
+        let rec = &row["recommendation"];
+        // No excerpts, values, prompts, free-text reasons or rule bodies.
+        items.push(json!({
+            "state": row["state"],
+            "human_keep": row["reason"] == "human_keep",
+            "detector": row["probability"],
+            "detection": row["extraction_confidence"],
+            "classification": row["classification_confidence"],
+            "review": (rec["state"] == "succeeded").then_some(&rec["confidence"]),
+            "review_state": rec["state"],
+            "rule": row["document_rule"]["action"],
+            "proposal": (needs_decision(row) && proposal["declined"] == false).then(|| json!({
+                "action":proposal["action"], "kind":proposal["kind"], "scope":proposal["scope"]
+            }))
+        }));
+    }
+    Ok(Json(json!({"items":items})))
+}
+
 // A group shares the same target, scope and closing action (dismiss vs reject).
 fn finding_group_key(item: &Value) -> (&str, &str, &str, Scope, Option<&str>) {
     let kind = item["kind"].as_str().unwrap_or_default();
@@ -991,6 +1085,19 @@ fn finding_group_key(item: &Value) -> (&str, &str, &str, Scope, Option<&str>) {
     )
 }
 
+// Share the list's identity with the read-only comparison. The value is exact;
+// only the resolved DNS host is case-insensitive. Write validation is separate.
+fn display_group_key(item: &Value) -> (&str, &str, &str, Scope, Option<String>) {
+    let (value, origin, kind, scope, domain) = finding_group_key(item);
+    (
+        value,
+        origin,
+        kind,
+        scope,
+        domain.map(str::to_ascii_lowercase),
+    )
+}
+
 // Keep a deterministic representative and the exact records matched by the current filters.
 fn group_values(rows: Vec<Value>) -> Vec<Value> {
     let mut positions = HashMap::<_, usize>::new();
@@ -1000,13 +1107,13 @@ fn group_values(rows: Vec<Value>) -> Vec<Value> {
             groups.push(row);
             continue;
         }
-        let (value, origin, kind, scope, domain) = finding_group_key(&row);
+        let (value, origin, kind, scope, domain) = display_group_key(&row);
         let group_key = (
             value.to_owned(),
             origin.to_owned(),
             kind.to_owned(),
             scope,
-            domain.map(str::to_ascii_lowercase),
+            domain,
         );
         if let Some(index) = positions.get(&group_key) {
             let first = &mut groups[*index];
@@ -2933,7 +3040,9 @@ fn apply_effect(
     let active = &item["document_rule"];
     if matches!(action, "mask" | "keep") && !active.is_null() {
         if active["action"] != action {
-            return Err(bad("rule_action_conflict"));
+            return Err(
+                bad("rule_action_conflict").with_details(action_conflict_details(active, action))
+            );
         }
         return Ok(Json(
             json!({"ok":true,"state":"covered","already_covered":true,"rule":active}),
@@ -3107,6 +3216,18 @@ mod proposal_tests {
     use super::*;
 
     #[test]
+    fn action_conflict_reports_the_rule_address_but_not_the_original() {
+        let rule = json!({"id":"example","scope":"team","index":4,"action":"keep",
+            "value":"private text","domain":"private.example","path_prefix":"private/path",
+            "context":"private excerpt"});
+        assert_eq!(
+            action_conflict_details(&rule, "mask"),
+            json!({"requested_action":"mask",
+                   "active_rule":{"id":"example","scope":"team","index":4,"action":"keep"}})
+        );
+    }
+
+    #[test]
     fn a_git_revision_requires_an_exact_file_url_before_redacted_review() {
         let digest = "a7acf7442f68a01bff5fbbb028ad357ac88dfb49";
         let value = format!("py?ref={digest}");
@@ -3163,6 +3284,24 @@ mod proposal_tests {
             &json!({"provider":"api","scenario":"D"}),
             Some(&row)
         ));
+    }
+
+    #[test]
+    fn comparison_folds_only_the_resolved_host_as_the_list_does() {
+        let item = |value, host| {
+            json!({
+                "value":value, "context":host, "context_span":[0,5], "origin":"learning",
+                "kind":"DOM", "scope":"team", "key":host
+            })
+        };
+        let a = item("intra", "intra.Example.net/");
+        let b = item("intra", "intra.example.net/");
+        let other = item("intra", "intra.example.org/");
+        let different_value = item("Intra", "Intra.example.net/");
+        assert_eq!(display_group_key(&a), display_group_key(&b));
+        assert_ne!(display_group_key(&a), display_group_key(&other));
+        assert_ne!(display_group_key(&a), display_group_key(&different_value));
+        assert_eq!(group_values(vec![a, b, other, different_value]).len(), 3);
     }
 
     #[test]

@@ -205,6 +205,96 @@ async fn a_rule_published_during_normal_api_slot_wait_excludes_only_covered_targ
 }
 
 #[tokio::test]
+async fn compare_occurrences_is_bounded_read_only_and_scoped_to_the_original_group() {
+    let v = SqliteVault::open_in_memory(&[9; 32]).unwrap();
+    for (name, score, scope, kind, value, proposal) in [
+        ("one", 0.6, "team", "PROJ", "Sample-A", "mask"),
+        ("two", 0.7, "team", "PROJ", "Sample-A", "mask"),
+        ("three", 0.7, "personal", "PROJ", "Sample-A", "mask"),
+        ("four", 0.7, "team", "NAME", "Sample-A", "mask"),
+        ("five", 0.7, "team", "PROJ", "Sample-B", "keep"),
+    ] {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let id = format!("learning:entry:{name}");
+        let item = json!({"id":id,"job_id":format!("document/{name}"),"source":name,
+            "value":value,"quote":format!("private excerpt: {value}"),"created":now,"updated":now,
+            "kind":kind,"scope":scope,"state":"pending","model":"m","classifier":"m",
+            "categorization_state":"succeeded","classification_action":proposal,
+            "extraction_confidence":0.6,"classification_confidence":score,
+            "reason":"","rule_id":"","automatic":false});
+        v.put_app_record(
+            &id,
+            "learning-entry-pending",
+            &serde_json::to_vec(&item).unwrap(),
+        )
+        .unwrap();
+    }
+    let (_, base) = serve_vault(v).await;
+    let api = format!("{base}/api/v1/ui/review");
+    let (_, before) = call("GET", format!("{api}?status=pending"), None).await;
+    let group = before["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["occurrence_keys"].is_array())
+        .unwrap();
+    assert_eq!(group["occurrence_keys"].as_array().unwrap().len(), 2);
+    assert_ne!(
+        group["proposal_conflict"], true,
+        "a score difference is not a verdict conflict"
+    );
+    let body = json!({"key":group["key"],"expected_excerpt":group["excerpt_id"],
+        "keys":["learning:learning:entry:two","learning:learning:entry:one"]});
+    let (status, page) = call("POST", format!("{api}/compare"), Some(body.clone())).await;
+    assert_eq!(status, 200, "{page}");
+    let rows = page["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["proposal"]["action"], "mask");
+    assert!(
+        rows[0]["classification"].as_f64().unwrap() > rows[1]["classification"].as_f64().unwrap()
+    );
+    assert_eq!(rows[0]["detection"], rows[1]["detection"]);
+    assert!(rows[0]["review"].is_null());
+    assert!(!page.to_string().contains("Sample-A"));
+    assert!(!page.to_string().contains("private excerpt"));
+    for name in ["three", "four", "five", "missing"] {
+        let mut changed = body.clone();
+        changed["keys"][1] = json!(format!("learning:learning:entry:{name}"));
+        assert_eq!(
+            call("POST", format!("{api}/compare"), Some(changed))
+                .await
+                .0,
+            400
+        );
+    }
+    let mut stale = body.clone();
+    stale["expected_excerpt"] = json!("0".repeat(64));
+    assert_eq!(
+        call("POST", format!("{api}/compare"), Some(stale)).await.0,
+        400
+    );
+    for bad_keys in [
+        json!([]),
+        json!(["detector:2", "detector:2"]),
+        json!((0..11).map(|i| format!("detector:{i}")).collect::<Vec<_>>()),
+    ] {
+        let mut invalid = body.clone();
+        invalid["keys"] = bad_keys;
+        assert_eq!(
+            call("POST", format!("{api}/compare"), Some(invalid))
+                .await
+                .0,
+            400
+        );
+    }
+    let (_, after) = call("GET", format!("{api}?status=pending"), None).await;
+    assert_eq!(after["items"], before["items"]);
+}
+
+#[tokio::test]
 async fn selection_membership_and_close_receipt_use_the_right_ids_after_refresh() {
     // Distinct learning sources can contain the same exact value.
     let seed = |v: &SqliteVault, name: &str, offset: u64| {
@@ -272,4 +362,42 @@ async fn selection_membership_and_close_receipt_use_the_right_ids_after_refresh(
     assert_eq!(code, 200, "{r}");
     assert_eq!(r["closed_keys"].as_array().unwrap().len(), 4);
     assert!(r["closed_keys"].as_array().unwrap().contains(&json!(old)));
+}
+
+#[tokio::test]
+async fn pending_page_keeps_matching_decisions_and_the_exact_group_order() {
+    let mut v = SqliteVault::open_in_memory(&[9; 32]).unwrap();
+    let old = journal(&mut v, "Archived", "dismissed");
+    let current = journal(&mut v, "Current", "open");
+    journal(&mut v, "Second", "open");
+    // Two decisions and two candidates: scanning the complete decision set
+    // would parse the unrelated archived payload too.
+    v.put_app_record(
+        &format!("review-decision:{old}"),
+        "review-decision",
+        b"unrelated invalid JSON",
+    )
+    .unwrap();
+    v.put_app_record(
+        &format!("review-decision:{current}"),
+        "review-decision",
+        br#"{"rule_id":"r1"}"#,
+    )
+    .unwrap();
+    let (_, base) = serve_vault(v).await;
+    let url = format!("{base}/api/v1/ui/review?status=pending&sort=recent&stable=true&limit=1");
+    let (code, first) = call("GET", format!("{url}&q="), None).await;
+    assert_eq!(code, 200, "{first}");
+    assert_eq!(first["total"], 2);
+    assert_eq!(first, call("GET", url.clone(), None).await.1);
+    let sid = first["snapshot"].as_str().unwrap();
+    let (code, next) = call("GET", format!("{url}&snapshot={sid}&offset=1"), None).await;
+    assert_eq!(code, 200, "{next}");
+    assert_ne!(first["items"][0]["key"], next["items"][0]["key"]);
+    assert_eq!(next["snapshot"], sid);
+    let (code, filtered) = call("GET", format!("{url}&q=cUrRenT"), None).await;
+    assert_eq!(code, 200, "{filtered}");
+    assert_eq!(filtered["total"], 1);
+    assert_eq!(filtered["items"][0]["key"], current);
+    assert_eq!(filtered["items"][0]["decision"]["rule_id"], "r1");
 }

@@ -659,14 +659,14 @@ async function openRuleFindings(id, scope) {
   });
   openFindingSet(snap);
 }
-function openFindingSet(snap) {
+function openFindingSet(snap, key = "") {
   clearPicking();
   Object.assign(ReviewUI, {
     browseSet: null,
-    keys: "",
+    keys: key,
     jobId: null,
     learningJob: null,
-    filterSet: snap.snapshot,
+    filterSet: snap?.snapshot || null,
     offset: 0,
     view: "all",
     detailKey: null,
@@ -675,7 +675,7 @@ function openFindingSet(snap) {
   $("#review-source").value = "all";
   $("#review-action").value = "";
   $("#review-kind").value = "";
-  showTab("review");
+  return showTab("review");
 }
 let captureVersion = 0;
 let captureSaving = false;

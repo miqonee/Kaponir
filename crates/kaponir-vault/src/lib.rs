@@ -329,11 +329,9 @@ impl SqliteVault {
     pub fn app_record(&self, id: &str) -> Result<Option<Vec<u8>>, VaultError> {
         let row: Option<(String, Vec<u8>, Vec<u8>)> = self
             .conn
-            .query_row(
-                "SELECT kind,nonce,ct FROM app_records WHERE id=?1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
+            .prepare_cached("SELECT kind,nonce,ct FROM app_records WHERE id=?1")
+            .map_err(db)?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()
             .map_err(db)?;
         row.map(|(kind, nonce, ct)| self.unseal(&nonce, &ct, format!("app:{kind}:{id}").as_bytes()))
@@ -345,7 +343,7 @@ impl SqliteVault {
         kind: &str,
         limit: usize,
     ) -> Result<Vec<(String, Vec<u8>)>, VaultError> {
-        self.app_record_list(kind, limit, false)
+        self.app_record_list(kind, limit, false, |_| true)
     }
 
     pub fn app_records_recent(
@@ -353,7 +351,16 @@ impl SqliteVault {
         kind: &str,
         limit: usize,
     ) -> Result<Vec<(String, Vec<u8>)>, VaultError> {
-        self.app_record_list(kind, limit, true)
+        self.app_record_list(kind, limit, true, |_| true)
+    }
+
+    /// Filter by existing record IDs before reading encrypted payloads.
+    pub fn app_records_matching(
+        &self,
+        kind: &str,
+        accept: impl Fn(&str) -> bool,
+    ) -> Result<Vec<(String, Vec<u8>)>, VaultError> {
+        self.app_record_list(kind, i64::MAX as usize, false, accept)
     }
 
     fn app_record_list(
@@ -361,6 +368,7 @@ impl SqliteVault {
         kind: &str,
         limit: usize,
         recent: bool,
+        accept: impl Fn(&str) -> bool,
     ) -> Result<Vec<(String, Vec<u8>)>, VaultError> {
         let sql = if recent {
             "SELECT id,nonce,ct FROM app_records WHERE kind=?1 ORDER BY rowid DESC LIMIT ?2"
@@ -368,21 +376,19 @@ impl SqliteVault {
             "SELECT id,nonce,ct FROM app_records WHERE kind=?1 ORDER BY rowid LIMIT ?2"
         };
         let mut stmt = self.conn.prepare(sql).map_err(db)?;
-        let rows = stmt
-            .query_map(params![kind, limit as i64], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, Vec<u8>>(2)?,
-                ))
-            })
-            .map_err(db)?;
-        rows.map(|row| {
-            let (id, nonce, ct) = row.map_err(db)?;
+        let mut rows = stmt.query(params![kind, limit as i64]).map_err(db)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(db)? {
+            let id = row.get::<_, String>(0).map_err(db)?;
+            if !accept(&id) {
+                continue;
+            }
+            let nonce = row.get::<_, Vec<u8>>(1).map_err(db)?;
+            let ct = row.get::<_, Vec<u8>>(2).map_err(db)?;
             let data = self.unseal(&nonce, &ct, format!("app:{kind}:{id}").as_bytes())?;
-            Ok((id, data))
-        })
-        .collect()
+            out.push((id, data));
+        }
+        Ok(out)
     }
 
     pub fn app_record_ids(&self, kind: &str) -> Result<Vec<String>, VaultError> {
@@ -1454,6 +1460,27 @@ mod tests {
             "plaintext leaked into vault file"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accepted_records_only_are_opened_and_authenticated() {
+        let v = SqliteVault::open_in_memory(&[9; 32]).unwrap();
+        v.put_app_record("old", "decision", b"old").unwrap();
+        v.put_app_record("wanted", "decision", b"current").unwrap();
+        v.put_app_record("else", "proposal", b"other").unwrap();
+        v.conn
+            .execute("UPDATE app_records SET ct=x'00' WHERE id='old'", [])
+            .unwrap();
+        let chosen = v
+            .app_records_matching("decision", |id| id != "old")
+            .unwrap();
+        assert_eq!(chosen, [("wanted".to_owned(), b"current".to_vec())]);
+        assert!(
+            v.app_records_matching("decision", |id| id == "old")
+                .is_err()
+        );
+        assert!(v.app_records("decision", 2).is_err());
+        assert_eq!(v.app_records_recent("decision", 1).unwrap(), chosen);
     }
 
     #[test]

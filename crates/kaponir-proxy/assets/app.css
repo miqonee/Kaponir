@@ -1140,7 +1140,14 @@ button.btn-reject:hover:not(:disabled) { background: var(--status-danger); color
 .review-errors-heading {display:flex;align-items:center;justify-content:space-between;gap:var(--space-3)}
 #review-errors-summary:empty {display:none}
 #review-error-list {overscroll-behavior:contain;padding-inline-end:6px}
-.review-failure {display:grid;gap:var(--space-2)}
+.review-failure {display:grid;gap:var(--space-2);min-inline-size:0}
+.review-errors:modal,.review-errors::backdrop {overscroll-behavior:contain}
+.review-action-conflict h3 {margin:0;font-size:var(--type-body);line-height:1.4}
+.review-action-pair {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr));gap:var(--space-2);margin:0}
+.review-action-pair > div {border-radius:var(--radius-sm);background:var(--surface-selected);padding:var(--space-2) var(--space-3)}
+.review-action-pair dt {color:var(--text-secondary);font-size:var(--type-caption)}
+.review-action-pair dd {margin:2px 0 0;font-weight:600}
+.review-action-conflict details code {white-space:pre-wrap;overflow-wrap:anywhere}
 .review-failure > code {font-weight:600}
 .review-failure > p {margin:0;color:var(--text-secondary)}
 .review-failure summary {cursor:pointer;color:var(--action-primary);font-size:var(--type-label)}

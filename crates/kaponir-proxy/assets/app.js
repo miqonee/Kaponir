@@ -200,6 +200,7 @@ async function api(path, { method = 'GET', body, timeoutMs = 45000, withHeaders 
     const messageKey=(data && data.error && data.error.message) || `HTTP ${r.status}`;
     const error = new Error(tr(messageKey));
     error.messageKey = messageKey;
+    error.status = r.status;
     error.details = data?.error?.details;
     throw error;
   }
