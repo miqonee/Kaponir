@@ -3,14 +3,13 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
 import time
 import urllib.request
 import uuid
-
-from playwright.sync_api import expect, sync_playwright
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,7 +21,65 @@ PINS = (
 )
 
 
+VERSION = re.compile(r"(?:0|[1-9][0-9]{0,19})(?:\.(?:0|[1-9][0-9]{0,19})){2}")
+
+
+def status_summary(state):
+    # No free-form errors, signed URLs, operation details, or release notes in CI.
+    fields = {name: state.get(name) is True for name in
+              ("official", "enabled", "agent_connected", "checking", "can_install")}
+    for name in ("installed", "latest"):
+        version = state.get(name)
+        fields[name] = version if isinstance(version, str) and VERSION.fullmatch(version) else None
+    reason = state.get("reason")
+    fields["reason"] = reason if reason in (
+        "ready", "check_failed", "agent", "unchecked", "migration", "current",
+        "manual", "disabled", "source") else "unknown"
+    fields["checked"] = state.get("last_check") is not None
+    fields["successful"] = state.get("last_success") is not None
+    error = str(state.get("error") or "")
+    http = re.search(r"\bHTTP ([1-5][0-9]{2})\b", error)
+    if http:
+        fields["error"] = "HTTP " + http[1]
+    else:
+        fields["error"] = next((word for word in (
+            "dns", "timeout", "timed out", "certificate", "attestation",
+            "signature", "manifest", "connect") if word in error.lower()), "other" if error else None)
+    return fields
+
+
+def startup_offer(sidebar, status, expect):
+    # The v1.0.5 UI keeps showing the installed version on a discovery error.
+    # Its next scheduled check is an hour away. Do not replace startup with a manual retry.
+    state = None
+    try:
+        initial = status()
+        if initial.get("reason") == "check_failed" and not initial.get("checking"):
+            state = initial
+            raise AssertionError("automatic release check failed")
+        expect(sidebar).to_contain_text("Обновить до v", timeout=90000)
+        state = status()
+        target = state.get("latest")
+        assert state["installed"] == BASE and state["official"] and state["enabled"]
+        assert state["agent_connected"] and state["can_install"] and state["reason"] == "ready"
+        assert not state["checking"] and not state["error"] and state["last_success"]
+        assert isinstance(target, str) and VERSION.fullmatch(target)
+        assert tuple(map(int, target.split("."))) > tuple(map(int, BASE.split(".")))
+        assert sidebar.inner_text() == "Обновить до v" + target
+    except Exception:
+        try:
+            summary = status_summary(state if state is not None else status())
+        except Exception:
+            summary = {"status": "unavailable"}
+        print("FAIL before install click: automatic release check", json.dumps(summary), flush=True)
+        raise
+    print(f"PASS automatic signed offer v{BASE} -> v{target} before install click", flush=True)
+    return target
+
+
 def run():
+    from playwright.sync_api import expect, sync_playwright
+
     project = "kaponir-ci-" + uuid.uuid4().hex[:10]
     # The managed update renderer must preserve this operator-provided origin.
     public_origin = "https://proxy.example.invalid"
@@ -98,9 +155,7 @@ def run():
                 page.locator("#auth-token").fill(credential)
                 page.locator("#auth-form button[type=submit]").click()
                 sidebar = page.locator("#sidebar-update")
-                # Startup performs the first release check itself.
-                expect(sidebar).to_contain_text("Обновить до v", timeout=90000)
-                version = sidebar.inner_text().split(" v")[-1]
+                version = startup_offer(sidebar, status, expect)
                 sidebar.click()
                 expect(page.locator("#update-installed")).to_have_text("v" + version, timeout=300000)
                 browser.close()
