@@ -9,3 +9,4 @@ publish = false
 http = "1"
 serde_json = "1"
 tokio = { version = "1", features = ["io-util", "process", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }

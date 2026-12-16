@@ -206,6 +206,19 @@ pub(crate) fn routes() -> Router<Shared> {
                 )
             }),
         )
+        .route(
+            "/ui/documents.js",
+            get(|| async {
+                asset(
+                    crate::documents::EDITOR_JS,
+                    "text/javascript; charset=utf-8",
+                )
+            }),
+        )
+        .route(
+            "/ui/documents.css",
+            get(|| async { asset(crate::documents::EDITOR_CSS, "text/css; charset=utf-8") }),
+        )
         .route("/api/v1/ui/events", get(ui_events))
         .route("/api/v1/ui/events/{id}", get(ui_event_by_id))
         .route(

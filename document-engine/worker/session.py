@@ -191,6 +191,7 @@ class Session:
                 "invalid_document_edit",
             )
         edits = {k: v for k, v in edits.items() if self.doc.fields[k] != v}
+        self.applied = edits
         output = self.doc.apply(edits)
         if edits:
             require(

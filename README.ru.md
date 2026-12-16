@@ -526,7 +526,7 @@ release-проверка — в [OPERATIONS.md](docs/OPERATIONS.md), прави�
 - [Справочник CLI](docs/COMMANDS.md) — команды, флаги, форматы и примеры.
 - [Панель управления](docs/CONTROL_PANEL.md) — UI, поставщики, пул и события.
 - [Защита изображений и PDF](docs/IMAGE_PROTECTION.md) — установка RapidOCR, обработка PDF и просмотр вложений.
-- [Редактирование документов](document-engine/README.md) — режимы Auto, Tools и Native для Word, Excel и текстовых вложений.
+- [Редактирование документов](document-engine/README.md) — настройка Auto, Tools и Native и проверка моделей в разделе **Настройки LLM → Обработка документов**.
 - [Discover](docs/DISCOVERY.md) — предложения, подборка, подтверждения и API.
 - [Worker](docs/WORKER.md) — очередь, OCR, PDF и Docker Compose.
 - [S1](docs/S1.md) — раскрытие L0/L1/L2, shadow/active, HTTP и обучение.

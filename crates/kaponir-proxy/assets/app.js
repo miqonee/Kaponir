@@ -268,14 +268,25 @@ async function loadInfo() {
 
 const TABS = { mask: () => maskRulesDirty ? runMask() : null, restore: () => {}, review: () => Promise.all([loadJournal(), loadInfo()]), rules: () => loadRules(), discover: () => { renderDiscover(); loadSearchMethod(); }, metrics: () => loadMetrics() };
 
+let closeDocuments;
+TABS.documents = async () => {
+  const {mountDocuments} = await import('./documents.js');
+  const panel = $('#tab-documents');
+  if (!panel.hidden && !closeDocuments) closeDocuments = mountDocuments(panel, {
+    locale:I18N.language, editable:info.editable,
+    request:(suffix,body) => api('/api/v1/ui/documents'+suffix, {method:body?'POST':'GET',body,timeoutMs:55000})
+  });
+};
+
 function showTab(name, push = true) {
+  if (name !== 'documents' && closeDocuments) { closeDocuments(); closeDocuments = null; }
   const route = name || 'overview';
   if (route.startsWith('jobs/')) name = 'jobs';
   if (name === 's1') name = 'analysis';
   if (name === 'lab') name = 'mask';
   if (name === 'dataset' && !datasetAvailable) name = 'review';
   if (!TABS[name]) name = 'overview';
-  const nav = {mask:'lab',restore:'lab',discover:'lab','image-lab':'lab',analysis:'settings',worker:'settings',ocr:'settings',categorization:'settings',proxy:'connect',metrics:'connect',setup:'rules'}[name] || name;
+  const nav = {mask:'lab',restore:'lab',discover:'lab','image-lab':'lab',analysis:'settings',worker:'settings',documents:'settings',ocr:'settings',categorization:'settings',proxy:'connect',metrics:'connect',setup:'rules'}[name] || name;
   const changed = $('#tab-' + name).hidden;
   if (changed) for (const dialog of document.querySelectorAll('.inspector-dialog[open], .rules-dialog[open]')) dialog.close();
   for (const b of document.querySelectorAll('.tabs [data-tab]')) {

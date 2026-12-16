@@ -68,6 +68,7 @@ pub fn router(state: Shared) -> Router {
         .merge(crate::learning::routes())
         .merge(crate::review::routes())
         .merge(crate::providers::routes())
+        .merge(crate::document_settings::routes())
         .merge(crate::image_protection::routes())
         .layer(DefaultBodyLimit::max(64 << 20))
         .layer(middleware::from_fn_with_state(
@@ -552,7 +553,17 @@ async fn proxy_request(
             format!("request body is not JSON: {e}"),
         )
     })?;
-    let mut document = if crate::documents::requested(&headers, &json) {
+    let settings = if crate::documents::requested_with(&headers, &json, true) {
+        crate::document_settings::current(&st)?
+    } else {
+        None
+    };
+    let enabled = settings.as_ref().is_some_and(|s| s.mode != "disabled");
+    let document_mode = settings
+        .as_ref()
+        .map_or("auto", |s| s.mode.as_str())
+        .to_owned();
+    let mut document = if enabled || crate::documents::requested(&headers, &json) {
         if api != Api::OpenAi || uri.query().is_some() {
             return Err(error(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -560,7 +571,7 @@ async fn proxy_request(
             ));
         }
         Some(
-            crate::documents::Job::open(&headers, &mut json)
+            crate::documents::Job::open_managed(&headers, &mut json, settings, "community")
                 .await
                 .map_err(document_error)?,
         )
@@ -907,7 +918,7 @@ async fn proxy_request(
             provider.as_ref().map_or("default", |p| p.id.as_str()),
             &target.url,
             true,
-            "auto",
+            &document_mode,
         )
         .await
         .map_err(document_error)?;

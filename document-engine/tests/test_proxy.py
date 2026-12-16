@@ -37,13 +37,21 @@ class Handler(BaseHTTPRequestHandler):
             finish, msg = self.server.forced
         elif body.get("tools"):
             finish = "tool_calls"
+            edits = self.server.edits
+            if getattr(self.server, "probe", False):
+                row = json.loads(body["messages"][-2]["content"].split("\n", 1)[1])[0]
+                edits = (
+                    []
+                    if "exactly as it is" in str(prompt)
+                    else [{"id": row["id"], "value": "approved"}]
+                )
             msg["tool_calls"] = [
                 {
                     "id": "call_1",
                     "type": "function",
                     "function": {
                         "name": "kaponir_edit_document",
-                        "arguments": json.dumps({"edits": self.server.edits}),
+                        "arguments": json.dumps({"edits": edits}),
                     },
                 }
             ]
@@ -317,6 +325,118 @@ class Gateway(unittest.TestCase):
                 self.output(first.result(), "tools"), b"approved\nalice@example.org\n"
             )
         self.assertEqual(len(self.server.received), 1)
+
+    def test_managed_settings_and_live_checks(self):
+        self.p.stop()
+        self.p.env.pop("KAPONIR_DOCUMENT_POLICY")
+        self.p.start()
+        api = "/api/v1/ui/documents"
+        self.assertEqual(self.p.call(api, auth=False).status, 401)
+        state = self.p.call(api).json()
+        self.assertEqual(state["settings"]["mode"], "disabled")
+        self.assertEqual(state["connections"][0]["id"], "default")
+        rule = {
+            k: v
+            for k, v in self.rule.items()
+            if k not in ("scope", "endpoint", "verified")
+        }
+        draft = {"revision": 0, "mode": "auto", "jobs": 1, "rules": [rule]}
+        for patch in [
+            {"jobs": 2},
+            {"rules": [rule, rule]},
+            {"rules": [{**rule, "verified": ["tools"]}]},
+            {"rules": [{**rule, "endpoint": "https://invalid.example"}]},
+        ]:
+            self.assertIn(self.p.call(api, {**draft, **patch}).status, [400, 422])
+        resp = self.p.call(api, draft)
+        self.assertEqual(resp.status, 200, resp.body[:256])
+        self.assertEqual(self.p.call(api, draft).status, 409)
+        self.assertEqual(self.call("auto").status, 422)
+        self.assertFalse(self.server.received)
+        self.server.probe = True
+        rev = 1
+        for fmt in rule["formats"]:
+            for mode in ("tools", "native"):
+                q = {"index": 0, "revision": rev, "format": fmt, "mode": mode}
+                checked = self.p.call(api + "/check", q)
+                self.assertEqual(checked.status, 200, checked.body[:300])
+                data = checked.json()["settings"]
+                check = data["routes"][0]["checks"][-1]
+                self.assertTrue(check["ok"], check)
+                rev = data["revision"]
+        self.assertEqual(len(self.server.received), 18)
+        self.assertNotIn(fixture.TOKEN, str(self.server.received))
+        self.p.stop()
+        self.p.start()
+        self.server.probe = False
+        self.assertEqual(
+            self.output(self.call("auto"), "native"), b"approved\nalice@example.org\n"
+        )
+        self.server.forced = ("stop", {"role": "assistant", "content": "pretend"})
+        data = self.p.call(
+            api + "/check",
+            {"index": 0, "revision": rev, "format": "txt", "mode": "tools"},
+        ).json()["settings"]
+        self.assertEqual(
+            data["routes"][0]["checks"][-1]["error"], "document_tool_not_called"
+        )
+        self.assertEqual(self.call("tools").status, 422)
+        changed = self.p.call(
+            api,
+            {
+                **draft,
+                "revision": data["revision"],
+                "rules": [{**rule, "model": "other"}],
+            },
+        ).json()
+        self.assertFalse(changed["settings"]["routes"][0]["checks"])
+
+    def test_checks_obey_installed_policy_and_use_only_saved_credentials(self):
+        api = "/api/v1/ui/documents"
+        key = "mock-provider-key"
+        conn = self.p.call(
+            "/api/v1/ui/connections",
+            {
+                "name": "Lab",
+                "base_url": self.rule["endpoint"].removesuffix("/v1/chat/completions"),
+                "api_key": key,
+                "kind": "openai",
+                "models": ["fixture-chat"],
+            },
+        )
+        self.assertEqual(conn.status, 200, conn.body[:180])
+        connection = conn.json()["id"]
+        route = {
+            k: v
+            for k, v in self.rule.items()
+            if k not in ("scope", "endpoint", "verified")
+        }
+        route["connection"] = connection
+        draft = {"mode": "auto", "revision": 0, "jobs": 1, "rules": [route]}
+        denied = self.p.call(
+            api, {**draft, "rules": [{**route, "model": "not-listed"}]}
+        )
+        self.assertEqual(denied.status, 422)
+        data = self.p.call(api, draft).json()
+        self.assertNotIn(key, str(data))
+        self.assertTrue(data["external"])
+        self.server.probe = True
+
+        def check(rev):
+            q = {"index": 0, "revision": rev, "mode": "tools", "format": "docx"}
+            return self.p.call(api + "/check", q).json()["settings"]["routes"][0][
+                "checks"
+            ][-1]
+
+        self.assertEqual(check(1)["error"], "document_route_denied")
+        self.assertFalse(self.server.received)
+        self.configure(connection=connection)
+        self.assertTrue(check(2)["ok"])
+        self.assertEqual(len(self.server.received), 2)
+        for body, headers in self.server.received:
+            self.assertEqual(headers.get("Authorization"), "Bearer " + key)
+            self.assertNotIn(fixture.TOKEN, str(headers))
+            self.assertNotIn(key, str(body))
 
     def test_plain_client_tools_remain_client_owned(self):
         client = [

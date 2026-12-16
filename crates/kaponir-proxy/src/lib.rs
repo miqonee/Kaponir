@@ -14,6 +14,7 @@ mod conversation;
 pub mod dataset;
 pub mod discovery;
 use kaponir_documents as documents;
+mod document_settings;
 mod image_protection;
 mod inline_file;
 mod learning;
