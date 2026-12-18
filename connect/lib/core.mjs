@@ -202,13 +202,13 @@ export function protector(request, session, binding, receipts = new Map()) {
   return { mask, display, receipts }
 }
 
-export async function probe(request, browser) {
+export async function probe(request, selection) {
   const id = crypto.randomUUID()
   const p = protector(async (...args) => {
     const data = await request(...args)
-    if (browser && (data?.connect_clients || data?.connect_sites)) {
-      check(Array.isArray(data.connect_clients) && data.connect_clients.includes(browser.client) &&
-        Array.isArray(data.connect_sites) && browser.sites.every(site => data.connect_sites.includes(site)), 'device_policy')
+    if (selection && (data?.connect_clients || data?.connect_sites)) {
+      check(Array.isArray(data.connect_clients) && data.connect_clients.includes(selection.client) &&
+        Array.isArray(data.connect_sites) && selection.sites.every(site => data.connect_sites.includes(site)), 'device_policy')
     }
     return data
   }, id, id)

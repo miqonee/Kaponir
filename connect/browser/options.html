@@ -19,12 +19,12 @@
       <div id="stage">Служба Kaponir</div><span aria-hidden="true">→</span>
       <div>Веб-чат<strong>ANON_EMAIL_1</strong></div>
     </div>
-    <form id="setup">
+    <form id="setup" method="post">
       <section>
         <fieldset>
           <legend>Подключение</legend>
           <div class="switch">
-            <label><input name="mode" type="radio" value="server" checked><span>По коду или ключу</span></label>
+            <label><input name="mode" type="radio" value="server" checked><span>Напрямую</span></label>
             <label><input name="mode" type="radio" value="native"><span>Через приложение</span></label>
           </div>
         </fieldset>
@@ -32,14 +32,14 @@
         <div id="manual">
           <label for="server">Адрес Kaponir</label>
           <input type="url" id="server" autocomplete="off" spellcheck="false" placeholder="https://kaponir.example.org" required>
-          <p>Корпоративный HTTPS-сервер или локальная служба Community. Сюда поступает исходный текст.</p>
+          <p>Community — адрес своего Kaponir и личный ключ. Enterprise — адрес от ИТ и одноразовый код.</p>
           <label for="key">API-ключ или одноразовый код Connect</label>
-          <p>Для входа через компанию получите код в разделе Connect корпоративного портала. Код действует пять минут.</p>
-          <input type="password" id="key" autocomplete="off" spellcheck="false" placeholder="Введите ключ" required>
-          <p>Ключ действует до закрытия браузера. Для постоянного подключения используйте приложение.</p>
+          <p>Enterprise · Connect → Устройства → Получить код. Действует пять минут. Вводите секрет только здесь, не отправляйте агенту.</p>
+          <input type="password" id="key" autocomplete="off" spellcheck="false" placeholder="Ключ или код" required>
+          <p>После перезапуска браузера снова введите ключ или получите новый код.</p>
         </div>
         <div id="native" hidden>
-          <p>Ключ остаётся в приложении.</p>
+          <p>Ключ остаётся в приложении. Настройте его на компьютере с браузером под своей учётной записью.</p>
           <div id="binding">
           <p>Если приложение ещё не привязано, выполните команду в терминале</p>
           <code id="command"></code>
@@ -55,8 +55,14 @@
         </fieldset>
         <p>Расширение запросит доступ к выбранным сайтам. Защищён только текст в поле с отметкой Kaponir. Файлы, голос и изображения не поддерживаются.</p>
       </section>
+      <section aria-labelledby="recipient">
+        <strong id="recipient">Кто получит оригинал до маскирования</strong>
+        <p id="destination"></p>
+        <p>Сервис получит текст из поля Kaponir, в том числе личные данные и секреты. Для восстановления контактов ему передаются метки из ответа. В Enterprise также передаются версия, браузер и сайт чата.</p>
+        <p>В чат уйдёт результат проверки. Нераспознанные данные могут остаться в тексте.</p>
+      </section>
       <footer>
-        <button id="save" type="submit">Проверить и подключить</button>
+        <button id="save" type="submit" aria-describedby="destination" disabled>Проверить и подключить</button>
         <button id="disconnect" type="button" hidden>Отключить</button>
       </footer>
       <output role="status" id="result">Загружаем настройки…</output>

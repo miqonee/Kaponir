@@ -70,8 +70,11 @@ async function inject(profile) {
 async function configure(data) {
   const profile = { id: crypto.randomUUID(), native: data.native === true, sites: data.sites }
   if (profile.native) {
-    const info = await native({ action: 'probe', client, sites: profile.sites })
-    if (data.expected) check(data.expected.profile === info.profile && data.expected.server === info.server, 'profile_changed')
+    check(data.expected, 'native_unavailable')
+    profile.server = serverAddress(data.expected.server)
+    await validate(profile)
+    const info = await native({ action: 'probe', client, sites: profile.sites, profile: data.expected.profile })
+    check(data.expected.profile === info.profile && data.expected.server === info.server, 'profile_changed')
     profile.server = info.server
     profile.host = info.profile
   } else profile.server = serverAddress(data.server)
@@ -93,17 +96,23 @@ async function settings(data) {
     const { sessionKey } = await memory.get('sessionKey')
     const rules = await policy()
     let host
-    if (!profile || profile.native || rules.NativeOnly) {
-      try {
-        const info = await native({ action: 'describe' })
-        const server = serverAddress(info.server)
-        if (uuid.test(info.profile) && (!rules.Server || server === serverAddress(rules.Server))) {
-          host = { profile: info.profile, server }
-        }
-      } catch { /* Optional application not registered. Never switch an existing connection. */ }
-    }
-    const connected = !!profile && (profile.native
+    try {
+      const info = await native({ action: 'describe' })
+      const server = serverAddress(info.server)
+      if (uuid.test(info.profile) && (!rules.Server || server === serverAddress(rules.Server))) {
+        host = { profile: info.profile, server }
+      }
+    } catch { /* Optional application not registered. Never switch an existing connection. */ }
+    let connected = !!profile && (profile.native
       ? profile.host === host?.profile && profile.server === host?.server : profile.id === sessionKey?.id && !rules.NativeOnly)
+    // A saved profile alone does not prove the chat guard is still registered.
+    if (connected) {
+      try {
+        await access(await validate(profile))
+        const [guard] = await api.scripting.getRegisteredContentScripts({ ids: [plugin] })
+        connected = !!guard && matches(profile).every(pattern => guard.matches.includes(pattern))
+      } catch { connected = false }
+    }
     return { profile, policy: rules, connected, host }
   }
   if (data.action === 'configure') return configure(data)

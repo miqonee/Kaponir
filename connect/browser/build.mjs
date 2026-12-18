@@ -26,7 +26,8 @@ export async function build(family) {
     ...(firefox ? {
       browser_specific_settings: { gecko: {
         id: firefoxId, strict_min_version: '140.0',
-        data_collection_permissions: { required: ['websiteContent', 'personallyIdentifyingInfo', 'authenticationInfo'] }
+        data_collection_permissions: { required: ['websiteContent', 'personalCommunications',
+          'personallyIdentifyingInfo', 'authenticationInfo', 'browsingActivity'] }
       } },
       background: { scripts: ['background.mjs'], type: 'module' }
     } : {

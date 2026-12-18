@@ -61,6 +61,8 @@ test('Browser manifests use exact frame matches, optional hosts and no persisten
     }
     if (family === 'firefox') {
       assert.equal(manifest.browser_specific_settings.gecko.id,firefoxId)
+      assert.deepEqual(manifest.browser_specific_settings.gecko.data_collection_permissions.required,
+        ['websiteContent','personalCommunications','personallyIdentifyingInfo','authenticationInfo','browsingActivity'])
       assert.ok(manifest.background.scripts)
     } else assert.equal(manifest.background.service_worker,'background.mjs')
     assert.equal(files.get('lib/core.mjs'),await readFile(join(root,'lib/core.mjs'),'utf8'))
@@ -131,5 +133,14 @@ test('Enterprise browser restrictions require an explicit server, boolean and li
   }
   for (const policy of [null, [], { Sites: 'chatgpt' }, { Sites: ['unknown'] }, { Server: '' }, { NativeOnly: 'false' }]) {
     assert.equal(validPolicy(policy), false)
+  }
+})
+
+test('Browser packages differ only in the MV3 manifest', async () => {
+  const chrome = await build('chromium')
+  const firefox = await build('firefox')
+  assert.deepEqual([...chrome.keys()], [...firefox.keys()])
+  for (const [name, text] of chrome) {
+    if (name !== 'manifest.json') assert.equal(text, firefox.get(name))
   }
 })

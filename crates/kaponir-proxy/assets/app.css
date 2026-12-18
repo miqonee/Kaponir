@@ -2363,3 +2363,8 @@ button.inline-decision { display:inline; border:0; border-radius:0; min-height:0
     .connect-flow > div { padding:var(--space-3); }
   }
 }
+
+#connect-web { overflow-wrap: anywhere; }
+#connect-web .form-actions { flex-wrap: wrap; justify-content: flex-start; }
+#connect-web [aria-expanded=true] { outline: 2px solid var(--action-primary); outline-offset: 2px; }
+#connect-web code { user-select: all; }

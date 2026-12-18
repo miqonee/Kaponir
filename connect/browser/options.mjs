@@ -6,6 +6,7 @@ const $ = id => document.getElementById(id)
 const form = $('setup')
 const key = $('key')
 let host
+let saving = false
 const browser = api.runtime.getURL('').startsWith('moz-extension:') ? 'firefox' : 'chrome'
 $('command').textContent = 'kpn native-install ' + browser + ' ' + api.runtime.id
 $('native-note').textContent = browser === 'firefox' ? 'Для Firefox используйте идентификатор подписанной сборки.' :
@@ -36,7 +37,19 @@ async function request(data) {
   return result
 }
 
+function destination() {
+  const native = form.elements.mode.value === 'native'
+  let address
+  try {
+    address = native ? host?.server : serverAddress($('server').value.trim())
+  } catch { /* The form reports validation errors on submit. */ }
+  $('destination').textContent = address
+    ? (native ? 'Локальное приложение → ' : 'Напрямую → ') + address
+    : native ? 'Привяжите приложение и обновите страницу, чтобы проверить адрес.' : 'Укажите адрес Kaponir выше.'
+}
+
 function choose() {
+  destination()
   const native = form.elements.mode.value === 'native'
   $('binding').hidden = !!host
   $('stage').textContent = native ? 'Приложение → Kaponir' : 'Служба Kaponir'
@@ -47,6 +60,7 @@ function choose() {
   $('native').hidden = !native
   $('server').required = key.required = !native
   if (native) key.value = ''
+  $('save').disabled = saving || (native && !host)
 }
 
 async function load() {
@@ -68,13 +82,12 @@ async function load() {
     check.type = 'checkbox'
     check.value = site.id
     check.disabled = policy.Sites && !policy.Sites.includes(site.id)
-    check.checked = !check.disabled && (!profile || profile.sites.includes(site.id))
+    check.checked = !check.disabled && !!profile?.sites.includes(site.id)
     host.textContent = new URL(site.origin).hostname
     label.append(check, site.name, host)
     $('sites').append(label)
   }
   choose()
-  $('save').disabled = false
 }
 
 function granted(profile) {
@@ -89,9 +102,12 @@ async function revokeUnused(keep = []) {
   if (origins.length) await api.permissions.remove({ origins })
 }
 
+$('server').addEventListener('input', destination)
 form.addEventListener('change', choose)
 form.addEventListener('submit', async event => {
   event.preventDefault()
+  if (saving) return
+  saving = true
   $('save').disabled = true
   $('result').className = ''
   $('result').textContent = 'Проверяем маскирование на тестовом адресе…'
@@ -99,6 +115,7 @@ form.addEventListener('submit', async event => {
     const selected = [...$('sites').querySelectorAll('input:checked')].map(el => el.value)
     check(selected.length, 'invalid_sites')
     const native = form.elements.mode.value === 'native'
+    check(!native || host, 'native_unavailable')
     const origins = sites.filter(s => selected.includes(s.id)).map(s => match(s.origin))
     const server = native ? undefined : serverAddress($('server').value.trim())
     if (!native) origins.push(match(server))
@@ -107,6 +124,7 @@ form.addEventListener('submit', async event => {
     key.value = ''
     await revokeUnused(origins)
     await load()
+    check($('state').classList.contains('online'), 'permission_required')
     $('result').textContent = 'Проверка пройдена. Подключено к ' + profile.server + '. Обновите открытые вкладки чатов.'
   } catch (err) {
     key.value = ''
@@ -117,7 +135,10 @@ form.addEventListener('submit', async event => {
       await revokeUnused(granted(profile))
     } catch { /* Keep the original diagnostic if permissions changed concurrently. */ }
     error(err)
-  } finally { $('save').disabled = false }
+  } finally {
+    saving = false
+    choose()
+  }
 })
 
 $('disconnect').onclick = async () => {

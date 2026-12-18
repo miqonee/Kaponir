@@ -277,7 +277,7 @@ def save(browser):
 
 
 def configure(browser, service, home, native):
-    wait(lambda: browser.js("return document.querySelectorAll('#sites input:checked').length === arguments[0]",
+    wait(lambda: browser.js("return document.querySelectorAll('#sites input').length === arguments[0]",
                             len(SITES)), "site list")
     if native:
         env = dict(BASE, HOME=str(home))
@@ -297,6 +297,7 @@ def configure(browser, service, home, native):
         document.getElementById('server').value=arguments[0]
         document.getElementById('key').value=arguments[1]
         """, *service)
+    browser.js("document.querySelectorAll('#sites input:not(:disabled)').forEach(el => el.checked = true)")
     result = save(browser)
     assert 'Проверка пройдена' in result, result
     if not native:
