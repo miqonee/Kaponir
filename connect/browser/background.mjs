@@ -67,6 +67,22 @@ async function inject(profile) {
   else await api.scripting.registerContentScripts([params])
 }
 
+// An unpacked reload or an update can drop the dynamic script registration
+// while retaining the profile. Only restore a guard for previously granted
+// origins. Never request access, recover a session key or switch transports.
+async function restoreGuard() {
+  const { profile } = await local.get('profile')
+  if (!profile) return
+  await access(await validate(profile))
+  const [guard] = await api.scripting.getRegisteredContentScripts({ ids: [plugin] })
+  if (!guard) await inject(profile)
+}
+
+// Wake the worker on browser startup even when the missing script cannot do so.
+// Finish recovery before handling settings changes, including disconnect.
+const recovery = restoreGuard().catch(() => {})
+api.runtime.onStartup.addListener(() => recovery)
+
 async function configure(data) {
   const profile = { id: crypto.randomUUID(), native: data.native === true, sites: data.sites }
   if (profile.native) {
@@ -147,7 +163,10 @@ async function transform(profile, tab, scope, action, text, tokens, site) {
 
 async function handler(data, sender) {
   check(sender.id === api.runtime.id && typeof data?.action === 'string', 'access_denied')
-  if (sender.url === options && !sender.frameId) return settings(data)
+  if (sender.url === options && !sender.frameId) {
+    await recovery
+    return settings(data)
+  }
   const tab = sender.tab?.id
   check(Number.isInteger(tab) && tab >= 0, 'access_denied')
   if (sender.frameId === 0) {
