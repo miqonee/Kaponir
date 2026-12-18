@@ -8,7 +8,9 @@ const key = $('key')
 let host
 let saving = false
 const browser = api.runtime.getURL('').startsWith('moz-extension:') ? 'firefox' : 'chrome'
-$('command').textContent = 'kpn native-install ' + browser + ' ' + api.runtime.id
+const bind = ' native-install ' + browser + ' ' + api.runtime.id
+$('command').textContent = 'kpn' + bind
+$('standalone-command').textContent = 'node "$HOME/.kaponir/connect/kpn.mjs"' + bind
 $('native-note').textContent = browser === 'firefox' ? 'Для Firefox используйте идентификатор подписанной сборки.' :
   'Для Chromium, Edge или Brave замените chrome на chromium, edge или brave соответственно.'
 

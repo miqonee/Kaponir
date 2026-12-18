@@ -284,6 +284,8 @@ def configure(browser, service, home, native):
         setup(home, service, env)
         args = browser.js("return document.getElementById('command').textContent").split()
         assert args[:2] == ["kpn", "native-install"]
+        standalone = browser.js("return document.getElementById('standalone-command').textContent")
+        assert standalone == 'node "$HOME/.kaponir/connect/kpn.mjs" ' + " ".join(args[1:])
         subprocess.run(["node", CLI, *args[1:], "--yes"], check=True, env=env, capture_output=True)
         if isinstance(browser, Firefox):
             browser.call("WebDriver:Refresh")
