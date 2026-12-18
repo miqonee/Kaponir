@@ -319,11 +319,11 @@
         <option value="claude">Claude Code</option><option value="codex">Codex</option>
         <option value="antigravity">Antigravity</option><option value="copilot">Copilot CLI</option>
         <option value="opencode">OpenCode</option><option value="dsh">DeepSeek Harness</option>
-        <option value="chromium">Chrome / Chromium</option><option value="firefox">Firefox</option>
+        <option selected value="chromium">Chrome / Chromium</option><option value="firefox">Firefox</option>
       </select>
     </label>
   </div>
-  <p data-i18n="Connect подбирает защиту на вашем компьютере. До подтверждения мастер покажет, что изменится.">Connect подбирает защиту на вашем компьютере. До подтверждения мастер покажет, что изменится.</p>
+  <p id="connect-intro" data-i18n="Connect подбирает защиту на вашем компьютере. До подтверждения мастер покажет, что изменится.">Connect подбирает защиту на вашем компьютере. До подтверждения мастер покажет, что изменится.</p>
   <div aria-live="polite">
     <div class="connect-flow">
       <div><span id="connect-source"></span><code>ira@example.org</code></div>
@@ -334,6 +334,25 @@
     </div>
     <p id="connect-limit"></p>
     <div class="connect-command"><span data-i18n="В терминале после установки Connect">В терминале после установки Connect</span><code id="connect-setup"></code></div>
+  </div>
+  <div id="connect-web" hidden>
+    <p><span data-i18n="Оригинал до маскирования получит ваш Kaponir. Проверьте его адрес в расширении. Ввод защищён только в поле Kaponir.">Оригинал до маскирования получит ваш Kaponir. Проверьте его адрес в расширении. Ввод защищён только в поле Kaponir.</span></p>
+    <div class="form-actions">
+      <button type="button" class="primary" aria-expanded="false" aria-controls="connect-direct"><span data-i18n="Установить в браузер">Установить в браузер</span></button>
+      <button type="button" class="secondary" aria-expanded="false" aria-controls="connect-agent"><span data-i18n="Попросить агента">Попросить агента</span></button>
+    </div>
+    <div id="connect-direct" hidden>
+      <p><span data-i18n="Возьмите ZIP пилота из доверенного источника. Сверьте SHA-256 по независимому каналу.">Возьмите ZIP пилота из доверенного источника. Сверьте SHA-256 по независимому каналу.</span></p>
+      <p id="connect-chrome"><span data-i18n="Chrome · Распакуйте ZIP chromium в постоянную папку. В chrome://extensions включите режим разработчика и загрузите папку.">Chrome · Распакуйте ZIP chromium в постоянную папку. В chrome://extensions включите режим разработчика и загрузите папку.</span></p>
+      <p id="connect-firefox"><span data-i18n="Firefox · В about:debugging#/runtime/this-firefox загрузите ZIP firefox как временное дополнение до перезапуска.">Firefox · В about:debugging#/runtime/this-firefox загрузите ZIP firefox как временное дополнение до перезапуска.</span></p>
+      <p><span data-i18n="В настройках расширения укажите адрес своего Kaponir и личный ключ. Выберите сайты и сами подтвердите доступ. После перезапуска ключ потребуется снова.">В настройках расширения укажите адрес своего Kaponir и личный ключ. Выберите сайты и сами подтвердите доступ. После перезапуска ключ потребуется снова.</span></p>
+    </div>
+    <div id="connect-agent" hidden>
+      <p><span data-i18n="Отправьте через Kaponir отдельной строкой в Chat Completions">Отправьте через Kaponir отдельной строкой в Chat Completions</span></p>
+      <code>кпн установи Коннект</code>
+      <p><span data-i18n="Агент может подготовить пакет и проверить связь. Только вы разрешаете доступ в браузере и вводите секрет локально. Не отправляйте ключ в чат.">Агент может подготовить пакет и проверить связь. Только вы разрешаете доступ в браузере и вводите секрет локально. Не отправляйте ключ в чат.</span></p>
+      <p><span data-i18n="Для постоянного подключения настройте приложение на компьютере с браузером под тем же пользователем.">Для постоянного подключения настройте приложение на компьютере с браузером под тем же пользователем.</span></p>
+    </div>
   </div>
 </article>
 <article class="panel settings-card"><h2 data-i18n="Доступ к прокси">Доступ к прокси</h2><div id="settings-info"></div><button class="secondary" id="proxy-access" data-i18n="Настроить доступ">Настроить доступ</button>

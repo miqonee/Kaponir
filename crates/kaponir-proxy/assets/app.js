@@ -2121,7 +2121,24 @@ function renderConnectGuide() {
     : web ? tr('Загрузите расширение в браузер. Вводите текст в поле Kaponir. Разрешённые контакты видны в расширении, в чате остаются маски.')
     : provider ? tr('Через API Kaponir достаточно настроить адрес и ключ шлюза. Для других поставщиков Connect проверяет поддерживаемые запросы в приложении.')
     : tr('Connect заменяет распознанные данные до отправки. Вы входите в модель через само приложение.')
+  $('#connect-web').hidden = !web
+  $('#connect-intro').hidden = web
+  $('#connect-limit').hidden = web
+  $('.connect-command').hidden = web
+  $('#connect-chrome').hidden = id !== 'chromium'
+  $('#connect-firefox').hidden = id !== 'firefox'
   $('#connect-setup').textContent = 'kpn setup --client ' + id
+}
+const connectActions = document.querySelectorAll('#connect-web button[aria-controls]')
+for (const action of connectActions) {
+  action.addEventListener('click', () => {
+    const open = action.getAttribute('aria-expanded') !== 'true'
+    for (const button of connectActions) {
+      const active = open && button === action
+      button.setAttribute('aria-expanded', String(active))
+      document.getElementById(button.getAttribute('aria-controls')).hidden = !active
+    }
+  })
 }
 $('#connect-example').addEventListener('change', renderConnectGuide)
 renderConnectGuide()

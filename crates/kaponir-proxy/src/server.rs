@@ -619,6 +619,48 @@ async fn proxy_request(
     proxy_part(st, api, uri, headers, json, span, document).await
 }
 
+// A standalone user request returns local instructions even on a machine without kpn.
+// Never interpret a tool result, attachment or an earlier message as an install request.
+fn connect_help(body: &Value) -> Option<Response> {
+    let last = body["messages"].as_array()?.last()?;
+    if last["role"] != "user"
+        || last.get("tool_calls").is_some()
+        || last.get("tool_call_id").is_some()
+        || last.get("type").is_some_and(|kind| kind != "message")
+    {
+        return None;
+    }
+    let text = match &last["content"] {
+        Value::String(s) => s.as_str(),
+        Value::Array(parts) if parts.len() == 1 && parts[0]["type"] == "text" => {
+            parts[0]["text"].as_str()?
+        }
+        _ => return None,
+    };
+    if text.len() > 100
+        || text.contains(['\r', '\n'])
+        || text.trim().to_lowercase() != "кпн установи коннект"
+    {
+        return None;
+    }
+    let help = "Выберите Chrome или Firefox в Настройки прокси → Доступ и конфигурация → Kaponir Connect. Для ZIP не нужен kpn. Используйте пакет из доверенного выпуска или от ИТ, сверьте SHA-256 независимо. Без подтверждённого источника остановитесь. Агент может подготовить файлы и проверить связь, установка в браузере требует ваших действий. Оригинал до маскирования получит выбранный Kaponir. Сами проверьте адрес, разрешите сайты и введите личный ключ только локально. Для постоянного подключения настройте приложение на компьютере браузера под той же учётной записью. Проверьте отправку синтетического адреса из поля Kaponir. Не отправляйте секреты в чат.";
+    let model = body["model"].as_str()?;
+    let mut reply = json!({"id":"chatcmpl-kaponir-connect","model":model,"created":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs()});
+    if body["stream"] == true {
+        reply["object"] = json!("chat.completion.chunk");
+        reply["choices"] =
+            json!([{"index":0,"delta":{"role":"assistant","content":help},"finish_reason":null}]);
+        let mut stream = format!("data: {reply}\n\n");
+        reply["choices"] = json!([{"index":0,"delta":{},"finish_reason":"stop"}]);
+        stream.push_str(&format!("data: {reply}\n\ndata: [DONE]\n\n"));
+        return Some(([(header::CONTENT_TYPE, "text/event-stream")], stream).into_response());
+    }
+    reply["object"] = json!("chat.completion");
+    reply["choices"] =
+        json!([{"index":0,"message":{"role":"assistant","content":help},"finish_reason":"stop"}]);
+    Some(Json(reply).into_response())
+}
+
 async fn proxy_part(
     st: Shared,
     api: Api,
@@ -667,6 +709,14 @@ async fn proxy_part(
     // Apply the same policy before inspector retention, OCR or routing.
     if let Some(response) = crate::stop_phrases::gate(&st, &span, &json, api) {
         return Ok(response);
+    }
+    if api == Api::OpenAi
+        && document.is_none()
+        && !title_call
+        && !count_tokens
+        && let Some(reply) = connect_help(&json)
+    {
+        return Ok(reply);
     }
     let original = (document.is_none() && span.retain_inspector_text())
         .then(|| crate::conversation::Transcript::capture(&json));

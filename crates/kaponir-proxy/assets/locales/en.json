@@ -2600,5 +2600,15 @@
   "Уже разобрано · {{0}}": "Already reviewed · {{0}}",
   "Разобрано по запомненному решению": "Resolved by remembered decision",
   "Повтор требует проверки": "Repeat needs review",
-  "Откройте этот запрос отдельно. Отклонение или исключение для всего значения здесь недоступно.": "Open this request separately. Dismissing or exempting the entire value is not available here."
+  "Откройте этот запрос отдельно. Отклонение или исключение для всего значения здесь недоступно.": "Open this request separately. Dismissing or exempting the entire value is not available here.",
+  "Оригинал до маскирования получит ваш Kaponir. Проверьте его адрес в расширении. Ввод защищён только в поле Kaponir.": "Your Kaponir receives the original before masking. Verify its address in the extension. Only the Kaponir field is protected.",
+  "Установить в браузер": "Install in browser",
+  "Попросить агента": "Ask an agent",
+  "Возьмите ZIP пилота из доверенного источника. Сверьте SHA-256 по независимому каналу.": "Obtain the pilot ZIP from a trusted source. Verify SHA-256 independently.",
+  "Chrome · Распакуйте ZIP chromium в постоянную папку. В chrome://extensions включите режим разработчика и загрузите папку.": "Chrome · Extract the chromium ZIP to a permanent folder. In chrome://extensions enable developer mode and load the unpacked folder.",
+  "Firefox · В about:debugging#/runtime/this-firefox загрузите ZIP firefox как временное дополнение до перезапуска.": "Firefox · In about:debugging#/runtime/this-firefox load the firefox ZIP as a temporary add-on until restart.",
+  "В настройках расширения укажите адрес своего Kaponir и личный ключ. Выберите сайты и сами подтвердите доступ. После перезапуска ключ потребуется снова.": "Enter your Kaponir address and personal key in extension settings. Choose sites and grant access yourself. Re-enter the key after a restart.",
+  "Отправьте через Kaponir отдельной строкой в Chat Completions": "Send a standalone Chat Completions message through Kaponir",
+  "Агент может подготовить пакет и проверить связь. Только вы разрешаете доступ в браузере и вводите секрет локально. Не отправляйте ключ в чат.": "An agent can prepare the package and test connectivity. Grant permissions yourself and enter secrets locally. Never send keys in chat.",
+  "Для постоянного подключения настройте приложение на компьютере с браузером под тем же пользователем.": "For persistent access set up the app on the browser computer under the same account."
 }

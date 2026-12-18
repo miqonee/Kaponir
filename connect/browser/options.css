@@ -48,3 +48,6 @@ output.error { color: #a12e18 }
   .route { grid-template-columns:1fr; gap:3px }
   .route span { transform:rotate(90deg) }
 }
+#destination { overflow-wrap: anywhere; color: var(--brand); font-weight: 650; font-size: 16px }
+header, #sites label { flex-wrap: wrap }
+output, code { overflow-wrap: anywhere }

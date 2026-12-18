@@ -277,13 +277,15 @@ def save(browser):
 
 
 def configure(browser, service, home, native):
-    wait(lambda: browser.js("return document.querySelectorAll('#sites input:checked').length === arguments[0]",
+    wait(lambda: browser.js("return document.querySelectorAll('#sites input').length === arguments[0]",
                             len(SITES)), "site list")
     if native:
         env = dict(BASE, HOME=str(home))
         setup(home, service, env)
         args = browser.js("return document.getElementById('command').textContent").split()
         assert args[:2] == ["kpn", "native-install"]
+        standalone = browser.js("return document.getElementById('standalone-command').textContent")
+        assert standalone == 'node "$HOME/.kaponir/connect/kpn.mjs" ' + " ".join(args[1:])
         subprocess.run(["node", CLI, *args[1:], "--yes"], check=True, env=env, capture_output=True)
         if isinstance(browser, Firefox):
             browser.call("WebDriver:Refresh")
@@ -297,6 +299,7 @@ def configure(browser, service, home, native):
         document.getElementById('server').value=arguments[0]
         document.getElementById('key').value=arguments[1]
         """, *service)
+    browser.js("document.querySelectorAll('#sites input:not(:disabled)').forEach(el => el.checked = true)")
     result = save(browser)
     assert 'Проверка пройдена' in result, result
     if not native:

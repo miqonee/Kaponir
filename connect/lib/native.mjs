@@ -22,6 +22,7 @@ export async function dispatch(data, connect = connection) {
   const svc = await connect()
   const profile = svc.config.id
   if (data?.action === 'probe') {
+    if (data.profile) check(data.profile === profile, 'profile_changed')
     await probe(svc.request, data.client && { client: data.client, sites: data.sites })
     return { ok: true, profile, server: svc.config.server }
   }
