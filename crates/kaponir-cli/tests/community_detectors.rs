@@ -1,7 +1,23 @@
 //! Every contributed pack must earn its own hits, keep its controls and round-trip.
 use kaponir_cli::{Config, build_engine, load_packs, pack_from_dir};
-use kaponir_core::{Escape, Input, MaskOptions, MemoryVault, Principal};
+use kaponir_core::{Engine, Escape, Input, MaskOptions, Masked, MemoryVault, Principal};
+use kaponir_packs::corpus;
 use std::{collections::BTreeSet, fs, path::Path};
+
+fn round_trip(engine: &Engine, text: &str) -> Masked {
+    let mut vault = MemoryVault::new();
+    let opts = MaskOptions {
+        owner: "me".into(),
+        journal: false,
+        ..Default::default()
+    };
+    let masked = engine.mask(&Input::text(text), &opts, &mut vault).unwrap();
+    let restored = engine
+        .restore(&masked.text, &Principal::local("me"), &vault, Escape::None)
+        .unwrap();
+    assert_eq!(restored.text, text);
+    masked
+}
 
 #[test]
 fn contributed_detectors_are_isolated_and_reversible() {
@@ -42,8 +58,7 @@ fn contributed_detectors_are_isolated_and_reversible() {
         let examples = path.join("tests/corpus.jsonl");
         assert!(examples.symlink_metadata().unwrap().is_file());
         assert_eq!(fs::read_dir(path.join("tests")).unwrap().count(), 1);
-        let cases =
-            kaponir_packs::corpus::parse_jsonl(&fs::read_to_string(examples).unwrap()).unwrap();
+        let cases = corpus::parse_jsonl(&fs::read_to_string(examples).unwrap()).unwrap();
         assert!(cases.iter().any(|(_, c)| !c.mask.is_empty()));
         assert!(
             cases
@@ -56,34 +71,19 @@ fn contributed_detectors_are_isolated_and_reversible() {
         };
         let engine =
             build_engine(&config, load_packs(&config).unwrap(), &[], [3; 32], None).unwrap();
-        let report = kaponir_packs::corpus::run(&engine, &cases);
+        let report = corpus::run_detector(&engine, id, &cases);
         assert!(report.passed(), "{id} {:#?}", report.failures);
         for (line, c) in cases {
-            assert!(
-                c.mask
-                    .iter()
-                    .chain(&c.keep)
-                    .all(|v| !v.is_empty() && c.text.contains(v)),
-                "{id}:{line} missing label"
-            );
-            let mut vault = MemoryVault::new();
-            let opts = MaskOptions {
-                owner: "me".into(),
-                journal: false,
-                ..Default::default()
-            };
-            let masked = engine
-                .mask(&Input::text(&c.text), &opts, &mut vault)
-                .unwrap();
+            let masked = round_trip(&engine, &c.text);
+            if c.mask.is_empty() {
+                assert!(masked.replacements.is_empty(), "{id}:{line}");
+                assert_eq!(masked.text, c.text, "{id}:{line}");
+            }
             for r in &masked.replacements {
                 if c.mask.contains(&r.original) {
                     need.remove(&r.recognizer);
                 }
             }
-            let restored = engine
-                .restore(&masked.text, &Principal::local("me"), &vault, Escape::None)
-                .unwrap();
-            assert_eq!(restored.text, c.text, "{id}:{line}");
         }
         assert!(need.is_empty(), "{id} lacks positive coverage for {need:?}");
         config.pack_dirs.push(path.clone());
@@ -97,6 +97,45 @@ fn contributed_detectors_are_isolated_and_reversible() {
         );
     }
     assert!(!ids.is_empty());
+}
+
+#[test]
+fn build_seals_are_private_only_in_the_enabled_field() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../detectors/community-build");
+    let mut cfg = Config::default();
+    let text = "📦 сборка build_seal=BLD-7tY27h84 public=BLD-7tY27h84 build_seal=BLD-7tY27h84";
+    let value = "BLD-7tY27h84";
+    let mask = |cfg: &Config| {
+        let engine = build_engine(cfg, load_packs(cfg).unwrap(), &[], [3; 32], None).unwrap();
+        round_trip(&engine, text)
+    };
+
+    let default = mask(&cfg);
+    assert_eq!(default.text, text);
+    assert!(default.replacements.is_empty());
+
+    cfg.pack_dirs.push(path.clone());
+    let enabled = mask(&cfg);
+    assert_eq!(enabled.replacements.len(), 2);
+    let starts = [text.find(value).unwrap(), text.rfind(value).unwrap()];
+    for (replacement, start) in enabled.replacements.iter().zip(starts) {
+        assert_eq!(
+            replacement.start..replacement.end,
+            start..start + value.len()
+        );
+        assert_eq!(replacement.original, value);
+        assert_eq!(replacement.recognizer, "community-build/build-seal");
+    }
+    let token = &enabled.replacements[0].token;
+    assert_eq!(
+        enabled.text,
+        format!("📦 сборка build_seal={token} public={value} build_seal={token}")
+    );
+
+    cfg.disabled_pack_dirs.push(path);
+    let disabled = mask(&cfg);
+    assert_eq!(disabled.text, text);
+    assert!(disabled.replacements.is_empty());
 }
 
 #[test]

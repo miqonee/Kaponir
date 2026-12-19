@@ -249,6 +249,43 @@ pattern='seal=(?P<mask>[A-Z]{6})'
         assert!(DetectorPack::parse(&format!("{SAMPLE}[[detector]]{repeat}")).is_err());
     }
     #[test]
+    fn detector_corpus_checks_positions_author_and_unmodified_controls() {
+        use crate::corpus::{parse_jsonl, run_detector};
+        use std::sync::Arc;
+
+        let pack = DetectorPack::parse(SAMPLE).unwrap();
+        let engine = kaponir_core::Engine::builder([7; 32])
+            .pack(Arc::new(pack))
+            .build()
+            .unwrap();
+        let mixed = parse_jsonl(r#"{"text":"📦 seal=ABCDEF public=ABCDEF seal=ABCDEF","mask":["ABCDEF"],"keep":["public=ABCDEF"]}"#).unwrap();
+        let report = run_detector(&engine, "community-lab", &mixed);
+        assert!(report.passed(), "{:?}", report.failures);
+        assert_eq!(report.recall(), 1.0);
+        assert!(!run_detector(&engine, "community-other", &mixed).passed());
+
+        // A preserved prefix alone cannot prove that the whole control survived.
+        let control = parse_jsonl(r#"{"text":"seal=ABCDEF","keep":["seal="]}"#).unwrap();
+        let report = run_detector(&engine, "community-lab", &control);
+        assert!(!report.passed());
+        assert_eq!(report.keep_rate(), 0.0);
+
+        for row in [
+            r#"{"text":"seal=ABCDEF other=ABCDEF","mask":["ABCDEF"]}"#,
+            r#"{"text":"seal=ABCDEF seal=GHIJKL","mask":["ABCDEF"]}"#,
+            r#"{"text":"seal=ABCDEF","mask":["ABC"]}"#,
+            r#"{"text":"seal=ABCDEF","mask":["ABCDEF"],"keep":["ABCDEF"]}"#,
+            r#"{"text":"public=ABCDEF","mask":["missing"]}"#,
+        ] {
+            let cases = parse_jsonl(row).unwrap();
+            assert!(
+                !run_detector(&engine, "community-lab", &cases).passed(),
+                "{row}"
+            );
+        }
+    }
+
+    #[test]
     fn never_clip_an_existing_credential() {
         let pack = DetectorPack::parse(SAMPLE).unwrap();
         let mut out = vec![

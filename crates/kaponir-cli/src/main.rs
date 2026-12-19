@@ -1459,7 +1459,11 @@ fn pack(home: &Home, action: PackCmd) -> Result<ExitCode> {
                 std::fs::read_to_string(&path).with_context(|| format!("{}", path.display()))?;
             let cases = kaponir_packs::corpus::parse_jsonl(&text)
                 .map_err(|e| anyhow!("{}: {e}", path.display()))?;
-            let r = kaponir_packs::corpus::run(&engine, &cases);
+            let r = if dir.join("detector.toml").try_exists()? {
+                kaponir_packs::corpus::run_detector(&engine, &id, &cases)
+            } else {
+                kaponir_packs::corpus::run(&engine, &cases)
+            };
             for (line, what, out) in &r.failures {
                 println!("{}:{line}: {what}", path.display());
                 if !out.is_empty() {

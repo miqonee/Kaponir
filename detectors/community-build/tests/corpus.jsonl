@@ -1,5 +1,6 @@
 {"text":"build_seal=BLD-7tY27h84","mask":["BLD-7tY27h84"],"keep":["build_seal="]}
 {"text":"выдача BUILD_SEAL: BLD-1ab3d5ef","mask":["BLD-1ab3d5ef"],"keep":["BUILD_SEAL: "]}
 {"text":"build_seal=BLD-5abced12, build_seal=BLD-5abced12","mask":["BLD-5abced12"],"keep":["build_seal="]}
+{"text":"📦 сборка build_seal=BLD-7tY27h84 public=BLD-7tY27h84 build_seal=BLD-7tY27h84","mask":["BLD-7tY27h84"],"keep":["public=BLD-7tY27h84"]}
 {"text":"public=BLD-7tY27h84","keep":["public=BLD-7tY27h84"]}
 {"text":"build_seal=example","keep":["build_seal=example"]}

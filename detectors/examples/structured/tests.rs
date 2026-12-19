@@ -1,9 +1,10 @@
 use super::Detector;
 use crate::support::check;
-use kaponir_core::Format;
+use kaponir_core::{Format, Recognizer};
 
 #[test]
 fn follows_the_header_and_preserves_utf8_tabs_and_line_endings() {
+    assert_eq!(Detector.id(), "example-client-column");
     check(
         Detector,
         Format::Tsv,
@@ -15,6 +16,12 @@ fn follows_the_header_and_preserves_utf8_tabs_and_line_endings() {
         Format::Tsv,
         "CLIENT",
         "client_ref\tгород\n[[CL-1024]]\tОмск\n",
+    );
+    check(
+        Detector,
+        Format::Tsv,
+        "CLIENT",
+        "a\tclient_ref\tz\r\n\t[[CL-1111]]\t\r\n👩‍🔧\t[[CL-1111]]\tCL-1111",
     );
 }
 

@@ -76,13 +76,15 @@ impl Home {
             struct Manifest {
                 pack: kaponir_core::PackInfo,
             }
-            let info = if dir.join("detector.toml").try_exists()? {
-                pack_from_dir(dir).ok().map(|p| p.info().clone())
-            } else {
-                std::fs::read_to_string(dir.join("pack.toml"))
+            // A disabled directory can become inaccessible. Keep its switch and
+            // the rest of the catalog available. Enabling still uses load_packs.
+            let info = match dir.join("detector.toml").try_exists() {
+                Ok(true) => pack_from_dir(dir).ok().map(|p| p.info().clone()),
+                Ok(false) => std::fs::read_to_string(dir.join("pack.toml"))
                     .ok()
                     .and_then(|s| toml::from_str::<Manifest>(&s).ok())
-                    .map(|m| m.pack)
+                    .map(|m| m.pack),
+                Err(_) => None,
             };
             catalog.push(DataPackSetting {
                 key: directory_key(dir),

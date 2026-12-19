@@ -283,6 +283,41 @@ fn pack_switch_survives_restart_and_preserves_shared_rule_files() {
 }
 
 #[test]
+fn disabled_pack_replaced_by_a_file_does_not_hide_the_catalog() {
+    use kaponir_cli::HomeControl;
+    use kaponir_proxy::Control;
+
+    let tmp = Temp::new();
+    let home = &tmp.0;
+    let broken = home.dir.join("former-pack");
+    std::fs::write(&broken, "no longer a directory").unwrap();
+    let mut cfg = home.load_config().unwrap();
+    cfg.pack_dirs.push(broken.clone());
+    cfg.disabled_pack_dirs.push(broken);
+    cfg.pack_dirs
+        .push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../detectors/community-build"));
+    std::fs::write(home.config_path(), toml::to_string(&cfg).unwrap()).unwrap();
+    let control = HomeControl {
+        home: Home::new(home.dir.clone()),
+    };
+    let catalog = control.data_packs().unwrap().unwrap();
+    let former = catalog.iter().find(|p| p.id == "former-pack").unwrap();
+    assert!(!former.enabled);
+    assert!(catalog.iter().any(|p| p.id == "lang-en" && p.enabled));
+    assert!(
+        catalog
+            .iter()
+            .any(|p| p.id == "community-build" && p.enabled)
+    );
+    assert!(control.build_engine().is_ok());
+    assert!(control.toggle_pack(&former.key, true).is_err());
+    assert_eq!(
+        home.load_config().unwrap().disabled_pack_dirs,
+        cfg.disabled_pack_dirs
+    );
+}
+
+#[test]
 fn disabled_directory_pack_stays_installed_and_failed_enable_preserves_config() {
     use kaponir_cli::HomeControl;
     use kaponir_proxy::Control;

@@ -1,7 +1,7 @@
 //! Assertions shared by the examples, template and community integration tests.
 use kaponir_core::{
-    AnalyzeCtx, Engine, Escape, Format, Input, Lexicon, MaskOptions, MemoryVault, Principal,
-    Recognizer, kinds,
+    AnalyzeCtx, Candidate, Engine, Escape, Format, Input, Lexicon, MaskOptions, MemoryVault,
+    Principal, Recognizer, kinds,
 };
 
 /// Mark every expected private span with [[...]]. All other bytes must survive.
@@ -28,7 +28,9 @@ pub fn check(detector: impl Recognizer + 'static, format: Format, kind: &str, ca
     // Inspect the raw output before the engine filters invalid UTF-8 offsets.
     let id = detector.id().to_owned();
     let mut hits = Vec::new();
-    detector.analyze(&input, &AnalyzeCtx::new(&Lexicon::default()), &mut hits);
+    let lexicon = Lexicon::default();
+    let ctx = AnalyzeCtx::new(&lexicon);
+    detector.analyze(&input, &ctx, &mut hits);
     hits.sort_by_key(|hit| hit.start);
     assert_eq!(hits.len(), expected.len(), "{id}: {case}");
     for (hit, span) in hits.iter().zip(&expected) {
@@ -36,6 +38,37 @@ pub fn check(detector: impl Recognizer + 'static, format: Format, kind: &str, ca
         assert_eq!(hit.recognizer, id);
         assert_eq!(hit.kind, kind);
         assert_eq!(hit.category, kinds::category(kind));
+    }
+
+    // The real pipeline shares out. Seed it with one complete character in
+    // the first unmarked gap, without changing the input (e.g. a TSV header).
+    let mut start = 0;
+    for span in &expected {
+        if span.start > start {
+            break;
+        }
+        start = span.end;
+    }
+    if let Some(ch) = text[start..].chars().next() {
+        let prior = Candidate::new(
+            start,
+            start + ch.len_utf8(),
+            "SECRET",
+            kinds::category("SECRET"),
+            "previous",
+            0.99,
+        )
+        .hard();
+        let mut shared = vec![prior.clone()];
+        detector.analyze(&input, &ctx, &mut shared);
+        assert_eq!(shared.len(), hits.len() + 1, "{id}: {case}");
+        // directory_domain is the only field skipped by serde.
+        assert_eq!(shared[0].directory_domain, prior.directory_domain);
+        assert_eq!(
+            serde_json::to_value(&shared[0]).unwrap(),
+            serde_json::to_value(&prior).unwrap(),
+            "{id} changed an earlier candidate: {case}"
+        );
     }
 
     // No built-in recognizer can accidentally make this example pass.

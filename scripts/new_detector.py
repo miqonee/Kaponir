@@ -5,6 +5,25 @@ import shutil
 from pathlib import Path
 
 CATALOG = Path(__file__).resolve().parents[1] / "detectors"
+DECLARATION = re.compile(
+    r'^#\[path = "community-[a-z0-9-]+/detector\.rs"\]\nmod (community_[a-z0-9_]+);$',
+    re.MULTILINE,
+)
+
+
+def register(modules, name):
+    module = name.replace("-", "_")
+    if f"mod {module};" in modules:
+        raise ValueError(f"Module already declared: {module}")
+    # rustfmt sorts by Rust module name, not by the hyphenated directory.
+    declaration = f'#[path = "{name}/detector.rs"]\nmod {module};\n'
+    for existing in DECLARATION.finditer(modules):
+        if existing[1] > module:
+            pos = existing.start()
+            return modules[:pos] + declaration + modules[pos:]
+    if modules and not modules.endswith("\n"):
+        modules += "\n"
+    return modules + declaration
 
 
 def create(name, root=CATALOG, *, toml=False):
@@ -29,10 +48,7 @@ def create(name, root=CATALOG, *, toml=False):
         target = community / name
         files = ["detector.rs", "tests.rs", "README.md"]
         example = "community-example"
-        module = name.replace("-", "_")
-        modules = registry.read_text(encoding="utf-8")
-        if f"mod {module};" in modules:
-            raise ValueError(f"Module already declared: {module}")
+        modules = register(registry.read_text(encoding="utf-8"), name)
 
     target.mkdir()
     try:
@@ -42,8 +58,11 @@ def create(name, root=CATALOG, *, toml=False):
             dest.parent.mkdir(exist_ok=True)
             dest.write_bytes(data)
         if not toml:
-            with registry.open("a", encoding="utf-8") as stream:
-                stream.write(f'#[path = "{name}/detector.rs"]\nmod {module};\n')
+            # Publish the complete registry only after all template files exist.
+            pending = target / "mod.rs"
+            pending.write_text(modules, encoding="utf-8")
+            shutil.copymode(registry, pending)
+            pending.replace(registry)
     except OSError:
         shutil.rmtree(target)
         raise
@@ -64,6 +83,7 @@ def main():
         print(f'kaponir pack test "{path}"')
     else:
         print(f"Edit detector.rs, tests.rs and README.md in {path}")
+        print("cargo fmt --all")
         print("cargo test --locked -p kaponir-recognizers --test community")
 
 

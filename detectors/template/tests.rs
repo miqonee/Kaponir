@@ -15,7 +15,14 @@ fn finds_private_values_and_preserves_surrounding_text() {
 
 #[test]
 fn keeps_similar_public_values() {
-    for case in ["", "DEMO-AB1", "DEMO-AB123", "prefix_DEMO-AB12"] {
+    for case in [
+        "",
+        "DEMO-AB1",
+        "DEMO-AB123",
+        "prefix_DEMO-AB12",
+        "DEMO-AЖ12",
+        "DEMO-AB１２",
+    ] {
         check(Detector, Format::Auto, "CUSTOM", case);
     }
 }

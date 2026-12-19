@@ -24,10 +24,24 @@ kaponir pack test ./detectors/community-my-project
 cargo test --locked -p kaponir-cli --test community_detectors
 ```
 
-В [примере корпуса](../community-build/tests/corpus.jsonl) строка `build_seal=BLD-7tY27h84`
-проверяет маскирование значения и сохранение имени поля. В `public=BLD-7tY27h84`
-тот же текст служит контрольным примером. В неоднозначных случаях сохраняйте защиту
-приватного значения. Добавьте примеры повтора, похожего открытого текста и границ с Unicode.
+Если CLI ещё не установлен, первую команду можно выполнить из исходников через
+`cargo run --locked -p kaponir-cli --bin kaponir -- pack test ./detectors/community-my-project`.
+
+## Как разметить совпадения
+
+Для `detector.toml` укажите в `mask` каждое приватное значение один раз, без имени поля.
+Проверяются точные байтовые границы всех его вхождений и принадлежность замен этому пакету.
+Если то же значение встречается в открытом поле, укажите в `keep` всё поле вместе со значением.
+
+```json
+{"text":"build_seal=BLD-7tY27h84 public=BLD-7tY27h84","mask":["BLD-7tY27h84"],"keep":["public=BLD-7tY27h84"]}
+```
+
+Здесь скрывается только первое вхождение. Каждое вхождение текста из `keep` должно
+сохраниться. Лишняя замена считается ошибкой. Для контроля без замен опустите `mask`
+и укажите в `keep` открытый пример. Проверяется неизменность всей строки, даже если
+в `keep` указан только префикс. См. [корпус с повторами и Unicode](../community-build/tests/corpus.jsonl).
+Для словарей `pack.toml` сохраняется прежняя проверка подстрок в результате.
 
 ## Формат v1
 
@@ -60,7 +74,9 @@ pack_dirs = ["/opt/kaponir/detectors/community-build"]
 
 Run `python3 scripts/new_detector.py --toml community-my-project` in the repository root.
 Edit the bounded Rust regex with one required named capture `mask` and use a standard kind.
-Replace the synthetic cases in `tests/corpus.jsonl`. Include a positive for every rule and
-at least one public control. Run the two test commands above, then submit only your detector
+Replace the synthetic cases in `tests/corpus.jsonl`. List each private value once in `mask`.
+For public occurrences of the same value, include the full public field in `keep`.
+Include a positive for every rule and at least one unchanged control without `mask`.
+Run the two test commands above, then submit only your detector
 directory. Do not submit production data. Packs are opt-in through `pack_dirs` in `config.toml`.
 No plugins, network downloads or custom executables are needed.

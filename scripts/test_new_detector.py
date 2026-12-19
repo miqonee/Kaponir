@@ -32,6 +32,19 @@ class DetectorTemplate(unittest.TestCase):
         declaration = b'#[path = "community-seal/detector.rs"]\nmod community_seal;\n'
         self.assertEqual(self.registry.read_bytes(), previous + declaration)
 
+    def test_registers_path_and_module_together_in_rustfmt_order(self):
+        header = self.registry.read_text(encoding="utf-8")
+        for slug in ("warehouse", "apple", "app-store", "app2"):
+            create("community-" + slug, self.root)
+        self.assertEqual(
+            self.registry.read_text(encoding="utf-8"),
+            header
+            + '#[path = "community-app2/detector.rs"]\nmod community_app2;\n'
+            + '#[path = "community-app-store/detector.rs"]\nmod community_app_store;\n'
+            + '#[path = "community-apple/detector.rs"]\nmod community_apple;\n'
+            + '#[path = "community-warehouse/detector.rs"]\nmod community_warehouse;\n',
+        )
+
     def test_rejects_bad_paths_and_name_collisions(self):
         for name in ["community-../x", "community-1", "lang-ru", "community-", "community-" + "a" * 49]:
             with self.assertRaises(ValueError):
