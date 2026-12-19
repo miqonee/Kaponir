@@ -1,0 +1,10 @@
+id = "community-build"
+version = "1.0.0"
+api_version = 1
+license = "Apache-2.0"
+description = "Synthetic build seals in job logs and configuration"
+
+[[detector]]
+id = "build-seal"
+kind = "SECRET"
+pattern = '(?i)\bbuild_seal[ \t]{0,4}[:=][ \t]{0,4}(?P<mask>BLD-[a-z0-9]{8})\b'

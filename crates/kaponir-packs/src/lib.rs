@@ -18,6 +18,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub mod corpus;
+mod detector;
+pub use detector::DetectorPack;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PackError {

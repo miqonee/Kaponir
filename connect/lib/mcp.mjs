@@ -92,7 +92,23 @@ async function search(root, query, mask) {
   return { hits, skipped, truncated: false }
 }
 
-export async function fileServer(path, p) {
+// A confirmation never holds an RPC open. After portal approval, only a fresh
+// matching call can consume it. Errors must not echo arguments or contact the tool.
+async function preflight(service, msg, server) {
+  if (!service.authorize) return
+  try {
+    check(isObject(msg.params) && typeof msg.params.name === 'string')
+    const result = await service.authorize(server, msg.params)
+    if (result?.decision === 'allow' && Number.isSafeInteger(result.revision) && result.revision >= 0) return
+    if (result?.decision === 'ask' && typeof result.id === 'string' &&
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(result.id)) {
+      return failure(msg.id, -32003, 'Kaponir: confirm in Connect / MCP within 2 min, then retry the same call. ID ' + result.id)
+    }
+  } catch { /* unavailable, expired or revoked */ }
+  return failure(msg.id, -32002, 'Kaponir: action denied or policy unavailable')
+}
+
+export async function fileServer(path, p, server = 'local-files') {
   const root = await realpath(resolve(path))
   check((await lstat(root)).isDirectory() && basename(root) && !basename(root).startsWith('.'), 'select_directory')
   let initialized = false
@@ -117,7 +133,10 @@ export async function fileServer(path, p) {
       const key = params.name === 'kaponir_read' ? 'path' : 'query'
       check(isObject(args) && Object.keys(args).length === 1 && typeof args[key] === 'string' &&
         args[key].length > 0 && args[key].length <= 512)
-      const { mask } = typeof p === 'function' ? await p() : p
+      const service = typeof p === 'function' ? await p() : p
+      const refused = await preflight(service, msg, server)
+      if (refused) return refused
+      const { mask } = service
       let text
       if (params.name === 'kaponir_read') text = await readText(root, args.path, mask)
       else if (params.name === 'kaponir_search') text = JSON.stringify(await search(root, args.query, mask))
@@ -197,7 +216,7 @@ async function filterResult(method, raw, mask) {
 
 // Support text/data results in both protocol channels. Do not forward arbitrary
 // stderr, server-initiated sampling, elastic metadata, progress or error payloads.
-export function gateway(p) {
+export function gateway(p, server = '') {
   const pending = new Map()
   return {
     async client(msg, { input, output }) {
@@ -206,6 +225,14 @@ export function gateway(p) {
         return
       }
       if (!methods.has(msg.method)) return output(failure(msg.id, -32601))
+      if (msg.method === 'tools/call') {
+        if (pending.has(msg.id) || pending.size >= 128) return output(failure(msg.id, -32600))
+        try {
+          const service = typeof p === 'function' ? await p() : p
+          const refused = await preflight(service, msg, server)
+          if (refused) return output(refused)
+        } catch { return output(failure(msg.id)) }
+      }
       remember(pending, msg.id, msg.method)
       if (msg.method === 'initialize') msg.params = { ...msg.params, capabilities: {} }
       return input(msg)
@@ -231,9 +258,15 @@ export async function run(args) {
   await current()
   const id = crypto.randomUUID()
   const p = async () => (await current()).session('mcp', id)
-  if (args[0] === '--') return relay(args.slice(1), gateway(p))
+  let server
+  if (args[0] === '--server-id') {
+    check(typeof args[1] === 'string' && /^[a-zA-Z0-9._/:-]{1,96}$/.test(args[1]), 'invalid_server_id')
+    server = args[1]
+    args = args.slice(2)
+  }
+  if (args[0] === '--') return relay(args.slice(1), gateway(p, server))
   check(args[0] === '--root' && args.length === 2, 'select_directory')
-  const handle = await fileServer(args[1], p)
+  const handle = await fileServer(args[1], p, server)
   for await (const msg of messages(process.stdin)) {
     try { await send(process.stdout, await handle(msg)) }
     catch { if (msg.id !== undefined) await send(process.stdout, failure(msg.id)) }

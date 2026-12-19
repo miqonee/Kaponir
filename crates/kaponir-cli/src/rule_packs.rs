@@ -76,10 +76,14 @@ impl Home {
             struct Manifest {
                 pack: kaponir_core::PackInfo,
             }
-            let info = std::fs::read_to_string(dir.join("pack.toml"))
-                .ok()
-                .and_then(|s| toml::from_str::<Manifest>(&s).ok())
-                .map(|m| m.pack);
+            let info = if dir.join("detector.toml").try_exists()? {
+                pack_from_dir(dir).ok().map(|p|p.info().clone())
+            } else {
+                std::fs::read_to_string(dir.join("pack.toml"))
+                    .ok()
+                    .and_then(|s| toml::from_str::<Manifest>(&s).ok())
+                    .map(|m| m.pack)
+            };
             catalog.push(DataPackSetting {
                 key: directory_key(dir),
                 id: info.as_ref().map(|x| x.id.clone()).unwrap_or_else(|| {

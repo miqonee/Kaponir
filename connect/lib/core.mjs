@@ -72,7 +72,7 @@ async function readJson(response) {
   }
 }
 
-export const connectVersion = '0.3.0'
+export const connectVersion = '0.4.0'
 
 // Only the trusted setup UI may exchange a one-use code. Agent messages and
 // restored text cannot select the server, operation or device credentials.
@@ -100,7 +100,8 @@ export function sidecar({ server, key, timeout = 8000, fetcher = fetch, client =
   check(!key.startsWith('ki.'), 'invalid_pairing')
   check(!key.startsWith('kc.') || base.startsWith('https://'), 'https_required')
   return async function request(operation, payload) {
-    check(['anonymize', 'deanonymize'].includes(operation))
+    check(['anonymize', 'deanonymize'].includes(operation) ||
+      (operation === 'connect/mcp' && client === 'mcp' && key.startsWith('kc.')))
     try {
       const response = await fetcher(base + '/api/v1/' + operation, {
         method: 'POST', redirect: 'error', cache: 'no-store', credentials: 'omit',

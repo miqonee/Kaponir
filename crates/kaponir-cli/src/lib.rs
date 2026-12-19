@@ -391,7 +391,7 @@ token_prefix = "ANON"
 # Встроенные пакеты: lang-en, lang-ru, domain-tech, domain-web, region-ru.
 packs = ["lang-en", "lang-ru", "domain-tech", "domain-web", "region-ru"]
 
-# Дополнительные пакеты-данные (каталоги с pack.toml).
+# Дополнительные пакеты-данные (каталоги с pack.toml или detector.toml).
 pack_dirs = []
 
 # Журнал спорных решений содержит исходные значения — храним ограниченное время.
@@ -1056,6 +1056,9 @@ pub fn builtin_pack(id: &str) -> Result<Arc<dyn Pack>> {
 
 /// Пакет-данные из каталога; для `lang-ru` поверх данных подключается морфология.
 pub fn pack_from_dir(dir: &Path) -> Result<Arc<dyn Pack>> {
+    if dir.join("detector.toml").try_exists()? {
+        return Ok(Arc::new(kaponir_packs::DetectorPack::from_dir(dir)?));
+    }
     let data = kaponir_packs::DataPack::from_dir(dir)?;
     Ok(match data.info().id.as_str() {
         "lang-ru" => Arc::new(kaponir_lang_ru::LangRu::from_data(data)),
@@ -1073,7 +1076,11 @@ pub fn load_packs(cfg: &Config) -> Result<Vec<Arc<dyn Pack>>> {
         .iter()
         .filter(|dir| !cfg.disabled_pack_dirs.contains(dir))
     {
-        packs.push(pack_from_dir(dir)?);
+        let pack=pack_from_dir(dir)?;
+        if pack.info().id.starts_with("community-") && packs.iter().any(|p|p.info().id==pack.info().id) {
+            bail!("duplicate community detector ID: {}",pack.info().id);
+        }
+        packs.push(pack);
     }
     Ok(packs)
 }

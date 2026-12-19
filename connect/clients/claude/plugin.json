@@ -1,5 +1,5 @@
 {
   "name": "kaponir",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Mask prompts and supported tool results via Kaponir Connect. Optional display-only restoration."
 }

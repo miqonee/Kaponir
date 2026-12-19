@@ -1269,6 +1269,8 @@ name = "kaponir-packs"
 version = "0.1.0"
 dependencies = [
  "kaponir-core",
+ "regex",
+ "regex-syntax",
  "serde",
  "serde_json",
  "thiserror",
