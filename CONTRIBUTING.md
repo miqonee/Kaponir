@@ -5,9 +5,10 @@ binary; it has no frontend build step, remote fonts, trackers, or JavaScript dep
 
 ## Contribute a detector
 
-Follow the [detector guide](detectors/README.md) to scaffold a data-only pack, add synthetic
-public controls and verify byte-for-byte restoration. The workspace test suite discovers
-new detector directories automatically.
+[Suggest a detector](https://github.com/miqonee/Kaponir/issues/new?template=detector.yml) with synthetic before-and-after text and a public counterexample.
+To contribute code, see the [examples](detectors/README.md) and [Rust guide](detectors/docs/authoring.md#english).
+Register your module only in the test suite and run `cargo test --locked -p kaponir-recognizers --test community`.
+For simple patterns there is also an [opt-in TOML pack](detectors/docs/toml.md).
 
 ## Run and verify
 

@@ -14,6 +14,12 @@ fn contributed_detectors_are_isolated_and_reversible() {
             continue;
         }
         assert!(item.file_type().unwrap().is_dir());
+        if matches!(
+            item.file_name().to_str(),
+            Some("community" | "docs" | "examples" | "template")
+        ) {
+            continue;
+        }
         let mut files = BTreeSet::new();
         for member in fs::read_dir(&path).unwrap() {
             let member = member.unwrap();
@@ -96,11 +102,11 @@ fn contributed_detectors_are_isolated_and_reversible() {
 #[test]
 fn catalog_matches_every_builtin_pass_in_order() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../detectors");
-    let readme = fs::read_to_string(root.join("README.md")).unwrap();
+    let readme = fs::read_to_string(root.join("docs/builtins.md")).unwrap();
     let catalog = readme
         .lines()
         .filter_map(|line| line.strip_prefix("| [`"))
-        .filter_map(|row| row.split_once("`](../crates/kaponir-recognizers/src/"))
+        .filter_map(|row| row.split_once("`](../../crates/kaponir-recognizers/src/"))
         .map(|(id, tail)| {
             let file = tail.split_once(')').unwrap().0;
             let src = root.join("../crates/kaponir-recognizers/src");
@@ -110,5 +116,5 @@ fn catalog_matches_every_builtin_pass_in_order() {
         .collect::<Vec<_>>();
     let builtins = kaponir_recognizers::builtin();
     let runtime = builtins.iter().map(|r| r.id()).collect::<Vec<_>>();
-    assert_eq!(catalog, runtime, "refresh detectors/README.md");
+    assert_eq!(catalog, runtime, "refresh detectors/docs/builtins.md");
 }

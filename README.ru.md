@@ -426,9 +426,11 @@ kaponir review template '{env:prod|stage}-{SVC}-{hash}'
 
 ### Детекторы сообщества
 
-[Предложить свой детектор](detectors/README.md) можно с помощью шаблона и синтетических примеров.
-Выполните `python3 scripts/new_detector.py community-my-project` из корня исходников.
-Пакет подключается явно через `pack_dirs` и может только добавлять кандидатов на маскирование.
+[Предложите детектор на GitHub](https://github.com/miqonee/Kaponir/issues/new?template=detector.yml). Достаточно вымышленного примера и ожидаемого результата.
+
+[Три примера на Rust](detectors/README.md) показывают поиск по формату, контексту и столбцу таблицы.
+[Свой детектор](detectors/docs/authoring.md) можно проверить командой `cargo test --locked -p kaponir-recognizers --test community`.
+Включение в прокси проходит отдельное ревью. Простые [правила TOML](detectors/docs/toml.md) подключаются через `pack_dirs`.
 
 ### Языковые и предметные пакеты
 
