@@ -76,7 +76,7 @@ export const connectVersion = '0.4.0'
 
 // Only the trusted setup UI may exchange a one-use code. Agent messages and
 // restored text cannot select the server, operation or device credentials.
-export async function activate(server, key, fetcher = fetch, { client, sites } = {}) {
+export async function activate(server, key, fetcher = fetch, { client, sites, machine } = {}) {
   if (!key?.startsWith('ki.')) return key
   const base = serverAddress(server)
   check(base.startsWith('https://') && /^ki\.[a-f0-9-]{36}\.[a-f0-9-]{36}\.[a-f0-9]{64}$/.test(key), 'invalid_pairing')
@@ -84,7 +84,7 @@ export async function activate(server, key, fetcher = fetch, { client, sites } =
     const response = await fetcher(base + '/api/v1/connect/activate', {
       method: 'POST', redirect: 'error', cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer',
       signal: AbortSignal.timeout(8000), headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ connect_version: connectVersion, connect_client: client, connect_sites: sites })
+      body: JSON.stringify({ connect_version: connectVersion, connect_client: client, connect_sites: sites, connect_device: machine })
     })
     if (response.status === 403) throw new Closed('device_policy')
     const data = await readJson(response)
@@ -94,21 +94,22 @@ export async function activate(server, key, fetcher = fetch, { client, sites } =
   } catch (err) { throw new Closed(fault(err) === 'device_policy' ? 'device_policy' : 'invalid_pairing') }
 }
 
-export function sidecar({ server, key, timeout = 8000, fetcher = fetch, client = 'probe', site, agent }) {
+export function sidecar({ server, key, timeout = 8000, fetcher = fetch, client = 'probe', site, agent, machine }) {
   const base = serverAddress(server)
   check(typeof key === 'string' && key.length <= 4096 && /^[!-~]+$/.test(key), 'key_required')
   check(!key.startsWith('ki.'), 'invalid_pairing')
   check(!key.startsWith('kc.') || base.startsWith('https://'), 'https_required')
   return async function request(operation, payload) {
     check(['anonymize', 'deanonymize'].includes(operation) ||
-      (operation === 'connect/mcp' && client === 'mcp' && key.startsWith('kc.')))
+      (operation === 'connect/mcp' && client === 'mcp' && key.startsWith('kc.')) ||
+      (operation === 'connect/presence' && key.startsWith('kc.') && ['probe','mcp','acp'].includes(client)))
     try {
       const response = await fetcher(base + '/api/v1/' + operation, {
         method: 'POST', redirect: 'error', cache: 'no-store', credentials: 'omit',
         referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(timeout),
         headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
         body: JSON.stringify(key.startsWith('kc.') ? { ...payload, connect_version: connectVersion,
-          connect_client: client, connect_site: site, connect_agent: agent } : payload)
+          connect_client: client, connect_site: site, connect_agent: agent, connect_device: machine } : payload)
       })
       return await readJson(response)
     } catch (err) {

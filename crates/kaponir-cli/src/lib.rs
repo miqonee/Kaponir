@@ -1076,9 +1076,11 @@ pub fn load_packs(cfg: &Config) -> Result<Vec<Arc<dyn Pack>>> {
         .iter()
         .filter(|dir| !cfg.disabled_pack_dirs.contains(dir))
     {
-        let pack=pack_from_dir(dir)?;
-        if pack.info().id.starts_with("community-") && packs.iter().any(|p|p.info().id==pack.info().id) {
-            bail!("duplicate community detector ID: {}",pack.info().id);
+        let pack = pack_from_dir(dir)?;
+        if pack.info().id.starts_with("community-")
+            && packs.iter().any(|p| p.info().id == pack.info().id)
+        {
+            bail!("duplicate community detector ID: {}", pack.info().id);
         }
         packs.push(pack);
     }

@@ -77,7 +77,7 @@ impl Home {
                 pack: kaponir_core::PackInfo,
             }
             let info = if dir.join("detector.toml").try_exists()? {
-                pack_from_dir(dir).ok().map(|p|p.info().clone())
+                pack_from_dir(dir).ok().map(|p| p.info().clone())
             } else {
                 std::fs::read_to_string(dir.join("pack.toml"))
                     .ok()

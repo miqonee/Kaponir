@@ -7,6 +7,15 @@ const local = api.storage.local
 const memory = api.storage.session
 const plugin = 'kaponir-connect'
 const options = api.runtime.getURL('options.html')
+
+// Direct WebExtensions cannot read the workstation name. Do not infer it.
+async function browserInfo(key) {
+  if (!key?.startsWith('ki.') && !key?.startsWith('kc.')) return
+  let platform
+  try { platform = (await api.runtime.getPlatformInfo()).os } catch { /* optional */ }
+  const os = ({mac:'darwin',win:'win32',linux:'linux',android:'android',cros:'chromeos'})[platform] || 'other'
+  return {source:client, os}
+}
 const frame = api.runtime.getURL('frame.html')
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/
 const top = (tab, data) => api.tabs.sendMessage(tab, { ...data, kpn: true }, { frameId: 0 })
@@ -96,9 +105,9 @@ async function configure(data) {
   } else profile.server = serverAddress(data.server)
   await validate(profile)
   await access(profile)
-  const selected = { client, sites: profile.sites }
+  const selected = { client, sites: profile.sites, machine: profile.native ? undefined : await browserInfo(data.key) }
   const key = !profile.native && await activate(profile.server, data.key, fetch, selected)
-  if (!profile.native) await probe(sidecar({ server: profile.server, key }), selected)
+  if (!profile.native) await probe(sidecar({ server: profile.server, key, machine: selected.machine }), selected)
   await inject(profile)
   await memory.clear()
   if (!profile.native) await memory.set({ sessionKey: { id: profile.id, key } })
@@ -152,7 +161,7 @@ async function transform(profile, tab, scope, action, text, tokens, site) {
   const binding = await digest(JSON.stringify([profile.id, profile.server, sessionKey.key]))
   const store = receiptKey(tab, scope)
   const receipts = new Map((await memory.get(store))[store] ?? [])
-  const p = protector(sidecar({ server: profile.server, key: sessionKey.key, client, site }),
+  const p = protector(sidecar({ server: profile.server, key: sessionKey.key, client, site, machine: await browserInfo(sessionKey.key) }),
     'browser-' + scope, binding, receipts)
   if (action === 'display') return { text: await p.display(text, new Set(tokens)) }
   const masked = await p.mask(text, { display: true })

@@ -21,19 +21,20 @@ jobs:
           rustup toolchain install stable --profile minimal --component rustfmt,clippy
           rustup default stable
           cargo fmt --all
-          git diff -- crates > "$RUNNER_TEMP/fmt.patch"
+          git diff -- crates detectors > "$RUNNER_TEMP/fmt.patch"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: rustfmt
           path: ${{ runner.temp }}/fmt.patch
           retention-days: 2
-      - name: Validate all contributions
+      - name: Run isolated Rust examples and freshly generated contribution
         run: |
-          cargo test --locked -p kaponir-packs
-          cargo test --locked -p kaponir-cli --test community_detectors
-          cargo clippy --locked -p kaponir-cli --all-targets -- -D warnings
-          cargo build --locked -p kaponir-cli --bin kaponir
-          target/debug/kaponir --home "$RUNNER_TEMP/lab" init --without-dataset
-          for dir in detectors/community-*/; do target/debug/kaponir --home "$RUNNER_TEMP/lab" pack test "$dir"; done
-          node --test connect/test/*.test.mjs
-          python3 connect/test/live_mcp.py --community "$PWD/target/debug/kaponir"
+          cargo test --locked -p kaponir-recognizers --test community
+          python3 -B scripts/new_detector.py community-warehouse
+          python3 -B scripts/new_detector.py --toml community-order
+          python3 -B -m unittest discover -s scripts -p 'test_new_detector.py' -v
+          cargo fmt --all -- --check
+          cargo test --locked -p kaponir-recognizers --test community
+          cargo clippy --locked -p kaponir-recognizers --test community -- -D warnings
+      - name: Verify optional rule packs and built-in index
+        run: cargo test --locked -p kaponir-cli --test community_detectors

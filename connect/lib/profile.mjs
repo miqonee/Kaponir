@@ -1,3 +1,4 @@
+import { machine } from './presence.mjs'
 import { join, isAbsolute } from 'node:path'
 import { observed } from './activity.mjs'
 import { execFile } from 'node:child_process'
@@ -69,8 +70,9 @@ export async function configure({ server, key, keyFile, client, display = false,
   const input = key ?? await credential(cfg)
   check(typeof input === 'string' && input.length > 0, 'key_required')
   check(!input.startsWith('ki.') || cfg.source === 'keychain', 'pairing_requires_keychain')
-  const secret = await activate(address, input, fetch, { client: client === 'all' ? undefined : client })
-  const request = sidecar({ server: address, key: secret })
+  const info = /^(?:ki|kc)\./.test(input) ? machine() : undefined
+  const secret = await activate(address, input, fetch, { machine: info, client: client === 'all' ? undefined : client })
+  const request = sidecar({ server: address, key: secret, machine: info })
   const allowed = await probeClients(request, secret.startsWith('kc.'))
   check(!client || client === 'all' || !allowed || allowed.includes(client), 'device_policy')
   onPolicy?.(allowed)
@@ -97,7 +99,7 @@ export async function forget() {
 export async function installPolicy(cfg) {
   const key = await credential(cfg)
   check(typeof key === 'string' && key.length > 0, 'key_required')
-  if (key?.startsWith('kc.')) return probeClients(sidecar({ server: cfg.server, key }), true)
+  if (key?.startsWith('kc.')) return probeClients(sidecar({ server: cfg.server, key, machine: machine() }), true)
 }
 
 export function description(cfg) {
@@ -108,10 +110,14 @@ export function description(cfg) {
 export async function connection() {
   const config = await settings()
   const key = await credential(config)
-  const request = sidecar({ server: config.server, key })
+  const info = key?.startsWith('kc.') ? machine() : undefined
+  const request = sidecar({ server: config.server, key, machine: info })
   const binding = await digest(JSON.stringify([key, config.server, config.id]))
   return {
     config, request, identity: binding, device: key.startsWith('kc.'),
+    presence: info ? (client, adapters, agent) =>
+      sidecar({ server: config.server, key, client, agent, machine: info, timeout: 2500 })
+        ('connect/presence', {session: 'connect-presence', connect_adapters: adapters}) : undefined,
     async session(client, id, { persist = false, site, agent } = {}) {
       check(typeof id === 'string' && id.length > 0 && id.length <= 2048, 'session_required')
       const name = await digest(JSON.stringify(site || agent ? [binding, client, id, site || agent] : [binding, client, id]))
@@ -125,7 +131,7 @@ export async function connection() {
         }
       }
       if (persist) await merge()
-      const transport = sidecar({ server: config.server, key, client, site, agent })
+      const transport = sidecar({ server: config.server, key, client, site, agent, machine: info })
       const p = protector(transport, 'connect-' + name, binding, receipts)
       let reported
       return {

@@ -1,0 +1,55 @@
+name: Предложить детектор
+description: Опишите на вымышленных данных, что Kaponir должен скрывать и что оставить видимым. Код не нужен.
+title: "[Detector] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Заявка будет публичной.** Придумайте все значения с нуля. Не прикладывайте настоящие ключи, персональные данные, внутренние адреса, скриншоты или фрагменты рабочих логов.
+        В заголовке назовите тип данных, например «Номер заявки в поле ticket». Для предложения достаточно примеров. Знать Rust не требуется.
+  - type: input
+    id: use-case
+    attributes:
+      label: Какие данные нужно защищать и где они встречаются?
+      placeholder: Номер заявки в тексте обращения в поддержку
+    validations:
+      required: true
+  - type: textarea
+    id: sample
+    attributes:
+      label: Вымышленный пример
+      description: Сохраните важные для распознавания пробелы, разделители или заголовки столбцов.
+      placeholder: "ticket=REQ-4821 version=REQ-4821"
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Как должен выглядеть результат?
+      description: Замените нужные фрагменты на [СКРЫТО]. Остальной текст оставьте как есть.
+      placeholder: "ticket=[СКРЫТО] version=REQ-4821"
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: keep-visible
+    attributes:
+      label: Какие похожие значения должны остаться видимыми?
+      description: Приведите контрпример или объясните, как отличить публичное значение. Если исключений нет, так и напишите.
+      placeholder: "В поле version похожий код означает публичную версию сборки."
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Дополнительные условия
+      description: Можно указать другие варианты записи, формат файла, ссылку на открытый стандарт или свой PR с реализацией на Rust.
+  - type: checkboxes
+    id: synthetic
+    attributes:
+      label: Перед публикацией
+      options:
+        - label: Все примеры вымышлены. В заголовке, тексте и вложениях нет реальных секретов или личных данных.
+          required: true

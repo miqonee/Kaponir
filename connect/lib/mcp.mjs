@@ -2,6 +2,7 @@ import { constants } from 'node:fs'
 import { lstat, open, opendir, realpath } from 'node:fs/promises'
 import { basename, join, resolve } from 'node:path'
 import { connectVersion, check, Closed, protectData, isObject } from './core.mjs'
+import { heartbeat } from './presence.mjs'
 import { pin } from './profile.mjs'
 import { messages, send, response, failure, remember, take, relay } from './rpc.mjs'
 
@@ -264,11 +265,14 @@ export async function run(args) {
     server = args[1]
     args = args.slice(2)
   }
-  if (args[0] === '--') return relay(args.slice(1), gateway(p, server))
-  check(args[0] === '--root' && args.length === 2, 'select_directory')
-  const handle = await fileServer(args[1], p, server)
-  for await (const msg of messages(process.stdin)) {
-    try { await send(process.stdout, await handle(msg)) }
-    catch { if (msg.id !== undefined) await send(process.stdout, failure(msg.id)) }
-  }
+  check(args[0] === '--' || (args[0] === '--root' && args.length === 2), 'select_directory')
+  const stop = heartbeat(current, 'mcp')
+  try {
+    if (args[0] === '--') return await relay(args.slice(1), gateway(p, server))
+    const handle = await fileServer(args[1], p, server)
+    for await (const msg of messages(process.stdin)) {
+      try { await send(process.stdout, await handle(msg)) }
+      catch { if (msg.id !== undefined) await send(process.stdout, failure(msg.id)) }
+    }
+  } finally { stop() }
 }
