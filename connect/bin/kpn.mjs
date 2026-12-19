@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline/promises'
 import { Writable } from 'node:stream'
 import { resolve, join } from 'node:path'
 import { check, Closed, fault, probeClients, route, serverAddress } from '../lib/core.mjs'
+import { reportAdapters } from '../lib/presence.mjs'
 import { configure, connection, description, forget, installPolicy, settings } from '../lib/profile.mjs'
 import { apply, clients, configuredChoices, detect, installed } from '../lib/install.mjs'
 import { explainChoice } from '../lib/selection.mjs'
@@ -88,7 +89,8 @@ async function main(argv) {
     check(!opts.dryRun && !(values.env && values['key-file']) &&
       (!values.client || [...clients, 'all'].includes(values.client)), 'invalid_arguments')
     const server = serverAddress(values.server ?? await prompt('Адрес Kaponir: '))
-    process.stderr.write('Kaponir Connect → ' + server + '\nСервис получает исходный текст для маскирования.\n')
+    process.stderr.write('Kaponir Connect → ' + server + '\nСервис получает исходный текст для маскирования.\n' +
+      'При регистрации устройства Enterprise видит короткое имя компьютера, ОС, настройки интеграций и время связи.\n')
     if (!values.yes && !await confirm({ server, display: !!values.display })) {
       process.exitCode = 2
       return
@@ -119,9 +121,12 @@ async function main(argv) {
     }
     report(out)
   } else if (cmd === 'check') {
-    const { config, request, device } = await connection()
+    const service = await connection()
+    const { config, request, device } = service
     const allowed = await probeClients(request, device)
-    report({ ...description(config), probe: 'ok', installations: await installed(),
+    const adapters = await installed()
+    await reportAdapters(service, () => adapters)
+    report({ ...description(config), probe: 'ok', installations: adapters,
       choices: await configuredChoices(allowed), lastActivity: await activity(config) })
   } else if (cmd === 'forget') {
     if (opts.yes || await confirm({ forget: true })) await forget()
@@ -155,6 +160,8 @@ async function manage(action, ids, opts) {
     if (!opts.dryRun && !opts.optional) process.exitCode = 2
     return
   }
+  // A preview or cancelled operation must never claim an installation.
+  await reportAdapters(await connection().catch(() => undefined), installed)
   if (action !== 'remove') {
     console.error('Перезапустите клиенты. Проверьте разрешения и доверие к обработчикам.')
     if (result.clients.includes('codex')) console.error('Для командной строки Codex проверьте доверие через /hooks.')

@@ -24,6 +24,12 @@ masking credential. Never put the code in a chat, command, environment or file.
 A direct browser connection lasts until restart. Native mode uses the system
 credential store. Revoke old devices in the portal.
 
+Only an enrolled Enterprise profile reports the short workstation name, OS family,
+Connect version and configured integration states to its own gateway. A direct
+browser profile reports the browser and OS instead of a workstation name. MCP
+and ACP processes report presence every two minutes while running. Other
+adapters appear on contact. An idle entry does not prove an uninstall.
+
 Choose `claude`, `codex`, `copilot`, `antigravity`, `opencode` or `dsh`. Restart
 the client and verify hook trust. Setup selects the route locally and previews
 the changes. Codex and Antigravity keep their terminal guard. With Zed, a

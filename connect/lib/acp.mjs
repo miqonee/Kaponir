@@ -1,5 +1,6 @@
 import { connectVersion, check, isObject, bytes } from './core.mjs'
 import { basename, isAbsolute } from 'node:path'
+import { heartbeat } from './presence.mjs'
 import { connection, pin } from './profile.mjs'
 import { sessionRegistry } from './sessions.mjs'
 import { failure, response, relay, remember, take } from './rpc.mjs'
@@ -218,5 +219,8 @@ export async function run(args) {
       basename(args[2]) === cmd[0] + (process.platform === 'win32' ? '.exe' : ''), 'select_agent')
     cmd[0] = args[2]
   }
-  await relay(cmd, bridge(connection, sessionRegistry(cmd), agent))
+  const current = pin()
+  const stop = heartbeat(current, 'acp', agent)
+  try { await relay(cmd, bridge(current, sessionRegistry(cmd), agent)) }
+  finally { stop() }
 }

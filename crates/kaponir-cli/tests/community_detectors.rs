@@ -92,3 +92,23 @@ fn contributed_detectors_are_isolated_and_reversible() {
     }
     assert!(!ids.is_empty());
 }
+
+#[test]
+fn catalog_matches_every_builtin_pass_in_order() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../detectors");
+    let readme = fs::read_to_string(root.join("README.md")).unwrap();
+    let catalog = readme
+        .lines()
+        .filter_map(|line| line.strip_prefix("| [`"))
+        .filter_map(|row| row.split_once("`](../crates/kaponir-recognizers/src/"))
+        .map(|(id, tail)| {
+            let file = tail.split_once(')').unwrap().0;
+            let src = root.join("../crates/kaponir-recognizers/src");
+            assert!(src.join(file).is_file());
+            id
+        })
+        .collect::<Vec<_>>();
+    let builtins = kaponir_recognizers::builtin();
+    let runtime = builtins.iter().map(|r| r.id()).collect::<Vec<_>>();
+    assert_eq!(catalog, runtime, "refresh detectors/README.md");
+}
