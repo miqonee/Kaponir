@@ -16,23 +16,22 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Format candidate in the runner
+      - name: Check the documented Rust-only path
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt,clippy
           rustup default stable
-          cargo fmt --all
-          git diff -- crates detectors > "$RUNNER_TEMP/fmt.patch"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: rustfmt
-          path: ${{ runner.temp }}/fmt.patch
-          retention-days: 2
-      - name: Run isolated Rust examples and freshly generated contribution
-        run: |
+          cargo fmt --all -- --check
           cargo test --locked -p kaponir-recognizers --test community
+          cp -R detectors/template detectors/community/community-catalog
+          sed -i 's/community-example/community-catalog/g' detectors/community/community-catalog/{README.md,detector.rs,tests.rs}
+          printf '%s\n' '#[path = "community-catalog/detector.rs"]' 'mod community_catalog;' >> detectors/community/mod.rs
+          cargo test --locked -p kaponir-recognizers --test community
+      - name: Validate optional scaffold, docs and both contributions
+        run: |
           python3 -B scripts/new_detector.py community-warehouse
           python3 -B scripts/new_detector.py --toml community-order
           python3 -B -m unittest discover -s scripts -p 'test_new_detector.py' -v
+          python3 -B scripts/check_docs.py
           cargo fmt --all -- --check
           cargo test --locked -p kaponir-recognizers --test community
           cargo clippy --locked -p kaponir-recognizers --test community -- -D warnings

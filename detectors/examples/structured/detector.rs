@@ -18,7 +18,9 @@ impl Recognizer for Detector {
         };
         let columns = header.trim_end_matches(['\r', '\n']).split('\t');
         let width = columns.clone().count();
-        let mut refs = columns.enumerate().filter(|(_, name)| *name == "client_ref");
+        let mut refs = columns
+            .enumerate()
+            .filter(|(_, name)| *name == "client_ref");
         let Some((index, _)) = refs.next() else {
             return;
         };

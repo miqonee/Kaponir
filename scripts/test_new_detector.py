@@ -11,9 +11,11 @@ class DetectorTemplate(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
-        for name in ("community-build", "template", "community"):
+        for name in ("community-build", "template"):
             shutil.copytree(CATALOG / name, self.root / name)
         self.registry = self.root / "community/mod.rs"
+        self.registry.parent.mkdir()
+        self.registry.write_bytes(b"//! Test modules\n")
 
     def test_creates_rust_by_default_and_preserves_existing_work(self):
         previous = self.registry.read_bytes()
@@ -27,12 +29,11 @@ class DetectorTemplate(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 create(new.name, self.root, toml=toml)
         self.assertEqual((new / "detector.rs").read_bytes(), b"existing")
-        self.assertEqual(self.registry.read_bytes(), previous + (
-            b'#[path = "community-seal/detector.rs"]\nmod community_seal;\n'
-        ))
+        declaration = b'#[path = "community-seal/detector.rs"]\nmod community_seal;\n'
+        self.assertEqual(self.registry.read_bytes(), previous + declaration)
 
     def test_rejects_bad_paths_and_name_collisions(self):
-        for name in ["community-../x", "community-1", "lang-ru", "community-", "community-" + "a"*49]:
+        for name in ["community-../x", "community-1", "lang-ru", "community-", "community-" + "a" * 49]:
             with self.assertRaises(ValueError):
                 create(name, self.root)
         with self.assertRaises(FileExistsError):
@@ -78,4 +79,5 @@ class CommunityRegistry(unittest.TestCase):
             self.assertFalse((CATALOG / path.name).exists())
             for name in ("detector.rs", "tests.rs", "README.md"):
                 self.assertTrue((path / name).is_file() and not (path / name).is_symlink(), path)
-            self.assertIn(f'#[path = "{path.name}/detector.rs"]\nmod {path.name.replace("-", "_")};', registry)
+            module = path.name.replace("-", "_")
+            self.assertIn(f'#[path = "{path.name}/detector.rs"]\nmod {module};', registry)

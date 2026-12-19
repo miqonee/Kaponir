@@ -417,9 +417,10 @@ or a directory name is still checked. Explicit rules remain in effect and existi
 
 ### Community detectors
 
-[Contribute a detector](detectors/README.md) using a bounded pattern and synthetic test cases.
-Run `python3 scripts/new_detector.py community-my-project` in the source tree to get started.
-Each detector pack is opt-in through `pack_dirs`. It can only add masking candidates.
+[Suggest a detector on GitHub](https://github.com/miqonee/Kaponir/issues/new?template=detector.yml) with a synthetic example and expected output. No code is required.
+
+[Explore three Rust examples](detectors/README.md) or [write a recognizer](detectors/docs/authoring.md#english) and test it with `cargo test --locked -p kaponir-recognizers --test community`.
+Contributions run in tests until reviewed for integration. Simple [TOML rule packs](detectors/docs/toml.md) are opt-in through `pack_dirs`.
 
 ### Language and domain packs
 

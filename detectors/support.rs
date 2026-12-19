@@ -20,7 +20,10 @@ pub fn check(detector: impl Recognizer + 'static, format: Format, kind: &str, ca
     }
     assert!(!rest.contains("]]"));
     text.push_str(rest);
-    let input = Input { text: &text, format };
+    let input = Input {
+        text: &text,
+        format,
+    };
 
     // Inspect the raw output before the engine filters invalid UTF-8 offsets.
     let id = detector.id().to_owned();
@@ -62,7 +65,12 @@ pub fn check(detector: impl Recognizer + 'static, format: Format, kind: &str, ca
     wanted.push_str(&text[pos..]);
     assert_eq!(masked.text, wanted);
     let restored = engine
-        .restore(&masked.text, &Principal::local("demo"), &vault, Escape::None)
+        .restore(
+            &masked.text,
+            &Principal::local("demo"),
+            &vault,
+            Escape::None,
+        )
         .unwrap();
     assert_eq!(restored.text, text);
 }

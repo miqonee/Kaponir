@@ -14,7 +14,12 @@ fn matches_whole_lot_numbers_in_utf8() {
 
 #[test]
 fn keeps_longer_words_short_numbers_and_non_ascii_digits() {
-    for case in ["", "LOT-1234 LOT-123456", "яLOT-13579 LOT-13579_x", "LOT-１２３４５"] {
+    for case in [
+        "",
+        "LOT-1234 LOT-123456",
+        "яLOT-13579 LOT-13579_x",
+        "LOT-１２３４５",
+    ] {
         check(Detector, Format::Auto, "CUSTOM", case);
     }
 }
