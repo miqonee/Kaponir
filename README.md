@@ -415,6 +415,12 @@ path. Background discovery also recognizes standalone filenames such as `widget.
 is the only evidence for `widget`, discovery skips the finding. A separate occurrence in file contents
 or a directory name is still checked. Explicit rules remain in effect and existing findings are retained.
 
+### Community detectors
+
+[Contribute a detector](detectors/README.md) using a bounded pattern and synthetic test cases.
+Run `python3 scripts/new_detector.py community-my-project` in the source tree to get started.
+Each detector pack is opt-in through `pack_dirs`. It can only add masking candidates.
+
 ### Language and domain packs
 
 The built-in packs are `lang-en`, `lang-ru`, `domain-tech`, `domain-web`, and `region-ru`. They add

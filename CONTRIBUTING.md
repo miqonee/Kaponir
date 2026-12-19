@@ -3,6 +3,12 @@
 Kaponir is a local reversible anonymization proxy. The control panel is embedded in the Rust
 binary; it has no frontend build step, remote fonts, trackers, or JavaScript dependencies.
 
+## Contribute a detector
+
+Follow the [detector guide](detectors/README.md) to scaffold a data-only pack, add synthetic
+public controls and verify byte-for-byte restoration. The workspace test suite discovers
+new detector directories automatically.
+
 ## Run and verify
 
 ```sh

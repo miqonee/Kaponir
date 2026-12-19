@@ -1450,6 +1450,7 @@ fn pack(home: &Home, action: PackCmd) -> Result<ExitCode> {
             let mut cfg = cfg;
             cfg.packs.retain(|p| *p != id);
             let mut packs = load_packs(&cfg)?;
+            packs.retain(|pack| pack.info().id != id);
             packs.push(tested);
             // Корпус проверяет детекторы пакета независимо от обученной модели пользователя.
             let engine = build_engine(&cfg, packs, &[], [7; 32], None)?;

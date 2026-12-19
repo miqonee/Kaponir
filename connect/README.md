@@ -4,7 +4,7 @@ Pilot integrations for coding agents, MCP, ACP and browser chats. Requires
 Node.js 22.13+ for the CLI. No production npm dependencies.
 
 ```sh
-npm install -g ./kaponir-connect-0.3.0.tgz
+npm install -g ./kaponir-connect-0.4.0.tgz
 kpn setup --server https://gateway.example.org --client claude
 kpn check
 kpn install all --dry-run
@@ -31,6 +31,15 @@ launcher (codex-acp or agy) and permission to use the editor, Connect also
 registers a separate Kaponir agent. Select it in a new Zed chat for automatic
 prompt replacement. Other editors can use `kpn config acp codex` manually. OpenCode and dsh need no plugin for calls already routed via Kaponir.
 Run `kpn config mcp --root /selected/directory` for read-only text tools.
+
+With an enrolled Enterprise device, upgrade the gateway first. Connect 0.4
+sends each MCP `tools/call` and its original parameters to that gateway for a
+decision before dispatch. Unavailable checks stop the call. Use
+`kpn mcp --server-id git -- /absolute/path/to/trusted-server --stdio`
+for a named relay. Local file tools default to `local-files`. If asked,
+verify the request in your client and approve it in Connect, then repeat
+the exact call in the same session within two minutes of the initial request.
+Ordinary Community profiles keep result filtering without device policy.
 
 `kpn install chromium firefox` prepares two unpacked browser extensions. Load
 the chosen build in a browser and use its settings to connect. Only text

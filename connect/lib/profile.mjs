@@ -130,6 +130,10 @@ export async function connection() {
       let reported
       return {
         ...p,
+        // The device check is mandatory even when the current policy might be off.
+        authorize: client === 'mcp' && key.startsWith('kc.')
+          ? (server, params) => transport('connect/mcp', { server, params, session: 'connect-' + name })
+          : undefined,
         async mask(text, options) {
           try {
             const result = await p.mask(text, options)

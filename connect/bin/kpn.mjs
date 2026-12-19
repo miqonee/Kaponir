@@ -20,7 +20,7 @@ const help = `Kaponir Connect ${pkg.version}  |  Node.js 22.13+
   kpn config acp NAME               Print a Zed-compatible ACP configuration
   kpn mask                         Read stdin, output only masked text
   kpn mcp --root DIRECTORY         Read and search text under a selected root
-  kpn mcp -- PROGRAM [ARG...]       Filter an existing MCP stdio server
+  kpn mcp [--server-id ID] -- PROGRAM [ARG...]  Protect a trusted MCP stdio server
   kpn acp NAME | kpn acp -- PROGRAM [ARG...]
   kpn native-install BROWSER EXTENSION_ID [--yes]
   kpn native-remove BROWSER [--yes]
