@@ -136,11 +136,28 @@ test('Enterprise browser restrictions require an explicit server, boolean and li
   }
 })
 
+test('Browser and toolbar icons are packaged as binary PNGs in the declared sizes', async () => {
+  for (const family of ['chromium', 'firefox']) {
+    const files = await build(family)
+    const { icons, action } = JSON.parse(files.get('manifest.json'))
+    assert.deepEqual(Object.keys(icons), ['16', '24', '32', '48', '128'])
+    assert.deepEqual(action.default_icon, icons)
+    for (const [size, name] of Object.entries(icons)) {
+      const data = files.get(name)
+      assert.ok(Buffer.isBuffer(data))
+      assert.equal(data.subarray(0, 8).toString('hex'), '89504e470d0a1a0a')
+      assert.equal(data.toString('ascii', 12, 16), 'IHDR')
+      assert.equal(data.readUInt32BE(16), Number(size))
+      assert.equal(data.readUInt32BE(20), Number(size))
+    }
+  }
+})
+
 test('Browser packages differ only in the MV3 manifest', async () => {
   const chrome = await build('chromium')
   const firefox = await build('firefox')
   assert.deepEqual([...chrome.keys()], [...firefox.keys()])
-  for (const [name, text] of chrome) {
-    if (name !== 'manifest.json') assert.equal(text, firefox.get(name))
+  for (const [name, data] of chrome) {
+    if (name !== 'manifest.json') assert.deepEqual(data, firefox.get(name))
   }
 })

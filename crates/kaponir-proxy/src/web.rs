@@ -53,6 +53,14 @@ pub(crate) fn routes() -> Router<Shared> {
             get(|| async { asset(APP_CSS, "text/css; charset=utf-8") }),
         )
         .route(
+            "/ui/favicon.svg",
+            get(|| async { asset(include_str!("../assets/favicon.svg"), "image/svg+xml") }),
+        )
+        .route(
+            "/ui/favicon-dark.svg",
+            get(|| async { asset(include_str!("../assets/favicon-dark.svg"), "image/svg+xml") }),
+        )
+        .route(
             "/ui/i18n.js",
             get(|| async {
                 asset(

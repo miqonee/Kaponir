@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { build } from '../browser/build.mjs'
 import test from 'node:test'
@@ -9,8 +9,10 @@ import assert from 'node:assert/strict'
 test('restore only a missing guard with current policy and previously granted origins', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'connect-guard-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
-  await mkdir(join(dir, 'lib'))
-  for (const [file, data] of await build('chromium')) await writeFile(join(dir, file), data)
+  for (const [file, data] of await build('chromium')) {
+    await mkdir(dirname(join(dir, file)), { recursive: true })
+    await writeFile(join(dir, file), data)
+  }
   const worker = pathToFileURL(join(dir, 'background.mjs')).href
   const profile = { id: '6f942d99-a38b-42e6-8705-8dacc79ad152', server: 'https://proxy.example.org',
     native: false, sites: ['deepseek'] }

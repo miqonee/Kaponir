@@ -24,7 +24,8 @@ for (const dir of ['bin','lib','clients','browser']) {
   const names = []
   for (const entry of entries) {
     if (entry.isDirectory()) continue
-    check(entry.isFile() && /\.(m?js|html|css|json|svg|md)$/.test(entry.name), 'unexpected_file')
+    const icon = entry.parentPath === join(root, 'browser/icons') && /^icon-(16|24|32|48|128)\.png$/.test(entry.name)
+    check(entry.isFile() && (icon || /\.(m?js|html|css|json|svg|md)$/.test(entry.name)), 'unexpected_file')
     names.push(join(entry.parentPath, entry.name).slice(root.length).replaceAll('\\', '/'))
   }
   for (const name of names.sort()) await include(name)

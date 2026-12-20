@@ -1478,6 +1478,18 @@ async fn assets_and_host_guard() {
             .contains("script-src 'self'")
     );
     assert!(r.text().await.unwrap().contains("i18n.js"));
+    for (name, expected) in [
+        ("favicon.svg", include_str!("../assets/favicon.svg")),
+        (
+            "favicon-dark.svg",
+            include_str!("../assets/favicon-dark.svg"),
+        ),
+    ] {
+        let icon = reqwest::get(format!("{base}/ui/{name}")).await.unwrap();
+        assert_eq!(icon.status(), 200);
+        assert_eq!(icon.headers()["content-type"], "image/svg+xml");
+        assert_eq!(icon.text().await.unwrap(), expected);
+    }
     let js = reqwest::get(format!("{base}/ui/app.js")).await.unwrap();
     assert!(
         js.headers()["content-type"]

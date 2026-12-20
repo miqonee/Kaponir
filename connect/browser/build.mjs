@@ -12,10 +12,12 @@ export async function build(family) {
   check(families.includes(family), 'unknown_browser')
   const firefox = family === 'firefox'
   const { version } = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
+  const icons = Object.fromEntries([16, 24, 32, 48, 128].map(size => [size, `icons/icon-${size}.png`]))
   const manifest = {
     manifest_version: 3, name: 'Kaponir Connect', version,
     description: 'Защищённый текстовый ввод и локальный просмотр ответов в чатах с ИИ.',
-    action: { default_title: 'Настроить Kaponir Connect' },
+    icons,
+    action: { default_title: 'Настроить Kaponir Connect', default_icon: icons },
     options_ui: { page: 'options.html', open_in_tab: true },
     permissions: ['storage', 'scripting', 'nativeMessaging'],
     optional_host_permissions: ['https://*/*', 'http://127.0.0.1/*', 'http://localhost/*', 'http://[::1]/*'],
@@ -42,16 +44,17 @@ export async function build(family) {
     files.set(name, await readFile(join(source, name), 'utf8'))
   }
   files.set('lib/core.mjs', await readFile(join(root, 'lib/core.mjs'), 'utf8'))
+  for (const name of Object.values(icons)) files.set(name, await readFile(join(source, name)))
   return files
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const dir = resolve(process.argv[2] || join(root, 'dist'))
   for (const family of families) {
-    for (const [file, text] of await build(family)) {
+    for (const [file, data] of await build(family)) {
       const output = join(dir, family, file)
       await mkdir(dirname(output), { recursive: true })
-      await writeFile(output, text)
+      await writeFile(output, data)
     }
     console.log(join(dir, family))
   }

@@ -6,7 +6,7 @@
 <meta content="width=device-width, initial-scale=1" name="viewport"/>
 <title>Kaponir</title>
 <meta content="light dark" name="color-scheme"/>
-<link rel="icon" type="image/svg+xml" href="data:,"/>
+<link rel="icon" type="image/svg+xml" href="favicon.svg"/>
 <link href="app.css" rel="stylesheet"/>
 <script defer="" src="i18n.js"></script>
 </head>
@@ -43,7 +43,7 @@
 <symbol id="i-filter" viewBox="0 0 24 24"><path d="M3 5h18l-7 8v5l-4 2v-7z"/></symbol>
 </defs></svg>
 <aside class="sidebar" id="sidebar">
-<a class="brand" href="#overview"><span class="brand-mark">k<span>·</span></span><span>kaponir<span class="brand-caption">PRIVACY GATEWAY</span></span></a>
+<a class="brand" href="#overview"><img alt="" class="brand-mark" src="favicon.svg" width="36" height="36"/><span>kaponir<span class="brand-caption">COMMUNITY</span></span></a>
 <nav aria-label="Основная навигация" class="tabs" data-i18n-aria-label="Основная навигация">
 <a href="#overview" data-tab="overview"><svg aria-hidden="true"><use href="#i-grid"></use></svg><span data-i18n="Обзор">Обзор</span></a>
 <a href="#events" data-tab="events"><svg aria-hidden="true"><use href="#i-chat"></use></svg><span data-i18n="Сессии">Сессии</span></a>
@@ -66,7 +66,7 @@
 </div>
 </aside>
 <div class="app-layout">
-<header class="topbar"><button aria-controls="sidebar" aria-expanded="false" aria-label="Открыть меню" class="icon-button" data-i18n-aria-label="Открыть меню" id="menu-toggle"><svg><use href="#i-menu"></use></svg></button><div class="breadcrumb"><span>Kaponir</span><span class="slash">/</span><a id="breadcrumb-parent" hidden></a><span class="slash" id="breadcrumb-separator" hidden>/</span><strong data-i18n="Обзор" id="breadcrumb">Обзор</strong></div><div class="topbar-actions"><button class="job-indicator" id="job-indicator" popovertarget="job-preview"><svg aria-hidden="true"><use href="#i-clock"></use></svg><span data-i18n="Задания">Задания</span></button><span class="connection-state" id="connection-state"><i class="live-dot"></i><span data-i18n="Подключение…">Подключение…</span></span><button aria-label="Настроить доступ" class="icon-button" data-i18n-aria-label="Настроить доступ" data-i18n-title="Настроить доступ" id="access-settings" title="Настроить доступ"><svg><use href="#i-shield"></use></svg></button></div></header>
+<header class="topbar"><button aria-controls="sidebar" aria-expanded="false" aria-label="Открыть меню" class="icon-button" data-i18n-aria-label="Открыть меню" id="menu-toggle"><svg><use href="#i-menu"></use></svg></button><img alt="Kaponir" class="brand-mark mobile-mark" src="favicon.svg" width="28" height="28"/><div class="breadcrumb"><span>Kaponir</span><span class="slash">/</span><a id="breadcrumb-parent" hidden></a><span class="slash" id="breadcrumb-separator" hidden>/</span><strong data-i18n="Обзор" id="breadcrumb">Обзор</strong></div><div class="topbar-actions"><button class="job-indicator" id="job-indicator" popovertarget="job-preview"><svg aria-hidden="true"><use href="#i-clock"></use></svg><span data-i18n="Задания">Задания</span></button><span class="connection-state" id="connection-state"><i class="live-dot"></i><span data-i18n="Подключение…">Подключение…</span></span><button aria-label="Настроить доступ" class="icon-button" data-i18n-aria-label="Настроить доступ" data-i18n-title="Настроить доступ" id="access-settings" title="Настроить доступ"><svg><use href="#i-shield"></use></svg></button></div></header>
 <section id="job-preview" class="job-preview" popover="auto" aria-labelledby="job-preview-title"><div class="panel-title"><h2 id="job-preview-title" data-i18n="Задания">Задания</h2><a href="#jobs" data-go="jobs" data-i18n="Все задания">Все задания</a></div><div id="job-preview-list"></div><p class="job-sync" id="job-preview-sync" hidden></p></section>
 <main id="content" tabindex="-1">
 <div class="page-heading"><div><div class="eyebrow" data-i18n="РАБОТА ПРОКСИ" hidden="" id="page-eyebrow">РАБОТА ПРОКСИ</div><h1 data-i18n="Обзор защиты" id="page-title" tabindex="-1">Обзор защиты</h1><p data-i18n="Что происходит между вашим приложением и моделью." id="page-description">Что происходит между вашим приложением и моделью.</p></div><div class="page-actions" id="page-actions"><span id="updated-at" class="hint"></span><select aria-label="Период статистики" data-i18n-aria-label="Период статистики" id="period"><option data-i18n="Последние 24 часа" value="24">Последние 24 часа</option><option data-i18n="Текущий час" value="1">Текущий час</option><option data-i18n="Последние 7 дней" value="168">Последние 7 дней</option></select><button aria-label="Обновить" class="icon-button" data-i18n-aria-label="Обновить" data-i18n-title="Обновить" id="overview-refresh" title="Обновить"><svg><use href="#i-refresh"></use></svg></button></div></div>
@@ -845,6 +845,7 @@
 <dialog class="inspector-dialog ocr-image-dialog" id="ocr-image-dialog" aria-labelledby="ocr-image-title"></dialog>
 <dialog id="auth" aria-labelledby="auth-title">
 <form id="auth-form" method="dialog">
+<div class="brand"><img alt="" class="brand-mark" src="favicon.svg" width="36" height="36"/><span>kaponir<span class="brand-caption">COMMUNITY</span></span></div>
 <h3 id="auth-title" data-i18n="Нужен токен доступа">Нужен токен доступа</h3>
 <p class="hint" data-i18n="Панель запоминает токен только в этой вкладке.">Панель запоминает токен только в этой вкладке.</p>
 <input aria-label="Токен доступа" autocomplete="off" data-i18n-aria-label="Токен доступа" id="auth-token" required type="password"/>

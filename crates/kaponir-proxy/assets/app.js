@@ -14,18 +14,9 @@ function applyTheme(mode) {
   document.documentElement.dataset.themeMode = mode;
   document.documentElement.dataset.theme = theme;
   for (const input of document.querySelectorAll('input[name="interface-theme"]')) input.checked = input.value === mode;
-  // A standalone SVG favicon cannot inherit the console's theme tokens.
-  const favicon = document.querySelector('link[rel="icon"]');
-  const mark = document.querySelector('.brand-mark');
-  if (favicon && mark) {
-    const { backgroundColor, color } = getComputedStyle(mark);
-    favicon.href = 'data:image/svg+xml,' + encodeURIComponent(
-      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-        <rect width="32" height="32" rx="7" fill="${backgroundColor}"/>
-        <path d="M9 6v20m11-15L9 20m5-4 7 10" fill="none" stroke="${color}" stroke-width="4"/>
-        <circle cx="25" cy="24" r="2" fill="${color}"/>
-      </svg>`);
-  }
+  const icon = theme === 'dark' ? 'favicon-dark.svg' : 'favicon.svg';
+  document.querySelector('link[rel="icon"]').href = icon;
+  for (const mark of document.querySelectorAll('.brand-mark')) mark.src = icon;
   window.dispatchEvent(new CustomEvent('kaponir-themechange', { detail: { mode, theme } }));
 }
 applyTheme(themeMode);

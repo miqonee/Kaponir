@@ -239,8 +239,9 @@ progress { accent-color: var(--action-primary); }
 .sidebar { position: fixed; inset: 0 auto 0 0; width: var(--sidebar-width); padding: var(--space-6) var(--space-3); display: flex; flex-direction: column; background: var(--surface-panel); border-right: 1px solid var(--border); z-index: 30; overflow-y: auto; }
 .brand { display: flex; align-items: center; gap: var(--space-3); padding-inline: var(--space-3); color: var(--text-primary); font-size: 22px; font-weight: 700; letter-spacing: -.04em; line-height: 1.1; }
 .brand:hover, .tabs a:hover, .section-tabs a:hover { text-decoration: none; }
-.brand-mark { display: grid; place-items: center; position: relative; width: 36px; height: 36px; border-radius: var(--radius-control); background: var(--action-primary); color: var(--action-text); font-size: 26px; font-weight: 750; line-height: 1; }
-.brand-mark span { position: absolute; right: 5px; bottom: 5px; font-size: 17px; }
+.brand-mark { flex: none; }
+.mobile-mark { display: none; }
+#auth .brand { padding: 0; margin-block-end: var(--space-4); }
 .brand-caption { display: block; margin-top: var(--space-1); color: var(--text-secondary); font-size: 9px; font-weight: 600; letter-spacing: .15em; }
 .tabs { display: flex; flex-direction: column; gap: var(--space-1); margin-top: var(--space-8); }
 .tabs a { display: flex; align-items: center; width: 100%; min-height: 42px; padding: var(--space-2) var(--space-3); gap: var(--space-3); border-radius: var(--radius-control); color: var(--text-secondary); font-size: var(--type-body); line-height: 1.35; font-weight: 500; }
@@ -2292,6 +2293,7 @@ button.inline-decision { display:inline; border:0; border-radius:0; min-height:0
   .sidebar.open ~ .app-layout::after { content: ""; position: fixed; inset: var(--header-height) 0 0; z-index: 20; background: var(--scrim); }
   .app-layout { margin-left: 0; }
   #menu-toggle { display: inline-flex; }
+  #menu-toggle[aria-expanded="false"] + .mobile-mark { display: block; }
   .breadcrumb { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; margin-inline-end: auto; }
   .breadcrumb > :not(strong) { display: none; }
   .topbar, .topbar-actions { gap: var(--space-2); }
@@ -2318,6 +2320,7 @@ button.inline-decision { display:inline; border:0; border-radius:0; min-height:0
 @media (max-width: 360px) {
   :root { --page-padding: var(--space-3); --panel-padding: var(--space-3); }
   .job-indicator { max-width: 110px; }
+  .breadcrumb { display: none; }
 }
 @media (pointer: coarse) {
   :root { --control-height: 44px; --control-compact: 44px; }
