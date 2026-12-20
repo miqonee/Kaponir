@@ -15,7 +15,8 @@ function applyTheme(mode) {
   document.documentElement.dataset.theme = theme;
   for (const input of document.querySelectorAll('input[name="interface-theme"]')) input.checked = input.value === mode;
   const icon = theme === 'dark' ? 'favicon-dark.svg' : 'favicon.svg';
-  document.querySelector('link[rel="icon"]').href = icon;
+  const favicon = document.querySelector('link[rel="icon"]');
+  if (favicon) favicon.href = icon;
   for (const mark of document.querySelectorAll('.brand-mark')) mark.src = icon;
   window.dispatchEvent(new CustomEvent('kaponir-themechange', { detail: { mode, theme } }));
 }
