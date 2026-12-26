@@ -1,5 +1,5 @@
 {
-  "Контекст сессии · v126.2": "Session context · v126.2",
+  "Контекст сессии · v126.3": "Session context · v126.3",
   "С заменами": "With substitutions",
   "Полный контекст": "Full context",
   "С заменами распознанные значения скрываются до отправки. Другие данные могут оставаться видимыми. Полный контекст передаёт исходный текст, включая пароли, аргументы и результаты инструментов.": "With substitutions, recognized values are hidden before sending. Other data can remain visible. Full context sends original text, including passwords, tool arguments and results.",
@@ -2338,7 +2338,7 @@
   "Подробности недоступны": "Details unavailable",
   "Не удалось загрузить сохранённое решение этого запроса.": "The recorded decision for this request could not be loaded.",
   "Автоматически анализировать каждый вопрос": "Automatically analyze each question",
-  "После ответа или минуты без новых шагов v126.2 проверяет доступную переписку целиком. При автопроверке один разбор охватывает и находки детекторов. Решения без оценки уверенности требуют подтверждения.": "After the reply or one idle minute, v126.2 checks the available conversation. With automatic review, the same analysis covers detector findings. Decisions without confidence scores require confirmation.",
+  "После ответа или минуты без новых шагов v126.3 проверяет доступную переписку целиком. При автопроверке один разбор охватывает и находки детекторов. Решения без оценки уверенности требуют подтверждения.": "After the reply or one idle minute, v126.3 checks the available conversation. With automatic review, the same analysis covers detector findings. Decisions without confidence scores require confirmation.",
   "Ждём ответа агента": "Waiting for the agent",
   "Анализ вопроса №{{0}}": "Analyze question #{{0}}",
   "Анализ вопроса": "Analyze question",

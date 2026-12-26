@@ -341,7 +341,7 @@ pub(crate) fn session_recommendations(
             continue;
         }
         let rec = json!({"job_id":job_id,"revision":revision,"fingerprint":fingerprint(&item),
-            "model":model,"created":now_ms(),"harness":"126.2","kind":hit.k,
+            "model":model,"created":now_ms(),"harness":"126.3","kind":hit.k,
             "state":"succeeded","action":"mask","reason":"scenario_mask","verdict_only":true});
         v.put_app_record(&key, "review-recommendation", &serde_json::to_vec(&rec)?)?;
     }
@@ -2033,7 +2033,7 @@ fn learning_job_source(job: &mut Value, queue_wait: Option<crate::learning::Queu
             .filter(|(_, id)| id.parse::<u64>().ok() == Some(event))
             .map(|(session, _)| session.to_owned())
             .or_else(|| {
-                if job["harness"] == "126.2" {
+                if matches!(job["harness"].as_str(), Some("126.2" | "126.3")) {
                     job["name"].as_str().map(str::to_owned)
                 } else {
                     None

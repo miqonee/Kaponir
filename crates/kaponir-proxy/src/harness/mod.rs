@@ -1,4 +1,4 @@
-//! Frozen v126.2, embedded without a JS host, filesystem, network or credentials.
+//! Frozen v126.3, embedded without a JS host, filesystem, network or credentials.
 //! Rust owns endpoint selection, disclosure policy, HTTP and the mapping back
 //! to original fields. Each session has a separate, bounded JS heap.
 use anyhow::{Result, ensure};
@@ -6,6 +6,31 @@ use rquickjs::{Context, Function, Runtime};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
+
+/// Retry only a known, temporary rejection. An ambiguous delivery, a refusal
+/// and a completed (even malformed) generation must not be sent again here.
+/// Caller must re-authorize the identical payload and record both attempts.
+pub(crate) fn retry_delay(status: u16, raw: &Value, after: Option<&str>) -> Option<Duration> {
+    let choice = &raw["choices"][0];
+    let empty_failure = status == 200
+        && raw["choices"].as_array().is_some_and(|c| c.len() == 1)
+        && choice["finish_reason"] == "failed"
+        && raw["error"].is_null()
+        && choice["error"].is_null()
+        && choice["message"]["refusal"].is_null()
+        && choice["message"]["tool_calls"].is_null()
+        && (choice["message"]["content"].is_null() || choice["message"]["content"] == "");
+    if !empty_failure && !matches!(status, 429 | 500 | 502 | 503 | 504) {
+        return None;
+    }
+    // Never shorten a provider's cooldown. Defer long or unparseable dates.
+    let wait = match after {
+        Some(value) => Duration::from_secs(value.trim().parse().ok()?),
+        None if status == 429 => Duration::from_secs(2),
+        None => Duration::from_millis(500),
+    };
+    (wait <= Duration::from_secs(5)).then(|| wait.max(Duration::from_millis(250)))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -220,6 +245,104 @@ mod tests {
         json!({"choices":[{"finish_reason":"stop","message":{"content":s}}]})
     }
     #[test]
+    fn only_explicit_temporary_failures_are_retryable() {
+        let failed = json!({"choices":[{"finish_reason":"failed","message":{"content":""}}]});
+        assert!(retry_delay(200, &failed, None).is_some());
+        assert_eq!(
+            retry_delay(429, &Value::Null, Some("3")),
+            Some(Duration::from_secs(3))
+        );
+        for status in [400, 401, 403, 404, 408, 409, 413, 422] {
+            assert!(retry_delay(status, &failed, None).is_none());
+        }
+        for limit in ["6", "not-a-number"] {
+            assert!(retry_delay(503, &Value::Null, Some(limit)).is_none());
+        }
+        for finish in ["length", "stop", "content_filter", "tool_calls"] {
+            let mut r = failed.clone();
+            r["choices"][0]["finish_reason"] = json!(finish);
+            assert!(retry_delay(200, &r, None).is_none());
+        }
+        for field in ["content", "refusal"] {
+            let mut r = failed.clone();
+            r["choices"][0]["message"][field] = json!("present");
+            assert!(retry_delay(200, &r, None).is_none());
+        }
+    }
+
+    #[test]
+    fn independent_positive_survives_unknown_proposal_type() -> Result<()> {
+        let events = vec![("user".into(), "bellanor and felanor".into())];
+        let (mut h, _) = Harness::start("fixture", Mode::Full, &events, &[])?;
+        let Step::Request(_) = h.reply(
+            &reply(r#"{"CUSTOM":["bellanor"],"EXTERNAL_TYPE":["felanor"]}"#),
+            &events,
+        )?
+        else {
+            panic!()
+        };
+        let Step::Result(out) = h.reply(&reply(r#"{"q1":"M/CUSTOM","q2":"V/CUSTOM"}"#), &events)?
+        else {
+            panic!()
+        };
+        assert!(out.incomplete);
+        assert_eq!(out.masks.len(), 1);
+        assert_eq!(out.masks[0].text(&events)?, "bellanor");
+        assert_eq!(out.review[0].text(&events)?, "felanor");
+        Ok(())
+    }
+
+    #[test]
+    fn partial_menu_keeps_only_valid_independent_answers() -> Result<()> {
+        let events = vec![("user".into(), "bellanor and felanor".into())];
+        let (mut h, mut step) = Harness::start("fixture", Mode::Full, &events, &[])?;
+        for response in [
+            r#"{"CUSTOM":["bellanor","felanor"]}"#,
+            "bad",
+            r#"{"q1":1}"#,
+            "bad",
+        ] {
+            assert!(matches!(step, Step::Request(_)));
+            step = h.reply(&reply(response), &events)?;
+        }
+        let Step::Result(out) = step else { panic!() };
+        assert!(out.incomplete);
+        assert_eq!(out.masks.len(), 1);
+        assert_eq!(out.masks[0].text(&events)?, "bellanor");
+        assert_eq!(out.review[0].text(&events)?, "felanor");
+        Ok(())
+    }
+
+    #[test]
+    fn adjacent_assignments_preserve_boundaries_and_disclose_no_hidden_key() -> Result<()> {
+        let prefix = "Запись login=";
+        let fields = "человек167 hidden_flag=privateAction";
+        let events = vec![("user".into(), format!("{prefix}{fields}"))];
+        let cut = Hit {
+            e: 1,
+            a: prefix.len(),
+            b: prefix.len() + fields.len(),
+            k: "USER".into(),
+        };
+        let (mut h, Step::Request(scan)) =
+            Harness::start("fixture", Mode::Protected, &events, &[cut])?
+        else {
+            panic!()
+        };
+        let Step::Request(review) = h.reply(&reply(r#"{"USER":["[K1]"]}"#), &events)? else {
+            panic!()
+        };
+        for body in [scan, review] {
+            let t = body["messages"][1]["content"].as_str().unwrap();
+            assert!(t.contains("login=[K1] [K2]=[K3]"), "{t}");
+            for hidden in ["человек167", "hidden_flag", "privateAction"] {
+                assert!(!t.contains(hidden));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn both_modes_are_occurrence_based() -> Result<()> {
         let events = vec![
             ("user".into(), "Контакт отдела".into()),
@@ -379,12 +502,19 @@ fn replay_reference() -> Result<()> {
             .map(|x| format!("{}/{}/{}/{}", x.e, x.a, x.b, x.k))
             .collect();
         keys.sort();
+        let mut pending: Vec<_> = out
+            .review
+            .iter()
+            .map(|x| format!("{}/{}/{}/{}", x.e, x.a, x.b, x.k))
+            .collect();
+        pending.sort();
+        ensure!(v["review"] == json!(pending), "pending mismatch {total}");
         ensure!(
             v["masks"] == json!(keys) && v["incomplete"] == out.incomplete,
             "result mismatch {total}"
         );
         total += 1;
     }
-    assert_eq!(total, 800);
+    assert_eq!(total, 1600);
     Ok(())
 }

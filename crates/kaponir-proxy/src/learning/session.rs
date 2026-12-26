@@ -131,6 +131,26 @@ fn cuts(engine: &kaponir_core::Engine, events: &Events) -> anyhow::Result<Vec<Hi
 }
 
 async fn infer(st: &Shared, s: &Settings, body: Value, job: &mut Job) -> anyhow::Result<Value> {
+    for attempt in 0..=1 {
+        let (raw, delay) = infer_once(st, s, &body, job, attempt == 0).await?;
+        if let Some(wait) = delay {
+            // Release the inference slot while waiting. The next attempt
+            // checks the configuration revision and acquires credentials anew.
+            tokio::time::sleep(wait).await;
+        } else {
+            return Ok(raw);
+        }
+    }
+    unreachable!()
+}
+
+async fn infer_once(
+    st: &Shared,
+    s: &Settings,
+    body: &Value,
+    job: &mut Job,
+    allow_retry: bool,
+) -> anyhow::Result<(Value, Option<std::time::Duration>)> {
     let analysis = &s.analysis;
     if analysis.provider == "local" {
         let raw=local_request(st,json!({
@@ -149,7 +169,10 @@ async fn infer(st: &Shared, s: &Settings, body: Value, job: &mut Job) -> anyhow:
         };
         job.inference.push(safe_inference_trace(&reply.telemetry));
         let content = reply.into_result()?.to_string();
-        return Ok(json!({"choices":[{"finish_reason":"stop","message":{"content":content}}]}));
+        return Ok((
+            json!({"choices":[{"finish_reason":"stop","message":{"content":content}}]}),
+            None,
+        ));
     }
     anyhow::ensure!(analysis.provider == "api", "invalid_analysis_provider");
     let mut url = model_url(&analysis.url)?;
@@ -173,12 +196,16 @@ async fn infer(st: &Shared, s: &Settings, body: Value, job: &mut Job) -> anyhow:
         .http
         .post(url)
         .timeout(Duration::from_secs(analysis.timeout_seconds))
-        .json(&body);
+        .json(body);
     if let Some(k) = token {
         req = req.bearer_auth(k)
     }
     let response = req.send().await?;
     let status = response.status();
+    let after = response
+        .headers()
+        .get("retry-after")
+        .map(|v| v.to_str().unwrap_or("").to_owned());
     let raw = telemetry::read_reply(response, meter.as_ref()).await?;
     let mut stats = json!({"max_output_tokens":body["max_tokens"],"seconds":start.elapsed().as_secs_f64(),
         "http_status":status.as_u16(),"token_count_method":"provider_usage",
@@ -193,8 +220,13 @@ async fn infer(st: &Shared, s: &Settings, body: Value, job: &mut Job) -> anyhow:
         m.finish(&trace)
     }
     job.inference.push(trace);
+    if allow_retry
+        && let Some(delay) = crate::harness::retry_delay(status.as_u16(), &raw, after.as_deref())
+    {
+        return Ok((raw, Some(delay)));
+    }
     anyhow::ensure!(status.is_success(), "model_http_error");
-    Ok(raw)
+    Ok((raw, None))
 }
 
 pub(super) async fn process(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Result<usize> {
@@ -313,9 +345,10 @@ fn save(v: &SqliteVault, job: &Job, events: &Events, out: Outcome) -> anyhow::Re
             }
             e.rule_id = format!("learn-{}", &digest(&e.id)[..24]);
             e.source = format!("{} · {} · {}", job.name, hit.e, role);
-            e.classifier = "v126.2".into();
-            let action = if out.incomplete { "review" } else { verdict };
-            e.reason = if out.incomplete {
+            e.classifier = "v126.3".into();
+            // A partial search suppresses automatic rule changes, not validated masks.
+            let action = verdict;
+            e.reason = if out.incomplete && verdict == "review" {
                 "analysis_partial".into()
             } else {
                 format!("scenario_{action}")

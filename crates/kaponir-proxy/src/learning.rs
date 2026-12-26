@@ -614,7 +614,7 @@ fn store_job_meta(v: &SqliteVault, j: &Job, question: Option<Value>) -> anyhow::
         v,
         &format!("meta:{}", j.id),
         "learning-job-meta",
-        &json!({"id":j.id,"question":question,"request_key":j.request_key,"name":j.name,"model":j.model,"scenario":j.scenario,"harness":(j.kind=="session"||j.kind=="turn"&&j.scenario.is_none()).then_some("126.2"),"kind":j.kind,"state":j.state,"created":j.created,"updated":j.updated,"started":j.started,"progress":j.progress,"last_call":j.last_call,"extracted":j.extracted,"error":j.error,"inference":j.inference,"retryable":j.has_claimed_input()&&j.state=="failed"}),
+        &json!({"id":j.id,"question":question,"request_key":j.request_key,"name":j.name,"model":j.model,"scenario":j.scenario,"harness":(j.kind=="session"||j.kind=="turn"&&j.scenario.is_none()).then_some("126.3"),"kind":j.kind,"state":j.state,"created":j.created,"updated":j.updated,"started":j.started,"progress":j.progress,"last_call":j.last_call,"extracted":j.extracted,"error":j.error,"inference":j.inference,"retryable":j.has_claimed_input()&&j.state=="failed"}),
     )
 }
 fn forget_alias(v: &SqliteVault, id: &str, key: Option<&str>) -> anyhow::Result<()> {
@@ -5169,7 +5169,12 @@ mod tests {
     }
     #[tokio::test]
     async fn sessions_use_v126_without_a_scenario_switch() -> anyhow::Result<()> {
-        for mode in [SessionContext::Full, SessionContext::Protected] {
+        for (mode, transient, partial) in [
+            (SessionContext::Full, false, false),
+            (SessionContext::Full, false, true),
+            (SessionContext::Protected, false, false),
+            (SessionContext::Protected, true, false),
+        ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let endpoint = format!("http://{}/v1", listener.local_addr()?);
             let packets = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -5178,7 +5183,11 @@ mod tests {
                 let captured=captured.clone();
                 async move{
                     let mut sent=captured.lock().unwrap();
-                    let content=if sent.is_empty(){"{}"}else{r#"{"q1":"M/EMAIL"}"#};
+                    if transient && sent.len()==1 {
+                        sent.push(body);
+                        return Json(json!({"choices":[{"finish_reason":"failed","message":{"content":""}}]}));
+                    }
+                    let content=if sent.is_empty() && partial {r#"{"OTHER":["ada@company.test"]}"#}else if sent.is_empty(){"{}"}else{r#"{"q1":"M/EMAIL"}"#};
                     sent.push(body);
                     Json(json!({"choices":[{"finish_reason":"stop","message":{"content":content}}],
                         "usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}}))
@@ -5255,7 +5264,10 @@ mod tests {
             server.abort();
             assert_eq!(count, 1);
             let sent = packets.lock().unwrap();
-            assert_eq!(sent.len(), 2);
+            assert_eq!(sent.len(), 2 + usize::from(transient));
+            if transient {
+                assert_eq!(sent[1], sent[2]);
+            }
             for packet in &*sent {
                 assert!(
                     packet["messages"][1]["content"]
@@ -5268,20 +5280,24 @@ mod tests {
                     mode == SessionContext::Full
                 );
             }
-            assert_eq!(j.inference.len(), 2);
+            assert_eq!(j.inference.len(), sent.len());
             assert!(!serde_json::to_string(&j.inference)?.contains("ada@company.test"));
             st.with_vault(|_, v| {
-                let reviewed =
-                    record::<Value>(v, &format!("review-rec:detector:{detector}"))?.unwrap();
-                assert_eq!(reviewed["action"], "mask");
-                assert_eq!(reviewed["harness"], "126.2");
-                assert!(reviewed["confidence"].is_null());
-                assert!(v.pending_finding_reviews(10)?.is_empty());
+                let reviewed = record::<Value>(v, &format!("review-rec:detector:{detector}"))?;
+                if partial {
+                    assert!(reviewed.is_none());
+                } else {
+                    let reviewed = reviewed.unwrap();
+                    assert_eq!(reviewed["action"], "mask");
+                    assert_eq!(reviewed["harness"], "126.3");
+                    assert!(reviewed["confidence"].is_null());
+                    assert!(v.pending_finding_reviews(10)?.is_empty());
+                }
                 let ids = job_entries(v, &id)?;
                 let e = record::<Entry>(v, &ids[0])?.unwrap();
                 assert_eq!(
                     (e.value.as_str(), e.kind.as_str(), e.classifier.as_str()),
-                    ("ada@company.test", "EMAIL", "v126.2")
+                    ("ada@company.test", "EMAIL", "v126.3")
                 );
                 assert_eq!(e.scenario_result.unwrap().verdict, "mask");
                 Ok(())
