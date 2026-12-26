@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from session_provider_fixture import session_reply
 from validate_console import choose_preference, free_port, wait_for
 
 VALUE = "CedarFixtureReview97"
@@ -80,9 +81,9 @@ def exercise(binary, output):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if self.path == "/analysis":
-                payload = json.loads(body["messages"][-1]["content"])
-                data = {"candidates":[{"value":VALUE,"kind":"PROJ","confidence":.86}]
-                        if VALUE in payload.get("source","") else []}
+                reply = session_reply(body, (VALUE,))
+                assert reply is not None, "expected a session scan or review"
+                _, data = reply
                 self.send_json({"choices":[{"finish_reason":"stop","message":{"content":json.dumps(data)}}]})
                 return
             deliveries.append(body)
@@ -176,7 +177,7 @@ def exercise(binary, output):
                             enabled=True,background=True,auto_apply=False,auto_review=False)
             api("/api/v1/ui/analysis",{"settings":settings},"PUT")
             category = api("/api/v1/ui/categorization")["settings"]
-            category.update(provider="none",scenario="standard")
+            category.update(provider="none")
             api("/api/v1/ui/categorization",{"settings":category},"PUT")
 
             # Seed the exact user occurrence under a real KEEP. That value

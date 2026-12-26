@@ -313,15 +313,41 @@ pub(super) async fn process(st: &Shared, job: &mut Job, s: &Settings) -> anyhow:
                     job.revision,
                 )?;
             }
-            save(v, job, &events, out)
+            save(st, v, job, &events, out)
         })
     })
 }
 
-fn save(v: &SqliteVault, job: &Job, events: &Events, out: Outcome) -> anyhow::Result<usize> {
+fn review_source(job: &Job, events: &Events) -> Option<String> {
+    let q = job.question.as_ref()?;
+    let event = q.snapshot_origin(1)?;
+    let [(role, user), (reply, answer)] = events.as_slice() else {
+        return None;
+    };
+    // Only the original, complete, single-user exchange can bind a receipt.
+    // Check decoded text (not JSON bytes), including echoes in the answer.
+    (job.snapshot
+        && job.source_complete
+        && q.exact_snapshot_user(event)
+        && q.snapshot_origin(2) == Some(event)
+        && role == "user"
+        && reply == "assistant"
+        && user.len() <= crate::review::remember::MAX_TEXT
+        && user.len() + 1 + answer.len() <= crate::review::remember::MAX_PROVENANCE_SOURCE)
+        .then(|| format!("{user}\n{answer}").to_lowercase())
+}
+
+fn save(
+    st: &Shared,
+    v: &SqliteVault,
+    job: &Job,
+    events: &Events,
+    out: Outcome,
+) -> anyhow::Result<usize> {
     // Keep distinct occurrences and respect explicit decisions. Do not invent
     // confidence scores or convert a contextual verdict into a global rule.
     let mut ids = job_entries(v, &job.id)?;
+    let folded = review_source(job, events);
     let mut known: BTreeSet<_> = ids.iter().cloned().collect();
     for (hits, verdict) in [(&out.masks, "mask"), (&out.review, "review")] {
         for hit in hits {
@@ -347,6 +373,13 @@ fn save(v: &SqliteVault, job: &Job, events: &Events, out: Outcome) -> anyhow::Re
             e.source = format!("{} · {} · {}", job.name, hit.e, role);
             if job.snapshot {
                 e.event_id = job.question.as_ref().and_then(|q| q.snapshot_origin(hit.e));
+                if hit.e == 1
+                    && folded
+                        .as_ref()
+                        .is_some_and(|all| unique_review_value(all, value))
+                {
+                    bind_review_ingress(st, v, &mut e, text, hit.a);
+                }
             }
             e.classifier = "v126.3".into();
             // A partial search suppresses automatic rule changes, not validated masks.

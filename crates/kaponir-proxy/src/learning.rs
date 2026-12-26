@@ -2501,6 +2501,21 @@ async fn queue_documents(
         json!({"queued":ids.len(),"ids":ids,"existing_ids":existing}),
     ))
 }
+fn unique_review_value(folded: &str, value: &str) -> bool {
+    let needle = value.to_lowercase();
+    folded.find(&needle).is_some_and(|start| {
+        let next = start + needle.chars().next().map_or(0, char::len_utf8);
+        !needle.is_empty() && !folded[next..].contains(&needle)
+    })
+}
+
+fn bind_review_ingress(st: &Shared, v: &SqliteVault, e: &mut Entry, text: &str, at: usize) {
+    e.review_ingress = crate::review::remember::ingress(v, st.owner(), &e.value, text, &e.kind, at);
+    if let (Some(event), Some(ingress)) = (e.event_id, e.review_ingress.as_ref()) {
+        e.review_evidence = crate::review::remember::seal_finding(st, v, event, ingress);
+    }
+}
+
 fn new_entry(
     job_id: &str,
     name: &str,
@@ -3684,13 +3699,9 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
                     if let Some(at) = exact
                         && let Some((lo, hi)) = q.user_origin(at, at + entry.value.len(), id)
                         && hi - lo <= crate::review::remember::MAX_TEXT
-                        && folded_source.as_ref().is_some_and(|all| {
-                            let needle = entry.value.to_lowercase();
-                            all.find(&needle).is_some_and(|start| {
-                                let next = start + needle.chars().next().map_or(0, char::len_utf8);
-                                !needle.is_empty() && !all[next..].contains(&needle)
-                            })
-                        })
+                        && folded_source
+                            .as_ref()
+                            .is_some_and(|all| unique_review_value(all, &entry.value))
                     {
                         entry.review_user_text = Some((lo, hi, at - lo));
                     }
@@ -4049,12 +4060,7 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
             if let Some((lo, hi, at)) = e.review_user_text
                 && let Some(text) = job.source.get(lo..hi)
             {
-                e.review_ingress =
-                    crate::review::remember::ingress(v, st.owner(), &e.value, text, &e.kind, at);
-                if let (Some(event), Some(ingress)) = (e.event_id, e.review_ingress.as_ref()) {
-                    e.review_evidence =
-                        crate::review::remember::seal_finding(st, v, event, ingress);
-                }
+                bind_review_ingress(st, v, &mut e, text, at);
             }
             if policy.auto_review
                 && !e.id.starts_with("learning:entry:gliner:")

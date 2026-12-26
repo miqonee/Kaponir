@@ -245,6 +245,10 @@ pub(super) struct Question {
     pending_event_ids: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     snapshot_event_ids: Vec<u64>,
+    // A message position alone does not prove that the original request
+    // consisted of exactly one unmodified, plain OpenAI user message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_user_event: Option<u64>,
 }
 
 impl Question {
@@ -299,6 +303,7 @@ impl Question {
         self.pending_snapshot = false;
         self.pending_event_ids.clear();
         self.snapshot_event_ids.clear();
+        self.snapshot_user_event = None;
         self.pending_review.clear();
         self.current_review.clear();
         self.origins.clear();
@@ -332,12 +337,17 @@ impl Question {
             .copied()
     }
 
+    pub(super) fn exact_snapshot_user(&self, event: u64) -> bool {
+        self.snapshot_user_event == Some(event) && self.snapshot_origin(1) == Some(event)
+    }
+
     fn replace_snapshot(
         &mut self,
         event: u64,
         text: String,
         messages: &[Value],
         has_answer: bool,
+        exact_user: bool,
     ) -> anyhow::Result<()> {
         // Only an unchanged prefix is known to have crossed the proxy earlier.
         // Equal values later in the transcript can belong to different calls.
@@ -356,7 +366,7 @@ impl Question {
             event,
             text,
             user: false,
-            review_eligible: false,
+            review_eligible: exact_user,
         }];
         self.pending_snapshot = true;
         self.capture_complete = true;
@@ -467,6 +477,7 @@ pub(super) fn collect(
                 pending_snapshot: false,
                 pending_event_ids: Vec::new(),
                 snapshot_event_ids: Vec::new(),
+                snapshot_user_event: None,
             }),
         }
     });
@@ -496,7 +507,13 @@ pub(super) fn collect(
                 super::counter(v, |c| c.skipped += 1)?;
                 return Ok(());
             };
-            q.replace_snapshot(event.id, text, messages, final_answer.is_some())?;
+            let exact_user = input["exact_openai_user"] == true
+                && complete_capture(input)
+                && q.events.len() == 1
+                && matches!((messages.as_slice(), parts.as_slice()), ([msg], [part])
+                    if msg[0] == "user" && part["role"] == "user"
+                    && msg[1].is_string() && msg[1] == part["content"]);
+            q.replace_snapshot(event.id, text, messages, final_answer.is_some(), exact_user)?;
         }
     } else if settings.analysis.background {
         for part in parts {
@@ -601,6 +618,10 @@ pub(super) fn claim(job: &mut Job) {
     let Some(q) = &mut job.question else { return };
     job.snapshot = std::mem::take(&mut q.pending_snapshot);
     q.snapshot_event_ids = std::mem::take(&mut q.pending_event_ids);
+    q.snapshot_user_event = match q.pending.as_slice() {
+        [part] if job.snapshot && part.review_eligible => Some(part.event),
+        _ => None,
+    };
     q.current_release = q.release;
     q.current_review = std::mem::take(&mut q.pending_review);
     q.pending.sort_by_key(|part| part.event);
@@ -655,6 +676,7 @@ pub(super) fn finish(
     q.counted = job.extracted;
     q.passes += 1;
     q.snapshot_event_ids.clear();
+    q.snapshot_user_event = None;
     q.origins.clear();
     q.user_origins.clear();
     if q.has_pending() {
@@ -840,6 +862,54 @@ mod tests {
             *job.question.as_ref().unwrap().review_ids(),
             BTreeSet::from([45])
         );
+    }
+
+    #[test]
+    fn snapshot_review_provenance_requires_one_attested_plain_message() {
+        let body = json!({"messages":[{"role":"user","content":"Проект \"Cedar\""}]});
+        let turn = Turn::from_payload("session", &body).unwrap();
+        let id = format!("learning:job:question:{}", turn.id);
+        for case in [
+            "plain",
+            "no_attestation",
+            "partial",
+            "changed",
+            "tool",
+            "replay",
+        ] {
+            let v = vault();
+            let mut capture = for_analysis(&body, true);
+            if case != "no_attestation" {
+                capture.record_plain_user();
+            }
+            capture.answer.append([0, 0], "done");
+            let mut input = capture.into_input();
+            match case {
+                "partial" => input["partial"] = json!(true),
+                "changed" => input["session_events"][0][1] = json!("changed"),
+                "tool" => input["session_events"][0][0] = json!("tool_result#t1"),
+                _ => {}
+            }
+            let mut event: Event = serde_json::from_value(json!({"id":1,"time_ms":100,
+                "provider":"openai","status":200,"outcome":"ok","duration_ms":1,
+                "sent":true,"usage":Usage::default(),"session_id":"session"}))
+            .unwrap();
+            collect(&v, &Settings::default(), &event, &turn, &input, 100).unwrap();
+            if case == "replay" {
+                event.id = 2;
+                collect(&v, &Settings::default(), &event, &turn, &input, 101).unwrap();
+            }
+            start_job(&v, &id);
+            let mut restored = read(&v, &id);
+            let q = restored.question.as_mut().unwrap();
+            assert_eq!(q.exact_snapshot_user(1), case == "plain", "{case}");
+            assert!(!q.exact_snapshot_user(2));
+            q.clear_input();
+            assert!(!q.exact_snapshot_user(1));
+        }
+        assert!(super::super::unique_review_value("cedar\ndone", "Cedar"));
+        assert!(!super::super::unique_review_value("cedar\ncedar", "Cedar"));
+        assert!(!super::super::unique_review_value("aaa", "aa"));
     }
 
     #[test]
