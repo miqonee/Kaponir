@@ -4,6 +4,8 @@ mod diagnostics;
 mod path_review;
 pub(crate) mod question;
 mod scenario;
+mod session;
+pub use crate::harness::Mode as SessionContext;
 mod telemetry;
 use crate::{
     Shared, State,
@@ -191,6 +193,7 @@ pub struct AnalysisSettings {
     pub model: String,
     pub url: String,
     pub background: bool,
+    pub session_context: SessionContext,
     pub gliner_helper: bool,
     pub auto_review: bool,
     pub review_timing: ReviewTiming,
@@ -210,6 +213,7 @@ impl Default for AnalysisSettings {
             model: kaponir_core::models::DEFAULT_LOCAL_MODEL.into(),
             url: String::new(),
             background: true,
+            session_context: SessionContext::Protected,
             gliner_helper: false,
             auto_review: false,
             review_timing: ReviewTiming::AsFound,
@@ -223,7 +227,7 @@ impl Default for AnalysisSettings {
 }
 impl AnalysisSettings {
     pub(crate) fn review_after_answer(&self) -> bool {
-        self.auto_review && self.review_timing == ReviewTiming::AfterAnswer
+        self.auto_review && (self.background || self.review_timing == ReviewTiming::AfterAnswer)
     }
 
     fn sync_review_queue(&self, v: &SqliteVault) -> anyhow::Result<()> {
@@ -430,6 +434,9 @@ struct Job {
     created: u64,
     updated: u64,
     source: String,
+    // Only the producer can mark a structured transcript. Never infer this from user text.
+    #[serde(default)]
+    snapshot: bool,
     // Legacy queued records lack capture provenance and must keep ambiguous candidates.
     #[serde(default)]
     source_complete: bool,
@@ -607,7 +614,7 @@ fn store_job_meta(v: &SqliteVault, j: &Job, question: Option<Value>) -> anyhow::
         v,
         &format!("meta:{}", j.id),
         "learning-job-meta",
-        &json!({"id":j.id,"question":question,"request_key":j.request_key,"name":j.name,"model":j.model,"scenario":j.scenario,"kind":j.kind,"state":j.state,"created":j.created,"updated":j.updated,"started":j.started,"progress":j.progress,"last_call":j.last_call,"extracted":j.extracted,"error":j.error,"inference":j.inference,"retryable":j.has_claimed_input()&&j.state=="failed"}),
+        &json!({"id":j.id,"question":question,"request_key":j.request_key,"name":j.name,"model":j.model,"scenario":j.scenario,"harness":(j.kind=="session"||j.kind=="turn"&&j.scenario.is_none()).then_some("126.2"),"kind":j.kind,"state":j.state,"created":j.created,"updated":j.updated,"started":j.started,"progress":j.progress,"last_call":j.last_call,"extracted":j.extracted,"error":j.error,"inference":j.inference,"retryable":j.has_claimed_input()&&j.state=="failed"}),
     )
 }
 fn forget_alias(v: &SqliteVault, id: &str, key: Option<&str>) -> anyhow::Result<()> {
@@ -1008,6 +1015,15 @@ pub(crate) fn enqueue_event(
     if !settings.analysis.background {
         return Ok(());
     }
+    let snapshot = if let Some(input) = messages.filter(|m| m["session_events"].is_array()) {
+        let Some(text) = question::encode_snapshot(input, question::answer(event, input))? else {
+            counter(v, |c| c.skipped += 1)?;
+            return Ok(());
+        };
+        Some(text)
+    } else {
+        None
+    };
     let mut source_complete = messages.is_some_and(question::complete_capture);
     let Some(messages) = messages.and_then(|value| value.get("parts").unwrap_or(value).as_array())
     else {
@@ -1044,10 +1060,18 @@ pub(crate) fn enqueue_event(
             context.push(format!("[{role}] {text}"));
         }
     }
-    if source.is_empty() {
+    if let Some(text) = &snapshot {
+        let fingerprint = digest(text);
+        if cursor.seen.contains(&fingerprint) {
+            return Ok(());
+        }
+        seen = vec![fingerprint];
+        context.clear();
+    } else if source.is_empty() {
         return Ok(());
     }
-    let source = source.join("\n");
+    let structured = snapshot.is_some();
+    let source = snapshot.unwrap_or_else(|| source.join("\n"));
     let context = context
         .into_iter()
         .rev()
@@ -1068,9 +1092,14 @@ pub(crate) fn enqueue_event(
         last_call: None,
         progress: None,
         started: None,
-        scenario: Some(settings.categorization.scenario),
+        scenario: None,
+        snapshot: structured,
         id: format!("learning:job:turn:{:020}", event.id),
-        name: format!("{} · {}", session, event.id),
+        name: if structured {
+            session
+        } else {
+            format!("{} · {}", session, event.id)
+        },
         model: settings.analysis.model.clone(),
         kind: "turn".into(),
         state: "queued".into(),
@@ -1458,7 +1487,9 @@ fn switch_queue(
                     bind_document(v, &mut job, key)?;
                 }
                 job.model.clone_from(&settings.analysis.model);
-                job.scenario = Some(settings.categorization.scenario);
+                job.scenario = (job.kind == "document"
+                    || !settings.analysis.background && job.kind == "turn")
+                    .then_some(settings.categorization.scenario);
                 job.revision = settings.revision;
                 job.error.clear();
             } else {
@@ -1555,6 +1586,7 @@ fn save_settings(
     let binding = |s: &Settings| {
         json!([
             s.analysis.provider,
+            s.analysis.session_context,
             s.analysis.url,
             s.analysis.model,
             s.categorization.provider,
@@ -1600,6 +1632,7 @@ fn save_settings(
             }
             if settings.analysis.auto_review != previous.analysis.auto_review
                 || settings.analysis.review_timing != previous.analysis.review_timing
+                || settings.analysis.background != previous.analysis.background
             {
                 effective.analysis.sync_review_queue(v)?;
             }
@@ -2431,7 +2464,8 @@ async fn queue_documents(
                         last_call: None,
                         progress: None,
                         started: None,
-                        scenario: Some(categorization.scenario),
+                        scenario: (kind == "document").then_some(categorization.scenario),
+                        snapshot: false,
                         id: id.clone(),
                         name: d.name,
                         model: s.analysis.model.clone(),
@@ -2812,7 +2846,11 @@ fn document_key(
         if evidence.as_ref() == text { "" } else { text },
     );
     if kind == "session" {
-        format!("learning:job:session:{}:{fingerprint}", digest(name))
+        format!(
+            "learning:job:session:v126:{:?}:{}:{fingerprint}",
+            analysis.session_context,
+            digest(name)
+        )
     } else {
         format!("learning:job:{kind}:{fingerprint}")
     }
@@ -3305,6 +3343,9 @@ fn report_progress(st: &Shared, job: &mut Job, progress: LearningProgress) -> an
 }
 
 async fn process(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Result<usize> {
+    if matches!(job.kind.as_str(), "turn" | "session") && !job.source.is_empty() {
+        return session::process(st, job, s).await;
+    }
     let discovery = if job.source.is_empty() {
         Ok(0)
     } else {
@@ -5126,6 +5167,158 @@ mod tests {
     fn vault() -> SqliteVault {
         SqliteVault::open_in_memory(&[41; 32]).unwrap()
     }
+    #[tokio::test]
+    async fn sessions_use_v126_without_a_scenario_switch() -> anyhow::Result<()> {
+        for mode in [SessionContext::Full, SessionContext::Protected] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let endpoint = format!("http://{}/v1", listener.local_addr()?);
+            let packets = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let captured = packets.clone();
+            let app=axum::Router::new().route("/v1/chat/completions",axum::routing::post(move|Json(body):Json<Value>|{
+                let captured=captured.clone();
+                async move{
+                    let mut sent=captured.lock().unwrap();
+                    let content=if sent.is_empty(){"{}"}else{r#"{"q1":"M/EMAIL"}"#};
+                    sent.push(body);
+                    Json(json!({"choices":[{"finish_reason":"stop","message":{"content":content}}],
+                        "usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}}))
+                }
+            }));
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut s = Settings::default();
+            s.analysis.enabled = true;
+            s.analysis.background = true;
+            s.analysis.provider = "api".into();
+            s.analysis.url = endpoint;
+            s.analysis.model = "fixture".into();
+            s.analysis.session_context = mode;
+            s.analysis.auto_review = true;
+            let mut v = vault();
+            kaponir_core::vault::Vault::record(
+                &mut v,
+                &kaponir_core::journal::JournalEntry {
+                    kind: "EMAIL".into(),
+                    category: kaponir_core::Category::Contact,
+                    recognizer: "web".into(),
+                    value: "ada@company.test".into(),
+                    shape: "x".into(),
+                    context: "Contact ada@company.test".into(),
+                    context_span: Some([8, 24]),
+                    probability: 0.6,
+                    applied: kaponir_core::Verdict::Mask,
+                    evidence: vec![],
+                },
+            )?;
+            let detector = v.journal(Some("open"), 1)?[0].id;
+            v.set_private_setting(SETTINGS, &serde_json::to_vec(&s)?)?;
+            let engine = kaponir_core::Engine::builder([11; 32])
+                .pack(kaponir_packs::builtin("lang-en").unwrap())
+                .pack(kaponir_packs::builtin("domain-tech").unwrap())
+                .pack(kaponir_packs::builtin("domain-web").unwrap())
+                .recognizer(Box::new(kaponir_recognizers::BuiltinDetectors::default()))
+                .build()?;
+            let st = Arc::new(State::new(engine, v, "test", Default::default())?);
+            let s = st.learning.snapshot();
+            assert_eq!(s.analysis.session_context, mode);
+            let payload =
+                json!({"messages":[{"role":"user","content":"Contact ada@company.test"}]});
+            assert!(
+                !st.engine()
+                    .mask_without_s1(
+                        &kaponir_core::Input::text("Contact ada@company.test"),
+                        &Default::default(),
+                        &mut kaponir_core::MemoryVault::new()
+                    )?
+                    .replacements
+                    .is_empty()
+            );
+            let mut capture = question::for_analysis(&payload, true);
+            capture.answer.append([0, 0], "ok");
+            let input = capture.into_input();
+            let turn = crate::conversation::Turn::from_payload("session", &payload).unwrap();
+            let mut event: Event = serde_json::from_value(
+                json!({"id":12,"time_ms":now_ms(),"provider":"openai",
+                    "status":200,"outcome":"ok","duration_ms":1,"sent":true,"usage":crate::traffic::Usage::default(),"session_id":"session"}),
+            )?;
+            let id = format!("learning:job:question:{}", turn.id);
+            event.turn = Some(turn);
+            event.usage.review_ids = vec![detector];
+            let mut j = st.with_vault(|_, v| {
+                enqueue_event(v, &st.learning, &event, Some(&input))?;
+                let mut j = record::<Job>(v, &id)?.unwrap();
+                assert_eq!(j.state, "queued");
+                question::claim(&mut j);
+                assert!(j.snapshot && j.scenario.is_none());
+                Ok(j)
+            })?;
+            let count = process(&st, &mut j, &s).await?;
+            server.abort();
+            assert_eq!(count, 1);
+            let sent = packets.lock().unwrap();
+            assert_eq!(sent.len(), 2);
+            for packet in &*sent {
+                assert!(
+                    packet["messages"][1]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("assistant|ok")
+                );
+                assert_eq!(
+                    packet.to_string().contains("ada@company.test"),
+                    mode == SessionContext::Full
+                );
+            }
+            assert_eq!(j.inference.len(), 2);
+            assert!(!serde_json::to_string(&j.inference)?.contains("ada@company.test"));
+            st.with_vault(|_, v| {
+                let reviewed =
+                    record::<Value>(v, &format!("review-rec:detector:{detector}"))?.unwrap();
+                assert_eq!(reviewed["action"], "mask");
+                assert_eq!(reviewed["harness"], "126.2");
+                assert!(reviewed["confidence"].is_null());
+                assert!(v.pending_finding_reviews(10)?.is_empty());
+                let ids = job_entries(v, &id)?;
+                let e = record::<Entry>(v, &ids[0])?.unwrap();
+                assert_eq!(
+                    (e.value.as_str(), e.kind.as_str(), e.classifier.as_str()),
+                    ("ada@company.test", "EMAIL", "v126.2")
+                );
+                assert_eq!(e.scenario_result.unwrap().verdict, "mask");
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_keeps_text_and_tool_links_without_private_transport_identifiers() {
+        let input = json!({"system":"policy","messages":[
+            {"role":"user","content":"earlier"},
+            {"role":"assistant","reasoning_content":"private-thought","tool_calls":[{"id":"private-id","function":{"arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"private-id","content":"output"},
+            {"role":"user","content":[{"type":"text","text":"read"},{"type":"document","source":{"type":"text","data":"attachment content"}},
+            {"type":"image","source":{"data":"private-image"}}]}]});
+        let events = question::for_analysis(&input, true).into_input();
+        assert_eq!(
+            events["session_events"],
+            json!([
+                ["system", "policy"],
+                ["user", "earlier"],
+                ["tool_call#t1", "{}"],
+                ["tool_result#t1", "output"],
+                ["user", "read"],
+                ["attachment", "attachment content"]
+            ])
+        );
+        assert!(
+            question::for_analysis(&input, false)
+                .into_input()
+                .get("session_events")
+                .is_none()
+        );
+        let legacy: AnalysisSettings = serde_json::from_value(json!({"provider":"api"})).unwrap();
+        assert_eq!(legacy.session_context, SessionContext::Protected);
+    }
     #[test]
     fn reopening_legacy_chat_settings_preserves_revision_credentials_and_document_identity() {
         let v = vault();
@@ -5398,6 +5591,7 @@ mod tests {
             created: now_ms(),
             updated: now_ms(),
             source: "private learning fixture".into(),
+            snapshot: false,
             source_complete: true,
             context: String::new(),
             revision: 1,

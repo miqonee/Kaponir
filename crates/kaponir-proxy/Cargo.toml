@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+rquickjs = { version = "0.15.0", features = ["parallel"] }
 aho-corasick = "1.1.5"
 kaponir-core = { version = "0.1.0", path = "../kaponir-core" }
 kaponir-documents = { path = "../../document-engine" }

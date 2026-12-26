@@ -872,8 +872,11 @@ async fn proxy_part(
     let mut learning =
         (document.is_none() && !title_call && !count_tokens && st.learning.enabled())
             .then(|| {
-                json.get("messages").map(|messages| {
-                    let mut capture = crate::learning::question::capture(messages);
+                json.get("messages").map(|_| {
+                    let mut capture = crate::learning::question::for_analysis(
+                        &json,
+                        st.learning.snapshot().analysis.background,
+                    );
                     if exact_plain_user {
                         capture.record_plain_user();
                     }
@@ -959,10 +962,13 @@ async fn proxy_part(
     // Capture masked strings before the learning queue truncates them for storage.
     if usage.contains_rsa
         && let Some(capture) = &mut learning
-        && let Some(messages) = json.get("messages")
+        && json.get("messages").is_some()
     {
         let commands = std::mem::take(&mut capture.commands);
-        *capture = crate::learning::question::capture(messages);
+        *capture = crate::learning::question::for_analysis(
+            &json,
+            st.learning.snapshot().analysis.background,
+        );
         capture.commands = commands;
     }
     *span

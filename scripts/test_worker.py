@@ -391,6 +391,17 @@ class WorkerTests(unittest.TestCase):
             with patch('kaponir_worker.http_json',side_effect=error):
                 with self.assertRaises(urllib.error.HTTPError):self.worker.detect_json_schema()
 
+    def test_session_preserves_lines_and_counts_the_exact_messages(self):
+        self.worker.ocr_base='http://fixture'
+        text='1@1:user|Контакт\n2@2:tool_result#t1|value'
+        body={'operation':'session','prompt':'Session prompt','input':{'source':text},'schema':{'type':'object'}}
+        reply={'choices':[{'finish_reason':'stop','message':{'content':'{}'}}]}
+        with patch.object(self.worker,'start_runtime'),patch.object(self.worker,'message_token_count',return_value=10) as count,patch('kaponir_worker.http_json',return_value=reply) as request:
+            self.assertEqual(self.worker.evaluate(body),{})
+            messages=request.call_args.args[1]['messages']
+            self.assertEqual(messages,[{'role':'system','content':'Session prompt'},{'role':'user','content':text}])
+            self.assertEqual(count.call_args.args[0],messages)
+
     def test_prompt_schema_mode_includes_contract_in_token_budget_and_omits_grammar(self):
         self.worker.ocr_base='http://fixture'
         self.worker.process_supports_json_schema=False

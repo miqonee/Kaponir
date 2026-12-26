@@ -1418,6 +1418,8 @@ class Worker:
         if not isinstance(prompt, str) or not 1 <= len(prompt) <= 8192: raise ValueError('invalid evaluation prompt')
         if not isinstance(schema, dict) or not isinstance(source, dict): raise ValueError('invalid evaluation input')
         if len(json.dumps(source,ensure_ascii=False).encode()) > 2*1024*1024: raise ValueError('evaluation_input_too_large')
+        session = body.get('operation') == 'session'
+        if session and not isinstance(source.get('source'), str): raise ValueError('invalid_evaluation_input')
         probe = body.get('operation') == 'probe'
         deadline = time.monotonic() + timeout
         with self.evaluation_condition:
@@ -1466,7 +1468,7 @@ class Worker:
                 self.start_runtime(ident, model, slots, context_tokens=context_tokens, **runtime)
                 base = self.ocr_base
                 supports_schema = False
-                if not trained_prompt:
+                if not trained_prompt and not session:
                     prompt = self.structured_prompt(prompt,schema,settings['response_format'])
                     supports_schema = settings['response_format']=='grammar' or settings['response_format']=='auto' and self.process_supports_json_schema is not False
             is_log = generation.get('is_log', False)
@@ -1491,10 +1493,13 @@ class Worker:
                 spans=plan_text(text,fits,context,strategy=chunking.get('strategy','auto'),max_fragments=maximum)
                 self.update(ident,state='succeeded')
                 return {'enable_thinking':template_kwargs['enable_thinking'], 'fragments':[{'source':text[s['start']:s['end']],'context':s['context']} for s in spans],'token_count_method':'runtime_tokenizer'}
-            telemetry['prompt_tokens']=self.prompt_token_count(prompt,source,template_kwargs)
+            # The session harness supplies a complete text protocol with line references.
+            messages = [{'role':'system','content':prompt},
+                        {'role':'user','content':source['source'] if session else json.dumps(source, ensure_ascii=False)}]
+            telemetry['prompt_tokens'] = (self.message_token_count(messages, template_kwargs) if session
+                                          else self.prompt_token_count(prompt,source,template_kwargs))
             payload = {
-                'model':'qwen-cpu', 'messages':[{'role':'system','content':prompt},
-                    {'role':'user','content':json.dumps(source, ensure_ascii=False)}],
+                'model':'qwen-cpu', 'messages':messages,
                 'temperature':0, 'max_tokens':settings['max_output_tokens'], 'stream':False, 'cache_prompt':False,
                 'chat_template_kwargs':template_kwargs,
                 'response_format':{'type':'json_schema','json_schema':{'name':'learning','strict':True,'schema':schema}},

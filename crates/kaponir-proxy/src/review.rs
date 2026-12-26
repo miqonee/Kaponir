@@ -293,6 +293,61 @@ pub(crate) fn needs_decision(item: &Value) -> bool {
     matches!(item["state"].as_str(), Some("open" | "pending"))
 }
 
+/// Link a session mask to the detector journal only if its source is
+/// unambiguous. Silence, partial results and repeated values never imply "keep".
+pub(crate) fn session_recommendations(
+    v: &kaponir_vault::SqliteVault,
+    ids: &BTreeSet<i64>,
+    events: &crate::harness::Events,
+    masks: &[crate::harness::Hit],
+    job_id: &str,
+    model: &str,
+    revision: u64,
+) -> anyhow::Result<()> {
+    if ids.is_empty() || masks.is_empty() {
+        return Ok(());
+    }
+    let mut candidates = HashMap::new();
+    for h in masks {
+        let text = h.text(events)?;
+        candidates
+            .entry(text)
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(h));
+    }
+    let rows = v.journal_rows_by_id(&ids.iter().copied().collect::<Vec<_>>())?;
+    for row in rows {
+        if row.count != 1 || row.status != "open" || row.category == "credential" {
+            continue;
+        }
+        let Some(Some(hit)) = candidates.get(row.value.as_str()) else {
+            continue;
+        };
+        let Some([a, b]) = row.context_span else {
+            continue;
+        };
+        let text = &events[hit.e - 1].1;
+        let Some(offset) = hit.a.checked_sub(a) else {
+            continue;
+        };
+        if row.context.get(a..b) != Some(row.value.as_str())
+            || text.get(offset..offset + row.context.len()) != Some(row.context.as_str())
+        {
+            continue;
+        }
+        let item = detector_item(&row)?;
+        let key = format!("review-rec:detector:{}", row.id);
+        if v.app_record(&key)?.is_some() {
+            continue;
+        }
+        let rec = json!({"job_id":job_id,"revision":revision,"fingerprint":fingerprint(&item),
+            "model":model,"created":now_ms(),"harness":"126.2","kind":hit.k,
+            "state":"succeeded","action":"mask","reason":"scenario_mask","verdict_only":true});
+        v.put_app_record(&key, "review-recommendation", &serde_json::to_vec(&rec)?)?;
+    }
+    Ok(())
+}
+
 fn raw_finding(
     v: &kaponir_vault::SqliteVault,
     origin: &str,
@@ -1976,7 +2031,14 @@ fn learning_job_source(job: &mut Value, queue_wait: Option<crate::learning::Queu
             .as_str()
             .and_then(|name| name.rsplit_once(" · "))
             .filter(|(_, id)| id.parse::<u64>().ok() == Some(event))
-            .map(|(session, _)| session.to_owned());
+            .map(|(session, _)| session.to_owned())
+            .or_else(|| {
+                if job["harness"] == "126.2" {
+                    job["name"].as_str().map(str::to_owned)
+                } else {
+                    None
+                }
+            });
         job["event_id"] = json!(event);
         job["session_id"] = json!(session);
     }

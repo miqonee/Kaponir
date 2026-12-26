@@ -438,7 +438,8 @@ function learningFormVisibility() {
     label:analysisPick.selectedOptions[0]?.textContent, editable:LearningUI.analysis?.editable, active:a === "local"});
 
   $("#analysis-api-fields").hidden = a !== "api";
-  $("#analysis-review-timing").hidden = !$("#analysis-auto-review").checked;
+  $("#analysis-session-field").hidden = a !== "api";
+  $("#analysis-review-timing").hidden = $("#analysis-background").checked || !$("#analysis-auto-review").checked;
   $("#categorization-local-fields").hidden = c !== "local";
   $("#categorization-api-fields").hidden = !["api", "s1"].includes(c);
   const legacy = LearningUI.categorization?.settings;
@@ -519,6 +520,7 @@ function renderLearningForms() {
       $("#analysis-api-model").value = s.provider === "api" ? s.model : "";
       $("#analysis-url").value = s.url;
       $("#analysis-background").checked = s.background;
+      $("#analysis-session-context").value = s.session_context === "full" ? "full" : "protected";
       $("#analysis-auto-review").checked = s.auto_review;
       $(`#analysis-review-timing [value="${s.review_timing === "after_answer" ? "after_answer" : "as_found"}"]`).checked = true;
       $("#analysis-auto").checked = s.auto_apply;
@@ -561,6 +563,7 @@ function readLearningForm(role) {
           : $("#analysis-local-model").value,
       url: $("#analysis-url").value.trim(),
       background: $("#analysis-background").checked,
+      session_context: provider === "api" ? $("#analysis-session-context").value : "protected",
       gliner_helper: analysisGliner.check.checked,
       auto_review: $("#analysis-auto-review").checked,
       review_timing: $("#analysis-review-timing input:checked").value,

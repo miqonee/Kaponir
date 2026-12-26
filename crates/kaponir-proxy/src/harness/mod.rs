@@ -1,0 +1,390 @@
+//! Frozen v126.2, embedded without a JS host, filesystem, network or credentials.
+//! Rust owns endpoint selection, disclosure policy, HTTP and the mapping back
+//! to original fields. Each session has a separate, bounded JS heap.
+use anyhow::{Result, ensure};
+use rquickjs::{Context, Function, Runtime};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Full,
+    #[default]
+    Protected,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct Hit {
+    pub e: usize,
+    pub a: usize,
+    pub b: usize,
+    pub k: String,
+}
+
+pub(crate) type Events = Vec<(String, String)>;
+
+impl Hit {
+    pub fn text<'a>(&self, events: &'a [(String, String)]) -> Result<&'a str> {
+        events
+            .get(self.e.wrapping_sub(1))
+            .and_then(|(_, s)| s.get(self.a..self.b))
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("invalid_harness_span"))
+    }
+}
+#[derive(Debug, Deserialize)]
+pub(crate) struct Outcome {
+    pub masks: Vec<Hit>,
+    pub review: Vec<Hit>,
+    pub incomplete: bool,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Step {
+    Request(Value),
+    Result(Outcome),
+}
+
+pub(crate) struct Harness {
+    ctx: Context,
+    rt: Runtime,
+    model: String,
+    deepseek: bool,
+    calls: usize,
+}
+
+fn budget(rt: &Runtime) {
+    let stop = Instant::now() + Duration::from_secs(8);
+    rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= stop)));
+}
+fn invalid<T>(_: T) -> anyhow::Error {
+    anyhow::anyhow!("harness_v126_failed")
+}
+
+impl Harness {
+    pub fn start(
+        model: &str,
+        mode: Mode,
+        events: &[(String, String)],
+        cuts: &[Hit],
+    ) -> Result<(Self, Step)> {
+        ensure!(
+            !events.is_empty()
+                && events.len() <= 8192
+                && cuts.len() <= 20_000
+                && events.iter().map(|(r, t)| r.len() + t.len()).sum::<usize>() <= 2 * 1024 * 1024,
+            "harness_input_limit"
+        );
+        for h in cuts {
+            h.text(events)?;
+        }
+        let rt = Runtime::new().map_err(invalid)?;
+        rt.set_memory_limit(96 * 1024 * 1024);
+        rt.set_max_stack_size(512 * 1024);
+        budget(&rt);
+        let ctx = Context::full(&rt).map_err(invalid)?;
+        ctx.with(|c| -> rquickjs::Result<()> {
+            c.globals().set(
+                "sha256",
+                Function::new(c.clone(), |text: String| {
+                    use sha2::{Digest, Sha256};
+                    Sha256::digest(text.as_bytes())
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                })?,
+            )?;
+            c.globals()
+                .set("utf8Length", Function::new(c.clone(), |s: String| s.len())?)?;
+            c.globals().set(
+                "ipVersion",
+                Function::new(c.clone(), |s: String| match s.parse::<std::net::IpAddr>() {
+                    Ok(std::net::IpAddr::V4(_)) => 4,
+                    Ok(std::net::IpAddr::V6(_)) => 6,
+                    Err(_) => 0,
+                })?,
+            )?;
+            c.eval::<(), _>(concat!(
+                include_str!("prelude.js"),
+                "\n",
+                include_str!("runtime.js"),
+                "\n",
+                include_str!("bridge.js")
+            ))
+        })
+        .map_err(invalid)?;
+        let name = model.to_ascii_lowercase();
+        let deepseek = name.contains("deepseek") || name.starts_with("ds/") || name == "ds";
+        let mut h = Self {
+            ctx,
+            rt,
+            model: model.into(),
+            deepseek,
+            calls: 0,
+        };
+        let step = h.advance(
+            "start",
+            &json!({"events":events,"cuts":cuts,"mode":mode,"deepseek":deepseek}),
+            events,
+        )?;
+        Ok((h, step))
+    }
+
+    pub fn reply(&mut self, response: &Value, events: &[(String, String)]) -> Result<Step> {
+        let choice = &response["choices"][0];
+        let finish = choice["finish_reason"].as_str().unwrap_or("");
+        ensure!(matches!(finish, "stop" | "length"), "invalid_model_json");
+        let text = choice["message"]["content"].as_str().unwrap_or_default();
+        ensure!(text.len() <= 1024 * 1024, "model_response_too_large");
+        self.advance(
+            "answer",
+            &json!({"choices":[{"finish_reason":finish,"message":{"content":text}}]}),
+            events,
+        )
+    }
+
+    fn advance(
+        &mut self,
+        method: &str,
+        input: &Value,
+        events: &[(String, String)],
+    ) -> Result<Step> {
+        budget(&self.rt);
+        let raw = self.ctx.with(|c| -> Result<String> {
+            let f: Function = c.globals().get(method).map_err(invalid)?;
+            f.call::<_, ()>((input.to_string(),)).map_err(invalid)?;
+            c.drain_jobs().map_err(invalid)?;
+            c.eval("poll()").map_err(invalid)
+        })?;
+        let mut step: Step = serde_json::from_str(&raw).map_err(invalid)?;
+        match &mut step {
+            Step::Request(body) => {
+                self.calls += 1;
+                ensure!(
+                    self.calls <= 6
+                        && body["messages"].as_array().is_some_and(|x| x.len() == 2)
+                        && matches!(body["max_tokens"].as_u64(), Some(4096 | 8192)),
+                    "invalid_harness_request"
+                );
+                body["model"] = json!(self.model);
+                body["temperature"] = json!(0);
+                body["stream"] = json!(false);
+                body["response_format"] = json!({"type":"json_object"});
+                if self.deepseek {
+                    body["thinking"] = json!({"type":"disabled"});
+                }
+            }
+            Step::Result(out) => {
+                ensure!(
+                    self.calls >= 2 && out.masks.len() + out.review.len() <= 9000,
+                    "invalid_harness_result"
+                );
+                for hit in out.masks.iter().chain(&out.review) {
+                    hit.text(events)?;
+                    ensure!(
+                        matches!(
+                            hit.k.as_str(),
+                            "SECRET"
+                                | "USER"
+                                | "PERSON"
+                                | "EMAIL"
+                                | "PHONE"
+                                | "CLIENT"
+                                | "ORG"
+                                | "AMOUNT"
+                                | "PROJ"
+                                | "SVC"
+                                | "MODULE"
+                                | "HOST"
+                                | "DOM"
+                                | "IP"
+                                | "PATH"
+                                | "CUSTOM"
+                        ),
+                        "invalid_harness_type"
+                    );
+                }
+            }
+        }
+        Ok(step)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn reply(s: &str) -> Value {
+        json!({"choices":[{"finish_reason":"stop","message":{"content":s}}]})
+    }
+    #[test]
+    fn both_modes_are_occurrence_based() -> Result<()> {
+        let events = vec![
+            ("user".into(), "Контакт отдела".into()),
+            ("tool_result#t1".into(), "email=ada@company.test".into()),
+        ];
+        let hit = Hit {
+            e: 2,
+            a: 6,
+            b: 22,
+            k: "EMAIL".into(),
+        };
+        for mode in [Mode::Full, Mode::Protected] {
+            let (mut h, Step::Request(body)) = Harness::start(
+                "ds/deepseek-flash",
+                mode,
+                &events,
+                std::slice::from_ref(&hit),
+            )?
+            else {
+                panic!()
+            };
+            assert_eq!(
+                body.to_string().contains("ada@company.test"),
+                mode == Mode::Full
+            );
+            assert_eq!(body["thinking"]["type"], "disabled");
+            let Step::Request(body) = h.reply(&reply("{}"), &events)? else {
+                panic!()
+            };
+            assert_eq!(
+                body.to_string().contains("ada@company.test"),
+                mode == Mode::Full
+            );
+            let Step::Result(result) = h.reply(&reply(r#"{"s1":"M","q1":"M/EMAIL"}"#), &events)?
+            else {
+                panic!("unexpected retry")
+            };
+            assert_eq!(result.masks.as_slice(), std::slice::from_ref(&hit));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn passwords_and_repetitions_stay_hidden_during_retry_without_detector_cuts() -> Result<()> {
+        let events = vec![
+            ("user".into(), "password=FrostedSecret9028".into()),
+            ("assistant".into(), "repeat FrostedSecret9028".into()),
+        ];
+        let (mut h, mut step) = Harness::start("fixture", Mode::Protected, &events, &[])?;
+        for response in ["{}", "invalid", r#"{"q1":1,"q2":1}"#] {
+            let Step::Request(body) = step else {
+                panic!("missing request")
+            };
+            assert!(!body.to_string().contains("FrostedSecret9028"));
+            step = h.reply(&reply(response), &events)?;
+        }
+        let Step::Result(out) = step else {
+            panic!("unexpected retry")
+        };
+        assert_eq!(out.masks.len(), 2);
+        for hit in &out.masks {
+            assert_eq!(hit.text(&events)?, "FrostedSecret9028");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_model_can_find_an_unlisted_value_and_reject_a_local_suggestion() -> Result<()> {
+        let events = vec![("user".into(), "Use bellanor".into())];
+        for mode in [Mode::Full, Mode::Protected] {
+            let (mut h, Step::Request(_)) = Harness::start("fixture", mode, &events, &[])? else {
+                panic!()
+            };
+            assert!(matches!(
+                h.reply(&reply(r#"{"CUSTOM":["bellanor"]}"#), &events)?,
+                Step::Request(_)
+            ));
+            let Step::Result(out) = h.reply(&reply(r#"{"q1":"M/CUSTOM"}"#), &events)? else {
+                panic!()
+            };
+            assert_eq!(
+                out.masks,
+                [Hit {
+                    e: 1,
+                    a: 4,
+                    b: 12,
+                    k: "CUSTOM".into()
+                }]
+            );
+            assert!(!out.incomplete);
+        }
+        let events = vec![("user".into(), "Contact ada@company.test".into())];
+        let cuts = [Hit {
+            e: 1,
+            a: 8,
+            b: 24,
+            k: "EMAIL".into(),
+        }];
+        let (mut h, Step::Request(_)) = Harness::start("fixture", Mode::Protected, &events, &cuts)?
+        else {
+            panic!()
+        };
+        h.reply(&reply("{}"), &events)?;
+        let Step::Result(out) = h.reply(&reply(r#"{"q1":"O"}"#), &events)? else {
+            panic!()
+        };
+        assert!(out.masks.is_empty() && out.review.is_empty() && !out.incomplete);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_split_unicode_before_any_send() {
+        let text = vec![("user".into(), "Тест".into())];
+        let cut = Hit {
+            e: 1,
+            a: 0,
+            b: 1,
+            k: "PERSON".into(),
+        };
+        assert!(Harness::start("test", Mode::Protected, &text, &[cut]).is_err());
+    }
+}
+
+/// Replay the benchmark responses offline. The file is optional and contains
+/// synthetic traffic only. No test corpus or label is linked into the proxy.
+#[test]
+#[ignore = "set KAPONIR_V126_REPLAY to the audit JSONL"]
+fn replay_reference() -> Result<()> {
+    use std::io::{BufRead, BufReader};
+    let file = std::fs::File::open(std::env::var("KAPONIR_V126_REPLAY")?)?;
+    let mut total = 0;
+    for line in BufReader::new(file).lines() {
+        let v: Value = serde_json::from_str(&line?)?;
+        let events: Events = serde_json::from_value(v["events"].clone())?;
+        let cuts: Vec<Hit> = serde_json::from_value(v["cuts"].clone())?;
+        let steps = v["steps"].as_array().unwrap();
+        let model = steps[0]["body"]["model"].as_str().unwrap();
+        let (mut h, mut s) = Harness::start(
+            model,
+            serde_json::from_value(v["mode"].clone())?,
+            &events,
+            &cuts,
+        )?;
+        for (i, pair) in steps.iter().enumerate() {
+            let Step::Request(body) = s else {
+                anyhow::bail!("premature end {total} {i}")
+            };
+            ensure!(body == pair["body"], "request mismatch {total} {i}");
+            s = h.reply(&pair["response"], &events)?;
+        }
+        let Step::Result(out) = s else {
+            anyhow::bail!("unexpected retry {total}")
+        };
+        let mut keys: Vec<_> = out
+            .masks
+            .iter()
+            .map(|x| format!("{}/{}/{}/{}", x.e, x.a, x.b, x.k))
+            .collect();
+        keys.sort();
+        ensure!(
+            v["masks"] == json!(keys) && v["incomplete"] == out.incomplete,
+            "result mismatch {total}"
+        );
+        total += 1;
+    }
+    assert_eq!(total, 800);
+    Ok(())
+}

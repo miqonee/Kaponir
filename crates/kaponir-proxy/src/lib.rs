@@ -13,6 +13,7 @@ mod chat_commands;
 mod conversation;
 pub mod dataset;
 pub mod discovery;
+mod harness;
 use kaponir_documents as documents;
 mod document_settings;
 mod image_protection;

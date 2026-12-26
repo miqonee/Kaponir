@@ -42,6 +42,17 @@ impl Capture {
                     .remove("exact_openai_user");
             }
             self.commands.redact_for_learning(&mut self.answer.text);
+            if let Some(snapshot) = self
+                .messages
+                .get_mut("session_events")
+                .and_then(Value::as_array_mut)
+            {
+                for part in snapshot {
+                    if let Some(Value::String(text)) = part.get_mut(1) {
+                        self.commands.redact_for_learning(text);
+                    }
+                }
+            }
             self.messages["answer"] = Value::String(self.answer.text);
             self.messages["answer_truncated"] = Value::Bool(self.answer.truncated);
         }
@@ -93,6 +104,19 @@ pub(crate) fn capture(messages: &Value) -> Capture {
         answer: Answer::default(),
         commands: Default::default(),
     }
+}
+
+/// Only enabled background analysis captures a session. Use the same command
+/// redaction as ordinary messages, including for arguments and previous turns.
+pub(crate) fn for_analysis(body: &Value, background: bool) -> Capture {
+    let mut result = capture(&body["messages"]);
+    if background && result.messages.is_object() {
+        match super::session::transcript(body) {
+            Some(events) => result.messages["session_events"] = json!(events),
+            None => result.messages = json!({"too_large":true}),
+        }
+    }
+    result
 }
 
 fn capture_parts(messages: &Value) -> Value {
@@ -213,6 +237,8 @@ pub(super) struct Question {
     partial: bool,
     #[serde(default)]
     capture_complete: bool,
+    #[serde(default)]
+    pending_snapshot: bool,
 }
 
 impl Question {
@@ -264,6 +290,7 @@ impl Question {
 
     pub(super) fn clear_input(&mut self) {
         self.pending.clear();
+        self.pending_snapshot = false;
         self.pending_review.clear();
         self.current_review.clear();
         self.origins.clear();
@@ -292,7 +319,7 @@ impl Question {
     }
 }
 
-fn answer<'a>(event: &Event, input: &'a Value) -> Option<&'a str> {
+pub(super) fn answer<'a>(event: &Event, input: &'a Value) -> Option<&'a str> {
     if event.usage.answer_finished == Some(false)
         || ((event.streaming || event.outcome != "ok") && event.usage.answer_finished != Some(true))
         || event.usage.primary_tool_call
@@ -300,6 +327,27 @@ fn answer<'a>(event: &Event, input: &'a Value) -> Option<&'a str> {
         return None;
     }
     input["answer"].as_str().filter(|s| !s.trim().is_empty())
+}
+
+pub(super) fn encode_snapshot(
+    input: &Value,
+    answer: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    if input["answer_truncated"] == true {
+        return Ok(None);
+    }
+    let mut session = input["session_events"].clone();
+    let Some(events) = session.as_array_mut() else {
+        return Ok(None);
+    };
+    if let Some(text) = answer {
+        events.push(json!(["assistant", text]));
+    }
+    if events.is_empty() || events.len() > 8192 {
+        return Ok(None);
+    }
+    let text = serde_json::to_string(&session)?;
+    Ok((text.len() <= MAX_SOURCE).then_some(text))
 }
 
 pub(super) fn collect(
@@ -336,7 +384,7 @@ pub(super) fn collect(
             updated: now,
             revision: settings.revision,
             model: settings.analysis.model.clone(),
-            scenario: Some(settings.categorization.scenario),
+            scenario: (!settings.analysis.background).then_some(settings.categorization.scenario),
             attempts: 0,
             extracted: 0,
             request_key: None,
@@ -344,6 +392,7 @@ pub(super) fn collect(
             progress: None,
             started: None,
             source: String::new(),
+            snapshot: false,
             source_complete: false,
             context: String::new(),
             error: String::new(),
@@ -370,6 +419,7 @@ pub(super) fn collect(
                 counted: 0,
                 partial: false,
                 capture_complete: true,
+                pending_snapshot: false,
             }),
         }
     });
@@ -389,7 +439,24 @@ pub(super) fn collect(
                 .filter(|id| !q.reviewed.contains(id) && !q.current_review.contains(id)),
         );
     }
-    if settings.analysis.background {
+    if settings.analysis.background && input["session_events"].is_array() {
+        // A replayed history replaces the unclaimed snapshot, never the one
+        // being analyzed. Older concurrent completions cannot roll it back.
+        if q.events.last() == Some(&event.id) {
+            let Some(text) = encode_snapshot(input, final_answer)? else {
+                super::counter(v, |c| c.skipped += 1)?;
+                return Ok(());
+            };
+            q.pending = vec![Piece {
+                event: event.id,
+                text,
+                user: false,
+                review_eligible: false,
+            }];
+            q.pending_snapshot = true;
+            q.capture_complete = true;
+        }
+    } else if settings.analysis.background {
         for part in parts {
             if matches!(part["role"].as_str(), Some("user" | "tool" | "function"))
                 && let Some(text) = part["content"].as_str()
@@ -427,7 +494,7 @@ pub(super) fn collect(
         job.state = if ready { "queued" } else { "collecting" }.into();
         job.revision = settings.revision;
         job.model.clone_from(&settings.analysis.model);
-        job.scenario = Some(settings.categorization.scenario);
+        job.scenario = (!settings.analysis.background).then_some(settings.categorization.scenario);
     }
     job.updated = now;
     if job.state != "succeeded" && !queue_has_room(v, &job, previous_state.as_deref())? {
@@ -490,6 +557,7 @@ pub(super) fn claim(job: &mut Job) {
         return;
     } // retry or process restart
     let Some(q) = &mut job.question else { return };
+    job.snapshot = std::mem::take(&mut q.pending_snapshot);
     q.current_release = q.release;
     q.current_review = std::mem::take(&mut q.pending_review);
     q.pending.sort_by_key(|part| part.event);
