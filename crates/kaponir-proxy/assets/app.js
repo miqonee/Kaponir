@@ -953,7 +953,7 @@ async function showDiscoverView(view, skipLoad=false) {
   $('#d-format').closest('label').hidden = sessions;
   $('#d-input-view').setAttribute('aria-pressed',String(view==='input'));$('#d-saved').setAttribute('aria-pressed',String(view==='saved'));
   $('#d-sessions').setAttribute('aria-pressed',String(view==='sessions'));
-  if (view !== 'saved') showDocumentScenario();
+  if (view !== 'saved') showDocumentMethod();
   if(view==='saved'&&!skipLoad){D.busy=true;renderDiscover();try{const r=await api('/api/v1/ui/discover/profile');D.report=r.report;D.selected.clear();}catch(e){fail(e);}finally{D.busy=false;}}
   renderDiscover();
 }
@@ -1048,30 +1048,27 @@ function renderDiscover() {
     })))));
 }
 
-function methodSummary(analysis, category, selected) {
+function methodSummary(analysis, category, sessions = false) {
   const display = source => {
     const name = source.provider === 'local' ? modelName(source.model) : source.model;
     const origin = source.connection || (source.provider === 'local' ? 'CPU' : '');
     return [source.provider === 's1' ? 'S1' : '', name, origin].filter(Boolean).join(' · ');
   };
   if (!analysis) return tr('Обнаружение выключено');
+  if (sessions) return tr('Анализ сохранённой переписки · {{0}}', [display(analysis)]);
   if (!category) return tr('Поиск · {{0}}. Категоризация выключена.', [display(analysis)]);
-  const scenario = category.provider === 'local'
-    ? (selected || category.scenario || 'standard') : null;
   const shared = analysis.model === category.model && analysis.provider === category.provider &&
     analysis.connection_id === category.connection_id;
-  const stages = shared ? tr('Поиск и проверка · {{0}}', [display(analysis)]) :
+  return shared ? tr('Поиск и проверка · {{0}}', [display(analysis)]) :
     tr('Поиск · {{0}}. Проверка · {{1}}', [display(analysis), display(category)]);
-  return [stages, scenario === 'standard' ? tr('Стандартная проверка') : scenario].filter(Boolean).join(' · ');
 }
 async function loadSearchMethod() {
   const request = D.methodRequest = (D.methodRequest || 0) + 1;
   D.loadingMethod = true;
-  showDocumentScenario();
+  showDocumentMethod();
   try {
     const cfg = await api('/api/v1/ui/workspace/model');
     if (request !== D.methodRequest) return;
-    if (D.method?.analysis?.revision !== cfg.analysis?.revision) $("#d-scenario").value = "";
     D.method = cfg;
     if (!D.overrideMethod) $('#d-mode').value = cfg.analysis_enabled && cfg.analysis ? 'background' : 'fast';
     $('#d-launch-status').replaceChildren();
@@ -1081,42 +1078,35 @@ async function loadSearchMethod() {
     $('#d-mode').value = 'fast';
     $('#d-launch-status').replaceChildren(document.createTextNode(tr('Настройки модели недоступны. Доступен поиск детекторами.')), workButton('Повторить', loadSearchMethod));
   } finally {
-    if (request === D.methodRequest) { D.loadingMethod = false; showDocumentScenario(); }
+    if (request === D.methodRequest) { D.loadingMethod = false; showDocumentMethod(); }
   }
 }
-function showDocumentScenario() {
+function showDocumentMethod() {
   const background = $('#d-mode').value === 'background';
   const cfg = D.method, category = cfg?.categorization;
-  const supported = background && category?.provider === 'local';
-  $('#d-scenario-field').hidden = !supported;
-  $('#d-scenario').disabled = !supported;
   $('#d-fast-options').hidden = background;
   $('#d-remember').closest('label').hidden = D.view === 'sessions';
   $('#d-remember').closest('label').nextElementSibling.hidden = D.view === 'sessions';
   $('#d-analyze').disabled = D.busy || D.loadingMethod || (background && !(cfg?.analysis_enabled && cfg.analysis));
   $('#d-method-summary').textContent = D.loadingMethod ? tr('Загружаем настройки…') : background
-    ? methodSummary(cfg?.analysis_enabled ? cfg.analysis : null, category, $('#d-scenario').value)
+    ? methodSummary(cfg?.analysis_enabled ? cfg.analysis : null, category, D.view === 'sessions')
     : tr($('#d-s1').checked ? 'Быстрые детекторы и оценка S1' : 'Быстрые детекторы');
   const remoteSearch = background && cfg?.analysis_enabled && cfg.analysis?.provider === 'api';
-  const remoteReview = background && ['api','s1'].includes(category?.provider);
+  const remoteReview = background && D.view !== 'sessions' && ['api','s1'].includes(category?.provider);
   $('#d-file-destination').textContent = D.loadingMethod ? '' : remoteSearch
     ? tr('При поиске текст получит {{0}}.', [cfg.analysis.connection])
     : remoteReview ? tr('При проверке данные получит {{0}}.', [category.connection])
       : $('#d-s1').checked && !background ? tr('Для оценки будет вызван настроенный S1.') : tr('Поиск выполняется средствами Kaponir.');
-  if (supported && $('#d-settings').open)
-    renderScenarioStudy($('#d-scenario-study'), measuredModelId(category.model),
-      $('#d-scenario').value || category.scenario || 'standard', $('#d-scenario'));
 }
-$('#d-settings').addEventListener('toggle', showDocumentScenario);
-$('#d-mode').addEventListener('change', () => { D.overrideMethod = true; showDocumentScenario(); });
-$('#d-scenario').addEventListener('change', showDocumentScenario);
-$('#d-s1').addEventListener('change', showDocumentScenario);
+$('#d-settings').addEventListener('toggle', showDocumentMethod);
+$('#d-mode').addEventListener('change', () => { D.overrideMethod = true; showDocumentMethod(); });
+$('#d-s1').addEventListener('change', showDocumentMethod);
 $('#analysis-open-document').addEventListener('click', () => {
   showTab('discover');
   if (D.view !== 'input') showDiscoverView('input');
   D.overrideMethod = true;
   $('#d-mode').value = 'background';
-  showDocumentScenario();
+  showDocumentMethod();
 });
 $('#d-analyze').addEventListener('click', async () => {
   const button = $('#d-analyze');
@@ -1133,9 +1123,8 @@ $('#d-analyze').addEventListener('click', async () => {
           workButton('Открыть службу анализа', () => showTab('worker')));
         return;
       }
-      const scenario = $('#d-scenario').disabled ? '' : $('#d-scenario').value || D.method.categorization.scenario;
       const job = await api('/api/v1/ui/worker/jobs', {method:'POST',body:{mode:'configured',source:'@sessions',
-        revision:D.method.analysis.revision, ...(scenario ? {scenario} : {})}});
+        revision:D.method.analysis.revision}});
       D.overrideMethod = false;
       showTab('jobs/file/'+encodeURIComponent(job.id));
       return;
@@ -1149,8 +1138,7 @@ $('#d-analyze').addEventListener('click', async () => {
     renderDiscover();
     $('#d-status').textContent = tr($('#d-s1').checked ? 'Анализ и оценка S1…' : 'Локальный анализ…');
     if ($('#d-mode').value === 'background') {
-      const scenario = $('#d-scenario').disabled ? '' : $('#d-scenario').value || D.method.categorization.scenario;
-      const queued=await api('/api/v1/ui/analysis/documents',{method:'POST',body:{documents:D.documents, revision:D.method.analysis.revision, ...(scenario ? {scenario} : {})}});
+      const queued=await api('/api/v1/ui/analysis/documents',{method:'POST',body:{documents:D.documents, revision:D.method.analysis.revision}});
       D.busy=false;D.overrideMethod=false;renderDiscover();
       $('#d-status').textContent=queued.queued?tr('Поставлено в очередь: {{0}}',[queued.queued]):tr('Документы уже обработаны или находятся в очереди');
       showTab(queued.ids?.length === 1 ? "jobs/learning/" + encodeURIComponent(queued.ids[0]) : "jobs");
@@ -1162,7 +1150,7 @@ $('#d-analyze').addEventListener('click', async () => {
   } catch (e) {
     if (e.messageKey === 'configuration_changed' || e.message === 'configuration_changed') await loadSearchMethod();
     $('#d-launch-status').textContent = $('#d-mode').value === 'background' ? learningError(e.messageKey || e.message) : e.message;
-  } finally { D.busy = false; renderDiscover(); showDocumentScenario(); }
+  } finally { D.busy = false; renderDiscover(); showDocumentMethod(); }
 });
 
 $('#d-all').addEventListener('click', () => {

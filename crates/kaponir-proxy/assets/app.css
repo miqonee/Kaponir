@@ -1194,15 +1194,6 @@ button.btn-reject:hover:not(:disabled) { background: var(--status-danger); color
 .model-choice-fields select,.session-navigation select {max-width:100%; width:100%}
 .model-choice-fields button,.worker-slot-controls button {align-self:end}
 #cpu-calibration {margin-top:10px}
-.scenario-study {min-width:0; font-size:var(--type-label)}
-.scenario-study:not(:empty) {margin:12px 0; padding:10px 14px; background:var(--surface-subtle); border-inline-start:3px solid var(--border-strong); border-radius:var(--radius-sm)}
-.scenario-study p {margin:4px 0 8px}
-.benchmark-summary {display:flex; align-items:baseline; flex-wrap:wrap; gap:var(--space-1) 14px}
-.scenario-study summary {cursor:pointer; color:var(--action-primary); padding:6px 0}
-.scenario-study table {width:100%; font-variant-numeric:tabular-nums}
-.scenario-study td,.scenario-study th {text-align:start; padding:6px var(--space-2)}
-.scenario-study thead th {white-space:normal}
-.scenario-study .selected-scenario {background:var(--surface-selected); font-weight:600}
 
 .file-picker { position: relative; display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); min-width: 0; max-width: 100%; min-height: var(--control-height); color: var(--text-primary); cursor: pointer; }
 .file-button { flex-shrink: 0; }
@@ -1550,14 +1541,7 @@ body:has(#tab-review:not([hidden]) #review-selection:not([hidden])) .toast {top:
 .model-assignment { margin-block-end: 18px; }
 .model-paths { border-top: 1px solid var(--border); padding-top: 12px; margin-top: 16px; display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-5); }
 .model-paths a, .provider-events, .job-name { color: var(--action-primary); }
-#workspace-models .scenario-study:not(:empty) { margin-top: 14px; padding: var(--space-3) 0 0; border: 0; border-top: 1px solid var(--border); border-radius: 0; background: none; }
-.scenario-goals { min-width: 0; border: 0; margin: 12px 0; padding: 0; }
-.scenario-goals legend { padding: 0; margin-bottom: 7px; font-weight: 650; font-size: var(--type-body); }
-.goal-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr)); gap: 7px; }
-.scenario-goal { display: grid; align-content: center; justify-content: start; gap: 3px; padding: 9px 10px; text-align: start; white-space: normal; height: 100%; line-height: 1.35; }
-.scenario-goal span { color: var(--text-secondary); font-size: var(--type-caption); font-variant-numeric: tabular-nums; }
-.scenario-goal:hover:enabled, .mark-choice:hover { background: var(--surface-selected); border-color: var(--action-primary); }
-.scenario-goals .hint { margin: 7px 0 0; }
+.mark-choice:hover { background: var(--surface-selected); border-color: var(--action-primary); }
 .hardware-readout { margin-block: 16px 20px; }
 .hardware-readout dl { grid-template-columns: repeat(2, minmax(0,1fr)); gap: 14px 10px; }
 .hardware-readout dt { margin-bottom: 2px; }
@@ -1726,13 +1710,6 @@ body:has(#tab-review:not([hidden]) #review-selection:not([hidden])) .toast {top:
 .model-identity { align-self: center; min-width: 0; display: grid; gap: 6px; }
 .model-identity span { font-size: var(--type-caption); color: var(--text-secondary); }
 .model-identity strong { font-size: var(--type-body); overflow-wrap: anywhere; }
-#review-options .review-study:not(:empty) { padding: 0; margin: 18px 0 0; background: transparent; border: 0; }
-.scenario-study .content-tab-list { margin: 0 0 3px; }
-.scenario-study .model-comparison,.scenario-study .scenario-comparison { border: 0; }
-.scenario-study .scenario-comparison h3 { margin: 0 0 8px; font-size: var(--type-body); }
-.scenario-study .table-wrap { border: 1px solid var(--border); border-radius: var(--radius-control); }
-.scenario-study .table-wrap table { border: 0; }
-.scenario-study .benchmark-summary { margin: 0 0 10px; }
 .dialog-actions { flex: none; justify-content: flex-end; }
 #review-options > .dialog-actions { padding: var(--space-3) var(--space-6); border-top: 1px solid var(--border); }
 .review-confirm-body { display: grid; gap: 14px; }
@@ -1844,7 +1821,6 @@ body:has(#tab-review:not([hidden]) #review-selection:not([hidden])) .toast {top:
 .field-with-hint, .api-picker, .api-picker-field { display: grid; gap: 6px; min-width: 0; }
 .form-stack .hint, .form-stack .field, .form-stack .check { margin: 0; }
 .form-stack .hint { overflow-wrap: anywhere; }
-.local-model-fields > :is(button,a), #worker-compare { justify-self: start; }
 .local-model-fields .model-install { margin-top: 0; }
 .help-field:has(> label[hidden]), .help-check:has(> label[hidden]) { display: none; }
 .api-picker-field label, .job-source legend { font-size: var(--type-label); font-weight: 600; }
@@ -1865,8 +1841,6 @@ body:has(#tab-review:not([hidden]) #review-selection:not([hidden])) .toast {top:
 .assignment-line { display: grid; grid-template-columns: minmax(100px,auto) 1fr; gap: var(--space-3); align-items: baseline; padding-block: 3px; }
 .assignment-line span, .model-assignments dd { min-width: 0; overflow-wrap: anywhere; }
 .assignment-line a, .worker-job-actions a, .model-assignments a { color: var(--action-primary); }
-#worker-scenario-field { display: grid; gap: 6px; }
-#worker-compare { padding-inline: 0; }
 .worker-job-actions { border-top: 1px solid var(--border); padding-top: 14px; margin: 0; }
 .model-assignments { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(200px,100%),1fr)); gap: var(--space-3); margin: 14px 0; }
 .model-assignments > div { padding: var(--space-3) 14px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: var(--radius-control); min-width: 0; }

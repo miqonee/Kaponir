@@ -239,6 +239,12 @@ pub(super) struct Question {
     capture_complete: bool,
     #[serde(default)]
     pending_snapshot: bool,
+    // A structured transcript has message positions, not byte offsets into Job.source.
+    // Keep an in-flight batch separate from the next copy of the conversation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_event_ids: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    snapshot_event_ids: Vec<u64>,
 }
 
 impl Question {
@@ -291,6 +297,8 @@ impl Question {
     pub(super) fn clear_input(&mut self) {
         self.pending.clear();
         self.pending_snapshot = false;
+        self.pending_event_ids.clear();
+        self.snapshot_event_ids.clear();
         self.pending_review.clear();
         self.current_review.clear();
         self.origins.clear();
@@ -316,6 +324,43 @@ impl Question {
             .iter()
             .find(|(end, _)| *end > offset)
             .map(|(_, event)| *event)
+    }
+
+    pub(super) fn snapshot_origin(&self, position: usize) -> Option<u64> {
+        self.snapshot_event_ids
+            .get(position.checked_sub(1)?)
+            .copied()
+    }
+
+    fn replace_snapshot(
+        &mut self,
+        event: u64,
+        text: String,
+        messages: &[Value],
+        has_answer: bool,
+    ) -> anyhow::Result<()> {
+        // Only an unchanged prefix is known to have crossed the proxy earlier.
+        // Equal values later in the transcript can belong to different calls.
+        let shared = if self.pending_snapshot
+            && let [previous] = self.pending.as_slice()
+        {
+            let old: Vec<Value> = serde_json::from_str(&previous.text)?;
+            old.iter().zip(messages).take_while(|(a, b)| a == b).count()
+        } else {
+            0
+        };
+        self.pending_event_ids.truncate(shared);
+        self.pending_event_ids
+            .resize(messages.len() + usize::from(has_answer), event);
+        self.pending = vec![Piece {
+            event,
+            text,
+            user: false,
+            review_eligible: false,
+        }];
+        self.pending_snapshot = true;
+        self.capture_complete = true;
+        Ok(())
     }
 }
 
@@ -420,6 +465,8 @@ pub(super) fn collect(
                 partial: false,
                 capture_complete: true,
                 pending_snapshot: false,
+                pending_event_ids: Vec::new(),
+                snapshot_event_ids: Vec::new(),
             }),
         }
     });
@@ -439,7 +486,9 @@ pub(super) fn collect(
                 .filter(|id| !q.reviewed.contains(id) && !q.current_review.contains(id)),
         );
     }
-    if settings.analysis.background && input["session_events"].is_array() {
+    if settings.analysis.background
+        && let Some(messages) = input["session_events"].as_array()
+    {
         // A replayed history replaces the unclaimed snapshot, never the one
         // being analyzed. Older concurrent completions cannot roll it back.
         if q.events.last() == Some(&event.id) {
@@ -447,14 +496,7 @@ pub(super) fn collect(
                 super::counter(v, |c| c.skipped += 1)?;
                 return Ok(());
             };
-            q.pending = vec![Piece {
-                event: event.id,
-                text,
-                user: false,
-                review_eligible: false,
-            }];
-            q.pending_snapshot = true;
-            q.capture_complete = true;
+            q.replace_snapshot(event.id, text, messages, final_answer.is_some())?;
         }
     } else if settings.analysis.background {
         for part in parts {
@@ -558,6 +600,7 @@ pub(super) fn claim(job: &mut Job) {
     } // retry or process restart
     let Some(q) = &mut job.question else { return };
     job.snapshot = std::mem::take(&mut q.pending_snapshot);
+    q.snapshot_event_ids = std::mem::take(&mut q.pending_event_ids);
     q.current_release = q.release;
     q.current_review = std::mem::take(&mut q.pending_review);
     q.pending.sort_by_key(|part| part.event);
@@ -611,6 +654,7 @@ pub(super) fn finish(
     let extracted = job.extracted.saturating_sub(q.counted);
     q.counted = job.extracted;
     q.passes += 1;
+    q.snapshot_event_ids.clear();
     q.origins.clear();
     q.user_origins.clear();
     if q.has_pending() {
@@ -796,6 +840,36 @@ mod tests {
             *job.question.as_ref().unwrap().review_ids(),
             BTreeSet::from([45])
         );
+    }
+
+    #[test]
+    fn snapshot_keeps_request_links_only_for_the_unchanged_prefix() {
+        let v = vault();
+        let input = json!({"messages":[{"role":"user","content":"read both"}]});
+        let turn = Turn::from_payload("session", &input).unwrap();
+        let id = format!("learning:job:question:{}", turn.id);
+        let mut captured = for_analysis(&input, true).into_input();
+        for n in 1..=3 {
+            let event: Event = serde_json::from_value(json!({"id":n,"time_ms":n,
+                "provider":"openai","status":200,"outcome":"ok","duration_ms":1,
+                "sent":true,"usage":Usage::default(),"session_id":"session"}))
+            .unwrap();
+            captured["session_events"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(["tool_result#t1", "same"]));
+            if n == 3 {
+                captured["session_events"][2][1] = json!("edited");
+                captured["answer"] = json!("done");
+            }
+            collect(&v, &Settings::default(), &event, &turn, &captured, n).unwrap();
+        }
+        let job = start_job(&v, &id);
+        let q = job.question.unwrap();
+        assert_eq!(q.snapshot_event_ids, [1, 1, 3, 3, 3]);
+        assert_eq!(q.snapshot_origin(0), None);
+        assert_eq!(q.snapshot_origin(2), Some(1));
+        assert_eq!(q.snapshot_origin(6), None);
     }
 
     #[test]

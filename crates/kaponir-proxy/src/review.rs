@@ -1545,7 +1545,7 @@ async fn list(
             .mark_page_membership(&mut page);
     }
     let sources = ["categorization", "analysis"].map(|role| {
-        learning::review_configuration(&st, role, None)
+        learning::review_source(&st, role)
             .unwrap_or(json!({"role":role,"provider":"none","model":""}))
     });
     let mut page_keys = HashMap::new();
@@ -1795,6 +1795,7 @@ struct Submit {
     selection: Selection,
     #[serde(default = "auto_source")]
     model_source: String,
+    // Retained only for idempotency signatures from older clients.
     scenario: Option<String>,
     request_id: Option<String>,
 }
@@ -1866,7 +1867,7 @@ async fn submit(
         }
         return Ok(Json(job));
     }
-    let source = learning::review_configuration(&st, &req.model_source, req.scenario.as_deref())
+    let source = learning::review_source(&st, &req.model_source)
         .map_err(|e| bad(&learning::safe_error(&e)))?;
     let selected = req
         .selection

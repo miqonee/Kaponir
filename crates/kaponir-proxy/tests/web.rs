@@ -470,12 +470,19 @@ async fn wait_for_review_jobs(base: &str, count: usize) -> Value {
 #[tokio::test]
 async fn grouped_close_updates_only_explicit_compatible_occurrences() {
     let vault = SqliteVault::open_in_memory(&[1; 32]).unwrap();
-    for (name, source, scope, updated) in [
+    // Keep the relative order without racing the server's expired-entry cleanup.
+    let start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        - 4;
+    for (name, source, scope, offset) in [
         ("a", "doc-a", "team", 4),
         ("b", "doc-b", "team", 3),
         ("unselected", "doc-c", "team", 2),
         ("personal", "doc-d", "personal", 1),
     ] {
+        let updated = start + offset;
         let id = format!("learning:entry:{name}");
         let record = json!({
             "id": id, "job_id": format!("document/{source}"), "source": source,

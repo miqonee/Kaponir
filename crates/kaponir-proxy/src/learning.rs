@@ -1229,7 +1229,9 @@ fn normalize_categorization(s: &mut CategorizationSettings) {
     if s.provider == "api" {
         s.http.protocol = kaponir_s1::http::HttpProtocol::Openai;
     }
-    s.scenario = s.scenario.for_provider(&s.provider);
+    // Old clients may still send a research variant. New jobs always use
+    // the provider's fixed field contract. A saved job retains its own metadata.
+    s.scenario = Scenario::Standard.for_provider(&s.provider);
 }
 fn validate_categorization(s: &CategorizationSettings) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -1293,7 +1295,6 @@ struct WorkspaceModel {
     chunking: Option<ChunkSettings>,
     model: Option<String>,
     slots: Option<usize>,
-    scenario: Option<Scenario>,
     analysis_inference: Option<InferenceSettings>,
     categorization_inference: Option<InferenceSettings>,
 }
@@ -1359,11 +1360,7 @@ async fn set_workspace_model(
     if let Some(enabled) = change.gliner_helper {
         settings.analysis.gliner_helper = enabled;
     }
-    let category = &mut settings.categorization;
-    category.scenario = change
-        .scenario
-        .unwrap_or(category.scenario)
-        .for_provider(&category.provider);
+    normalize_categorization(&mut settings.categorization);
     if let Some(slots) = change.slots {
         settings.analysis.parallelism = slots;
     }
@@ -2399,7 +2396,6 @@ fn test_key(
 #[derive(Deserialize)]
 struct Documents {
     revision: Option<u64>,
-    scenario: Option<Scenario>,
     documents: Vec<kaponir_core::discover::Document>,
 }
 async fn documents(
@@ -2408,19 +2404,18 @@ async fn documents(
     Json(req): Json<Documents>,
 ) -> Result<Json<Value>, ApiError> {
     authorized(&st, &h, true)?;
-    queue_documents(&st, req.documents, req.scenario, "document", req.revision).await
+    queue_documents(&st, req.documents, "document", req.revision).await
 }
-pub(crate) async fn queue_session(
+pub(crate) async fn queue_sessions(
     st: &Shared,
-    doc: kaponir_core::discover::Document,
+    docs: Vec<kaponir_core::discover::Document>,
     revision: u64,
 ) -> Result<Json<Value>, ApiError> {
-    queue_documents(st, vec![doc], None, "session", Some(revision)).await
+    queue_documents(st, docs, "session", Some(revision)).await
 }
 async fn queue_documents(
     st: &Shared,
     documents: Vec<kaponir_core::discover::Document>,
-    scenario: Option<Scenario>,
     kind: &str,
     expected_revision: Option<u64>,
 ) -> Result<Json<Value>, ApiError> {
@@ -2434,10 +2429,7 @@ async fn queue_documents(
     if !s.analysis.enabled || s.analysis.provider == "none" {
         return Err(bad(anyhow::anyhow!("analysis_disabled")));
     }
-    let mut categorization = s.categorization.clone();
-    categorization.scenario = scenario
-        .unwrap_or(categorization.scenario)
-        .for_provider(&categorization.provider);
+    let categorization = s.categorization.clone();
     validate_categorization(&categorization).map_err(bad)?;
     let (ids, existing) = st
         .with_vault(|engine, v| {
@@ -3121,28 +3113,8 @@ fn source_for(settings: &Settings, source: &str) -> anyhow::Result<Value> {
     .for_provider(provider);
     Ok(
         json!({"role":role,"provider":provider,"protocol":protocol,"model":model,"connection":connection,
-            "connection_id":binding,"scenario":scenario,"supports_scenarios":provider=="local","revision":settings.revision}),
+            "connection_id":binding,"scenario":scenario,"supports_scenarios":false,"revision":settings.revision}),
     )
-}
-
-pub(crate) fn review_configuration(
-    st: &State,
-    role: &str,
-    mode: Option<&str>,
-) -> anyhow::Result<Value> {
-    let mut source = review_source(st, role)?;
-    if let Some(mode) = mode {
-        let scenario: Scenario =
-            serde_json::from_value(json!(mode)).map_err(|_| anyhow::anyhow!("invalid_scenario"))?;
-        if source["provider"] != "api" {
-            anyhow::ensure!(
-                scenario == Scenario::Standard || source["supports_scenarios"] == true,
-                "scenario_requires_llm"
-            );
-            source["scenario"] = json!(scenario);
-        }
-    }
-    Ok(source)
 }
 
 pub(crate) async fn review_infer(
@@ -5299,6 +5271,7 @@ mod tests {
                     (e.value.as_str(), e.kind.as_str(), e.classifier.as_str()),
                     ("ada@company.test", "EMAIL", "v126.3")
                 );
+                assert_eq!(e.event_id, Some(12));
                 assert_eq!(e.scenario_result.unwrap().verdict, "mask");
                 Ok(())
             })?;
@@ -5336,6 +5309,32 @@ mod tests {
         assert_eq!(legacy.session_context, SessionContext::Protected);
     }
     #[test]
+    fn legacy_review_options_cannot_change_new_requests_or_grant_full_history() {
+        for variant in ["standard", "A", "B", "C", "D"] {
+            for (provider, expected) in [
+                ("local", Scenario::Standard),
+                ("api", Scenario::D),
+                ("s1", Scenario::Standard),
+            ] {
+                let mut settings: Settings = serde_json::from_value(json!({
+                    "analysis":{"background":false},
+                    "categorization":{"provider":provider, "scenario":variant}
+                }))
+                .unwrap();
+                normalize_categorization(&mut settings.categorization);
+                assert_eq!(settings.categorization.scenario, expected);
+                assert_eq!(settings.analysis.session_context, SessionContext::Protected);
+                assert!(!settings.analysis.background);
+            }
+            let documents: Documents = serde_json::from_value(json!({
+                "scenario":variant,"revision":7,"documents":[]
+            }))
+            .unwrap();
+            assert_eq!(documents.revision, Some(7));
+        }
+    }
+
+    #[test]
     fn reopening_legacy_chat_settings_preserves_revision_credentials_and_document_identity() {
         let v = vault();
         let mut old = Settings {
@@ -5367,7 +5366,7 @@ mod tests {
         validate_categorization(&saved.categorization).unwrap();
     }
     #[tokio::test]
-    async fn saved_api_settings_and_document_overrides_use_scenario_d() {
+    async fn saved_api_settings_and_documents_use_the_fixed_field_contract() {
         let mut settings = Settings::default();
         settings.analysis.enabled = true;
         settings.analysis.provider = "api".into();
@@ -5416,7 +5415,6 @@ mod tests {
                 format: Default::default(),
                 model_candidates: vec![],
             }],
-            Some(Scenario::C),
             "document",
             None,
         )

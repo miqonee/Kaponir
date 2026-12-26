@@ -151,24 +151,6 @@ pub(crate) fn routes() -> Router<Shared> {
             }),
         )
         .route(
-            "/ui/scenarios.js",
-            get(|| async {
-                asset(
-                    include_str!("../assets/scenarios.js"),
-                    "text/javascript; charset=utf-8",
-                )
-            }),
-        )
-        .route(
-            "/ui/scenario-benchmarks.json",
-            get(|| async {
-                asset(
-                    include_str!("../assets/scenario-benchmarks.json"),
-                    "application/json; charset=utf-8",
-                )
-            }),
-        )
-        .route(
             "/ui/updates.js",
             get(|| async {
                 asset(
@@ -255,6 +237,7 @@ pub(crate) fn routes() -> Router<Shared> {
         .route("/api/v1/ui/discover", post(discover))
         .route("/api/v1/ui/discover/sessions", post(discover_sessions))
         .route("/api/v1/ui/analysis/session", post(analyze_session))
+        .route("/api/v1/ui/analysis/sessions", post(analyze_sessions))
         .route("/api/v1/ui/sessions/export", get(export_sessions))
         .route("/api/v1/ui/discover/profile", get(discovery_profile))
         .route("/api/v1/ui/discover/apply", post(apply_discover))
@@ -1023,7 +1006,7 @@ async fn apply_discover(
     Ok(Json(json!({"applied":applied,"scope":req.scope,"report":result})).into_response())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 enum SessionTarget {
     Session(String),
@@ -1114,6 +1097,77 @@ async fn analyze_session(
     authorized(&st, &headers, true)?;
     let mut events = st.traffic.snapshot().events;
     events.retain(|e| e.request_kind != "session_title" && req.target.matches(e));
+    let total = events.len();
+    let retained = retained_session(&st, req.target, events)?
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "session_text_unavailable"))?;
+    let Json(mut result) =
+        crate::learning::queue_sessions(&st, vec![retained.document], req.revision).await?;
+    result["used"] = json!(retained.used);
+    result["total"] = json!(total);
+    result["partial"] = json!(retained.partial);
+    Ok(Json(result).into_response())
+}
+
+#[derive(Deserialize)]
+struct AnalyzeSessions {
+    revision: u64,
+}
+
+// A configured worker submits only its configuration revision. Reconstruct
+// retained sessions here, under the same authorization as a single request.
+// Never export or re-import original messages through the document pipeline.
+async fn analyze_sessions(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<AnalyzeSessions>,
+) -> ApiResult {
+    authorized(&st, &headers, true)?;
+    let mut groups = std::collections::BTreeMap::<SessionTarget, Vec<_>>::new();
+    for ev in st.traffic.snapshot().events {
+        if ev.request_kind == "session_title" {
+            continue;
+        }
+        let target = match &ev.session_id {
+            Some(id) => SessionTarget::Session(id.clone()),
+            None => SessionTarget::Request(ev.id),
+        };
+        groups.entry(target).or_default().push(ev);
+    }
+    let mut docs = Vec::new();
+    let mut bytes = 0;
+    let mut partial = false;
+    for (target, events) in groups {
+        let Some(retained) = retained_session(&st, target, events)? else {
+            partial = true;
+            continue;
+        };
+        partial |= retained.partial;
+        bytes += retained.document.text.len();
+        if docs.len() >= kaponir_core::discover::MAX_DOCUMENTS
+            || bytes > kaponir_core::discover::MAX_BYTES
+        {
+            return Err(error(StatusCode::BAD_REQUEST, "session_input_too_large"));
+        }
+        docs.push(retained.document);
+    }
+    let count = docs.len();
+    let Json(mut result) = crate::learning::queue_sessions(&st, docs, req.revision).await?;
+    result["sessions"] = json!(count);
+    result["partial"] = json!(partial);
+    Ok(Json(result).into_response())
+}
+
+struct RetainedSession {
+    document: kaponir_core::discover::Document,
+    used: usize,
+    partial: bool,
+}
+
+fn retained_session(
+    st: &Shared,
+    target: SessionTarget,
+    mut events: Vec<crate::traffic::Event>,
+) -> Result<Option<RetainedSession>, ApiError> {
     events.sort_by_key(|e| e.id);
     let total = events.len();
     let mut used = 0;
@@ -1166,9 +1220,9 @@ async fn analyze_session(
         used += 1;
     }
     if history.is_empty() {
-        return Err(error(StatusCode::BAD_REQUEST, "session_text_unavailable"));
+        return Ok(None);
     }
-    let name = match req.target {
+    let name = match target {
         SessionTarget::Session(id) => format!("session-{id}"),
         SessionTarget::Request(id) => format!("request-{id}"),
     };
@@ -1178,15 +1232,15 @@ async fn analyze_session(
     }
     let doc = kaponir_core::discover::Document {
         name,
-        text: crate::review::redacted_context(&st, &text, ""),
+        text: crate::review::redacted_context(st, &text, ""),
         format: Format::Auto,
         model_candidates: Vec::new(),
     };
-    let Json(mut result) = crate::learning::queue_session(&st, doc, req.revision).await?;
-    result["used"] = json!(used);
-    result["total"] = json!(total);
-    result["partial"] = json!(partial || used < total);
-    Ok(Json(result).into_response())
+    Ok(Some(RetainedSession {
+        document: doc,
+        used,
+        partial: partial || used < total,
+    }))
 }
 async fn export_sessions(State(st): State<Shared>, headers: HeaderMap) -> ApiResult {
     authorized(&st, &headers, true)?;

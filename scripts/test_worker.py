@@ -308,15 +308,31 @@ class WorkerTests(unittest.TestCase):
                 self.worker.evaluate(body)
             self.assertFalse(self.worker.evaluations)
 
-    def test_configured_job_forwards_only_its_saved_scenario(self):
+    def test_configured_job_preserves_revision_without_forwarding_legacy_scenario(self):
         self.worker.cfg['api_url'] = 'http://fixture'
-        job = self.worker.submit('scan', source='@sessions', mode='configured', scenario='C', revision=12)
+        job = self.worker.submit('scan', source='.', mode='configured', scenario='C', revision=12)
         with patch('kaponir_worker.http_json') as request:
             self.worker.import_text(job['id'], 'sample.txt', 'Document', False)
-            self.assertEqual(request.call_args.args[1]['scenario'], 'C')
+            self.assertNotIn('scenario', job)
+            self.assertNotIn('scenario', request.call_args.args[1])
             self.assertEqual(request.call_args.args[1]['revision'], 12)
         with self.assertRaisesRegex(ValueError, 'invalid_analysis_scenario'):
             self.worker.submit('scan', source='@sessions', mode='local', scenario='D')
+
+    def test_session_batch_transmits_only_revision_and_never_falls_back_to_export(self):
+        self.worker.cfg['api_url'] = 'http://fixture'
+        job = self.worker.submit('scan', '@sessions', mode='configured', scenario='C', revision=12)
+        with patch('kaponir_worker.http_json', return_value={'sessions':2,'partial':True}) as request:
+            self.worker.process_sessions(job)
+            self.assertEqual(request.call_count, 1)
+            self.assertEqual(request.call_args.args[:2], ('http://fixture/api/v1/ui/analysis/sessions', {'revision':12}))
+            saved = self.worker.get(job['id'])
+            self.assertEqual((saved['completed'], saved['total'], saved['partial']), (2, 2, True))
+        job = self.worker.submit('scan', '@sessions', mode='configured', revision=13)
+        with patch('kaponir_worker.http_json', side_effect=ValueError('configuration_changed')) as request:
+            with self.assertRaisesRegex(ValueError, 'configuration_changed'):
+                self.worker.process_sessions(job)
+            self.assertEqual(request.call_count, 1)
 
     def test_parallel_evaluations_are_bounded_and_support_ten_slots(self):
         import time

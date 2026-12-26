@@ -29,7 +29,6 @@ const learningStates = {
 const learningErrors = {
   model_queue_timeout: "Служба была занята до конца проверки. Повторите после текущего задания.",
   local_probe_failed: "Служба не подтвердила готовность модели. Проверьте версию воркера и среду запуска.",
-  scenario_requires_llm: "Сценарий можно выбрать для локальной модели.",
   target_occurrence_uncertain: "Точное вхождение не удалось выделить однозначно.",
   scenario_mask: "Модель предлагает скрыть значение",
   scenario_review: "Требуется ручная проверка значения",
@@ -124,6 +123,10 @@ const inferenceFields = {context_tokens:"context-tokens", max_output_tokens:"out
   reserve_tokens:"reserve-tokens", batch_size:"batch-size", response_format:"response-format"};
 const defaultInference = {context_tokens:4096, max_output_tokens:1600, reserve_tokens:64, batch_size:2, response_format:"auto"};
 
+function measuredModelId(id, models = WORKER.data?.models || {}) {
+  const sha = models[id]?.sha256;
+  return studyArtifacts[sha] || Object.keys(searchProfiles).find(key => sha && models[key]?.sha256 === sha) || id;
+}
 function studyModelId(role) {
   return measuredModelId(modelSelect(role).value);
 }
@@ -141,7 +144,6 @@ function chosenLocalPreset(role, studyId = studyModelId(role)) {
   };
   return {inference:{context_tokens:context, max_output_tokens:output, reserve_tokens:64,
     batch_size:8, response_format:format, local_generation:generation},
-    scenario:["qwen3.5-2b","minicpm5-2b"].includes(studyId) ? "B" : "D",
     timeout:search ? timeout : timeout * 1000, maxCandidates:24, target, maxFragments};
 
 }
@@ -309,7 +311,7 @@ function updateProfileNote(role, g = LearningUI.generation[role]) {
     const fieldsMatch = preset && Object.entries(inferenceFields).every(([key, field]) =>
       String($("#"+role+"-"+field).value)===String(preset.inference[key]));
     const samplingMatch = preset && Object.keys({...g,...preset.inference.local_generation}).every(key=>(g?.[key]??null)===(preset.inference.local_generation?.[key]??null));
-    const profileMatch = role==="categorization" ? $("#categorization-scenario").value === preset?.scenario :
+    const profileMatch = role === "categorization" ||
       Number($("#analysis-target-input").value)===(preset?.target??0) && $("#analysis-chunk-strategy").value==="auto" &&
       Number($("#analysis-max-fragments").value)===(preset?.maxFragments??256) && Number($("#analysis-hint-tokens").value)===256 &&
       Number($("#analysis-max-candidates").value)===(preset?.maxCandidates??24);
@@ -344,11 +346,7 @@ function applyLocalPreset(role) {
   const preset = chosenLocalPreset(role);
   writeInference(role, preset?.inference);
   $(`#${role}-timeout`).value = preset?.timeout ?? (role === "analysis" ? 180 : 30000);
-  if (role === "analysis") {
-    applySearchLimits(preset);
-  } else {
-    $("#categorization-scenario").value = preset?.scenario || "standard";
-  }
+  if (role === "analysis") applySearchLimits(preset);
   updateProfileNote(role);
 }
 
@@ -454,7 +452,6 @@ function learningFormVisibility() {
     analysisNote.textContent = tr("Модель из настроек обнаружения · {{0}}", [LearningUI.analysis.settings.model]);
   $("#categorization-timeout-field").hidden = c === "none" || c === "analysis";
   $("#categorization-inference-settings").hidden = !["local", "api"].includes(c);
-  $("#categorization-scenario-field").hidden = c !== "local";
   $("#analysis-timeout").max = a === "local" ? "1800" : "300";
   $("#categorization-timeout").max = c === "local" ? "1800000" : c === "api" ? "300000" : "60000";
   $("#analysis-url").required = a === "api";
@@ -483,10 +480,6 @@ function learningFormVisibility() {
     button.textContent = tr(local ? "Проверить запуск" : "Проверить подключение");
     renderApiPicker(role);
     if (local) button.disabled = busy || !data?.editable || !WORKER.data?.enabled || !!localModelIssue(selectedModel(role));
-  }
-  if (!$("#categorization-scenario-field").hidden) {
-    const select = $("#categorization-scenario");
-    renderScenarioStudy($("#categorization-scenario-study"), studyModelId("categorization"), select.value, select);
   }
   $("#analysis-threshold").disabled ||= !$("#analysis-auto").checked;
   if (typeof renderModelCards === "function") renderModelCards();
@@ -534,7 +527,6 @@ function renderLearningForms() {
     } else {
       $("#categorization-local-model").value = canonicalModel(s.model);
       $("#categorization-protocol").value = s.http.protocol === "probabilities" && s.provider === "s1" ? "probabilities" : "systemone";
-      $("#categorization-scenario").value = s.scenario || "standard";
       $("#categorization-api-model").value = s.http.model || "";
       $("#categorization-url").value = s.http.url;
       $("#categorization-timeout").value = s.http.timeout_ms;
@@ -576,7 +568,7 @@ function readLearningForm(role) {
     settings = {
       ...saved,
       provider: $("#categorization-provider").value,
-      scenario: $("#categorization-scenario-field").hidden ? undefined : $("#categorization-scenario").value,
+      scenario: undefined,
       model: $("#categorization-local-model").value,
       http: {
         ...saved.http,
@@ -675,7 +667,7 @@ for (const role of ["analysis", "categorization"]) {
     if (!drafts) return;
     const provider = $(`#${role}-provider`).value;
     const fieldIds = Object.values(inferenceFields).map(field => `${role}-${field}`);
-    if (role === "categorization") fieldIds.push("categorization-scenario", "categorization-url", "categorization-api-model",
+    if (role === "categorization") fieldIds.push("categorization-url", "categorization-api-model",
       "categorization-protocol", "categorization-key");
     fieldIds.push(`${role}-timeout`);
     if (role === "analysis") fieldIds.push("analysis-target-input", "analysis-hint-tokens",
@@ -700,7 +692,6 @@ for (const role of ["analysis", "categorization"]) {
       applyLocalPreset(role);
     } else {
       if (role === "categorization") {
-        $("#categorization-scenario").value = "standard";
         if (provider === "s1" || provider === "api") {
           const saved = LearningUI.categorization.settings.http;
           const reuse = saved.url && (saved.protocol === "openai" ? "api" : "s1") === provider;

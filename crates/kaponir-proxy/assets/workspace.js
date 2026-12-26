@@ -322,8 +322,6 @@ function renderJob(job, family) {
   const nodes = [workButton("Все задания", () => showTab("jobs"), "text-button job-back")];
   const context = jobContext(job);
   const source = family === "review" ? [job.source?.connection, job.source?.provider ? tr(job.source.provider === "local" ? "Локальная модель" : "Модель по API") : null] : [];
-  const scenario = job.source?.scenario || job.scenario;
-  if (scenario) source.push(tr(scenarioLabels[scenario] || scenario));
   const card = h("article", {class:"panel job-progress job-detail"},
     h("header", {class:"job-detail-head"}, h("h2", {}, jobTitle(job)), jobBadge(job)),
     context || source.some(Boolean) ? h("p", {class:"job-meta"}, [context, ...source].filter(Boolean).join(" · ")) : null,
@@ -1223,27 +1221,13 @@ async function loadWorkspaceModels() {
   };
   const usingCategorizationModel = () => cfg.categorization?.provider === "local" && cfg.categorization.model === pick.value;
   const usingPickedModel = () => usingCategorizationModel() && cfg.analysis?.provider === "local" && cfg.analysis.model === pick.value;
-  const activeScenario = () => cfg.categorization?.scenario || "standard";
-  const scenario = h("select", {id: "workspace-scenario"}, scenarioOptions("standard"));
-  const scenarioField = h("label", {class: "field"}, tr("Сценарий проверки"), scenario);
-  const studyBox = h("div", {id: "workspace-scenario-study", class: "scenario-study"});
-  function resetScenario() {
-    scenario.value = desk.scenarioDraft?.model === pick.value ? desk.scenarioDraft.scenario :
-      usingCategorizationModel() ? activeScenario() : chosenLocalPreset("categorization", measuredModelId(pick.value, models))?.scenario || "standard";
-  }
-  resetScenario();
   const modelControls = h(
     "div",
     { class: "model-choice-fields" },
-    h("label", {class: "field"}, tr("Локальная модель"), pick), scenarioField,
+    h("label", {class: "field"}, tr("Локальная модель"), pick),
     workButton(
       "Использовать для поиска и проверки",
       async () => {
-        if (usingCategorizationModel() && scenario.value !== activeScenario()) {
-          await save({scenario: scenario.value});
-          desk.scenarioDraft = null;
-          return;
-        }
         if (!models[pick.value]?.downloaded) {
           await prepareModel(pick.value, "settings");
           return;
@@ -1257,7 +1241,6 @@ async function loadWorkspaceModels() {
           categorization_inference: review?.inference,
           analysis_timeout: search?.timeout,
           categorization_timeout_ms: review?.timeout,
-          scenario: scenario.value,
           chunking: search
             ? {
                 discovery_mode: "typed",
@@ -1269,7 +1252,6 @@ async function loadWorkspaceModels() {
               }
             : undefined,
         });
-        desk.scenarioDraft = null;
       },
       "primary",
       !info.editable || !catalog.length,
@@ -1361,13 +1343,8 @@ async function loadWorkspaceModels() {
     const button = modelControls.querySelector("button");
     const installed = !!models[pick.value]?.downloaded;
     button.disabled = !info.editable || !pick.value;
-    scenarioField.hidden = !pick.value;
-    scenario.disabled = !info.editable;
-    button.hidden = !pick.value || (installed && usingPickedModel() && scenario.value === activeScenario());
-    button.textContent = tr(usingCategorizationModel() && scenario.value !== activeScenario() ? "Сохранить сценарий" :
-      !pick.value || installed ? "Использовать для поиска и проверки" : "Подготовить модель");
-    studyBox.hidden = !pick.value;
-    if (pick.value) renderScenarioStudy(studyBox, measuredModelId(pick.value, models), scenario.value, scenario);
+    button.hidden = !pick.value || (installed && usingPickedModel());
+    button.textContent = tr(!pick.value || installed ? "Использовать для поиска и проверки" : "Подготовить модель");
     if (applySlots) applySlots.hidden = cal.model !== pick.value || !installed;
     const measure = calibration.querySelector("button");
     if (measure)
@@ -1375,12 +1352,6 @@ async function loadWorkspaceModels() {
   }
   pick.onchange = () => {
     desk.modelPick = pick.value;
-    desk.scenarioDraft = null;
-    resetScenario();
-    updateChoice();
-  };
-  scenario.onchange = () => {
-    desk.scenarioDraft = {model: pick.value, scenario: scenario.value};
     updateChoice();
   };
   updateChoice();
@@ -1395,8 +1366,7 @@ async function loadWorkspaceModels() {
   }
   const localSetup = h("div", {id:"workspace-local-setup"},
     modelControls, helper.node, candidates.length ? h("p", {class:"hint"}, tr("Подходит по памяти и проверен на задачах поиска и категоризации · {{0}}", [candidates[0].label || candidates[0].id])) : null,
-    !catalog.length ? h("p", {class:"hint"}, tr("Чтобы выбрать локальную модель, откройте службу моделей. Для внешней модели укажите API в настройках обнаружения.")) : null,
-    studyBox);
+    !catalog.length ? h("p", {class:"hint"}, tr("Чтобы выбрать локальную модель, откройте службу моделей. Для внешней модели укажите API в настройках обнаружения.")) : null);
   localSetup.hidden = remote && !desk.localSetupOpen;
   const toggleLocal = h("button", {type:"button",class:"text-button","aria-controls":localSetup.id}, tr("Выбрать локальную модель"));
   const showLocal = () => {

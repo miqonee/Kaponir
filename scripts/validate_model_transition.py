@@ -13,6 +13,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from playwright.sync_api import expect, sync_playwright
+from session_provider_fixture import session_reply
 from validate_console import free_port, open_review_actions, wait_for
 
 
@@ -38,7 +39,7 @@ def check_model_selection(page, base, upstream, api, catalog_reads, slow_started
     expect(page.locator('#session-dialog')).to_be_hidden()
     method = page.locator('#categorization-provider')
     expect(method).to_have_value('api')
-    expect(page.locator('#categorization-scenario-field')).to_be_hidden()
+    expect(page.locator('#categorization-scenario-field')).to_have_count(0)
     assert method.locator('option:not([hidden])').all_text_contents() == ['Выключено','Локальная модель','Модель по API','S1 Choice']
     picker = page.locator('#categorization-api-catalog')
     manual = page.locator('#categorization-api-model')
@@ -66,7 +67,7 @@ def check_model_selection(page, base, upstream, api, catalog_reads, slow_started
     method.select_option('s1')
     expect(url).to_have_value('')
     expect(page.locator('#categorization-catalog-actions')).to_be_hidden()
-    expect(page.locator('#categorization-scenario-field')).to_be_hidden()
+    expect(page.locator('#categorization-scenario-field')).to_have_count(0)
     url.fill(upstream+'/choice')
     manual.fill('choice-fixture')
     method.select_option('api')
@@ -99,6 +100,9 @@ def check_model_selection(page, base, upstream, api, catalog_reads, slow_started
     api('/api/v1/ui/analysis', {'settings': saved_analysis}, 'PUT')
     page.goto(base + '/ui/#analysis')
     expect(page.locator('#analysis-provider')).to_have_value('api')
+    expect(page.locator('#analysis-session-context')).to_have_value('protected')
+    expect(page.locator('#analysis-session-context option')).to_have_text(['С заменами','Полный контекст'])
+    expect(page.locator('#analysis-session-field')).not_to_contain_text('126')
     expect(page.locator('#analysis-share-api')).to_have_count(0)
     page.goto(base+'/ui/#worker')
     if page.locator('#worker-settings').get_attribute('open') is None:
@@ -106,7 +110,7 @@ def check_model_selection(page, base, upstream, api, catalog_reads, slow_started
     mode = page.locator('#worker-mode')
     mode.select_option('configured')
     expect(page.locator('#worker-assignment')).to_contain_text('S1 Choice · choice-fixture')
-    expect(page.locator('#worker-scenario-field')).to_be_hidden()
+    expect(page.locator('#worker-scenario-field')).to_have_count(0)
     expect(page.locator('#worker-job-form .setting-help-button:visible')).to_have_count(0)
     mode.select_option('qwen')
     expect(page.locator('#worker-job-model')).to_be_visible()
@@ -134,7 +138,7 @@ def check_model_selection(page, base, upstream, api, catalog_reads, slow_started
     if page.locator('#worker-settings').get_attribute('open') is None:
         page.locator('#worker-settings > summary').click()
     page.locator('#worker-mode').select_option('configured')
-    expect(page.locator('#worker-scenario-field')).to_be_hidden()
+    expect(page.locator('#worker-scenario-field')).to_have_count(0)
 
 
 def main():
@@ -148,6 +152,7 @@ def main():
     gates['new'].set()
     lock = threading.Lock()
     seen = []
+    session_calls = []
     old_review_calls = 0
     catalog_reads = []
     slow_started, release_slow = threading.Event(), threading.Event()
@@ -193,6 +198,13 @@ def main():
             model = data.get('model')
             if model not in gates:
                 self.reply({'choices':[{'index':0,'message':{'role':'assistant','content':'Принято'},'finish_reason':'stop'}]})
+                return
+            reply = session_reply(data)
+            if reply:
+                stage, result = reply
+                with lock:
+                    session_calls.append((stage, data['messages'][-1]['content']))
+                self.reply({'choices':[{'message':{'content':json.dumps(result)},'finish_reason':'stop'}]})
                 return
             payload = json.loads(data['messages'][-1]['content'])
             if 'strict-gateway' in payload.get('source',''):
@@ -426,12 +438,33 @@ def main():
                 wait_for(lambda:learning()[jid]['state']=='succeeded')
                 assert api('/api/v1/ui/analysis/session',body)['existing_ids']==[jid]
                 with lock:
-                    captured=' '.join(p.get('source','') for _,p in seen if 'April ledger' in p.get('source',''))
-                assert captured.count('April ledger')==1 and captured.count('[user]')==2, captured
-                assert all(s not in captured for s in ['DemoFixture_47','SYSTEM_ONLY_FIXTURE','UNRELATED_FIXTURE']), captured
+                    submitted = list(session_calls)
+                assert [stage for stage, _ in submitted] == ['scan', 'review'], submitted
+                for _, captured in submitted:
+                    assert captured.count('April ledger') == 1 and captured.count('[user]') == 2, captured
+                    assert all(s not in captured for s in ['DemoFixture_47','SYSTEM_ONLY_FIXTURE','UNRELATED_FIXTURE']), captured
                 chat('marked-session',[{'role':'user','content':'Открой /srv/zorgauditrecord/config.toml.\npassword: ExampleFixture_73!Secret'}])
                 events=api('/api/v1/metrics')['traffic']['events']
                 marked=max(events,key=lambda e:e['id'])
+                # The worker posts just a revision. The proxy must isolate sessions,
+                # preserve prior redactions and deduplicate the earlier single run.
+                batch_route='/api/v1/ui/analysis/sessions'
+                try:
+                    api(batch_route,{'revision':body['revision'] + 1})
+                    raise AssertionError('stale revision accepted for saved sessions')
+                except HTTPError as error:
+                    assert error.code == 400 and b'configuration_changed' in error.read()
+                batch=api(batch_route,{'revision':body['revision']})
+                assert batch['sessions']==3 and batch['queued']==2 and batch['existing_ids']==[jid], batch
+                wait_for(lambda:all(learning()[i]['state']=='succeeded' for i in batch['ids']))
+                with lock:
+                    extra=session_calls[len(submitted):]
+                assert sorted(stage for stage, _ in extra)==['review','review','scan','scan'], extra
+                for _, captured in extra:
+                    assert all(s not in captured for s in ['DemoFixture_47','ExampleFixture_73','SYSTEM_ONLY_FIXTURE','April ledger']), captured
+                    assert ('UNRELATED_FIXTURE' in captured) != ('password:' in captured), captured
+                repeat=api(batch_route,{'revision':body['revision']})
+                assert not repeat['ids'] and set(repeat['existing_ids'])=={jid,*batch['ids']}, repeat
                 with sync_playwright() as pw:
                     browser=pw.chromium.launch(executable_path=shutil.which('chromium'),args=['--no-sandbox'])
                     page=browser.new_page(viewport={'width':1440,'height':960},locale='ru-RU')

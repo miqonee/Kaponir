@@ -456,7 +456,7 @@ function reviewCard(item, selectedPane) {
   } else if (hasProposal) {
     const why = proposal.reason;
     if (why && why !== "configured_categorizer") verdict.append(h("p", {class:"decision-reason"}, learningError(why)));
-    verdict.append(h("p", {class:"hint"}, [modelName(proposal.model), kindLabel(proposal.kind), scopeLabel(proposal.scope)].filter(Boolean).join(" · ")));
+    verdict.append(h("p", {class:"hint"}, [reviewModelName(proposal.model), kindLabel(proposal.kind), scopeLabel(proposal.scope)].filter(Boolean).join(" · ")));
   } else if (pending) {
     let note;
     if (currentJob) {
@@ -474,7 +474,7 @@ function reviewCard(item, selectedPane) {
     else note = tr(canAsk ? "Решения о маскировании пока нет. Проверьте фрагмент или запросите предложение модели." : "Проверьте фрагмент и выберите ручное решение.");
     verdict.append(h("p", {}, note));
     if (!currentJob && reviewIssue(item) === "type_format_conflict" && canAsk) {
-      primary.append(workButton("Уточнить тип моделью", () => requestReview(item, "standard"), "primary", ro));
+      primary.append(workButton("Уточнить тип моделью", () => requestReview(item), "primary", ro));
     }
     if (item.proposal_conflict && item.occurrence_keys?.length)
       primary.append(workButton("Разобрать по одному", () => openFindingOccurrences(item), "secondary"));
@@ -548,7 +548,7 @@ function reviewCard(item, selectedPane) {
     field("Модель обнаружения", modelName(item.model));
     if (item.extraction_confidence != null) field("Оценка обнаружения", reviewPercent(item.extraction_confidence));
     field("Категоризация", stageText(item));
-    field("Модель категоризации", modelName(item.classifier));
+    field("Модель категоризации", reviewModelName(item.classifier));
     if (item.classification_confidence != null) field("Оценка категоризации", reviewPercent(item.classification_confidence));
     if (item.proposed_kind && item.proposed_kind !== displayKind) field("Исходный тип модели", kindLabel(item.proposed_kind));
     if (item.classification_proposed_kind && item.classification_proposed_kind !== item.kind)
@@ -1289,15 +1289,9 @@ function renderReviewSelection() {
   const source=choices.find(s=>s.role===ReviewUI.modelSource)||choices[0];
   if(source)ReviewUI.modelSource=source.role;
   const modelLabel = source => source.provider === "local" ? modelName(source.model) : source.model || "S1";
-  const model=choices.length>1?h("select",{id:"review-model-source","aria-label":tr("Модель пересмотра"),onchange:e=>{ReviewUI.modelSource=e.target.value;ReviewUI.scenario="";renderReviewSelection();}},
+  const model=choices.length>1?h("select",{id:"review-model-source","aria-label":tr("Модель пересмотра"),onchange:e=>{ReviewUI.modelSource=e.target.value;renderReviewSelection();}},
     ...choices.map(s=>h("option",{value:s.role,selected:s===source},modelLabel(s)))):source?h("strong",{},modelLabel(source)):null;
   const dialog = $("#review-options");
-  const study = dialog.querySelector(".review-study") || h("div", {class: "scenario-study review-study"});
-  const showStudy = () => renderScenarioStudy(study, measuredModelId(source.model),
-    ReviewUI.scenario || source.scenario || "standard", mode);
-  const mode = source?.supports_scenarios ? h("select", {"aria-label": tr("Способ проверки для запуска"), onchange: e => {
-    ReviewUI.scenario = e.target.value; showStudy();
-  }}, scenarioOptions(ReviewUI.scenario || source.scenario || "standard")) : null;
   const controls = h("div", {class: "form-actions"});
   const selectionHead = h("div", {class:"selection-head"}, h("strong", {}, tr("Выбрано: {{0}}",[selected])));
   const batchButton = (full, compact, action, cls, disabled) => {
@@ -1368,20 +1362,17 @@ function renderReviewSelection() {
       if (!dialog.open || inputs !== dialog.dataset.inputs) {
         dialog.dataset.inputs = inputs;
         const focusedModel = dialog.open && document.activeElement?.id === "review-model-source";
-        if (mode) mode.autofocus = true;
+        if (choices.length > 1) model.autofocus = true;
         else close.autofocus = true;
         const header = h("header",{class:"options-heading"},h("span",{class:"dialog-symbol"},icon("settings")),
-          h("div",{},h("h2",{id:"review-options-title"},tr("Параметры проверки")),
-            mode ? h("p",{},tr("Модель и сценарий для следующего запуска из находок.")) : null),
+          h("div",{},h("h2",{id:"review-options-title"},tr("Параметры проверки"))),
           h("button",{class:"dialog-close",type:"button","aria-label":tr("Закрыть"),onclick:()=>dialog.close()},"×"));
         const modelField = choices.length > 1 ? reviewField("review-model-source","Модель пересмотра",model) :
           h("div",{class:"model-identity"},h("span",{},tr("Модель пересмотра")),model,source.connection ? h("small",{class:"hint"},source.connection) : null);
-        const settings = h("div",{class:"options-fields"},modelField,
-          mode ? reviewField("review-scenario-choice","Сценарий проверки",mode) : null);
-        dialog.replaceChildren(header,h("div",{class:"options-body"},settings,mode ? study : null),
+        const settings = h("div",{class:"options-fields"},modelField);
+        dialog.replaceChildren(header,h("div",{class:"options-body"},settings),
           h("footer",{class:"dialog-actions"},close));
         if (focusedModel) model?.focus();
-        if (mode) showStudy();
       }
     } else quick.append(workButton("Выбрать модель", () => showTab("settings")));
   }
@@ -1597,16 +1588,17 @@ async function applyReview(entries, fromCard = false, seen = fromCard ? displaye
     $("#review-result").focus({preventScroll:true});
   }
 }
-async function requestReview(item, scenario) {
+function reviewModelName(id) {
+  return /^v126\.\d+$/.test(id) ? tr("Анализ сессии") : modelName(id);
+}
+async function requestReview(item) {
   if(ReviewUI.busy || ReviewUI.stale)return;
   if(!ReviewUI.data?.sources.some(s=>s.provider!=="none")){showTab("settings");return;}
   setReviewBusy(true);renderReviewSelection();
   try {
     const selection=await selectedPayload(item ? [item] : undefined);
     const modelSource = ReviewUI.modelSource || "auto";
-    const source = ReviewUI.data.sources.find(s => s.role === modelSource);
     const body = {...selection, model_source: modelSource};
-    if (source?.supports_scenarios) body.scenario = scenario || ReviewUI.scenario || undefined;
     const job=await postOnce("/api/v1/ui/review/jobs",body);
     rememberFindings(job.id);
     if (!item) {

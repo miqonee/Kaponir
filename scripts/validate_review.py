@@ -71,33 +71,10 @@ def check_local_presets(page, api, output):
         for row in rows:
             if row['model'] not in options: continue
             page.locator('#categorization-local-model').select_option(row['model'])
-            assert page.locator('#categorization-scenario').input_value() == row['best_abcd_variant']
-        page.locator('#categorization-local-model').select_option('gemma4-e4b-it-q4km')
-        study = page.locator('#categorization-scenario-study')
-        expect(study.locator('.benchmark-summary')).to_contain_text('32 из 32')
-        expect(study.locator('.scenario-goal')).to_have_count(3)
-        for goal, variant in [('speed','B'), ('privacy','D'), ('public','D')]:
-            button = study.locator('[data-goal='+goal+']')
-            button.focus()
-            button.press('Enter')
-            expect(page.locator('#categorization-scenario')).to_have_value(variant)
-            expect(button).to_be_focused()
-        assert api('/api/v1/ui/categorization')['settings']['scenario'] == categorization['scenario']
-        model_tab = study.get_by_role('tab',name='Замеры модели')
-        model_tab.click()
-        model_tab.press('ArrowRight')
-        cohort_tab = study.get_by_role('tab',name='Среднее по стенду')
-        expect(cohort_tab).to_be_focused()
-        expect(cohort_tab).to_have_attribute('aria-selected','true')
-        expect(study.get_by_role('tabpanel')).to_have_count(1)
-        cohort_tab.press('ArrowLeft')
-        expect(model_tab).to_be_focused()
-        expect(study.locator('.model-comparison tbody tr')).to_have_count(4)
-        page.locator('#categorization-scenario').select_option('B')
-        expect(study.locator('.benchmark-summary')).to_contain_text('25 из 32')
-        expect(study.locator('.selected-scenario th')).to_have_text('B')
-        study.get_by_role('tab',name='Среднее по стенду').click()
-        expect(study.locator('.scenario-comparison')).to_contain_text('160 / 256')
+            expect(page.locator('#categorization-scenario')).to_have_count(0)
+            assert 'scenario' not in page.evaluate("chosenLocalPreset('categorization') || {}")
+        assert api('/api/v1/ui/categorization')['settings'] == categorization
+        expect(page.locator('[id$="-scenario-study"], .scenario-goal')).to_have_count(0)
         # Load an existing assignment from before the catalog was reduced.
         legacy = dict(categorization, provider='local', model='nanbeige42-3b', scenario='D')
         legacy['inference'] = page.evaluate("chosenLocalPreset('categorization','nanbeige42-3b').inference")
@@ -105,36 +82,26 @@ def check_local_presets(page, api, output):
         page.reload()
         expect(page.locator('#categorization-local-model')).to_have_value('nanbeige42-3b')
         assert page.locator('#categorization-local-model option:checked').evaluate('option => option.hidden')
-        study.get_by_role('tab',name='Замеры модели').click()
-        expect(study.locator('.benchmark-summary')).to_contain_text('21 из 32')
-        expect(study.locator('.selected-scenario')).to_contain_text('24/32')
-        expect(study.locator('.scenario-goal')).to_have_count(0)
-        expect(study.locator('.model-comparison tbody tr').first).to_contain_text('—')
+        expect(page.locator('#categorization-scenario')).to_have_count(0)
+        assert api('/api/v1/ui/categorization')['settings']['scenario'] == 'standard'
         assert page.locator('#categorization-response-format').input_value() == 'grammar'
         assert page.evaluate("chosenLocalPreset('categorization').inference.local_generation.completion_schema")
         page.locator('#categorization-local-model').select_option('gemma4-e4b-it-q4km')
         page.locator('#categorization-save').click()
         wait_for(lambda: api('/api/v1/ui/categorization')['settings']['model'] == 'gemma4-e4b-it-q4km')
         settings = api('/api/v1/ui/categorization')['settings']
-        assert settings['scenario'] == 'D'
-        page.locator('#categorization-scenario').select_option('C')
-        page.locator('#categorization-save').click()
-        wait_for(lambda:api('/api/v1/ui/categorization')['settings']['scenario'] == 'C')
+        assert settings['scenario'] == 'standard'
         page.reload()
-        page.wait_for_function("() => document.querySelector('#categorization-scenario').value === 'C'")
-        page.locator('#categorization-preset').click()
-        assert page.locator('#categorization-scenario').input_value() == 'D'
+        expect(page.locator('#categorization-local-model')).to_have_value('gemma4-e4b-it-q4km')
+        expect(page.locator('#categorization-scenario')).to_have_count(0)
         page.locator('#analysis-navigation [data-go=analysis]').click()
         page.locator('#analysis-open-document').click()
         if page.locator('#d-settings').get_attribute('open') is None:
             page.locator('#d-settings > summary').click()
         assert page.locator('#d-mode').input_value() == 'background'
-        assert page.locator('#d-scenario').is_visible()
-        expect(page.locator('#d-scenario-study .benchmark-summary')).to_contain_text('C · верно 22 из 32')
-        if page.locator('#d-settings').get_attribute('open') is None:
-            page.locator('#d-settings > summary').click()
+        expect(page.locator('#d-scenario, #worker-scenario')).to_have_count(0)
         page.locator('#d-mode').select_option('fast')
-        assert not page.locator('#d-scenario').is_visible()
+        expect(page.locator('#d-fast-options')).to_be_visible()
         assert settings['http']['timeout_ms'] == 1200000
         assert settings['inference']['local_generation']['reasoning_budget'] == 2048
         assert settings['inference']['local_generation']['temperature'] == 1
@@ -142,33 +109,22 @@ def check_local_presets(page, api, output):
         page.locator('[data-tab=settings]').click()
         top = page.locator('#workspace-models')
         top.get_by_role('combobox', name='Модель поиска и проверки').select_option('qwen3.5-2b')
-        expect(top.locator('#workspace-scenario')).to_have_value('B')
-        expect(top.locator('.benchmark-summary')).to_contain_text('Рекомендация для модели · B')
-        expect(top.locator('#workspace-scenario-study')).to_contain_text('B скрыл 9 из 16 приватных значений, самый быстрый D — 5 из 16.')
-        top.locator('#workspace-scenario').select_option('A')
+        expect(top.locator('#workspace-scenario, .benchmark-summary')).to_have_count(0)
         with page.expect_response(lambda r: r.url.endswith('/workspace/model') and r.request.method == 'PUT') as shared:
             top.get_by_role('button', name='Использовать для поиска и проверки').click()
-        assert shared.value.ok and api('/api/v1/ui/categorization')['settings']['scenario'] == 'A'
+        assert shared.value.ok and 'scenario' not in shared.value.request.post_data_json
+        assert api('/api/v1/ui/categorization')['settings']['model'] == 'qwen3.5-2b'
+        assert api('/api/v1/ui/analysis')['settings']['model'] == 'qwen3.5-2b'
         page.reload()
-        expect(top.locator('#workspace-scenario')).to_have_value('A')
-        top.locator('#workspace-scenario').select_option('B')
-        top.get_by_role('tab',name='Замеры модели').click()
-        top.get_by_role('tab',name='Среднее по стенду').click()
-        top.locator('#workspace-model-choice').screenshot(path=str(output / 'scenario-comparison.png'))
-        before = api('/api/v1/ui/analysis')['settings']['inference']
-        top.locator('#workspace-scenario').select_option('C')
-        with page.expect_response(lambda r: r.url.endswith('/workspace/model') and r.request.method == 'PUT') as scenario_only:
-            top.get_by_role('button', name='Сохранить сценарий').click()
-        assert scenario_only.value.ok and scenario_only.value.request.post_data_json == {'scenario': 'C'}
-        assert api('/api/v1/ui/analysis')['settings']['inference'] == before
+        expect(top.get_by_role('combobox', name='Модель поиска и проверки')).to_have_value('qwen3.5-2b')
+        expect(top.locator('#workspace-scenario')).to_have_count(0)
+        top.locator('#workspace-model-choice').screenshot(path=str(output / 'model-choice.png'))
         separate = api('/api/v1/ui/analysis')['settings']
         separate['model'] = 'qwen3.5-4b'
         api('/api/v1/ui/analysis', {'settings': separate}, 'PUT')
         page.reload()
-        expect(top.locator('#workspace-scenario')).to_have_value('C')
-        top.locator('#workspace-scenario').select_option('B')
-        top.get_by_role('button', name='Сохранить сценарий').click()
-        wait_for(lambda: api('/api/v1/ui/categorization')['settings']['scenario'] == 'B')
+        expect(top.locator('#workspace-scenario')).to_have_count(0)
+        assert api('/api/v1/ui/categorization')['settings']['model'] == 'qwen3.5-2b'
         assert api('/api/v1/ui/analysis')['settings']['model'] == 'qwen3.5-4b'
         slots = api('/api/v1/ui/workspace/model')['slots']
         suggested = 1 if slots > 1 else 2
@@ -781,27 +737,21 @@ def main():
                     assert any(i['confidence'] is not None and i['confidence']>.85 for i in corrected)
                     assert all(i['classification_confidence']>.98 for i in corrected)
                     assert json.dumps(api('/api/v1/rules'))==rules_before
-                    # The document control overrides only this run. Retry deduplicates within the same scenario.
+                    # Documents use one fixed contract. Repeated submissions deduplicate even from older clients.
                     page.evaluate("showTab('analysis')")
                     page.locator('#analysis-open-document').click()
                     page.locator('#d-text').fill('Private estimate. Аванс 40%, цена 1 320,00 ₽.\nPublic sample: 40%.')
-                    for variant in 'ABCD':
-                        page.evaluate("showTab('discover')")
-                        if page.locator('#d-settings').get_attribute('open') is None:
-                            page.locator('#d-settings > summary').click()
-                        page.locator('#d-scenario').select_option(variant)
-                        with page.expect_response(lambda r:r.url.endswith('/analysis/documents') and r.request.method == 'POST') as response:
-                            page.locator('#d-analyze').click()
-                        job_id = response.value.json()['ids'][0]
-                        found = wait_for(lambda: (group if len(group := [i for i in rows('all') if i.get('job_id') == job_id]) == 2 else None))
-                        assert all(i.get('confidence') is None and i['state'] == 'pending' for i in found)
-                        for item in found:
-                            ambiguous = variant in 'CD' and item['value'] == '40%'
-                            judgment = item['scenario_result']
-                            assert judgment['verdict'] == ('review' if ambiguous else 'mask')
-                            assert judgment['reason'] == ('target_occurrence_uncertain' if ambiguous else 'Fixture scenario '+variant)
-                            assert (judgment['kind'] is None) == (ambiguous or variant == 'D')
+                    expect(page.locator('#d-scenario')).to_have_count(0)
+                    with page.expect_response(lambda r:r.url.endswith('/analysis/documents') and r.request.method=='POST') as response:
+                        page.locator('#d-analyze').click()
+                    payload = response.value.request.post_data_json
+                    assert 'scenario' not in payload
+                    job_id = response.value.json()['ids'][0]
+                    found = wait_for(lambda: (group if len(group := [i for i in rows('all') if i.get('job_id') == job_id]) == 2 else None))
+                    assert all(i['kind'] == 'AMOUNT' and i['state'] == 'pending' for i in found)
                     assert api('/api/v1/ui/categorization')['settings']['scenario'] == 'standard'
+                    for obsolete in 'ABCD':
+                        assert api('/api/v1/ui/analysis/documents',dict(payload,scenario=obsolete))['queued'] == 0
                     page.evaluate("showTab('discover')")
                     with page.expect_response(lambda r:r.url.endswith('/analysis/documents') and r.request.method == 'POST') as response:
                         page.locator('#d-analyze').click()

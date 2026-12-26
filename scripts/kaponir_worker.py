@@ -816,7 +816,7 @@ class Worker:
         if scenario is not None:
             if kind != 'scan' or mode != 'configured' or scenario not in ('standard','A','B','C','D'):
                 raise ValueError('invalid_analysis_scenario')
-            job['scenario'] = scenario
+            # Accept legacy requests without persisting an override.
         if inference is not None:
             if kind != 'scan' or mode != 'qwen':
                 raise ValueError('invalid_inference_settings')
@@ -1645,8 +1645,6 @@ class Worker:
             payload = {'documents':[{'name':name,'text':text,'format':'auto'}]}
             if 'revision' in job:
                 payload['revision'] = job['revision']
-            if job.get('scenario'):
-                payload['scenario'] = job['scenario']
             http_json(self.cfg['api_url'].rstrip('/')+'/api/v1/ui/analysis/documents', payload, os.getenv('KAPONIR_API_TOKEN',''), timeout=30)
             return
         if len(text.encode())>2*1024*1024: raise ValueError('extracted text exceeds discover limit')
@@ -1683,6 +1681,18 @@ class Worker:
         self.check(ident)
         if not self.cfg['api_url']:
             raise ValueError('session analysis requires worker.api_url or KAPONIR_WORKER_API_URL')
+        if job.get('mode') == 'configured':
+            # No raw session export for model review. A stale revision must fail
+            # without silently falling back to an older document endpoint.
+            if 'revision' not in job:
+                raise ValueError('invalid_model_revision')
+            result = http_json(self.cfg['api_url'].rstrip('/') + '/api/v1/ui/analysis/sessions',
+                               {'revision':job['revision']}, os.getenv('KAPONIR_API_TOKEN',''), timeout=30)
+            count = result['sessions']
+            self.check(ident)
+            self.update(ident, state='succeeded', current='', total=count, completed=count,
+                        partial=bool(result.get('partial')))
+            return
         payload = http_json(self.cfg['api_url'].rstrip('/') + '/api/v1/ui/sessions/export', token=os.getenv('KAPONIR_API_TOKEN', ''))
         if payload.get('truncated'): raise ValueError('session export limit reached; analyze a smaller retained history')
         documents = payload.get('documents', [])

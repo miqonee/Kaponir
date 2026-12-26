@@ -469,8 +469,7 @@ function openSession(event) {
     if(!dialog.open || !modelRun.isConnected)return;
     modelConfig=cfg;modelRun.disabled=scan.disabled;
     if(cfg.analysis_enabled && cfg.analysis) {
-      const destinations=[cfg.analysis,cfg.categorization].filter(Boolean).map(s=>[modelName(s.model),s.connection].filter(Boolean).join(" · "));
-      destination.textContent=tr("Анализ сохранённой переписки · {{0}}",[[...new Set(destinations)].join(" / ")]);
+      destination.textContent=methodSummary(cfg.analysis, null, true);
     } else modelRun.textContent=tr("Настроить модель для переписки");
   }).catch(()=>{ modelRun.hidden=true; });
 

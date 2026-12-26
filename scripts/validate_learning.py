@@ -13,6 +13,7 @@ import urllib.parse
 import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from session_provider_fixture import session_reply
 from validate_console import choose_preference, free_port, wait_for
 
 
@@ -114,6 +115,7 @@ def main():
     enabled=True; allow=threading.Event();started=threading.Event();lock=threading.Lock()
     model_calls=[];review_calls=[];upstream=[];active=0;peak=0
     classify_allowed=threading.Event()
+    session_calls=[]
     class Fixture(BaseHTTPRequestHandler):
         def log_message(self,*_):pass
         def reply(self,body,status=200):
@@ -128,6 +130,19 @@ def main():
                 enabled=self.path=='/enable';self.reply({'enabled':enabled});return
             if self.path=='/analysis':
                 assert self.headers.get('Authorization') == 'Bearer detection-fixture'
+                reply=session_reply(body, ('CedarFirst86', 'CedarQuestionSample'))
+                if reply:
+                    stage, decisions=reply
+                    source=body['messages'][-1]['content']
+                    with lock:
+                        session_calls.append((stage, source))
+                    if stage=='scan':
+                        started.set()
+                        allow.wait(timeout=15)
+                    else:
+                        classify_allowed.wait(timeout=15)
+                    self.reply({'choices':[{'finish_reason':'stop','message':{'content':json.dumps(decisions)}}]})
+                    return
                 payload=json.loads(body['messages'][1]['content'])
                 if 'items' in payload:
                     if all('marked_record' in item for item in payload['items']):
@@ -255,13 +270,20 @@ def main():
             route='/api/v1/ui/jobs?family=learning&id='+running['id']
             assert api(route)['jobs'][0]['session_id']==running['session_id']
             allow.set()
-            wait_for(lambda:api(route)['jobs'][0]['progress']['stage']=='categorizing')
-            classification=api(route)['jobs'][0]['progress']
-            assert (classification['completed'],classification['total'],classification['model'])==(0,1,'fixture-s1')
+            wait_for(lambda:api(route)['jobs'][0]['progress']['stage']=='reviewing')
+            assert [stage for stage, _ in session_calls] == ['scan','review']
             classify_allowed.set()
             result=wait_for(completed)
-            first_entry=next(e for e in result['entries'] if e['value']=='CedarFirst86');assert first_entry['state']=='active',first_entry
-            assert sum('CedarFirst86' in text for text in model_calls)==1,model_calls
+            # Each turn checks its own retained snapshot. A session verdict does not
+            # supply a numerical confidence or authorize a permanent rule.
+            assert [stage for stage, _ in session_calls] == ['scan','review','scan','review'], session_calls
+            assert session_calls[0][1].count('Internal label CedarFirst86') == 2
+            assert session_calls[2][1].count('Internal label CedarFirst86') == 1
+            first_entry=next(e for e in result['entries'] if e['value']=='CedarFirst86')
+            assert first_entry['state']=='pending' and first_entry['scenario_result']['verdict']=='mask',first_entry
+            assert first_entry.get('confidence') is None
+            assert api('/api/v1/anonymize',{'text':'CedarFirst86','session':'learned'})['text']=='CedarFirst86'
+            api('/api/v1/ui/learning/'+first_entry['id']+'/approve',{'scope':'team','kind':'PROJ'})
             # Subsequent requests use the newly learned rule; previous token mappings remain reversible.
             masked=api('/api/v1/anonymize',{'text':'CedarFirst86','session':'learned'})
             assert 'CedarFirst86' not in masked['text']
@@ -408,7 +430,8 @@ def main():
             assert not api('/api/v1/ui/analysis')['settings']['auto_review']
             api('/api/v1/ui/mask',{'text':'deploy to /srv/zorgbilling/releases','commit':True})
             assert finding('zorgbilling')['state']=='open'
-            assert configure('analysis',auto_review=True)['auto_review']
+            # A direct mask operation has no conversation or final agent answer.
+            assert configure('analysis',auto_review=True,background=False,review_timing='as_found')['auto_review']
             stop();start()
             assert api('/api/v1/ui/analysis')['settings']['auto_review']
             api('/api/v1/ui/mask',{'text':'cd /srv/quuxledger/bin','commit':True})
@@ -486,15 +509,15 @@ def main():
             assert any(rule.get('value')=='CedarAutoAdviceOnly' for rule in scoped_file('team')['rule'])
             assert finding('batchmanual.example','history')['decision']['domain']=='batchmanual.example'
             assert finding('advicezone.example','history')['automatic'] is False
-            configure('analysis',auto_review=False)
-            check_question_jobs(base, api, model_calls, completed, args.output)
+            configure('analysis',auto_review=False,background=True)
+            check_question_jobs(base, api, session_calls, completed, args.output)
             report={'passed':True,'nonblocking_request_seconds':round(elapsed,3),'model_peak_concurrency':peak,'summary':result['summary'],'checks':['SSE completion','no LLM wait','history deduplication','strict 85%','grounding','manual approval','rollback','revocation','parallelism','pause','encrypted queue','restart','source deletion','automatic finding review','agent tool chain in one question job','open the original question from Jobs']}
             (args.output/'result.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n');print(json.dumps(report,ensure_ascii=False))
         finally:
-            allow.set();stop();log.close();fixture.shutdown();fixture.server_close()
+            allow.set();classify_allowed.set();stop();log.close();fixture.shutdown();fixture.server_close()
 
 
-def check_question_jobs(base, api, model_calls, completed, output):
+def check_question_jobs(base, api, session_calls, completed, output):
     import shutil
     from playwright.sync_api import expect, sync_playwright
 
@@ -506,7 +529,7 @@ def check_question_jobs(base, api, model_calls, completed, output):
         return api('/v1/chat/completions', {'model': 'fixture-model', 'messages': messages, 'tools': tools},
                    headers=headers)['choices'][0]['message']
 
-    before = len(model_calls)
+    before = len(session_calls)
     messages.append(chat())
     queue = wait_for(lambda: (q if (q := api('/api/v1/ui/jobs'))['collecting'] else None))
     job = next(j for j in queue['jobs'] if j['state'] == 'collecting')
@@ -514,7 +537,8 @@ def check_question_jobs(base, api, model_calls, completed, output):
     assert job['question']['requests'] == 1 and job['progress'] is None
     messages.append({'role': 'tool', 'tool_call_id': 'call_0', 'content': 'first sample material CedarQuestionSample'})
     messages.append(chat())
-    assert api(route)['jobs'][0]['question']['requests'] == 2 and len(model_calls) == before
+    first_tool_request = max(e['id'] for e in api('/api/v1/metrics')['traffic']['events'])
+    assert api(route)['jobs'][0]['question']['requests'] == 2 and len(session_calls) == before
 
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=shutil.which('chromium') or shutil.which('google-chrome'),
@@ -529,16 +553,24 @@ def check_question_jobs(base, api, model_calls, completed, output):
         messages.append({'role': 'tool', 'tool_call_id': 'call_1', 'content': 'second sample material'})
         messages.append(chat())
         wait_for(completed)
-        submitted = model_calls[before:]
-        assert len(submitted) == 1, submitted
-        for text in ('Review both samples.', 'first sample material', 'second sample material', 'Both samples reviewed.'):
-            assert submitted[0].count(text) == 1, submitted
-        assert 'Intermediate commentary' not in submitted[0] and 'Private reasoning marker' not in submitted[0]
+        submitted = session_calls[before:]
+        assert [stage for stage, _ in submitted] == ['scan','review'], submitted
+        for _, packet in submitted:
+            # The review table can cite a line of evidence. Check the actual
+            # transcript independently of those references.
+            events = re.findall(r'(?m)^\d+@\d+:(.+)$', packet)
+            assert events == [
+                'user|Review both samples.', 'assistant|Intermediate commentary',
+                'tool_call#t1|{}', 'tool_result#t1|first sample material CedarQuestionSample',
+                'assistant|Intermediate commentary', 'tool_call#t2|{}',
+                'tool_result#t2|second sample material', 'assistant|Both samples reviewed.',
+            ], packet
+            assert all(value not in packet for value in ('Private reasoning marker', 'call_0', 'call_1'))
         finished = api(route)['jobs'][0]
         assert finished['state'] == 'succeeded' and finished['question']['requests'] == 3
         assert finished['question']['passes'] == 1 and finished['question']['release'] == 'answer'
         finding = next(e for e in api('/api/v1/ui/learning')['entries'] if e['value'] == 'CedarQuestionSample')
-        assert finding['job_id'] == job['id'] and finding['event_id'] != finished['event_id']
+        assert finding['job_id'] == job['id'] and finding['event_id'] == first_tool_request != finished['event_id']
         assert finished['extracted'] == 1
         messages.append({'role': 'user', 'content': 'Another question in the same session.'})
         api('/v1/chat/completions', {'model':'fixture-model', 'messages':messages}, headers=headers)

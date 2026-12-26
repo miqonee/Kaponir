@@ -319,41 +319,34 @@ function renderWorker() {
     const url = settings.http?.url || settings.url;
     const remote = settings.provider !== "local";
     return {model:remote ? settings.http?.model || settings.model : settings.model,
-      provider:settings.provider, scenario:settings.scenario,
+      provider:settings.provider,
       connection:remote && url && URL.canParse(url) ? new URL(url).origin : "",
       connection_id:remote ? url : "cpu"};
   };
-  $("#worker-method-summary").textContent = configured ? methodSummary(describe(analysis), describe(cat), $("#worker-scenario").value)
+  $("#worker-method-summary").textContent = configured ? methodSummary(describe(analysis), describe(cat), sessions)
     : [mode === "local" ? tr("Быстрые детекторы") : modelName($("#worker-model").value) + " · " + tr("Быстрые детекторы"),
       $("#worker-s1").checked ? "S1" : ""].filter(Boolean).join(" · ");
   const disabledAnalysis = configured && (!analysis?.enabled || analysis.provider === "none");
   $("#worker-submit").disabled = WORKER.busy || !data.online || !data.enabled || !info.editable || !!disabledAnalysis;
   updateProfileNote("worker", mode === "qwen" ? chosenLocalPreset("worker")?.inference.local_generation : null);
-  const scenario = $("#worker-scenario");
-  const supported = configured && cat?.provider === "local";
-  $("#worker-scenario-field").hidden = !supported;
-  scenario.disabled = !supported;
-  if (supported) {
-    scenario.options[0].textContent = tr("Из настроек · {{0}}", [cat.scenario === "standard" ? tr("Стандартная категоризация") : cat.scenario]);
-    if (!$("#worker-scenario-study").hidden)
-      renderScenarioStudy($("#worker-scenario-study"), measuredModelId(cat.model, data.models),
-        scenario.value || cat.scenario || "standard", scenario);
-  }
   $("#worker-s1-field").hidden = configured;
   $("#worker-mode-help").textContent = tr(configured
-    ? "Документы попадут в очередь обнаружения. После поиска включённая категоризация проверит найденные значения."
+    ? sessions ? "Сохранённые сессии проверит модель обнаружения. Ранее скрытые значения останутся скрытыми."
+      : "Документы попадут в очередь обнаружения. После поиска включённая категоризация проверит найденные значения."
     : mode === "qwen" ? "Worker ищет значения выбранной локальной моделью и дополняет результат быстрыми детекторами. Находки сохраняются для ручной проверки."
       : "Worker ищет совпадения встроенными детекторами без языковой модели. Находки сохраняются для ручной проверки.");
   const assignment = $("#worker-assignment");
   // Polling must preserve focus on links and the per-job model selector.
-  const assignmentState = JSON.stringify([mode, analysis?.provider, analysis?.enabled, learningModelLabel(analysis),
+  const assignmentState = JSON.stringify([mode, sessions, analysis?.provider, analysis?.enabled, learningModelLabel(analysis),
     learningModelLabel(cat), $("#worker-model").dataset.catalog, I18N.language]);
   if (assignment.dataset.state !== assignmentState) {
     assignment.dataset.state = assignmentState;
     assignment.replaceChildren();
     if (configured) {
       if (disabledAnalysis) assignment.append(h("p", {class:"hint"}, tr("Чтобы поставить задание в эту очередь, включите обнаружение в настройках.")));
-      for (const [role, title, settings] of [["analysis","Обнаружение",analysis],["categorization","Категоризация",cat]])
+      const stages = [["analysis","Обнаружение",analysis]];
+      if (!sessions) stages.push(["categorization","Категоризация",cat]);
+      for (const [role, title, settings] of stages)
         assignment.append(h("div", {class:"assignment-line"}, h("a", {href:"#"+role}, tr(title)),
           h("span", {}, settings ? learningModelLabel(settings) : "—")));
     } else if (mode === "qwen") {
@@ -448,18 +441,10 @@ for (const role of ["analysis", "categorization", "worker"])
   });
 $("#worker-mode").addEventListener("change", () => { WORKER.overrideMethod = true; renderWorker(); });
 $("#worker-s1").addEventListener("change", renderWorker);
-$("#worker-scenario").addEventListener("change", renderWorker);
-$("#worker-compare").addEventListener("click", event => {
-  const study = $("#worker-scenario-study");
-  study.hidden = !study.hidden;
-  event.currentTarget.setAttribute("aria-expanded", String(!study.hidden));
-  renderWorker();
-});
 function submitWorkerSource(source) {
   const mode = $("#worker-mode").value;
   const preset = mode === "qwen" ? chosenLocalPreset("worker") : null;
   return runWorkerAction("/jobs", { source, revision:mode === "configured" ? LearningUI.analysis?.revision : undefined, model: $("#worker-model").value,
-    ...(mode === "configured" && !$("#worker-scenario").disabled ? {scenario:$("#worker-scenario").value || LearningUI.categorization?.settings.scenario} : {}),
     ...(preset ? {inference:preset.inference, timeout_seconds:preset.timeout} : {}),
     use_s1: mode !== "configured" && $("#worker-s1").checked, mode }).then(job=>{if(job?.id)showTab("jobs/file/"+encodeURIComponent(job.id));return job;});
 }

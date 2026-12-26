@@ -345,6 +345,9 @@ fn save(v: &SqliteVault, job: &Job, events: &Events, out: Outcome) -> anyhow::Re
             }
             e.rule_id = format!("learn-{}", &digest(&e.id)[..24]);
             e.source = format!("{} · {} · {}", job.name, hit.e, role);
+            if job.snapshot {
+                e.event_id = job.question.as_ref().and_then(|q| q.snapshot_origin(hit.e));
+            }
             e.classifier = "v126.3".into();
             // A partial search suppresses automatic rule changes, not validated masks.
             let action = verdict;
