@@ -1,0 +1,108 @@
+name: Stage a tested Connect pilot
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing connect-vX.Y.Z tag on main
+        required: true
+        type: string
+      draft_id:
+        description: Empty Connect prerelease draft targeting the tagged commit
+        required: true
+        type: string
+      manifest_sha256:
+        description: SHA256 of the locally tested SHA256SUMS file
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag }}
+  MANIFEST: ${{ inputs.manifest_sha256 }}
+  DRAFT: ${{ inputs.draft_id }}
+
+jobs:
+  package:
+    if: github.repository == 'miqonee/Kaponir' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: source
+        name: Require an existing reviewed Connect version on main
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $TAG =~ ^connect-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ $DRAFT =~ ^[0-9]+$ && $MANIFEST =~ ^[0-9a-f]{64}$ ]]
+          sha=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          git merge-base --is-ancestor "$sha" HEAD
+          echo "commit=$sha" >> "$GITHUB_OUTPUT"
+          mkdir "$RUNNER_TEMP/source"
+          git archive "$sha" connect | tar -xf - -C "$RUNNER_TEMP/source"
+          cd "$RUNNER_TEMP/source"
+          test "connect-v$(jq -r .version connect/package.json)" = "$TAG"
+          # npm pack preserves modes. Normalize a private or group-writable checkout.
+          chmod -R u=rwX,go=rX connect
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.1'
+      - name: Build offline and compare with the tested package hashes
+        shell: bash
+        env:
+          npm_config_offline: 'true'
+          npm_config_audit: 'false'
+          npm_config_update_notifier: 'false'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/source"
+          python3 -B connect/release/package.py --output "$RUNNER_TEMP/dist"
+          cd "$RUNNER_TEMP/dist"
+          echo "$MANIFEST  SHA256SUMS" | sha256sum --check --strict
+          sha256sum --check --strict SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: connect-pilot
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  attach:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: connect-pilot
+      - name: Verify the exact files and attach only to the matching empty draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.package.outputs.commit }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo/commits/$TAG" --jq .sha)" = "$COMMIT"
+          gh api "$repo/releases/$DRAFT" | jq -e --arg tag "$TAG" --arg sha "$COMMIT" '
+            .draft and .prerelease and .tag_name == $tag and .target_commitish == $sha and (.assets | length == 0)'
+          version=${TAG#connect-v}
+          files=("kaponir-connect-chromium-$version.zip" "kaponir-connect-firefox-$version.zip" "kaponir-connect-$version.tgz")
+          echo "$MANIFEST  SHA256SUMS" | sha256sum --check --strict
+          sha256sum -- "${files[@]}" | cmp - SHA256SUMS
+          for file in "${files[@]}" SHA256SUMS; do
+            test "$(gh api "$repo/releases/$DRAFT" --jq '.draft and .prerelease')" = true
+            digest=$(sha256sum "$file" | cut -d ' ' -f1)
+            gh api --method POST -H 'Content-Type: application/octet-stream' \
+              "https://uploads.github.com/$repo/releases/$DRAFT/assets?name=$file" --input "$file" |
+              jq -e --arg digest "sha256:$digest" '.state == "uploaded" and .digest == $digest'
+          done
