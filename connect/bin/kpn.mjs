@@ -90,7 +90,7 @@ async function main(argv) {
       (!values.client || [...clients, 'all'].includes(values.client)), 'invalid_arguments')
     const server = serverAddress(values.server ?? await prompt('Адрес Kaponir: '))
     process.stderr.write('Kaponir Connect → ' + server + '\nСервис получает исходный текст для маскирования.\n' +
-      'При регистрации устройства Enterprise видит короткое имя компьютера, ОС, настройки интеграций и время связи.\n')
+      'При регистрации устройства Enterprise видит метку из портала, семейство ОС, состояния интеграций и время связи.\n')
     if (!values.yes && !await confirm({ server, display: !!values.display })) {
       process.exitCode = 2
       return
@@ -101,11 +101,12 @@ async function main(argv) {
       display: !!values.display, onPolicy: allowed => { opts.allowed = allowed } })
     if (process.stdout.isTTY && !values.json) console.log('Сервер проверен на тестовом адресе. Маскирование работает.')
     else console.log(json({ ...description(cfg), probe: 'ok' }))
-    if (values.client) await manage('install', [values.client], opts)
-    else if (!values.yes && process.stdin.isTTY) {
+    if (values.client) return manage('install', [values.client], opts)
+    if (!values.yes && process.stdin.isTTY) {
       const found = (await detect()).filter(id => !opts.allowed || opts.allowed.includes(id))
-      if (found.length) await manage('install', found, { ...opts, optional: true })
+      if (found.length) return manage('install', found, { ...opts, optional: true })
     }
+    await reportAdapters(await connection().catch(() => undefined), installed, opts.allowed)
   } else if (cmd === 'status' || cmd === 'rules') {
     const cfg = await settings().catch(err => {
       if (fault(err) !== 'profile_required') throw err
@@ -125,7 +126,7 @@ async function main(argv) {
     const { config, request, device } = service
     const allowed = await probeClients(request, device)
     const adapters = await installed()
-    await reportAdapters(service, () => adapters)
+    await reportAdapters(service, () => adapters, allowed)
     report({ ...description(config), probe: 'ok', installations: adapters,
       choices: await configuredChoices(allowed), lastActivity: await activity(config) })
   } else if (cmd === 'forget') {
@@ -161,7 +162,8 @@ async function manage(action, ids, opts) {
     return
   }
   // A preview or cancelled operation must never claim an installation.
-  await reportAdapters(await connection().catch(() => undefined), installed)
+  await reportAdapters(await connection().catch(() => undefined), installed, opts.allowed,
+    action === 'remove' ? result.clients : [])
   if (action !== 'remove') {
     console.error('Перезапустите клиенты. Проверьте разрешения и доверие к обработчикам.')
     if (result.clients.includes('codex')) console.error('Для командной строки Codex проверьте доверие через /hooks.')

@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { access, readFile, writeFile, readdir, mkdir } from 'node:fs/promises'
 import { directory, mock, KEY } from './fixtures.mjs'
 import { root, cli } from '../lib/files.mjs'
+import { connectVersion } from '../lib/core.mjs'
 import { build } from '../browser/build.mjs'
 import { location } from '../lib/native.mjs'
 import { firefoxId, nativeName, siteFor, validPolicy } from '../browser/sites.mjs'
@@ -50,10 +51,13 @@ test('Signed distribution verifies the complete archive, rejects tampering and i
 })
 
 test('Browser manifests use exact frame matches, optional hosts and no persistent site credentials', async () => {
+  assert.equal(JSON.parse(await readFile(join(root,'clients/claude/plugin.json'),'utf8')).version,connectVersion)
   for (const family of ['firefox','chromium']) {
     const files = await build(family)
     const manifest = JSON.parse(files.get('manifest.json'))
     assert.equal(manifest.manifest_version,3)
+    assert.equal(manifest.version,connectVersion)
+    assert.ok(manifest.permissions.includes('alarms'))
     assert.equal(manifest.host_permissions,undefined)
     assert.deepEqual(manifest.web_accessible_resources[0].resources,['frame.html'])
     for (const pattern of manifest.web_accessible_resources[0].matches) {

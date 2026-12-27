@@ -101,8 +101,14 @@ do
   binary=$(python3 -c "from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.$family.executable_path); p.stop()")
   python3 connect/test/live_browser.py --family "$family" --binary "$binary" --community "$community"
   python3 connect/test/live_browser.py --family "$family" --binary "$binary" --community "$community" --native
+  python3 connect/test/live_presence.py "$family" "$binary"
 done
 ```
+
+Для проверки heartbeat нужен OpenSSL. Скрипт `live_presence.py` создаёт временный
+HTTPS-приёмник на loopback и отдельный профиль с синтетическим ключом Enterprise.
+Проверяются штатный будильник расширения, Native Messaging, состав полей и явное
+отключение. Для этой проверки использованы Chrome for Testing 159 и Firefox ESR 140.
 
 Сборки распаковываются во временный каталог. Тестовые сайты и host permissions
 ограничены локальным сервером. Флаг `--native` регистрирует локальный обработчик

@@ -72,7 +72,7 @@ async function readJson(response) {
   }
 }
 
-export const connectVersion = '0.4.0'
+export const connectVersion = '0.5.0'
 
 // Only the trusted setup UI may exchange a one-use code. Agent messages and
 // restored text cannot select the server, operation or device credentials.
@@ -102,17 +102,27 @@ export function sidecar({ server, key, timeout = 8000, fetcher = fetch, client =
   return async function request(operation, payload) {
     check(['anonymize', 'deanonymize'].includes(operation) ||
       (operation === 'connect/mcp' && client === 'mcp' && key.startsWith('kc.')) ||
-      (operation === 'connect/presence' && key.startsWith('kc.') && ['probe','mcp','acp'].includes(client)))
+      (operation === 'connect/presence' && key.startsWith('kc.') && ['probe','mcp','acp','chromium','firefox'].includes(client)))
+    const presence = operation === 'connect/presence'
     try {
       const response = await fetcher(base + '/api/v1/' + operation, {
         method: 'POST', redirect: 'error', cache: 'no-store', credentials: 'omit',
-        referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(timeout),
+        referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(presence ? 2500 : timeout),
         headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
         body: JSON.stringify(key.startsWith('kc.') ? { ...payload, connect_version: connectVersion,
           connect_client: client, connect_site: site, connect_agent: agent, connect_device: machine } : payload)
       })
+      if (presence && !response.ok) {
+        const value = response.headers.get('retry-after')?.trim()
+        const delay = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now()
+        const error = new Closed('gateway_error')
+        if (Number.isSafeInteger(delay) && delay > 0) error.retryAfter = delay
+        await response.body?.cancel().catch(() => {})
+        throw error
+      }
       return await readJson(response)
     } catch (err) {
+      if (presence && err instanceof Closed) throw err
       throw new Closed(fault(err))
     }
   }

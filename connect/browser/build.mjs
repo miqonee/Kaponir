@@ -19,7 +19,7 @@ export async function build(family) {
     icons,
     action: { default_title: 'Настроить Kaponir Connect', default_icon: icons },
     options_ui: { page: 'options.html', open_in_tab: true },
-    permissions: ['storage', 'scripting', 'nativeMessaging'],
+    permissions: ['storage', 'scripting', 'nativeMessaging', 'alarms'],
     optional_host_permissions: ['https://*/*', 'http://127.0.0.1/*', 'http://localhost/*', 'http://[::1]/*'],
     web_accessible_resources: [{ resources: ['frame.html'], matches: sites.map(s => match(s.origin)) }],
     content_security_policy: {
@@ -43,7 +43,9 @@ export async function build(family) {
     'options.mjs', 'options.css', 'sites.mjs', 'content.js', 'guard.css', 'managed.json']) {
     files.set(name, await readFile(join(source, name), 'utf8'))
   }
-  files.set('lib/core.mjs', await readFile(join(root, 'lib/core.mjs'), 'utf8'))
+  for (const name of ['lib/core.mjs', 'lib/presence.mjs']) {
+    files.set(name, await readFile(join(root, name), 'utf8'))
+  }
   for (const name of Object.values(icons)) files.set(name, await readFile(join(source, name)))
   return files
 }

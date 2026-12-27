@@ -174,7 +174,9 @@ export async function installed() {
         const actual = await readOptional(entry.path)
         if (actual === undefined) result[id] = 'missing'
         else await removeEntry(entry, actual)
-      } catch { result[id] = 'modified' }
+      } catch (err) {
+        result[id] = ['EACCES', 'EPERM', 'EIO'].includes(err?.code) ? 'error' : 'modified'
+      }
     }
   }
   return result
@@ -289,7 +291,9 @@ async function plan(action, selected, opts) {
   }
   const state = await file(ledger())
   state.after = json(db)
-  return { ids, choices, changes: [...changes.values()].filter(f => f.before !== f.after) }
+  // An idempotent removal must not report a never-installed adapter as disabled.
+  const affected = action === 'remove' ? ids.filter(id => Object.hasOwn(existing, id)) : ids
+  return { ids: affected, choices, changes: [...changes.values()].filter(f => f.before !== f.after) }
 }
 
 async function writeFile(change, value) {

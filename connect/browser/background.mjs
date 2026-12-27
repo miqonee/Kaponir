@@ -1,4 +1,5 @@
 import { activate, check, Closed, digest, fault, probe, protector, serverAddress, sidecar } from './lib/core.mjs'
+import { afterActivity, nextDelay, startupDelay } from './lib/presence.mjs'
 import { match, nativeName, sites, siteFor, validPolicy } from './sites.mjs'
 
 const api = globalThis.browser?.runtime?.getBrowserInfo ? globalThis.browser : chrome
@@ -60,7 +61,11 @@ async function native(data) {
   const result = await api.runtime.sendNativeMessage(nativeName, data).catch(() => {
     throw new Closed('native_unavailable')
   })
-  if (!result?.ok) throw new Closed(result?.error || 'native_unavailable')
+  if (!result?.ok) {
+    const error = new Closed(result?.error || 'native_unavailable')
+    if (Number.isSafeInteger(result?.retryAfter)) error.retryAfter = result.retryAfter
+    throw error
+  }
   return result
 }
 
@@ -87,10 +92,121 @@ async function restoreGuard() {
   if (!guard) await inject(profile)
 }
 
+// One-shot alarms survive suspension. No timer, network retry queue or
+// persistent device key. A native host uses the existing workstation profile.
+const alarmName = 'connect-presence'
+let sending, changedDuringSend = false
+
+async function schedulePresence(profile, delay, failures = 0, state) {
+  if (!api.alarms || profile.managed === false) return
+  if ((await local.get('profile')).profile?.id !== profile.id) return
+  const when = Date.now() + delay
+  await memory.set({ presenceBackoff: { id: profile.id, failures, state, retryAt: failures ? when : 0 } })
+  await api.alarms.create(alarmName, { when })
+}
+
+async function guardState(profile) {
+  try {
+    if (!await api.permissions.contains({ origins: matches(profile) })) return 'disabled'
+    const [guard] = await api.scripting.getRegisteredContentScripts({ ids: [plugin] })
+    return guard && guard.js?.includes('content.js') && guard.css?.includes('guard.css') &&
+      guard.runAt === 'document_start' &&
+      matches(profile).every(pattern => guard.matches.includes(pattern)) ? 'running' : 'disabled'
+  } catch { return 'error' }
+}
+
+async function sendPresence(disconnect = false) {
+  if (sending && !disconnect) return
+  // An explicit disconnect must finish before the session key is erased.
+  // Drop periodic ticks during a request. Never replay an old sample.
+  while (sending) await sending.catch(() => {})
+  sending = reportPresence(disconnect)
+  try { await sending } finally {
+    sending = undefined
+    if (changedDuringSend && !disconnect) {
+      changedDuringSend = false
+      await startPresence(true)
+    }
+  }
+}
+
+async function reportPresence(disconnect) {
+  const profile = await current()
+  if (profile.managed === false) return
+  const { presenceBackoff, presenceFault, sessionKey } = await memory.get(['presenceBackoff', 'presenceFault', 'sessionKey'])
+  if (!profile.native && (sessionKey?.id !== profile.id || !sessionKey.key?.startsWith('kc.'))) return
+  if (!disconnect && presenceBackoff?.id === profile.id && presenceBackoff.retryAt > Date.now()) {
+    return api.alarms.create(alarmName, { when: presenceBackoff.retryAt })
+  }
+  let state = disconnect ? 'disabled' : await guardState(profile)
+  if (state === 'running' && presenceFault?.id === profile.id) {
+    state = Date.now() - presenceFault.at < 40 * 60_000 ? 'error' : 'unknown'
+  }
+  let failures = 0, retryAfter
+  try {
+    if (profile.native) {
+      const result = await native({ action: 'presence', client, profile: profile.host, server: profile.server, state })
+      if (!result.managed) return
+    } else {
+      if (!await api.permissions.contains({ origins: [match(profile.server)] })) return
+      const transport = sidecar({ server: profile.server, key: sessionKey.key, client,
+        machine: await browserInfo(sessionKey.key) })
+      await transport('connect/presence', { session: 'connect-presence', connect_runtime: state })
+    }
+  } catch (error) {
+    failures = 1 + (presenceBackoff?.id === profile.id ? presenceBackoff.failures : 0)
+    retryAfter = error.retryAfter
+  }
+  if (!disconnect) await schedulePresence(profile, nextDelay(failures, retryAfter), failures, state)
+}
+
+async function startPresence(changed = false) {
+  if (!api.alarms) return
+  const { profile } = await local.get('profile')
+  if (!profile || profile.managed === false) return
+  if (sending) { changedDuringSend ||= changed; return }
+  const { presenceBackoff } = await memory.get('presenceBackoff')
+  if (presenceBackoff?.id === profile.id && presenceBackoff.retryAt > Date.now()) {
+    return api.alarms.create(alarmName, { when: presenceBackoff.retryAt })
+  }
+  await schedulePresence(profile, changed ? 0 : startupDelay())
+}
+
+// A successful work request updates only this browser's observation in the
+// gateway. Never postpone startup, a guard change, a fault or a server retry.
+async function activity(profile, ok) {
+  if (!api.alarms || profile.managed === false) return
+  const { presenceBackoff: last, presenceFault } = await memory.get(['presenceBackoff', 'presenceFault'])
+  if ((await local.get('profile')).profile?.id !== profile.id) return
+  const failed = presenceFault?.id === profile.id
+  if (!ok || failed) {
+    await memory.set({ presenceFault: ok ? null : { id: profile.id, at: Date.now() } })
+    if (ok || !failed || Date.now() - presenceFault.at >= 40 * 60_000) await startPresence(true)
+    return
+  }
+  if (sending || last?.id !== profile.id || last.failures || last.state !== 'running') return
+  const alarm = await api.alarms.get(alarmName)
+  if (!alarm || alarm.scheduledTime - Date.now() < 24 * 60_000) {
+    if (await guardState(profile) !== 'running') return startPresence(true)
+    await schedulePresence(profile, afterActivity(), 0, 'running')
+  }
+}
+
+api.alarms?.onAlarm.addListener(alarm => {
+  if (alarm.name === alarmName) return sendPresence().catch(() => {})
+})
+for (const event of [api.permissions.onAdded, api.permissions.onRemoved]) {
+  event?.addListener(() => startPresence(true).catch(() => {}))
+}
+api.storage.onChanged?.addListener((_, area) => {
+  if (area === 'managed') return startPresence(true).catch(() => {})
+})
+
 // Wake the worker on browser startup even when the missing script cannot do so.
 // Finish recovery before handling settings changes, including disconnect.
 const recovery = restoreGuard().catch(() => {})
-api.runtime.onStartup.addListener(() => recovery)
+const resume = () => recovery.then(() => startPresence()).catch(() => {})
+api.runtime.onStartup.addListener(resume)
 
 async function configure(data) {
   const profile = { id: crypto.randomUUID(), native: data.native === true, sites: data.sites }
@@ -102,6 +218,7 @@ async function configure(data) {
     check(data.expected.profile === info.profile && data.expected.server === info.server, 'profile_changed')
     profile.server = info.server
     profile.host = info.profile
+    profile.managed = info.managed
   } else profile.server = serverAddress(data.server)
   await validate(profile)
   await access(profile)
@@ -111,7 +228,9 @@ async function configure(data) {
   await inject(profile)
   await memory.clear()
   if (!profile.native) await memory.set({ sessionKey: { id: profile.id, key } })
+  if (!profile.native) profile.managed = key.startsWith('kc.')
   await local.set({ profile })
+  await startPresence(true).catch(() => {})
   return { profile }
 }
 
@@ -142,6 +261,8 @@ async function settings(data) {
   }
   if (data.action === 'configure') return configure(data)
   if (data.action === 'disconnect') {
+    await sendPresence(true).catch(() => {})
+    await api.alarms?.clear(alarmName).catch(() => {})
     await memory.clear()
     await local.remove('profile')
     await inject(null)
@@ -224,7 +345,15 @@ async function handler(data, sender) {
   }
   check(ctx.kind === 'compose' && data.action === 'mask' ||
     ctx.kind === 'view' && data.action === 'display', 'access_denied')
-  const result = await transform(p, tab, ctx.scope, data.action, ctx.kind === 'compose' ? data.text : ctx.text, ctx.tokens, ctx.site)
+  let result
+  try {
+    result = await transform(p, tab, ctx.scope, data.action, ctx.kind === 'compose' ? data.text : ctx.text, ctx.tokens, ctx.site)
+    if (data.action === 'mask' && data.text.trim()) activity(p, true).catch(() => {})
+  } catch (err) {
+    if (data.action === 'mask' && ['gateway_error', 'invalid_response', 'invalid_mask', 'access_denied',
+      'native_unavailable', 'unavailable'].includes(err.code)) activity(p, false).catch(() => {})
+    throw err
+  }
   const active = await read()
   check(active?.active && active.scope === ctx.scope && active.profile === p.id &&
     active.text === ctx.text && (await current()).id === p.id, 'chat_changed')
@@ -247,6 +376,7 @@ api.runtime.onMessage.addListener((data, sender, respond) => {
 api.action.onClicked.addListener(() => api.runtime.openOptionsPage())
 api.runtime.onInstalled.addListener(({ reason }) => {
   if (reason === 'install') api.runtime.openOptionsPage()
+  else return recovery.then(() => startPresence(true)).catch(() => {})
 })
 
 api.tabs.onRemoved.addListener(tab => {

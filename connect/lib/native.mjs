@@ -24,7 +24,19 @@ export async function dispatch(data, connect = connection) {
   if (data?.action === 'probe') {
     if (data.profile) check(data.profile === profile, 'profile_changed')
     await probe(svc.request, data.client && { client: data.client, sites: data.sites })
-    return { ok: true, profile, server: svc.config.server }
+    return { ok: true, profile, server: svc.config.server, managed: !!svc.presence }
+  }
+  if (data?.action === 'presence') {
+    check(data.profile === profile && data.server === svc.config.server, 'profile_changed')
+    check(['chromium', 'firefox'].includes(data.client) &&
+      ['running', 'disabled', 'error', 'unknown'].includes(data.state), 'invalid_input')
+    if (!svc.presence) return { ok: true, managed: false }
+    try {
+      await svc.presence(data.client, undefined, undefined, data.state)
+      return { ok: true, managed: true }
+    } catch (err) {
+      return { ok: false, error: 'gateway_error', retryAfter: err?.retryAfter }
+    }
   }
   check(data?.profile === profile && uuid.test(data.session), 'profile_changed')
   const client = data.client || 'browser'

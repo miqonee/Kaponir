@@ -4,7 +4,7 @@ Pilot integrations for coding agents, MCP, ACP and browser chats. Requires
 Node.js 22.13+ for the CLI. No production npm dependencies.
 
 ```sh
-npm install -g ./kaponir-connect-0.4.0.tgz
+npm install -g ./kaponir-connect-0.5.0.tgz
 kpn setup --server https://gateway.example.org --client claude
 kpn check
 kpn install all --dry-run
@@ -24,11 +24,20 @@ masking credential. Never put the code in a chat, command, environment or file.
 A direct browser connection lasts until restart. Native mode uses the system
 credential store. Revoke old devices in the portal.
 
-Only an enrolled Enterprise profile reports the short workstation name, OS family,
-Connect version and configured integration states to its own gateway. A direct
-browser profile reports the browser and OS instead of a workstation name. MCP
-and ACP processes report presence every two minutes while running. Other
-adapters appear on contact. An idle entry does not prove an uninstall.
+Only an enrolled Enterprise profile reports presence to its own gateway. The
+portal uses the label chosen during enrollment. Reports contain the Connect
+version, OS family, source and adapter states. They omit hostnames, file paths,
+prompts, browsing history and hardware identifiers. Native Messaging shares
+the local registration. Direct browser credentials remain session-only.
+
+MCP, ACP and browser alarms spread startup reports over five minutes. Idle
+reports follow about every 30 minutes (24–36 minutes). Browsers may defer
+alarms. A real check confirms contact for its own adapter and can replace
+an idle report. Short-lived hooks use this path without a background process.
+Setup, installation changes, `kpn check`, faults and recovery report current
+state. Senders respect server backoff and discard missed reports. Evidence
+expires per adapter after 40 minutes. After 80 minutes without contact the
+portal marks Connect offline. A computer can still be on during this time.
 
 Choose `claude`, `codex`, `copilot`, `antigravity`, `opencode` or `dsh`. Restart
 the client and verify hook trust. Setup selects the route locally and previews

@@ -78,6 +78,17 @@ export async function configure({ server, key, keyFile, client, display = false,
   onPolicy?.(allowed)
   await privateDir(home())
   const old = await exists(path()) && await settings()
+  // Reconfiguring the same Enterprise enrollment must not invalidate native
+  // messaging profiles. Never reuse a keychain slot for a different credential.
+  const enrollment = /^kc\.[a-f0-9-]{36}\.([a-f0-9-]{36})\.[a-f0-9]{64}$/.exec(secret)?.[1]
+  if (enrollment) cfg.registration = enrollment
+  if (enrollment && old?.registration === enrollment && old.server === address &&
+      old.source === cfg.source && old.keyFile === cfg.keyFile &&
+      (cfg.source !== 'keychain' || await credential(old).catch(() => null) === secret)) {
+    cfg.id = old.id
+    await atomic(path(), json(cfg))
+    return cfg
+  }
   if (cfg.source === 'keychain') {
     await keychain(cfg.id, secret)
     check(await keychain(cfg.id) === secret, 'keyring_unavailable')
@@ -107,17 +118,33 @@ export function description(cfg) {
     location: local(new URL(cfg.server).hostname) ? 'loopback' : 'remote' }
 }
 
-export async function connection() {
+export async function connection(failures, notify) {
   const config = await settings()
   const key = await credential(config)
   const info = key?.startsWith('kc.') ? machine() : undefined
   const request = sidecar({ server: config.server, key, machine: info })
   const binding = await digest(JSON.stringify([key, config.server, config.id]))
+  // A relay keeps only the time of an unresolved technical failure for each
+  // check. A working transport for presence says nothing about those checks.
+  function runtime() {
+    if (!failures?.size) return 'running'
+    return Math.max(...failures.values()) >= Date.now() - 40 * 60_000 ? 'error' : 'unknown'
+  }
+  function result(client, kind, ok) {
+    if (!info || !failures) return
+    const before = runtime()
+    if (ok) failures.delete(kind)
+    else failures.set(kind, Date.now())
+    const after = runtime()
+    try { notify?.(client, before !== after, ok && after === 'running') } catch { /* diagnostic only */ }
+  }
   return {
     config, request, identity: binding, device: key.startsWith('kc.'),
-    presence: info ? (client, adapters, agent) =>
-      sidecar({ server: config.server, key, client, agent, machine: info, timeout: 2500 })
-        ('connect/presence', {session: 'connect-presence', connect_adapters: adapters}) : undefined,
+    runtime,
+    inspectAdapters: info ? async () => (await import('./install.mjs')).installed() : undefined,
+    presence: info ? (client, adapters, agent, runtime) =>
+      sidecar({ server: config.server, key, client, agent, machine: info })
+        ('connect/presence', {session: 'connect-presence', connect_adapters: adapters, connect_runtime: runtime}) : undefined,
     async session(client, id, { persist = false, site, agent } = {}) {
       check(typeof id === 'string' && id.length > 0 && id.length <= 2048, 'session_required')
       const name = await digest(JSON.stringify(site || agent ? [binding, client, id, site || agent] : [binding, client, id]))
@@ -138,17 +165,30 @@ export async function connection() {
         ...p,
         // The device check is mandatory even when the current policy might be off.
         authorize: client === 'mcp' && key.startsWith('kc.')
-          ? (server, params) => transport('connect/mcp', { server, params, session: 'connect-' + name })
+          ? async (server, params) => {
+              try {
+                const reply = await transport('connect/mcp', { server, params, session: 'connect-' + name })
+                result(client, 'policy', ['allow', 'ask', 'deny'].includes(reply?.decision))
+                return reply
+              } catch (err) {
+                result(client, 'policy', false)
+                throw err
+              }
+            }
           : undefined,
         async mask(text, options) {
           try {
-            const result = await p.mask(text, options)
+            const masked = await p.mask(text, options)
+            if (text.trim()) result(client, 'mask', true)
             if (text.trim() && !reported) {
               reported = true
               await observed(config, client, 'checked')
             }
-            return result
+            return masked
           } catch (err) {
+            if (['gateway_error', 'invalid_response', 'invalid_mask', 'access_denied', 'unavailable'].includes(err.code)) {
+              result(client, 'mask', false)
+            }
             await observed(config, client, 'blocked')
             throw err
           }
@@ -165,13 +205,16 @@ export async function connection() {
 
 // A long-running relay may outlive an account, key file or OS-keyring change.
 // Re-read credentials at operation boundaries and never migrate a session.
-export function pin(connect = connection) {
-  let identity
-  return async () => {
-    const svc = await connect()
+export function pin(connect) {
+  const failures = new Map()
+  let identity, listener
+  const current = async () => {
+    const svc = connect ? await connect() : await connection(failures, (...event) => listener?.(...event))
     const now = svc.identity ?? svc.config.id
     identity ??= now
     check(now === identity, 'profile_changed')
     return svc
   }
+  current.onPresence = fn => { listener = fn }
+  return current
 }
