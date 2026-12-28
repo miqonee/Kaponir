@@ -49,6 +49,7 @@ impl RuleEditError {
         match err.downcast::<Self>() {
             Ok(typed) => typed,
             Err(err) if err.to_string() == "rule_list_changed" => Self::Conflict(err),
+            Err(err) if err.is::<std::io::Error>() => Self::Internal(err),
             Err(err) => Self::Edit(err),
         }
     }

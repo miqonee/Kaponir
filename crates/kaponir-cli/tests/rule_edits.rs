@@ -77,6 +77,15 @@ async fn failed_add_keeps_disk_live_engine_and_restart_in_sync() {
     };
 
     assert!(!path.exists());
+    // A storage failure is independent of the client's input. This also
+    // exercises the error path when running the suite with elevated privileges.
+    let empty = st.engine();
+    fs::create_dir_all(&path).unwrap();
+    assert_eq!(add("alderfixture").await.unwrap().status(), 500);
+    assert!(Arc::ptr_eq(&empty, &st.engine()));
+    fs::remove_dir(&path).unwrap();
+    assert_eq!(add("").await.unwrap().status(), 400);
+    assert!(!path.exists());
     assert_eq!(add("alderfixture").await.unwrap().status(), 200);
     let first = st.engine();
     assert!(masked(&first, "alderfixture"));
