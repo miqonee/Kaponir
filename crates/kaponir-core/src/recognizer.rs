@@ -7,12 +7,16 @@ use crate::types::{Candidate, Input};
 /// Общий контекст анализа: объединённый словарь пакетов и правил, сами пакеты (морфология).
 pub struct AnalyzeCtx<'a> {
     pub lexicon: &'a Lexicon,
+    pub codec: &'a crate::TokenCodec,
     pub packs: &'a [Arc<dyn Pack>],
 }
 
 impl<'a> AnalyzeCtx<'a> {
     pub fn new(lexicon: &'a Lexicon) -> Self {
+        static CODEC: std::sync::LazyLock<crate::TokenCodec> =
+            std::sync::LazyLock::new(Default::default);
         Self {
+            codec: &CODEC,
             lexicon,
             packs: &[],
         }

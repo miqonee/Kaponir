@@ -16,7 +16,6 @@ const CLUSTER_API: &str = "kubernetes.default.svc";
 pub struct Web {
     url: Regex,
     host: Regex,
-    email: Regex,
 }
 
 impl Default for Web {
@@ -32,8 +31,6 @@ impl Web {
             url: Regex::new(r#"(?i)\b([a-z][a-z0-9+.\-]{1,15})://([^\s"'<>`]+)"#)
                 .expect("valid regex"),
             host: Regex::new(&format!(r"{label}(?:\.{label})+")).expect("valid regex"),
-            email: Regex::new(&format!(r"[\p{{L}}\p{{N}}._%+\-]+@({label}(?:\.{label})+)"))
-                .expect("valid regex"),
         }
     }
 }
@@ -66,21 +63,6 @@ fn hosts<'a>(pattern: &'a Regex, text: &'a str) -> impl Iterator<Item = (usize, 
             .find_iter(token)
             .map(move |m| (start + m.start(), start + m.end()))
     })
-}
-
-fn email_matches<'a>(
-    pattern: &'a Regex,
-    text: &'a str,
-) -> impl Iterator<Item = (usize, usize, usize)> + 'a {
-    dotted_words(text)
-        .filter(|(_, token)| token.contains('@'))
-        .flat_map(move |(start, token)| {
-            pattern.captures_iter(token).map(move |cap| {
-                let m = cap.get(0).expect("match");
-                let dom = cap.get(1).expect("domain");
-                (start + m.start(), start + dom.start(), start + m.end())
-            })
-        })
 }
 
 /// Разбор хоста. Возвращает `false`, если строка не похожа на хост (нет известного TLD).
@@ -474,17 +456,10 @@ impl Recognizer for Web {
         let mut mail_spans = Vec::new();
 
         let dotted = text.contains('.');
-        let mail_text = if dotted && text.contains('@') {
-            text
-        } else {
-            ""
-        };
-        for (start, dom, end) in email_matches(&self.email, mail_text) {
-            if char_before(text, start).is_some_and(|c| is_ident(c) || c == '/' || c == ':') {
-                continue;
-            }
+        for addr in kaponir_core::mail::addresses(text) {
+            let (start, dom, end) = (addr.start, addr.domain, addr.end);
             let local = &text[start..dom - 1];
-            if local.eq_ignore_ascii_case("git") || local.starts_with('.') {
+            if local.eq_ignore_ascii_case("git") {
                 continue;
             }
             let domain = text[dom..end].to_lowercase();
@@ -670,18 +645,6 @@ mod tests {
                 .map(|m| (m.start(), m.end()))
                 .collect();
             assert_eq!(hosts(&web.host, &text).collect::<Vec<_>>(), full);
-            let full_mail: Vec<_> = web
-                .email
-                .captures_iter(&text)
-                .map(|cap| {
-                    let m = cap.get(0).unwrap();
-                    (m.start(), cap.get(1).unwrap().start(), m.end())
-                })
-                .collect();
-            assert_eq!(
-                email_matches(&web.email, &text).collect::<Vec<_>>(),
-                full_mail
-            );
         }
     }
 

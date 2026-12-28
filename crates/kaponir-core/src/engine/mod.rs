@@ -360,6 +360,7 @@ impl Engine {
     /// Все кандидаты с оценками, без решения о пересечениях — для отладки и тестов пакетов.
     pub fn analyze(&self, input: &Input<'_>) -> Vec<Candidate> {
         let ctx = AnalyzeCtx {
+            codec: &self.codec,
             lexicon: &self.lexicon,
             packs: &self.packs,
         };

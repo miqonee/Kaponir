@@ -15,8 +15,24 @@ pub enum RuleAction {
     Keep,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MatchType {
+    #[default]
+    Literal,
+    Email,
+}
+
+impl MatchType {
+    fn is_literal(&self) -> bool {
+        *self == Self::Literal
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Rule {
+    #[serde(default, skip_serializing_if = "MatchType::is_literal")]
+    pub match_type: MatchType,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
     #[serde(default = "default_kind")]
