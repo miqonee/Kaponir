@@ -1517,6 +1517,7 @@ rf.addEventListener('submit', async (event) => {
 });
 
 function rulePattern(r) {
+  if (r.match_type === "email") return [tr("Почта"), r.value];
   if (r.value != null) return [tr("значение"), r.value];
   if (r.template != null) return [tr("шаблон"), r.template];
   return [tr("Регулярное выражение"), r.regex];
@@ -1806,7 +1807,7 @@ function ruleRow(set, rule, index) {
   if (rule.case_sensitive) flags.push(tr("Учитывать регистр"));
   if (rule.strategy) flags.push(rule.strategy === 'variable' ? tr("Переменная") : rule.strategy.toUpperCase());
   const source = /^(learn-|review-|discovery-)/.test(rule.id || '');
-  const edit = () => openRuleEditor(set.scope, {rule, index, revision:set.revision});
+  const edit = () => rule.match_type === "email" ? showRuleSection("mail") : openRuleEditor(set.scope, {rule, index, revision:set.revision});
   return h('tr', {id:'rule-'+set.scope+'-'+(rule.id || 'index-'+index), tabindex:-1,
       dataset:{ruleSearch:ruleSearchText(rule), value, scope:set.scope, state, ruleIndex:index},
       onclick:editRuleOnRowClick},
@@ -1924,6 +1925,15 @@ async function loadRules() {
 }
 
 function renderScopePanel() {
+  if (ruleSection === 'mail') {
+    const set = catalogSets.find(s => s.scope === ruleScope);
+    const host = $('#scope-mail');
+    if (set && (host.dataset.scope !== ruleScope || host.dataset.revision !== set.revision || host.dataset.language !== I18N.language)) {
+      host.replaceChildren(mailPanel(set));
+      Object.assign(host.dataset, {scope:ruleScope,revision:set.revision || "",language:I18N.language});
+    }
+    return;
+  }
   if (ruleSection !== 'domains') return;
   const set = catalogSets.find(set => set.scope === ruleScope);
   if (!set) return;
@@ -1935,6 +1945,56 @@ function renderScopePanel() {
     if (panel) panel.replaceWith(next); else container.append(next);
   }
   for (const group of container.children) group.hidden = group.dataset.scope !== ruleScope;
+}
+
+async function saveMailRules(scope, values, options = {}) {
+  const result = await api('/api/v1/ui/rules/'+scope+'/emails', {method:'POST', body:{values, ...options}});
+  if (options.preview == null) {
+    await afterRulesChanged();
+    toast(tr("Правила почты сохранены · {{0}}", [SCOPE_TITLES[scope]]));
+  }
+  return result;
+}
+
+function mailPanel(set) {
+  const values = h("textarea", {rows:4, spellcheck:false, placeholder:"@example.net\nalerts@example.org"});
+  const sample = h("textarea", {rows:2, spellcheck:false}, "monitor@example.net, alerts@example.org");
+  const mandatory = h("input",{type:"checkbox"});
+  const preview = h("output",{class:"mono","aria-live":"polite"});
+  const panel = h("fieldset", {class:"domain-editor mail-editor"});
+  async function submit(test) {
+    const list = values.value.split(/[\s,;]+/).filter(Boolean);
+    const options = {revision:set.revision, enforced:mandatory.checked};
+    if (test) options.preview = sample.value;
+    panel.disabled = true;
+    try {
+      const result = await saveMailRules(set.scope,list,options);
+      if (test) preview.textContent = result.text;
+      else values.value = "";
+    } catch (e) {
+      if (e.messageKey === "invalid_email_rule") preview.textContent = tr("Укажите до 1000 адресов или доменов с @, по одному в строке.");
+      else throw e;
+    } finally { panel.disabled = false; }
+  }
+  const list = h("ul", {class:"scope-domain-list"});
+  for (const [offset,rule] of (set.file.rule || []).entries()) {
+    if (rule.match_type !== "email") continue;
+    const index = set.rule_indices[offset];
+    list.append(h("li", {}, h("code", {class:"domain-name"},rule.value),
+      rule.enforced ? h("small",{},tr("Запрет переопределения")) : null,
+      workButton(rule.disabled ? "Включить" : "Отключить",async () => {
+        await api("/api/v1/ui/rules/audit", {method:"PUT",body:{scope:set.scope,indices:[index],revision:set.revision,disabled:!rule.disabled}});
+        await afterRulesChanged();
+      }), workButton("Удалить",()=>confirmRuleDelete(set,index,rule.value))));
+  }
+  panel.append(h("p",{class:"hint"},tr("Укажите адрес или @домен в каждой строке. Правило скрывает адрес целиком. Поддомены и сайты не затрагиваются.")),
+    h("label",{class:"field"},tr("Адреса и домены"),values),
+    h("label",{class:"check",hidden:set.scope!=="global"},mandatory,tr("Запрет переопределения")),
+    h("label",{class:"field"},tr("Текст для проверки"),sample),
+    h("div",{class:"decision-actions"},workButton("Проверить",()=>submit(true),"secondary"),
+      workButton("Добавить правила",()=>submit(false),"primary")),preview,list);
+  values.oninput = sample.oninput = () => { preview.textContent = ""; };
+  return panel;
 }
 
 function normalizeDomain(value) {

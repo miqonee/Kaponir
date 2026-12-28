@@ -802,6 +802,45 @@ impl kaponir_proxy::Control for HomeControl {
         self.home.add_rule(scope, rule).map(|_| ())
     }
 
+    fn append_email_rules(&self, scope: Scope, rules: Vec<Rule>) -> Result<()> {
+        use kaponir_core::{mail::selector, rules::MatchType};
+        #[derive(Serialize)]
+        struct Batch {
+            rule: Vec<Rule>,
+        }
+        let path = self.home.rules_path(scope);
+        let original = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let file = RuleFile::parse(&original).map_err(|e| anyhow!("{e}"))?;
+        let mut saved: std::collections::HashSet<_> = file
+            .rules
+            .iter()
+            .filter(|r| r.match_type == MatchType::Email && !r.disabled)
+            .filter_map(|r| Some((selector(r.value.as_deref()?)?, r.enforced)))
+            .collect();
+        let rule: Vec<_> = rules
+            .into_iter()
+            .filter(|r| saved.insert((r.value.clone().unwrap_or_default(), r.enforced)))
+            .collect();
+        if rule.is_empty() {
+            return Ok(());
+        }
+        let updated = format!("{original}\n{}", toml::to_string(&Batch { rule })?);
+        let file = RuleFile::parse(&updated).map_err(|e| anyhow!("{e}"))?;
+        let mut sets = self.home.load_rules()?;
+        sets.retain(|set| set.scope != scope);
+        sets.push(ScopedRules { scope, file });
+        self.home
+            .build_engine_with_rules(&self.home.load_config()?, &sets)?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        save_domain_rule_file(&path, &original, &updated)
+    }
+
     fn remove_rule(&self, scope: Scope, index: usize) -> Result<Rule> {
         self.home.remove_rule(scope, index)
     }

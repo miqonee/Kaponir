@@ -45,7 +45,11 @@ fn pending_key(value: &Value) -> Option<blake3::Hash> {
 }
 
 impl Cache {
-    pub(crate) fn rules(&self, sets: Vec<crate::RuleSet>) -> anyhow::Result<Arc<ActiveRules>> {
+    pub(crate) fn rules(
+        &self,
+        sets: Vec<crate::RuleSet>,
+        codec: &kaponir_core::TokenCodec,
+    ) -> anyhow::Result<Arc<ActiveRules>> {
         let revisions = sets
             .iter()
             .map(|set| Ok((set.scope, set.revision()?)))
@@ -53,10 +57,11 @@ impl Cache {
         let mut current = self.rules.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = &*current
             && revisions == hit.revisions
+            && codec.prefix() == hit.rules.prefix()
         {
             return Ok(hit.rules.clone());
         }
-        let rules = Arc::new(ActiveRules::new(sets)?);
+        let rules = Arc::new(ActiveRules::with_codec(sets, codec)?);
         *current = Some(Compiled {
             revisions,
             rules: rules.clone(),

@@ -578,6 +578,7 @@
         <output id="review-match-count"></output>
       </div>
       <div class="finding-view-tools">
+        <label class="check"><input type="checkbox" checked id="review-compact"> <span data-i18n="Свернуть повторы">Свернуть повторы</span></label>
         <button class="ghost" id="review-groups" aria-pressed="false" data-i18n="Группировать">Группировать</button>
         <button type="button" id="review-actions-toggle" aria-label="Действия с выборкой" data-i18n-aria-label="Действия с выборкой" aria-expanded="false" aria-controls="review-actions"><span class="batch-full" data-i18n="Действия с выборкой">Действия с выборкой</span><span class="batch-short" data-i18n="Действия">Действия</span><svg aria-hidden="true"><use href="#i-chevron"></use></svg></button>
       </div>
@@ -648,6 +649,7 @@
       <div class="scope-tabs" id="rule-sections" role="tablist" focusgroup="tablist nomemory" aria-labelledby="rule-scope-title">
         <button type="button" id="scope-rules-tab" role="tab" aria-selected="true" focusgroupstart data-section="rules" data-i18n="Правила">Правила</button>
         <button type="button" id="scope-domains-tab" role="tab" aria-selected="false" tabindex="-1" data-section="domains" data-i18n="Правила доменов">Правила доменов</button>
+        <button type="button" id="scope-mail-tab" role="tab" aria-selected="false" tabindex="-1" data-section="mail" data-i18n="Почта">Почта</button>
       </div>
       <section id="scope-rules" role="tabpanel" aria-labelledby="scope-rules-tab">
         <search class="rules-controls" id="rule-filters" aria-label="Поиск правил" data-i18n-aria-label="Поиск правил">
@@ -683,6 +685,7 @@
           <div id="rules-empty" class="empty-state" hidden><strong></strong><div id="rules-other-matches"></div></div>
         </div>
       </section>
+      <section id="scope-mail" role="tabpanel" aria-labelledby="scope-mail-tab" hidden></section>
       <section id="scope-domains" role="tabpanel" aria-labelledby="scope-domains-tab" hidden>
         <p class="hint domain-description" data-i18n="Домен маскируется целиком, включая зону. Вложенные поддомены маскируются отдельно.">Домен маскируется целиком, включая зону. Вложенные поддомены маскируются отдельно.</p>
         <div id="rules-domains"></div>

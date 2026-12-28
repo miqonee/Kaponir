@@ -397,6 +397,9 @@ enum RuleCmd {
         keep: bool,
         #[arg(long)]
         case_sensitive: bool,
+        /// Скрывать целые адреса по --value (ящик или @домен без поддоменов).
+        #[arg(long, requires="value", conflicts_with_all=["keep","case_sensitive","strategy","category"])]
+        email: bool,
         /// Только для global: нельзя перекрыть.
         #[arg(long)]
         enforced: bool,
@@ -1339,6 +1342,7 @@ fn rule(home: &Home, action: RuleCmd) -> Result<ExitCode> {
             regex,
             keep,
             case_sensitive,
+            email,
             enforced,
             strategy,
             category,
@@ -1351,8 +1355,15 @@ fn rule(home: &Home, action: RuleCmd) -> Result<ExitCode> {
                 bail!("--enforced applies only to --scope global");
             }
             let rule = Rule {
+                match_type: if email {
+                    kaponir_core::rules::MatchType::Email
+                } else {
+                    Default::default()
+                },
                 id: String::new(),
-                kind: if keep {
+                kind: if email {
+                    "EMAIL".into()
+                } else if keep {
                     "KEEP".into()
                 } else {
                     kind.to_ascii_uppercase()
@@ -1396,7 +1407,13 @@ fn rule(home: &Home, action: RuleCmd) -> Result<ExitCode> {
                     let pattern = r
                         .value
                         .as_ref()
-                        .map(|v| format!("value `{v}`"))
+                        .map(|v| {
+                            if r.match_type == kaponir_core::rules::MatchType::Email {
+                                format!("email `{v}`")
+                            } else {
+                                format!("value `{v}`")
+                            }
+                        })
                         .or_else(|| r.template.as_ref().map(|t| format!("template `{t}`")))
                         .or_else(|| r.regex.as_ref().map(|x| format!("regex `{x}`")))
                         .unwrap_or_default();

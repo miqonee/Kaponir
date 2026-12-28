@@ -8,6 +8,7 @@ use kaponir_recognizers::RulesRecognizer;
 use serde_json::{Value, json};
 
 pub(crate) struct ActiveRules {
+    codec: kaponir_core::TokenCodec,
     effect_dist_paths: bool,
     public_files: std::collections::HashMap<&'static str, PublicPack>,
     domains: std::collections::HashMap<String, Value>,
@@ -50,6 +51,12 @@ pub(super) fn detector_context(
 
 impl ActiveRules {
     pub(crate) fn new(sets: Vec<RuleSet>) -> anyhow::Result<Self> {
+        Self::with_codec(sets, &kaponir_core::TokenCodec::default())
+    }
+    pub(crate) fn with_codec(
+        sets: Vec<RuleSet>,
+        codec: &kaponir_core::TokenCodec,
+    ) -> anyhow::Result<Self> {
         let mut rules = Vec::new();
         let mut scoped = Vec::with_capacity(sets.len());
         let effect_dist_paths =
@@ -78,7 +85,8 @@ impl ActiveRules {
             {
                 let descriptor = json!({
                     "id": rule.id, "scope": set.scope, "index": index,
-                    "action": rule.action, "kind": rule.kind, "literal": rule.value.is_some(),
+                    "action": rule.action, "kind": rule.kind, "match_type": rule.match_type,
+                    "literal": rule.value.is_some() && rule.match_type==kaponir_core::rules::MatchType::Literal,
                     "path_prefix": rule.directory_prefix(set.scope), "value": rule.value
                 });
                 if let Some(host) = rule.domain_host() {
@@ -94,6 +102,7 @@ impl ActiveRules {
             });
         }
         Ok(Self {
+            codec: codec.clone(),
             effect_dist_paths,
             public_files,
             domains,
@@ -129,7 +138,10 @@ impl ActiveRules {
         let mut candidates = Vec::new();
         self.matcher.analyze(
             &Input::text(text),
-            &AnalyzeCtx::new(&Lexicon::default()),
+            &AnalyzeCtx {
+                codec: &self.codec,
+                ..AnalyzeCtx::new(&Lexicon::default())
+            },
             &mut candidates,
         );
         candidates.retain(|c| {
@@ -341,7 +353,64 @@ impl ActiveRules {
         None
     }
 
+    pub(crate) fn prefix(&self) -> &str {
+        self.codec.prefix()
+    }
+
+    // A projectable row still has its original identity and immutable source.
+    // Aggregated journal excerpts and ambiguous legacy anchors cannot prove
+    // that every occurrence was part of the same address.
+    fn structural_target(&self, item: &mut Value) {
+        use kaponir_core::mail::{Field, Target};
+        if !matches!(item["state"].as_str(), Some("open" | "pending"))
+            || item["protected"] == true
+            || !item["review_evidence"].is_null()
+            || item["origin"] == "detector" && item["count"] != 1
+        {
+            return;
+        }
+        let text = item["context"]
+            .as_str()
+            .or(item["quote"].as_str())
+            .unwrap_or_default();
+        let kind = item["kind"].as_str().unwrap_or_default();
+        let value = item["value"].as_str().unwrap_or_default();
+        let Ok([a, b]) = serde_json::from_value::<[usize; 2]>(item["context_span"].clone()) else {
+            return;
+        };
+        if text.get(a..b) != Some(value) {
+            return;
+        }
+        match Field::new(text, &self.codec).target(a, b, kind) {
+            Target::Tokenized => {
+                item["state"] = json!("covered");
+                item["structure"] = json!("tokenized");
+            }
+            Target::Email(range) if range.start != a || range.end != b || kind != "EMAIL" => {
+                // A clipped preview must not broaden a disposition to a different address.
+                let window = if item["origin"] == "detector" { 60 } else { 96 };
+                if (range.start == 0 && a >= window)
+                    || (range.end == text.len() && text.len() - b >= window.saturating_sub(3))
+                {
+                    return;
+                }
+                let address = text[range.clone()].to_owned();
+                item["original_component"] = json!({"value":item["value"],"kind":item["kind"],"context_span":item["context_span"]});
+                item["structure"] = json!("email_component");
+                item["value"] = json!(address);
+                item["kind"] = json!("EMAIL");
+                item["scope"] = json!(kaponir_core::s1::default_scope_for_kind("EMAIL"));
+                item["context_span"] = json!([range.start, range.end]);
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn project(&self, item: &mut Value) {
+        self.structural_target(item);
+        if item["structure"] == "tokenized" {
+            return;
+        }
         let previous_conflict = item["state"] == "conflict" && item["reason"] == "existing_rule";
         let protected = item["protected"] == true || item["kind"] == "SECRET";
         let value = item["value"].as_str().unwrap_or_default();
@@ -402,6 +471,46 @@ mod tests {
             },
             location: String::new(),
         }
+    }
+
+    #[test]
+    fn component_coverage_is_bound_to_the_actual_address() {
+        let active = ActiveRules::new(vec![set(
+            Scope::Personal,
+            vec![Rule {
+                kind: "EMAIL".into(),
+                value: Some("@example.net".into()),
+                match_type: kaponir_core::rules::MatchType::Email,
+                ..Default::default()
+            }],
+        )])
+        .unwrap();
+        let text = "monitor@example.net monitor ANON_PROJ_242@example.net";
+        let row = |a, b, k| json!({"kind":k,"state":"pending","origin":"learning","context":text,"context_span":[a,b],"value":&text[a..b]});
+        let mut user = row(0_usize, 7_usize, "USER");
+        let mut host = row(8, 19, "HOST");
+        let before = crate::dataset::finding_id(&host);
+        let mut separate = row(20, 27, "USER");
+        let mut mixed = row(28, text.len(), "EMAIL");
+        for item in [&mut user, &mut host, &mut separate, &mut mixed] {
+            active.project(item);
+        }
+        assert_eq!(crate::dataset::finding_id(&host), before);
+        for i in [user, host] {
+            assert_eq!(i["value"], "monitor@example.net");
+            assert_eq!(i["state"], "covered");
+            assert_eq!(i["document_rule"]["match_type"], "email");
+        }
+        assert_eq!(separate["state"], "pending");
+        assert_eq!(mixed["structure"], "tokenized");
+        let mut ambiguous = row(0, 7, "USER");
+        ambiguous["context_span"] = Value::Null;
+        active.project(&mut ambiguous);
+        assert!(ambiguous["structure"].is_null());
+        let mut kept = row(8, 19, "HOST");
+        kept["state"] = json!("kept");
+        active.project(&mut kept);
+        assert_eq!(kept["value"], "example.net");
     }
 
     #[test]

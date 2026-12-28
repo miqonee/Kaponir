@@ -53,6 +53,7 @@ pub(super) fn group(rows: Vec<Value>) -> Vec<Value> {
     let mut buckets: HashMap<(Scope, String), Vec<usize>> = HashMap::new();
     for (index, item) in rows.iter().enumerate() {
         if item["kind"] == "PATH"
+            && item["folder_group"].is_null()
             && item["repeat_review"] != "requires_review"
             && item["protected"] != true
             && item["path_suffix"] != true

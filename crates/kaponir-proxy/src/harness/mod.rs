@@ -66,6 +66,51 @@ pub(crate) struct Outcome {
     pub incomplete: bool,
 }
 
+impl Outcome {
+    /// Resolve structure after validating the frozen runtime response. A
+    /// promoted fragment is never a confirmation for a larger occurrence.
+    pub(crate) fn normalized(
+        self,
+        events: &Events,
+        codec: &kaponir_core::TokenCodec,
+    ) -> Result<Self> {
+        for h in self.masks.iter().chain(&self.review) {
+            h.text(events)?;
+        }
+        let hits = self
+            .masks
+            .into_iter()
+            .map(|h| (h, true))
+            .chain(self.review.into_iter().map(|h| (h, false)))
+            .map(|(h, confirmed)| kaponir_core::mail::Observation {
+                event: h.e,
+                start: h.a,
+                end: h.b,
+                kind: h.k,
+                confirmed,
+            });
+        let mut out = Self {
+            masks: vec![],
+            review: vec![],
+            incomplete: self.incomplete,
+        };
+        for h in kaponir_core::mail::normalize(events, hits, codec) {
+            let dst = if h.confirmed {
+                &mut out.masks
+            } else {
+                &mut out.review
+            };
+            dst.push(Hit {
+                e: h.event,
+                a: h.start,
+                b: h.end,
+                k: h.kind,
+            });
+        }
+        Ok(out)
+    }
+}
+
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Step {

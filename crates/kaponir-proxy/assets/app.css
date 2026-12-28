@@ -1440,7 +1440,7 @@ body:has(#tab-review:not([hidden]) #review-selection:not([hidden])) .toast {top:
 .rule-sample mark { background:var(--surface-emphasis); color:var(--text-primary); text-decoration:underline; text-decoration-color:var(--action-primary); }
 @media(max-width:600px) { .pack-switch { min-height:44px; } .pack-card summary { padding-block:6px; } }
 
-#scope-domains { padding:var(--space-4) var(--space-5) var(--space-5); }
+#scope-mail, #scope-domains { padding:var(--space-4) var(--space-5) var(--space-5); }
 .domain-description { margin:0 0 14px; }
 .domain-editor { display:grid; gap:var(--space-4); min-width:0; margin:0; padding:0; border:0; }
 .domain-editor > p, .domain-editor .domain-preview { margin:0; }
@@ -1493,7 +1493,7 @@ body:has(#tab-review:not([hidden]) #review-selection:not([hidden])) .toast {top:
   .scope-picker { grid-template-columns:repeat(3,minmax(0,1fr)); }
 }
 @media (max-width: 680px) {
-  .rules-controls, .rules-dialog form, #scope-domains { padding:14px; }
+  .rules-controls, .rules-dialog form, #scope-mail, #scope-domains { padding:14px; }
   .rule-form-grid { grid-template-columns:minmax(0,1fr); gap:var(--space-3); }
   .rule-group-header { padding-inline:14px; }
   .scope-picker input + span { height:100%; padding:7px; }
@@ -2440,3 +2440,15 @@ button.inline-decision { display:inline; border:0; border-radius:0; min-height:0
   .connect-targets button span { grid-column:2; font-weight:400; }
   .connect-targets button:hover { background:var(--surface-selected); border-color:var(--action-primary); }
 }
+
+.mail-editor .decision-actions { margin-top: 0; gap: var(--space-2); }
+.mail-editor output:empty, .mail-editor ul:empty { display: none; }
+.mail-editor .scope-domain-list li { flex-wrap: wrap; padding-inline-end: var(--space-2); }
+.mail-editor .scope-domain-list code:hover { color: inherit; text-decoration: none; }
+@media (max-width: 480px) {
+  .scope-tabs { gap: 0; padding-inline: var(--space-1); }
+  .scope-tabs button { padding-inline: var(--space-2); }
+}
+.mail-editor textarea { width: 100%; resize: vertical; font: inherit; }
+.mail-editor output { white-space: pre-wrap; overflow-wrap: anywhere; }
+.mail-editor .domain-name { flex: 1; overflow-wrap: anywhere; }

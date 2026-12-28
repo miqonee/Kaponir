@@ -6,6 +6,7 @@ pub(super) struct Page {
     pub pending: usize,
     pub total: usize,
     pub model_count: usize,
+    pub record_count: usize,
     pub snapshot: Option<String>,
     pub offset: usize,
     pub page: Vec<Value>,
@@ -34,7 +35,8 @@ pub(super) fn pin(
 }
 pub(super) fn recent_history(q: &Filters) -> bool {
     let empty = |v: &Option<String>| v.as_deref().unwrap_or_default().is_empty();
-    q.status.as_deref() == Some("history")
+    q.compact != Some(true)
+        && q.status.as_deref() == Some("history")
         && matches!(q.sort.as_deref(), None | Some("" | "recent"))
         && matches!(q.source.as_deref(), None | Some("all"))
         && empty(&q.q)
@@ -82,6 +84,7 @@ pub(super) fn history(st: &Shared, q: &Filters, limit: usize) -> anyhow::Result<
         pending,
         total,
         model_count: total,
+        record_count: total,
         snapshot,
         offset,
         page,

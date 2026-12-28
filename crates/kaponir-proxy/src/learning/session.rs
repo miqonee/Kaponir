@@ -281,7 +281,7 @@ pub(super) async fn process(st: &Shared, job: &mut Job, s: &Settings) -> anyhow:
                 })
                 .await??;
             }
-            Step::Result(out) => break out,
+            Step::Result(out) => break out.normalized(&events, st.engine().codec())?,
         }
     };
     report_progress(
