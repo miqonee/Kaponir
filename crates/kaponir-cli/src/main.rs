@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 use kaponir_cli::{Config, Home, build_engine, format_from_path, load_packs};
-use kaponir_core::rules::{Rule, RuleAction, RuleFile};
+use kaponir_core::rules::{Rule, RuleAction};
 use kaponir_core::{Category, Escape, Format, Input, MaskOptions, Principal, Scope, Strategy};
 use kaponir_vault::{JournalRow, SqliteVault};
 use serde::de::DeserializeOwned;
@@ -783,11 +783,8 @@ fn discover(home: &Home, args: &DiscoverArgs) -> Result<ExitCode> {
             );
         }
     }
-    for rule in rules {
-        home.add_rule(args.scope, rule)?;
-    }
-    if !domains.is_empty() {
-        add_domains(home, args.scope, &domains)?;
+    if !rules.is_empty() || !domains.is_empty() {
+        home.extend_rules(args.scope, rules, &domains)?;
     }
     if args.remember || !args.select.is_empty() || !args.reject.is_empty() {
         kaponir_proxy::discovery::save(&vault, &profile)?;
@@ -1014,6 +1011,7 @@ fn review(home: &Home, action: Option<ReviewCmd>, list: ReviewList) -> Result<Ex
         ReviewCmd::Mask { sel, kind, scope } => {
             let rows = select(&vault, &sel)?;
             let mut masks = Vec::new();
+            let mut domains = Vec::new();
             for row in &rows {
                 let rule = row.mask_rule(kind.as_deref());
                 let domain =
@@ -1024,15 +1022,14 @@ fn review(home: &Home, action: Option<ReviewCmd>, list: ReviewList) -> Result<Ex
                     } else {
                         None
                     };
-                masks.push((row, rule, domain));
-            }
-            for (r, rule, domain) in masks {
-                let p = if let Some(host) = domain {
-                    add_domains(home, scope, &[host.to_ascii_lowercase()])?;
-                    home.rules_path(scope)
+                if let Some(host) = domain {
+                    domains.push(host.to_ascii_lowercase());
                 } else {
-                    home.append_rule(scope, rule)?
-                };
+                    masks.push(rule);
+                }
+            }
+            let p = home.extend_rules(scope, masks, &domains)?;
+            for r in &rows {
                 vault.set_journal_status(r.id, "masked")?;
                 eprintln!("#{}: always mask `{}` → {}", r.id, r.value, p.display());
             }
@@ -1040,8 +1037,8 @@ fn review(home: &Home, action: Option<ReviewCmd>, list: ReviewList) -> Result<Ex
         }
         ReviewCmd::Keep { sel, scope } => {
             let rows = select(&vault, &sel)?;
+            let p = home.extend_rules(scope, rows.iter().map(|r| r.keep_rule()).collect(), &[])?;
             for r in &rows {
-                let p = home.append_rule(scope, r.keep_rule())?;
                 vault.set_journal_status(r.id, "kept")?;
                 eprintln!("#{}: never mask `{}` → {}", r.id, r.value, p.display());
             }
@@ -1321,13 +1318,7 @@ fn review_list(vault: &SqliteVault, list: &ReviewList) -> Result<ExitCode> {
 // ---------- rules ----------
 
 fn add_domains(home: &Home, scope: Scope, domains: &[String]) -> Result<()> {
-    let p = home.rules_path(scope);
-    let existing = std::fs::read_to_string(&p).unwrap_or_default();
-    let current = RuleFile::parse(&existing)
-        .map_err(|e| anyhow!("{}: {e}", p.display()))?
-        .corp
-        .domains;
-    home.set_corp_domains(scope, &[current, domains.to_vec()].concat())?;
+    let p = home.extend_rules(scope, Vec::new(), domains)?;
     eprintln!("corp domains → {}", p.display());
     Ok(())
 }
@@ -1799,6 +1790,7 @@ fn setup_wizard(home: &Home, language: &str, without_dataset: bool) -> Result<()
     }
     let sets = home.load_rules()?;
     let existing = sets.iter().find(|s| s.scope == Scope::Personal);
+    let mut rules = Vec::new();
     for rule in plan.rules {
         if !existing.is_some_and(|s| {
             s.file.rules.iter().any(|r| {
@@ -1810,11 +1802,11 @@ fn setup_wizard(home: &Home, language: &str, without_dataset: bool) -> Result<()
                         .is_some_and(|(a, b)| a.to_lowercase() == b.to_lowercase())
             })
         }) {
-            home.add_rule(Scope::Personal, rule)?;
+            rules.push(rule);
         }
     }
-    if !plan.domains.is_empty() {
-        add_domains(home, Scope::Personal, &plan.domains)?;
+    if !rules.is_empty() || !plan.domains.is_empty() {
+        home.extend_rules(Scope::Personal, rules, &plan.domains)?;
     }
     if !without_dataset {
         let vault = open_vault(home)?;

@@ -3482,8 +3482,7 @@ fn apply_effect(
                 {
                     rule.id = format!("review-{row_id}-{}", random_id().map_err(internal)?);
                 }
-                ctl.add_rule(scope, rule.clone()).map_err(internal)?;
-                st.reload_rules(ctl.as_ref()).map_err(internal)?;
+                st.add_rule_locked(scope, rule.clone()).map_err(internal)?;
                 decision = Some(
                     json!({"action":action,"kind":kind,"scope":scope,"rule_id":rule.id,"rule":rule,"created":now_ms()}),
                 );
@@ -3512,12 +3511,8 @@ fn apply_effect(
                             {
                                 return Err(bad("rule_was_edited"));
                             }
-                            let revision = blake3::hash(
-                                &serde_json::to_vec(&set.file).map_err(|e| internal(e.into()))?,
-                            )
-                            .to_hex()
-                            .to_string();
-                            ctl.set_rule_disabled(set.scope, index, &revision, true)
+                            let revision = set.revision().map_err(internal)?;
+                            st.set_rule_disabled_locked(set.scope, index, &revision, true)
                                 .map_err(internal)?;
                             found = true;
                         }
@@ -3526,7 +3521,6 @@ fn apply_effect(
                 if !found {
                     return Err(bad("rule_was_edited"));
                 }
-                st.reload_rules(ctl.as_ref()).map_err(internal)?;
             }
             "open"
         }

@@ -215,12 +215,7 @@ pub(super) fn apply_directory(
             return Err(bad("rule_was_edited"));
         }
         if old.disabled {
-            disabled = Some((
-                index,
-                blake3::hash(&serde_json::to_vec(&set.file).map_err(|e| internal(e.into()))?)
-                    .to_hex()
-                    .to_string(),
-            ));
+            disabled = Some((index, set.revision().map_err(internal)?));
             set.file.rules[index].disabled = false;
         } else {
             existing = true;
@@ -253,12 +248,13 @@ pub(super) fn apply_directory(
         projected.push(row);
     }
     if let Some((i, rev)) = disabled {
-        ctl.set_rule_disabled(target_scope, i, &rev, false)
+        st.set_rule_disabled_locked(target_scope, i, &rev, false)
             .map_err(internal)?;
     } else if !existing {
-        ctl.add_rule(target_scope, rule).map_err(internal)?;
+        st.add_rule_locked(target_scope, rule).map_err(internal)?;
+    } else {
+        st.reload_rules(ctl.as_ref()).map_err(internal)?;
     }
-    st.replace_engine(ctl.build_engine().map_err(internal)?);
     let applied_rule = projected.first().map(|row| &row["document_rule"]);
     let mut result =
         json!({"ok":true,"state":"covered","already_covered":existing,"rule":applied_rule});

@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::server::{ApiError, authorized, error, internal};
 use crate::state::RuleEditError;
-use crate::{RuleEditFields, RulePattern, Shared};
+use crate::{RuleChange, RuleEditFields, RulePattern, Shared};
 
 const INDEX: &str = include_str!("../assets/index.html");
 static INDEX_WITHOUT_DATASET: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -964,73 +964,69 @@ async fn apply_discover(
     // Client supplies IDs, never values, scores or training labels. Applying does not call S1.
     let fresh = (!req.saved).then(|| kaponir_core::discover::analyze(&st.engine(), &req.documents));
     let _guard = st.rule_changes.lock().await;
-    let applied = st
-        .with_vault(|_, v| {
-            crate::discovery::update(v, |profile| {
-                let report = fresh.as_ref().cloned().unwrap_or_else(|| profile.report());
-                profile
-                    .decide(&report, &req.ids, req.action == DiscoverAction::Mask)
-                    .map_err(anyhow::Error::msg)?;
-                if req.action == DiscoverAction::Mask {
-                    let ctl = control(&st).map_err(|_| anyhow::anyhow!("rules are read-only"))?;
-                    let file = ctl
-                        .rules()?
-                        .into_iter()
-                        .find(|s| s.scope == req.scope)
-                        .map(|s| s.file)
-                        .unwrap_or_default();
-                    let existing = file
-                        .rules
-                        .into_iter()
-                        .map(|r| (r.id.clone(), r))
-                        .collect::<std::collections::HashMap<_, _>>();
-                    let mut domains = file.corp.domains;
-                    let before = domains.len();
-                    let mut additions = Vec::new();
-                    for suggestion in
-                        kaponir_core::discover::selected_suggestions(&report, &req.ids)
-                            .map_err(anyhow::Error::msg)?
-                    {
-                        if let Some(host) = suggestion.mask_domain().map_err(anyhow::Error::msg)? {
-                            if !domains
-                                .iter()
-                                .any(|d| d.trim_matches('.').eq_ignore_ascii_case(&host))
-                            {
-                                domains.push(host);
-                            }
-                            continue;
-                        }
-                        let mut rule = suggestion.mask_rule();
-                        rule.id = format!("discovery-{}-{}", req.scope, suggestion.id);
-                        if let Some(old) = existing.get(&rule.id) {
-                            anyhow::ensure!(
-                                serde_json::to_value(old)? == serde_json::to_value(&rule)?,
-                                "rule_was_edited"
-                            );
-                        } else {
-                            additions.push(rule);
-                        }
+    // The profile is saved under the vault lock. Defer the engine swap until
+    // after that lock is released, even if the subsequent profile save failed.
+    let mut committed = None;
+    let applied = st.with_vault(|_, v| {
+        crate::discovery::update(v, |profile| {
+            let report = fresh.as_ref().cloned().unwrap_or_else(|| profile.report());
+            profile
+                .decide(&report, &req.ids, req.action == DiscoverAction::Mask)
+                .map_err(anyhow::Error::msg)?;
+            if req.action == DiscoverAction::Mask {
+                let ctl = control(&st).map_err(|_| anyhow::anyhow!("rules are read-only"))?;
+                let set = ctl.rules()?.into_iter().find(|s| s.scope == req.scope);
+                let revision = set.as_ref().map(crate::RuleSet::revision).transpose()?;
+                let file = set.map(|s| s.file).unwrap_or_default();
+                let existing = file
+                    .rules
+                    .into_iter()
+                    .map(|r| (r.id.clone(), r))
+                    .collect::<std::collections::HashMap<_, _>>();
+                let mut domains = Vec::new();
+                let mut additions = Vec::new();
+                for suggestion in kaponir_core::discover::selected_suggestions(&report, &req.ids)
+                    .map_err(anyhow::Error::msg)?
+                {
+                    if let Some(host) = suggestion.mask_domain().map_err(anyhow::Error::msg)? {
+                        domains.push(host);
+                        continue;
                     }
-                    for rule in additions {
-                        ctl.add_rule(req.scope, rule)?;
+                    let mut rule = suggestion.mask_rule();
+                    rule.id = format!("discovery-{}-{}", req.scope, suggestion.id);
+                    if let Some(old) = existing.get(&rule.id) {
+                        anyhow::ensure!(
+                            serde_json::to_value(old)? == serde_json::to_value(&rule)?,
+                            "rule_was_edited"
+                        );
+                    } else {
+                        additions.push(rule);
                     }
-                    if domains.len() != before {
-                        ctl.set_corp_domains(req.scope, &domains)?;
-                    }
-                } else {
-                    let mut selected = report;
-                    selected.suggestions.retain(|s| req.ids.contains(&s.id));
-                    crate::learning::reject_document_findings(v, &selected)?;
                 }
-                Ok(req.ids.len())
-            })
+                if !additions.is_empty() || !domains.is_empty() {
+                    committed = Some(ctl.edit_rules(
+                        req.scope,
+                        revision.as_deref(),
+                        RuleChange::Extend {
+                            rules: additions,
+                            domains: &domains,
+                        },
+                    )?);
+                }
+            } else {
+                let mut selected = report;
+                selected.suggestions.retain(|s| req.ids.contains(&s.id));
+                crate::learning::reject_document_findings(v, &selected)?;
+            }
+            Ok(req.ids.len())
         })
-        .map_err(bad)?;
+    });
+    if let Some(engine) = committed {
+        st.replace_engine(engine);
+    }
+    let applied = applied.map_err(bad)?;
     if applied > 0 && req.action == DiscoverAction::Mask {
-        if let Ok(ctl) = control(&st) {
-            let _ = ctl.auto_train_s1();
-        }
-        reload(&st)?;
+        st.train_after_rules();
     }
     let report = if req.saved {
         st.with_vault(|_, v| Ok(crate::discovery::load(v)?.report()))
@@ -1415,7 +1411,8 @@ async fn decide(
     }
     let (status, rules_changed) = match req.action {
         Decision::Mask | Decision::Keep => {
-            let ctl = control(&st)?;
+            control(&st)?;
+            let mut rules = Vec::new();
             // Одно правило на значение: одинаковые значения в разных записях не дублируются.
             let mut seen = std::collections::HashSet::new();
             for r in &rows {
@@ -1433,8 +1430,19 @@ async fn decide(
                     } else {
                         r.keep_rule()
                     };
-                    ctl.add_rule(req.scope, rule).map_err(bad)?;
+                    rules.push(rule);
                 }
+            }
+            if !rules.is_empty() {
+                st.publish_rules(
+                    req.scope,
+                    None,
+                    RuleChange::Extend {
+                        rules,
+                        domains: &[],
+                    },
+                )
+                .map_err(rule_edit_error)?;
             }
             (
                 if req.action == Decision::Mask {
@@ -1455,10 +1463,7 @@ async fn decide(
     })
     .map_err(internal)?;
     if rules_changed {
-        if let Ok(ctl) = control(&st) {
-            let _ = ctl.auto_train_s1();
-        }
-        reload(&st)?;
+        st.train_after_rules();
     }
     Ok(Json(json!({"closed": rows.len(), "status": status})).into_response())
 }
@@ -1546,7 +1551,7 @@ async fn auto_review(
     let mut auto_saved = 0usize;
     let mut seen_values = std::collections::HashSet::new();
     let threshold = req.auto_save_threshold.clamp(0.5, 0.99);
-    let ctl = control(&st).ok();
+    let writable = st.control.is_some();
 
     for (r, cls) in rows.iter().zip(classifications) {
         let mut saved_this = false;
@@ -1554,18 +1559,19 @@ async fn auto_review(
             && cls.source != "heuristic"
             && cls.confidence.is_finite()
             && cls.confidence > threshold
-            && let Some(ctl) = ctl
+            && writable
         {
             if cls.action == RuleAction::Mask && cls.kind.eq_ignore_ascii_case("DOM") {
                 saved_this =
                     crate::review::apply_journal_domain(&st, r.id, cls.scope, true).is_ok();
-            } else if seen_values.insert((cls.scope, r.value.clone())) {
+            } else if !seen_values.contains(&(cls.scope, r.value.clone())) {
                 let rule = if cls.action == RuleAction::Mask {
                     r.mask_rule(Some(&cls.kind))
                 } else {
                     r.keep_rule()
                 };
-                if ctl.add_rule(cls.scope, rule).is_ok() {
+                if st.add_rule_locked(cls.scope, rule).is_ok() {
+                    seen_values.insert((cls.scope, r.value.clone()));
                     saved_this = true;
                 }
             } else {
@@ -1593,10 +1599,7 @@ async fn auto_review(
         }));
     }
     if auto_saved > 0 {
-        if let Some(ctl) = ctl {
-            let _ = ctl.auto_train_s1();
-        }
-        reload(&st)?;
+        st.train_after_rules();
     }
     Ok(Json(json!({
         "items": items,
@@ -1621,7 +1624,6 @@ async fn template(
 ) -> ApiResult {
     authorized(&st, &headers, true)?;
     let _rules = st.rule_changes.lock().await;
-    let ctl = control(&st)?;
     let (re, _) = kaponir_recognizers::rules::compile_template(&req.template)
         .map_err(|e| bad(format!("template: {e}")))?;
     let re = regex::RegexBuilder::new(&format!("^(?:{re})$"))
@@ -1633,7 +1635,8 @@ async fn template(
         note: "kaponir ui template".into(),
         ..Rule::default()
     };
-    ctl.add_rule(req.scope, rule).map_err(bad)?;
+    st.publish_rules(req.scope, None, RuleChange::add(rule))
+        .map_err(rule_edit_error)?;
     let closed = st
         .with_vault(|_, v| {
             let mut n = 0;
@@ -1646,7 +1649,6 @@ async fn template(
             Ok(n)
         })
         .map_err(internal)?;
-    reload(&st)?;
     Ok(Json(json!({"closed": closed})).into_response())
 }
 
@@ -2270,14 +2272,11 @@ async fn setup(
         let ctl = control(&st)?;
         let sets = ctl.rules().map_err(internal)?;
         let existing = sets.iter().find(|s| s.scope == Scope::Personal);
-        let mut domains = existing
-            .map(|s| s.file.corp.domains.clone())
-            .unwrap_or_default();
-        for domain in &plan.domains {
-            if !domains.iter().any(|d| d.eq_ignore_ascii_case(domain)) {
-                domains.push(domain.clone());
-            }
-        }
+        let revision = existing
+            .map(crate::RuleSet::revision)
+            .transpose()
+            .map_err(internal)?;
+        let mut rules = Vec::new();
         for rule in &plan.rules {
             if !existing.is_some_and(|s| {
                 s.file.rules.iter().any(|r| {
@@ -2289,14 +2288,20 @@ async fn setup(
                             .is_some_and(|(a, b)| a.to_lowercase() == b.to_lowercase())
                 })
             }) {
-                ctl.add_rule(Scope::Personal, rule.clone()).map_err(bad)?;
+                rules.push(rule.clone());
             }
         }
-        if !plan.domains.is_empty() {
-            ctl.set_corp_domains(Scope::Personal, &domains)
-                .map_err(bad)?;
+        if !rules.is_empty() || !plan.domains.is_empty() {
+            st.publish_rules(
+                Scope::Personal,
+                revision.as_deref(),
+                RuleChange::Extend {
+                    rules,
+                    domains: &plan.domains,
+                },
+            )
+            .map_err(rule_edit_error)?;
         }
-        reload(&st)?;
     }
     Ok(Json(json!({"plan":plan,"applied":req.apply})).into_response())
 }

@@ -29,35 +29,6 @@ fn array_of<T: Serialize>(items: &[T]) -> Result<toml_edit::Value> {
     Ok(array.into())
 }
 
-fn read_pack_settings(path: &Path) -> Result<Option<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(s) => Ok(Some(s)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
-
-fn persist_pack_settings(path: &Path, original: Option<&str>, updated: &str) -> Result<()> {
-    if let Some(before) = original {
-        if before != updated {
-            check_removal_access(path)?;
-            replace_rule_file(path, before, updated)?;
-        }
-        return Ok(());
-    }
-    if updated.is_empty() {
-        return Ok(());
-    }
-    std::fs::create_dir_all(path.parent().context("missing settings directory")?)?;
-    let tmp = path.with_added_extension(format!("packs-{}.tmp", std::process::id()));
-    write_secret(&tmp, updated)?;
-    // Publish the complete file only if another writer has not created it first.
-    let result = std::fs::hard_link(&tmp, path);
-    let _ = std::fs::remove_file(tmp);
-    result?;
-    Ok(())
-}
-
 impl Home {
     pub(super) fn data_pack_settings(&self) -> Result<Vec<DataPackSetting>> {
         let cfg = self.load_config()?;
@@ -113,7 +84,7 @@ impl Home {
             return self.toggle_public_pack(pack, enabled);
         }
         let path = self.config_path();
-        let original = read_pack_settings(&path)?;
+        let original = rule_files::read(&path)?;
         let text = original.as_deref().unwrap_or("");
         let mut cfg: Config = toml::from_str(text)?;
         let mut doc = text.parse::<toml_edit::DocumentMut>()?;
@@ -142,13 +113,13 @@ impl Home {
             }
         }
         let engine = self.build_engine(&cfg)?;
-        persist_pack_settings(&path, original.as_deref(), &doc.to_string())?;
+        rule_files::publish(&path, original.as_deref(), &doc.to_string())?;
         Ok(engine)
     }
 
     fn toggle_filename_exception(&self, extension: Option<&str>, enabled: bool) -> Result<Engine> {
         let path = self.rules_path(Scope::Global);
-        let original = read_pack_settings(&path)?;
+        let original = rule_files::read(&path)?;
         let mut sets = self.load_rules()?;
         let cfg = self.load_config()?;
         let mut settings = FilenameExceptions::from_sets(sets.iter().map(|s| (s.scope, &s.file)));
@@ -184,13 +155,13 @@ impl Home {
         table.insert("extensions", array_of(&settings.extensions)?);
         doc["filename_exceptions"] = toml_edit::value(table);
         let engine = self.build_engine_with_rules(&cfg, &sets)?;
-        persist_pack_settings(&path, original.as_deref(), &doc.to_string())?;
+        rule_files::publish(&path, original.as_deref(), &doc.to_string())?;
         Ok(engine)
     }
 
     fn toggle_public_pack(&self, pack: PublicPack, enabled: bool) -> Result<Engine> {
         let path = self.rules_path(Scope::Global);
-        let original = read_pack_settings(&path)?;
+        let original = rule_files::read(&path)?;
         let mut sets = self.load_rules()?;
         let current = pack.enabled(sets.iter().map(|s| (s.scope, &s.file)));
         let cfg = self.load_config()?;
@@ -224,7 +195,7 @@ impl Home {
         doc["public_packs"] = toml_edit::value(array_of(&file.public_packs)?);
         doc["disabled_public_packs"] = toml_edit::value(array_of(&file.disabled_public_packs)?);
         let engine = self.build_engine_with_rules(&cfg, &sets)?;
-        persist_pack_settings(&path, original.as_deref(), &doc.to_string())?;
+        rule_files::publish(&path, original.as_deref(), &doc.to_string())?;
         Ok(engine)
     }
 }

@@ -4192,9 +4192,9 @@ fn apply_entry(st: &State, e: &mut Entry, automatic: bool) -> anyhow::Result<()>
             note: format!("kaponir learning: {}", e.id),
             ..Default::default()
         };
-        ctl.add_rule(e.scope, rule)?;
-    }
-    if e.domain.is_none() {
+        st.add_rule_locked(e.scope, rule)?;
+    } else {
+        // Recovery may have found a rule committed before an interruption.
         st.reload_rules(ctl.as_ref())?;
     }
     e.state = "active".into();
@@ -4246,12 +4246,10 @@ fn disable_owned(st: &State, e: &Entry) -> anyhow::Result<()> {
                 set.scope == e.scope && serde_json::to_vec(rule)? == serde_json::to_vec(&expected)?,
                 "rule_was_edited"
             );
-            let revision = digest(&serde_json::to_string(&set.file)?);
-            ctl.set_rule_disabled(set.scope, index, &revision, true)?;
+            return st.set_rule_disabled_locked(set.scope, index, &set.revision()?, true);
         }
     }
-    st.replace_engine(ctl.build_engine()?);
-    Ok(())
+    st.reload_rules(ctl.as_ref())
 }
 fn reconcile_entry(st: &State, e: &mut Entry) -> anyhow::Result<()> {
     let was_applying = e.state == "applying";

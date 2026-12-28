@@ -51,7 +51,7 @@ pub use image_protection::Profile as ImageProtectionProfile;
 pub use image_protection::Settings as ImageProtectionSettings;
 pub use image_protection::UrlMask as ImageProtectionUrlMask;
 pub use server::router;
-pub use state::{Cx, RuleEditError, State};
+pub use state::{Cx, RuleChange, RuleEditError, State};
 pub use stop_phrases::omitted_rule_count as omitted_stop_phrase_count;
 
 pub type Shared = Arc<State>;
@@ -84,7 +84,12 @@ pub struct RuleSet {
 
 impl RuleSet {
     pub(crate) fn revision(&self) -> anyhow::Result<String> {
-        Ok(blake3::hash(&serde_json::to_vec(&self.file)?)
+        Self::file_revision(&self.file)
+    }
+
+    /// The panel and the file-backed control use the same normalized revision.
+    pub fn file_revision(file: &RuleFile) -> anyhow::Result<String> {
+        Ok(blake3::hash(&serde_json::to_vec(file)?)
             .to_hex()
             .to_string())
     }
@@ -141,6 +146,59 @@ pub trait Control: Send + Sync {
     fn add_rule(&self, scope: Scope, rule: Rule) -> anyhow::Result<()>;
     fn append_email_rules(&self, _scope: Scope, _rules: Vec<Rule>) -> anyhow::Result<()> {
         anyhow::bail!("read_only")
+    }
+    /// Return the engine for this edit. File-backed controls must validate the
+    /// entire candidate before committing. The default keeps in-memory adapters
+    /// using the original Control API source-compatible.
+    fn edit_rules(
+        &self,
+        scope: Scope,
+        revision: Option<&str>,
+        change: RuleChange<'_>,
+    ) -> Result<Engine, RuleEditError> {
+        match change {
+            RuleChange::Extend { rules, domains } => {
+                for rule in rules {
+                    self.add_rule(scope, rule)
+                        .map_err(RuleEditError::from_edit)?;
+                }
+                if !domains.is_empty() {
+                    let mut current = self
+                        .rules()
+                        .map_err(RuleEditError::Internal)?
+                        .into_iter()
+                        .find(|s| s.scope == scope)
+                        .map(|s| s.file.corp.domains)
+                        .unwrap_or_default();
+                    for domain in domains {
+                        if !current
+                            .iter()
+                            .any(|d| d.trim_matches('.').eq_ignore_ascii_case(domain))
+                        {
+                            current.push(domain.clone());
+                        }
+                    }
+                    self.set_corp_domains(scope, &current)
+                        .map_err(RuleEditError::from_edit)?;
+                }
+            }
+            RuleChange::Emails(rules) => self
+                .append_email_rules(scope, rules)
+                .map_err(RuleEditError::from_edit)?,
+            RuleChange::Domains(domains) => self
+                .set_corp_domains(scope, domains)
+                .map_err(RuleEditError::from_edit)?,
+            RuleChange::Packs(packs) => self
+                .set_public_packs(scope, packs)
+                .map_err(RuleEditError::from_edit)?,
+            RuleChange::Disabled { indices, disabled } => {
+                let revision = revision
+                    .ok_or_else(|| RuleEditError::Conflict(anyhow::anyhow!("rule_list_changed")))?;
+                self.set_rules_disabled(scope, indices, revision, disabled)
+                    .map_err(RuleEditError::Conflict)?;
+            }
+        }
+        self.build_engine().map_err(RuleEditError::Internal)
     }
     /// Удаляет правило по номеру в контуре (как в `rules()`), возвращает удалённое.
     fn remove_rule(&self, scope: Scope, index: usize) -> anyhow::Result<Rule>;

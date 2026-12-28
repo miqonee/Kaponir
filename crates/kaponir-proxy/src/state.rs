@@ -1,10 +1,8 @@
-//! Общее состояние сервера: движок, vault и сессии. Всё изменяемое лежит под одним мьютексом,
-//! поэтому порядок блокировок не важен. Движок неизменяем; при смене правил он заменяется
-//! целиком, а операции, начатые со старым движком, его же и дорабатывают.
+//! Requests keep a snapshot of the engine. Rule writers take rule_changes before
+//! accessing the vault. The final swap invalidates session caches under inner.
 
 use kaponir_core::{
-    Engine, Escape, Input, Known, MaskOptions, Masked, Principal, Restored, Scope, StreamRestorer,
-    rules::Rule,
+    Engine, Escape, Input, Known, MaskOptions, Masked, Principal, Restored, StreamRestorer,
 };
 use kaponir_vault::SqliteVault;
 use std::collections::hash_map::Entry;
@@ -13,48 +11,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::traffic::{Traffic, Usage};
-use crate::{Control, ProxyConfig, RuleEditFields, RulePattern, RuleSet};
+use crate::{Control, ProxyConfig};
 
-#[derive(Debug)]
-pub enum RuleEditError {
-    ReadOnly,
-    Conflict(anyhow::Error),
-    Internal(anyhow::Error),
-    Edit(anyhow::Error),
-}
-
-impl RuleEditError {
-    pub fn from_edit(err: anyhow::Error) -> Self {
-        if err.to_string() == "rule_list_changed" {
-            Self::Conflict(err)
-        } else {
-            Self::Edit(err)
-        }
-    }
-}
-
-fn check_rule_revision(
-    ctl: &dyn Control,
-    scope: Scope,
-    expected: Option<&str>,
-) -> Result<(), RuleEditError> {
-    if let Some(expected) = expected {
-        let current = ctl
-            .rules()
-            .map_err(RuleEditError::Internal)?
-            .iter()
-            .find(|set| set.scope == scope)
-            .map(RuleSet::revision)
-            .transpose()
-            .map_err(RuleEditError::Internal)?;
-        if current.as_deref() != Some(expected) {
-            return Err(RuleEditError::Conflict(anyhow::anyhow!(
-                "rule_list_changed"
-            )));
-        }
-    }
-    Ok(())
-}
+mod rules;
+pub use rules::{RuleChange, RuleEditError};
 
 struct CachedMask {
     text: String,
@@ -449,115 +409,6 @@ impl State {
 
     pub fn owner(&self) -> &str {
         &self.owner
-    }
-
-    pub(crate) fn reload_rules(&self, ctl: &dyn Control) -> anyhow::Result<()> {
-        self.replace_engine(ctl.build_engine()?);
-        Ok(())
-    }
-
-    async fn edit_rules<T>(
-        &self,
-        change: impl FnOnce(&dyn Control) -> Result<T, RuleEditError>,
-    ) -> Result<T, RuleEditError> {
-        let _rules = self.rule_changes.lock().await;
-        let ctl = self.control.as_deref().ok_or(RuleEditError::ReadOnly)?;
-        let result = change(ctl)?;
-        self.reload_rules(ctl).map_err(RuleEditError::Internal)?;
-        Ok(result)
-    }
-
-    pub(crate) async fn add_rule(&self, scope: Scope, rule: Rule) -> Result<(), RuleEditError> {
-        self.edit_rules(|ctl| ctl.add_rule(scope, rule).map_err(RuleEditError::Edit))
-            .await
-    }
-
-    pub(crate) async fn add_emails(
-        &self,
-        scope: Scope,
-        rules: Vec<Rule>,
-        revision: Option<&str>,
-    ) -> Result<(), RuleEditError> {
-        self.edit_rules(|ctl| {
-            check_rule_revision(ctl, scope, revision)?;
-            ctl.append_email_rules(scope, rules)
-                .map_err(RuleEditError::from_edit)
-        })
-        .await
-    }
-
-    pub(crate) async fn remove_rule(
-        &self,
-        scope: Scope,
-        index: usize,
-        revision: Option<&str>,
-    ) -> Result<Rule, RuleEditError> {
-        let _rules = self.rule_changes.lock().await;
-        let ctl = self.control.as_deref().ok_or(RuleEditError::ReadOnly)?;
-        check_rule_revision(ctl, scope, revision)?;
-        let (removed, engine) = ctl.remove_rule_and_build(scope, index, revision)?;
-        self.replace_engine(engine);
-        Ok(removed)
-    }
-
-    pub(crate) async fn set_corp_domains(
-        &self,
-        scope: Scope,
-        domains: &[String],
-        revision: Option<&str>,
-    ) -> Result<(), RuleEditError> {
-        self.edit_rules(|ctl| {
-            check_rule_revision(ctl, scope, revision)?;
-            ctl.set_corp_domains(scope, domains)
-                .map_err(RuleEditError::Edit)
-        })
-        .await
-    }
-
-    pub(crate) async fn set_public_packs(
-        &self,
-        scope: Scope,
-        packs: &[kaponir_core::rules::PublicPack],
-        revision: &str,
-    ) -> Result<(), RuleEditError> {
-        self.edit_rules(|ctl| {
-            check_rule_revision(ctl, scope, Some(revision))?;
-            ctl.set_public_packs(scope, packs)
-                .map_err(RuleEditError::Edit)
-        })
-        .await
-    }
-
-    pub(crate) async fn set_rules_disabled(
-        &self,
-        scope: Scope,
-        indices: &[usize],
-        revision: &str,
-        disabled: bool,
-    ) -> Result<(), RuleEditError> {
-        self.edit_rules(|ctl| {
-            ctl.set_rules_disabled(scope, indices, revision, disabled)
-                .map_err(RuleEditError::Conflict)
-        })
-        .await
-    }
-
-    pub(crate) async fn update_rule_pattern(
-        &self,
-        scope: Scope,
-        index: usize,
-        revision: &str,
-        pattern: RulePattern,
-        fields: Option<RuleEditFields>,
-    ) -> Result<(), RuleEditError> {
-        let _rules = self.rule_changes.lock().await;
-        let ctl = self.control.as_deref().ok_or(RuleEditError::ReadOnly)?;
-        check_rule_revision(ctl, scope, Some(revision))?;
-        let engine = ctl
-            .update_rule_pattern(scope, index, revision, pattern, fields)
-            .map_err(RuleEditError::from_edit)?;
-        self.replace_engine(engine);
-        Ok(())
     }
 
     /// Новый движок (правила изменились). Кэши замаскированных блоков сбрасываются: история

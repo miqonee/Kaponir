@@ -549,8 +549,8 @@ pub(super) async fn resolve(
 
         // This creates an ordinary exact scoped rule. It never edits, removes or
         // disables the current KEEP. Ambiguous precedence was rejected before writing.
-        ctl.add_rule(req.attempt.scope, rule).map_err(internal)?;
-        st.reload_rules(ctl).map_err(internal)?;
+        st.add_rule_locked(req.attempt.scope, rule)
+            .map_err(internal)?;
         winner = piece
             .covering(
                 super::active_rules(&st).map_err(internal)?.as_ref(),
