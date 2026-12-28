@@ -197,10 +197,10 @@ fn one_scope_is_published_as_a_unit_even_when_the_file_is_new() {
     }
     let saved = fs::read(&path).unwrap();
     let revision =
-        blake3::hash(&serde_json::to_vec(&ctl.home.load_rules().unwrap()[0].file).unwrap())
-            .to_hex()
-            .to_string();
+        kaponir_proxy::RuleSet::file_revision(&ctl.home.load_rules().unwrap()[0].file).unwrap();
     fs::write(ctl.home.config_path(), "[broken").unwrap();
+    assert!(ctl.toggle_pack("public/developer-docs-v1", true).is_err());
+    assert_eq!(fs::read(&path).unwrap(), saved);
     for change in [
         RuleChange::Disabled {
             indices: &[0, 1],

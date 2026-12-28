@@ -669,10 +669,11 @@ impl kaponir_proxy::Control for HomeControl {
                 "rule_list_changed"
             )));
         }
-        self.commit_rules(scope, revision, |original| {
-            Ok((rule_edits::render(scope, original, change)?, ()))
-        })
-        .map(|(_, engine)| engine)
+        self.home
+            .commit_rules(scope, revision, |original| {
+                Ok((rule_edits::render(scope, original, change)?, ()))
+            })
+            .map(|(_, engine)| engine)
     }
 
     fn add_rule(&self, scope: Scope, rule: Rule) -> Result<()> {
@@ -695,7 +696,7 @@ impl kaponir_proxy::Control for HomeControl {
         index: usize,
         revision: Option<&str>,
     ) -> Result<(Rule, Engine), kaponir_proxy::RuleEditError> {
-        self.commit_rules(scope, revision, |original| {
+        self.home.commit_rules(scope, revision, |original| {
             remove_rule_block(original, index)
         })
     }
@@ -708,7 +709,7 @@ impl kaponir_proxy::Control for HomeControl {
         pattern: kaponir_proxy::RulePattern,
         fields: Option<kaponir_proxy::RuleEditFields>,
     ) -> Result<Engine> {
-        let (_, engine) = self.commit_rules(scope, Some(revision), |original| {
+        let (_, engine) = self.home.commit_rules(scope, Some(revision), |original| {
             Ok((rule_edits::pattern(original, index, pattern, fields)?, ()))
         })?;
         Ok(engine)
@@ -754,7 +755,7 @@ impl kaponir_proxy::Control for HomeControl {
         corp: &kaponir_core::rules::CorpSection,
         revision: &str,
     ) -> Result<Engine> {
-        let (_, engine) = self.commit_rules(scope, Some(revision), |original| {
+        let (_, engine) = self.home.commit_rules(scope, Some(revision), |original| {
             Ok((write_corp_section(original, corp)?, ()))
         })?;
         Ok(engine)

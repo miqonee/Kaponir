@@ -29,11 +29,14 @@ fn lock_existing(target: &Path) -> Result<File> {
         Err(fs::TryLockError::Error(err)) => return Err(err.into()),
     }
     #[cfg(unix)]
-    ensure!(
-        std::os::unix::fs::MetadataExt::nlink(&file.metadata()?) == 1,
-        "{} has multiple hard links; atomic replacement would detach its aliases",
-        target.display()
-    );
+    match std::os::unix::fs::MetadataExt::nlink(&file.metadata()?) {
+        1 => (),
+        0 => bail!("rule_list_changed"),
+        _ => bail!(
+            "{} has multiple hard links; atomic replacement would detach its aliases",
+            target.display()
+        ),
+    }
     Ok(file)
 }
 
@@ -104,13 +107,38 @@ mod tests {
         ));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("team.toml");
-        publish(&path, None, "# first").unwrap();
+        let mut current = None;
+        for versions in [["# first", "# second"], ["# third", "# fourth"]] {
+            // Existing-file advisory locks are Unix-specific.
+            if cfg!(not(unix)) && current.is_some() {
+                break;
+            }
+            let start = std::sync::Barrier::new(2);
+            let write = |value| {
+                start.wait();
+                publish(&path, current, value)
+            };
+            let results = std::thread::scope(|s| {
+                let one = s.spawn(|| write(versions[0]));
+                let two = s.spawn(|| write(versions[1]));
+                [one.join().unwrap(), two.join().unwrap()]
+            });
+            assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+            let winner = usize::from(results[0].is_err());
+            assert_eq!(
+                results[1 - winner].as_ref().unwrap_err().to_string(),
+                "rule_list_changed"
+            );
+            current = Some(versions[winner]);
+            assert_eq!(read(&path).unwrap().as_deref(), current);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
         for original in [None, Some("# older")] {
             assert_eq!(
                 publish(&path, original, "# stale").unwrap_err().to_string(),
                 "rule_list_changed"
             );
-            assert_eq!(read(&path).unwrap().as_deref(), Some("# first"));
+            assert_eq!(read(&path).unwrap().as_deref(), current);
             assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         }
         fs::remove_dir_all(dir).unwrap();

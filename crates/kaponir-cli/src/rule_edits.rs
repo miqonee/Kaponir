@@ -2,14 +2,14 @@
 use super::*;
 use kaponir_proxy::{RuleChange, RuleEditError};
 
-impl HomeControl {
+impl Home {
     pub(super) fn commit_rules<T>(
         &self,
         scope: Scope,
         revision: Option<&str>,
         edit: impl FnOnce(&str) -> Result<(String, T)>,
     ) -> Result<(T, Engine), RuleEditError> {
-        let path = self.home.rules_path(scope);
+        let path = self.rules_path(scope);
         let before = rule_files::read(&path).map_err(RuleEditError::from_edit)?;
         let original = before.as_deref().unwrap_or_default();
         if let Some(expected) = revision {
@@ -24,12 +24,10 @@ impl HomeControl {
         let (updated, outcome) = edit(original).map_err(RuleEditError::from_edit)?;
         let file = RuleFile::parse(&updated).map_err(|e| RuleEditError::Edit(anyhow!("{e}")))?;
         let rules = self
-            .home
             .load_rules_with(Some(ScopedRules { scope, file }))
             .map_err(RuleEditError::Internal)?;
-        let cfg = self.home.load_config().map_err(RuleEditError::Internal)?;
+        let cfg = self.load_config().map_err(RuleEditError::Internal)?;
         let engine = self
-            .home
             .build_engine_with_rules(&cfg, &rules)
             .map_err(RuleEditError::Internal)?;
         rule_files::publish(&path, before.as_deref(), &updated)

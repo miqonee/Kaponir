@@ -75,13 +75,25 @@ impl Home {
 
     pub(super) fn toggle_pack(&self, key: &str, enabled: bool) -> Result<Engine> {
         if let Some(name) = key.strip_prefix("public/") {
-            let mut parts = name.splitn(2, '/');
-            if parts.next() == Some(FilenameExceptions::KEY) {
-                return self.toggle_filename_exception(parts.next(), enabled);
-            }
-            let pack =
-                serde_json::from_value::<PublicPack>(name.into()).context("unknown public pack")?;
-            return self.toggle_public_pack(pack, enabled);
+            // Resolve the effective selection across scopes, then build from
+            // the actual edited TOML in exactly the same order as a restart.
+            let (_, engine) = self.commit_rules(Scope::Global, None, |original| {
+                let global = RuleFile::parse(original).map_err(|e| anyhow!("{e}"))?;
+                let sets = self.load_rules_with(Some(ScopedRules {
+                    scope: Scope::Global,
+                    file: global,
+                }))?;
+                let mut parts = name.splitn(2, '/');
+                let text = if parts.next() == Some(FilenameExceptions::KEY) {
+                    filename_exception(original, &sets, parts.next(), enabled)?
+                } else {
+                    let pack = serde_json::from_value::<PublicPack>(name.into())
+                        .context("unknown public pack")?;
+                    public_pack(original, sets, pack, enabled)?
+                };
+                Ok((text, ()))
+            })?;
+            return Ok(engine);
         }
         let path = self.config_path();
         let original = rule_files::read(&path)?;
@@ -116,86 +128,59 @@ impl Home {
         rule_files::publish(&path, original.as_deref(), &doc.to_string())?;
         Ok(engine)
     }
-
-    fn toggle_filename_exception(&self, extension: Option<&str>, enabled: bool) -> Result<Engine> {
-        let path = self.rules_path(Scope::Global);
-        let original = rule_files::read(&path)?;
-        let mut sets = self.load_rules()?;
-        let cfg = self.load_config()?;
-        let mut settings = FilenameExceptions::from_sets(sets.iter().map(|s| (s.scope, &s.file)));
-        if let Some(ext) = extension {
-            anyhow::ensure!(
-                FilenameExceptions::EXTENSIONS.contains(&ext),
-                "unknown pack"
-            );
-            settings.extensions.retain(|e| e != ext);
-            if enabled {
-                settings.extensions.push(ext.into());
-            }
-        } else {
-            settings.enabled = enabled;
-        }
-        let index = sets
-            .iter()
-            .position(|s| s.scope == Scope::Global)
-            .unwrap_or_else(|| {
-                sets.push(ScopedRules {
-                    scope: Scope::Global,
-                    file: RuleFile::default(),
-                });
-                sets.len() - 1
-            });
-        sets[index].file.filename_exceptions = Some(settings.clone());
-        let mut doc = original
-            .as_deref()
-            .unwrap_or("")
-            .parse::<toml_edit::DocumentMut>()?;
-        let mut table = toml_edit::InlineTable::new();
-        table.insert("enabled", settings.enabled.into());
-        table.insert("extensions", array_of(&settings.extensions)?);
-        doc["filename_exceptions"] = toml_edit::value(table);
-        let engine = self.build_engine_with_rules(&cfg, &sets)?;
-        rule_files::publish(&path, original.as_deref(), &doc.to_string())?;
-        Ok(engine)
-    }
-
-    fn toggle_public_pack(&self, pack: PublicPack, enabled: bool) -> Result<Engine> {
-        let path = self.rules_path(Scope::Global);
-        let original = rule_files::read(&path)?;
-        let mut sets = self.load_rules()?;
-        let current = pack.enabled(sets.iter().map(|s| (s.scope, &s.file)));
-        let cfg = self.load_config()?;
-        if current == enabled {
-            return self.build_engine_with_rules(&cfg, &sets);
-        }
-        let selected_in_files = sets.iter().any(|s| s.file.public_packs.contains(&pack));
-        if !sets.iter().any(|s| s.scope == Scope::Global) {
-            sets.push(ScopedRules {
-                scope: Scope::Global,
-                file: RuleFile::default(),
-            });
-        }
-        let file = &mut sets
-            .iter_mut()
-            .find(|s| s.scope == Scope::Global)
-            .unwrap()
-            .file;
+}
+fn filename_exception(
+    original: &str,
+    sets: &[ScopedRules],
+    extension: Option<&str>,
+    enabled: bool,
+) -> Result<String> {
+    let mut settings = FilenameExceptions::from_sets(sets.iter().map(|s| (s.scope, &s.file)));
+    if let Some(ext) = extension {
+        anyhow::ensure!(
+            FilenameExceptions::EXTENSIONS.contains(&ext),
+            "unknown pack"
+        );
+        settings.extensions.retain(|e| e != ext);
         if enabled {
-            file.disabled_public_packs.retain(|&p| p != pack);
-            if !selected_in_files {
-                file.public_packs.push(pack);
-            }
-        } else {
-            file.disabled_public_packs.push(pack);
+            settings.extensions.push(ext.into());
         }
-        let mut doc = original
-            .as_deref()
-            .unwrap_or("")
-            .parse::<toml_edit::DocumentMut>()?;
-        doc["public_packs"] = toml_edit::value(array_of(&file.public_packs)?);
-        doc["disabled_public_packs"] = toml_edit::value(array_of(&file.disabled_public_packs)?);
-        let engine = self.build_engine_with_rules(&cfg, &sets)?;
-        rule_files::publish(&path, original.as_deref(), &doc.to_string())?;
-        Ok(engine)
+    } else {
+        settings.enabled = enabled;
     }
+    let mut doc = original.parse::<toml_edit::DocumentMut>()?;
+    let mut table = toml_edit::InlineTable::new();
+    table.insert("enabled", settings.enabled.into());
+    table.insert("extensions", array_of(&settings.extensions)?);
+    doc["filename_exceptions"] = toml_edit::value(table);
+    Ok(doc.to_string())
+}
+
+fn public_pack(
+    original: &str,
+    mut sets: Vec<ScopedRules>,
+    pack: PublicPack,
+    enabled: bool,
+) -> Result<String> {
+    if pack.enabled(sets.iter().map(|s| (s.scope, &s.file))) == enabled {
+        return Ok(original.to_owned());
+    }
+    let selected_in_files = sets.iter().any(|s| s.file.public_packs.contains(&pack));
+    let file = &mut sets
+        .iter_mut()
+        .find(|s| s.scope == Scope::Global)
+        .context("missing global scope")?
+        .file;
+    if enabled {
+        file.disabled_public_packs.retain(|&p| p != pack);
+        if !selected_in_files {
+            file.public_packs.push(pack);
+        }
+    } else {
+        file.disabled_public_packs.push(pack);
+    }
+    let mut doc = original.parse::<toml_edit::DocumentMut>()?;
+    doc["public_packs"] = toml_edit::value(array_of(&file.public_packs)?);
+    doc["disabled_public_packs"] = toml_edit::value(array_of(&file.disabled_public_packs)?);
+    Ok(doc.to_string())
 }
