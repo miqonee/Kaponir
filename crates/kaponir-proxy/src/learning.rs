@@ -4581,8 +4581,7 @@ fn history_sync(st: Shared, summary_only: bool) -> Result<Json<Value>, ApiError>
     }
     Ok(Json(value))
 }
-fn cleanup(v: &SqliteVault) -> anyhow::Result<()> {
-    let now = now_ms();
+fn cleanup(v: &SqliteVault, now: u64) -> anyhow::Result<()> {
     for meta in list::<Value>(v, "learning-job-meta", 20_000)? {
         let id = meta["id"].as_str().unwrap_or_default();
         let retained_since = if meta["question"].is_object() {
@@ -4859,7 +4858,7 @@ pub(crate) fn start(st: &Shared) {
                 break;
             };
             if ticks.is_multiple_of(240) {
-                let _ = st.with_vault(|_, v| cleanup(v));
+                let _ = st.with_vault(|_, v| cleanup(v, now_ms()));
                 let _guard = st.rule_changes.lock().await;
                 if let Ok(entries) = st.with_vault(|_, v| {
                     let mut entries = list::<Entry>(v, "learning-entry-rolling_back", MAX_JOBS)?;
@@ -5933,6 +5932,44 @@ mod tests {
         );
     }
     #[test]
+    fn retention_keeps_in_flight_decisions_and_the_exact_cutoff() {
+        let v = vault();
+        let now = 2 * MONTH;
+        for (id, age, state) in [
+            ("fresh", 1, "rejected"),
+            ("boundary", MONTH, "rejected"),
+            ("expired", MONTH + 1, "rejected"),
+            ("applying", MONTH + 1, "applying"),
+            ("rolling_back", MONTH + 1, "rolling_back"),
+        ] {
+            let mut entry = new_entry(
+                "test-job",
+                "fixture",
+                ("fixture", None),
+                "fixture",
+                "PROJ",
+                None,
+                "fixture",
+            );
+            entry.id = format!("learning:entry:{id}");
+            entry.created = now - age;
+            entry.updated = entry.created;
+            entry.state = state.to_owned();
+            store_entry(&v, &entry).unwrap();
+        }
+        cleanup(&v, now).unwrap();
+        for id in ["fresh", "boundary", "applying", "rolling_back"] {
+            assert!(
+                v.app_record(&format!("learning:entry:{id}"))
+                    .unwrap()
+                    .is_some(),
+                "{id}"
+            );
+        }
+        assert!(v.app_record("learning:entry:expired").unwrap().is_none());
+    }
+
+    #[test]
     fn expiry_removes_source_then_journal_without_removing_revocation() {
         let v = vault();
         let mut old = job(0, "document");
@@ -5956,7 +5993,7 @@ mod tests {
             &json!({"created":e.created}),
         )
         .unwrap();
-        cleanup(&v).unwrap();
+        cleanup(&v, now_ms()).unwrap();
         let expired = record::<Job>(&v, &old.id).unwrap().unwrap();
         assert_eq!(expired.state, "expired");
         assert!(expired.source.is_empty());

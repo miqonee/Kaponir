@@ -491,11 +491,17 @@ async fn pending_page_keeps_matching_decisions_and_the_exact_group_order() {
 #[tokio::test]
 async fn compact_history_tracks_members_and_independent_decisions_across_pages() {
     let v = SqliteVault::open_in_memory(&[4; 32]).unwrap();
+    // Keep the relative order and survive the background 30-day cleanup between pages.
+    let start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        - 6;
     for (i, name) in ["a", "b", "c", "c", "other", "other"].iter().enumerate() {
         let id = format!("learning:entry:test{i}");
         let value = format!("/src/{name}");
         let row = json!({"id":id,"job_id":format!("document/{}/{i}/{}",i/4,i+1),
-            "source":"same-name.txt","created":100+i,"updated":100+i,
+            "source":"same-name.txt","created":start+i as u64,"updated":start+i as u64,
             "value":value,"quote":value,"kind":"PATH","scope":"team","state":"rejected",
             "model":"","classifier":"","reason":"human_keep","rule_id":"","automatic":false});
         v.put_app_record(
