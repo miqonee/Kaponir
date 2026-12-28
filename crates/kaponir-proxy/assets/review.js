@@ -597,10 +597,7 @@ function reviewCard(item, selectedPane) {
     api("/api/v1/ui/ocr/review-links/" + item.id).then(links=>{
       if (!sourceLinks.isConnected) return;
       for (const link of links) sourceLinks.append(workButton(tr("Открыть область изображения · запрос {{0}}",[link.event_id]),
-        async()=>{
-          await loadDashboard();
-          openSession({id:link.event_id,session_id:link.session_id,turn_id:link.turn_id,imageLocation:link});
-        }));
+        ()=>openLinkedSession({id:link.event_id,session_id:link.session_id,turn_id:link.turn_id,imageLocation:link})));
     }).catch(()=>{});
   }
   if (!item.proposal_conflict && item.occurrence_keys?.length) heading.append(workButton(tr("Показать вхождения · {{0}}", [number(item.occurrence_keys.length)]),

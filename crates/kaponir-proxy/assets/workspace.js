@@ -333,10 +333,8 @@ function renderJob(job, family) {
     context || source.some(Boolean) ? h("p", {class:"job-meta"}, [context, ...source].filter(Boolean).join(" · ")) : null,
     activityBlock(job));
   if (family === "ocr") {
-    card.append(workButton("Открыть переписку",async()=>{
-      await loadDashboard();
-      openSession({session_id:job.session_id,turn_id:job.turn_id,id:job.event_id});
-    },"secondary"),workButton("Изображения",()=>openInspector(job.event_id,"images")));
+    card.append(workButton("Открыть переписку",()=>
+      openLinkedSession({session_id:job.session_id,turn_id:job.turn_id,id:job.event_id}),"secondary"),workButton("Изображения",()=>openInspector(job.event_id,"images")));
     return [...nodes,card];
   }
   if (job.question && job.state === "collecting") {
@@ -418,14 +416,12 @@ function renderJob(job, family) {
         card.append(h("p", {class:"hint"}, tr("Найдено кандидатов · {{0}}", [number(job.progress.found)])));
       const actions = h("div", {class:"form-actions"});
       if (job.question && job.session_id)
-        actions.append(workButton("Открыть вопрос в переписке", async () => {
-          await loadDashboard();
-          openSession({session_id:job.session_id,turn_id:job.question.turn_id,id:job.event_id});
-        }, "secondary"));
+        actions.append(workButton("Открыть вопрос в переписке", () =>
+          openLinkedSession({session_id:job.session_id,turn_id:job.question.turn_id,id:job.event_id}), "secondary"));
       else if (job.event_id != null)
         actions.append(workButton(tr("Открыть запрос №{{0}}", [job.event_id]), () => openInspector(job.event_id), "secondary"));
       else if (job.kind === "session" && job.session_id)
-        actions.append(workButton("Открыть переписку",async()=>{await loadDashboard();openSession({session_id:job.session_id});},"secondary"));
+        actions.append(workButton("Открыть переписку",()=>openLinkedSession({session_id:job.session_id}),"secondary"));
       if ((job.extracted > 0 || job.question?.detector_findings > 0) && ["failed","succeeded"].includes(job.state))
         actions.append(workButton("Открыть находки этого запуска", () => openLearningResults(job.id), "secondary"));
       if (job.retryable) actions.append(workButton("Повторить", () => learningAction(job.id, "retry")));
