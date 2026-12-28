@@ -262,3 +262,71 @@ fn recovery_never_overwrites_a_newer_file_or_a_newer_journal_decision() {
         assert_eq!(v.app_record_count("rule-decision-pending").unwrap(), 0);
     }
 }
+
+#[tokio::test]
+async fn recovered_domain_keeps_its_rollback_identity() {
+    let fixture = Fixture::new();
+    let home = &fixture.0.home;
+    let id = journal_fixture(home, "birchzone.example");
+    interrupt(home, "domain");
+    let (_, base, server) = fixture.serve().await;
+    let v = vault(home);
+    assert_eq!(v.journal_row(id).unwrap().unwrap().status, "masked");
+    let owner: Value = serde_json::from_slice(
+        &v.app_record(&format!("review-decision:detector:{id}"))
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let corp = home.scope_file(Scope::Team).unwrap().corp;
+    assert_eq!(corp.domain_rule_ids["birchzone.example"], owner["rule_id"]);
+    post(
+        &base,
+        &format!("ui/review/detector/{id}/rollback"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(v.journal_row(id).unwrap().unwrap().status, "open");
+    let corp = home.scope_file(Scope::Team).unwrap().corp;
+    assert!(corp.domains.is_empty() && corp.domain_rule_ids.is_empty());
+    server.abort();
+    let _ = server.await;
+}
+
+#[test]
+fn cli_review_resumes_an_interrupted_batch_without_duplicates() {
+    let fixture = Fixture::new();
+    let home = &fixture.0.home;
+    let first = journal_fixture(home, "BirchFixture");
+    interrupt(home, "mask");
+    let second = journal_fixture(home, "MapleFixture");
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_kaponir"))
+            .arg("--home")
+            .arg(&home.dir)
+            .args([
+                "review",
+                "mask",
+                "--scope",
+                "team",
+                &first.to_string(),
+                &second.to_string(),
+                &second.to_string(),
+            ])
+            .output()
+            .unwrap()
+    };
+    for _ in 0..2 {
+        let out = run();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v = vault(home);
+        assert!(v.journal(Some("open"), 5).unwrap().is_empty());
+        assert_eq!(v.journal(Some("masked"), 5).unwrap().len(), 2);
+        assert_eq!(home.scope_file(Scope::Team).unwrap().rules.len(), 2);
+        assert_eq!(v.app_record_count("rule-decision-pending").unwrap(), 0);
+    }
+}

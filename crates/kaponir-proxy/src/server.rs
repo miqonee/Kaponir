@@ -263,6 +263,19 @@ pub(crate) fn internal(e: anyhow::Error) -> ApiError {
     error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
 }
 
+pub(crate) fn rule_edit_error(err: crate::RuleEditError) -> ApiError {
+    use crate::RuleEditError;
+    match err {
+        RuleEditError::ReadOnly => error(
+            StatusCode::NOT_IMPLEMENTED,
+            "rules are read-only on this server",
+        ),
+        RuleEditError::Conflict(err) => error(StatusCode::CONFLICT, err.to_string()),
+        RuleEditError::Internal(err) => internal(err),
+        RuleEditError::Edit(err) => error(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
 /// API accepts the Kaponir Bearer token. Proxy routes also accept x-kaponir-token
 /// for clients forwarding their own provider credential. A local Bearer token is
 /// stripped before forwarding; managed routes inject the encrypted provider key.

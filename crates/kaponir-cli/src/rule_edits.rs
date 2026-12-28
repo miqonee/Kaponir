@@ -64,6 +64,16 @@ impl Home {
         revision: Option<&str>,
         change: RuleChange<'_>,
     ) -> Result<Prepared<'static>, RuleEditError> {
+        self.stage_rules(scope, revision, change, true)
+    }
+
+    pub(super) fn stage_rules(
+        &self,
+        scope: Scope,
+        revision: Option<&str>,
+        change: RuleChange<'_>,
+        recorded: bool,
+    ) -> Result<Prepared<'static>, RuleEditError> {
         if revision.is_none()
             && matches!(
                 change,
@@ -73,6 +83,36 @@ impl Home {
             return Err(RuleEditError::Conflict(anyhow!("rule_list_changed")));
         }
         let (_, prepared) = self.prepare_rules(scope, revision, |original| {
+            // A previous file edit can survive a stale journal snapshot.
+            // A retry may acknowledge its exact contents, never overwrite a manual edit.
+            let change = match change {
+                RuleChange::Extend { rules, domains } if recorded => {
+                    let file = RuleFile::parse(original).map_err(|e| anyhow!("{e}"))?;
+                    let existing: HashMap<_, _> = file
+                        .rules
+                        .iter()
+                        .filter(|r| !r.id.is_empty())
+                        .map(|r| (r.id.as_str(), r))
+                        .collect();
+                    let mut additions = Vec::new();
+                    for rule in rules {
+                        if let Some(old) = existing.get(rule.id.as_str()) {
+                            if serde_json::to_value(old)? != serde_json::to_value(&rule)? {
+                                return Err(
+                                    RuleEditError::Conflict(anyhow!("rule_was_edited")).into()
+                                );
+                            }
+                        } else {
+                            additions.push(rule);
+                        }
+                    }
+                    RuleChange::Extend {
+                        rules: additions,
+                        domains,
+                    }
+                }
+                change => change,
+            };
             Ok((render(scope, original, change)?, ()))
         })?;
         Ok(prepared)

@@ -20,7 +20,7 @@ use kaponir_vault::JournalRow;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::server::{ApiError, authorized, error, internal};
+use crate::server::{ApiError, authorized, error, internal, rule_edit_error};
 use crate::state::RuleEditError;
 use crate::{RuleChange, RuleEditFields, RulePattern, Shared};
 
@@ -318,18 +318,6 @@ fn control(st: &Shared) -> Result<&dyn crate::Control, ApiError> {
     st.control
         .as_deref()
         .ok_or_else(|| rule_edit_error(RuleEditError::ReadOnly))
-}
-
-pub(crate) fn rule_edit_error(err: RuleEditError) -> ApiError {
-    match err {
-        RuleEditError::ReadOnly => error(
-            StatusCode::NOT_IMPLEMENTED,
-            "rules are read-only on this server",
-        ),
-        RuleEditError::Conflict(err) => error(StatusCode::CONFLICT, err.to_string()),
-        RuleEditError::Internal(err) => internal(err),
-        RuleEditError::Edit(err) => bad(err),
-    }
 }
 
 /// Пересобирает движок после изменения правил.

@@ -428,7 +428,21 @@ pub(crate) fn apply_journal_domain(
     if !item["unmatched_rule"].is_null() {
         return Err(unmatched_rule_error(&item));
     }
-    apply_effect(st, &item, "mask", "DOM", scope, false, automatic)
+    let result = apply_effect(st, &item, "mask", "DOM", scope, false, automatic)?;
+    if result["state"] == "covered" {
+        // A pre-existing rule has no new owner. The legacy journal still needs
+        // to acknowledge the explicit decision on this particular occurrence.
+        st.with_vault(|_, v| {
+            if let Some(row) = v.journal_row(row_id)?
+                && row.status == "open"
+            {
+                Effect::journal(&[row], "masked")?.save(v)?;
+            }
+            Ok(())
+        })
+        .map_err(internal)?;
+    }
+    Ok(result)
 }
 
 pub(super) fn apply_effect(
@@ -588,6 +602,15 @@ pub(super) fn apply_effect(
             let saved = read(st, &format!("review-decision:{key}"))
                 .map_err(internal)?
                 .ok_or_else(|| bad("rule_was_edited"))?;
+            // A retry must not undo a rule that was re-enabled manually after rollback.
+            if row.status == "open" {
+                return Ok(Json(
+                    json!({"ok":true, "state":"open","already_covered":false}),
+                ));
+            }
+            if !matches!(row.status.as_str(), "masked" | "kept") {
+                return Err(bad("entry_not_active"));
+            }
             if let Some(domain) = saved["domain"].as_str() {
                 let id = saved["rule_id"]
                     .as_str()
@@ -614,22 +637,18 @@ pub(super) fn apply_effect(
                     .enumerate()
                     .find(|(_, rule)| rule.id == saved["rule_id"])
                     .ok_or_else(|| bad("rule_was_edited"))?;
-                let mut original = rule.clone();
-                original.disabled = false;
-                if json!(original) != saved["rule"] {
+                if json!(rule) != saved["rule"] {
                     return Err(bad("rule_was_edited"));
                 }
-                if !rule.disabled {
-                    indices = [index];
-                    edit = Some((
-                        set.scope,
-                        Some(set.revision().map_err(internal)?),
-                        RuleChange::Disabled {
-                            indices: &indices,
-                            disabled: true,
-                        },
-                    ));
-                }
+                indices = [index];
+                edit = Some((
+                    set.scope,
+                    Some(set.revision().map_err(internal)?),
+                    RuleChange::Disabled {
+                        indices: &indices,
+                        disabled: true,
+                    },
+                ));
             }
             "open"
         }
@@ -642,7 +661,7 @@ pub(super) fn apply_effect(
     let effect = Effect::Journal(vec![update]);
     if let Some((scope, revision, change)) = edit {
         st.decide_locked(scope, revision.as_deref(), change, effect)
-            .map_err(crate::web::rule_edit_error)?;
+            .map_err(crate::server::rule_edit_error)?;
     } else {
         st.with_vault(|_, v| effect.save(v)).map_err(internal)?;
     }

@@ -331,8 +331,23 @@ async fn retrying_a_journal_decision_does_not_duplicate_rules() {
     assert_eq!(decide("mask").await.unwrap().status(), 200);
     assert_eq!(home.load_rules().unwrap()[0].file.rules.len(), 1);
     assert_eq!(fs::read(&path).unwrap(), saved);
+    // Older releases could leave a rule on disk with an open journal row.
+    // Reconcile it without appending and refuse a conflicting manual edit.
+    let vault = SqliteVault::open(&home.vault_path(), &home.master_key().unwrap()).unwrap();
+    vault.set_journal_status(id, "open").unwrap();
+    assert_eq!(decide("mask").await.unwrap().status(), 200);
+    assert_eq!(fs::read(&path).unwrap(), saved);
+    assert_eq!(vault.journal_row(id).unwrap().unwrap().status, "masked");
     assert_eq!(decide("keep").await.unwrap().status(), 409);
     assert_eq!(fs::read(&path).unwrap(), saved);
+    vault.set_journal_status(id, "open").unwrap();
+    let edited = String::from_utf8(saved)
+        .unwrap()
+        .replace("BirchFixture", "ManualFixture");
+    fs::write(&path, &edited).unwrap();
+    assert_eq!(decide("mask").await.unwrap().status(), 409);
+    assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+    assert_eq!(vault.journal_row(id).unwrap().unwrap().status, "open");
     server.abort();
     let _ = server.await;
 }

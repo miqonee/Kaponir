@@ -105,12 +105,21 @@ impl Effect {
     fn current(&self, v: &SqliteVault) -> Result<bool> {
         match self {
             Self::Journal(rows) => {
-                for update in rows {
-                    let Some(row) = v.journal_row(update.id)? else {
+                let expected: std::collections::HashMap<_, _> =
+                    rows.iter().map(|r| (r.id, &r.before)).collect();
+                if expected.len() != rows.len() {
+                    return Ok(false);
+                }
+                let ids: Vec<_> = expected.keys().copied().collect();
+                for chunk in ids.chunks(256) {
+                    let stored = v.journal_rows_by_id(chunk)?;
+                    if stored.len() != chunk.len() {
                         return Ok(false);
-                    };
-                    if digest(&row)? != update.before {
-                        return Ok(false);
+                    }
+                    for row in stored {
+                        if digest(&row)? != *expected[&row.id] {
+                            return Ok(false);
+                        }
                     }
                 }
                 Ok(true)
@@ -264,6 +273,11 @@ impl State {
         let result = self.with_vault(|_, v| commit(v, scope, prepared, effect, &mut published));
         if let Some(engine) = published {
             self.replace_engine(engine);
+            if result.is_err() {
+                // Publication succeeded but SQLite did not commit. Try now, then
+                // leave any surviving intent to startup or periodic maintenance.
+                let _ = self.recover_decisions();
+            }
         }
         result.map_err(|e| {
             e.downcast::<RuleEditError>()

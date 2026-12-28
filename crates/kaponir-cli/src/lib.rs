@@ -673,7 +673,7 @@ impl kaponir_proxy::Control for HomeControl {
         revision: Option<&str>,
         change: kaponir_proxy::RuleChange<'_>,
     ) -> Result<Engine, kaponir_proxy::RuleEditError> {
-        let prepared = self.home.stage_decision(scope, revision, change)?;
+        let prepared = self.home.stage_rules(scope, revision, change, false)?;
         (prepared.publish)()
     }
 
