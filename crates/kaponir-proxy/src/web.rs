@@ -948,8 +948,12 @@ async fn apply_discover(
                 .decide(&report, &req.ids, req.action == DiscoverAction::Mask)
                 .map_err(anyhow::Error::msg)?;
             if req.action == DiscoverAction::Mask {
-                let ctl = control(&st).map_err(|_| anyhow::anyhow!("rules are read-only"))?;
-                let set = ctl.rules()?.into_iter().find(|s| s.scope == req.scope);
+                let ctl = st.control.as_deref().ok_or(RuleEditError::ReadOnly)?;
+                let set = ctl
+                    .rules()
+                    .map_err(RuleEditError::Internal)?
+                    .into_iter()
+                    .find(|s| s.scope == req.scope);
                 let revision = set.as_ref().map(crate::RuleSet::revision).transpose()?;
                 let file = set.map(|s| s.file).unwrap_or_default();
                 let existing = file
@@ -998,7 +1002,7 @@ async fn apply_discover(
     if let Some(engine) = committed {
         st.replace_engine(engine);
     }
-    let applied = applied.map_err(bad)?;
+    let applied = applied.map_err(|e| rule_edit_error(RuleEditError::from_edit(e)))?;
     if applied > 0 && req.action == DiscoverAction::Mask {
         st.train_after_rules();
     }

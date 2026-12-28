@@ -17,6 +17,31 @@ impl Fixture {
         fs::write(home.config_path(), "# test configuration\n").unwrap();
         Self(HomeControl { home })
     }
+    async fn serve(
+        &self,
+    ) -> (
+        Arc<State>,
+        String,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+    ) {
+        let home = &self.0.home;
+        let st = Arc::new(
+            State::new(
+                self.0.build_engine().unwrap(),
+                SqliteVault::open(&home.vault_path(), &home.master_key().unwrap()).unwrap(),
+                "test",
+                Default::default(),
+            )
+            .unwrap()
+            .with_control(Box::new(HomeControl {
+                home: Home::new(home.dir.clone()),
+            })),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(kaponir_proxy::serve_on(st.clone(), listener));
+        (st, base, server)
+    }
 }
 
 impl Drop for Fixture {
@@ -41,21 +66,8 @@ async fn failed_add_keeps_disk_live_engine_and_restart_in_sync() {
     let fixture = Fixture::new();
     let home = &fixture.0.home;
     let path = home.rules_path(Scope::Team);
-    let st = Arc::new(
-        State::new(
-            fixture.0.build_engine().unwrap(),
-            SqliteVault::open(&home.vault_path(), &home.master_key().unwrap()).unwrap(),
-            "test",
-            Default::default(),
-        )
-        .unwrap()
-        .with_control(Box::new(HomeControl {
-            home: Home::new(home.dir.clone()),
-        })),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/api/v1/rules", listener.local_addr().unwrap());
-    let server = tokio::spawn(kaponir_proxy::serve_on(st.clone(), listener));
+    let (st, base, server) = fixture.serve().await;
+    let url = format!("{base}/rules");
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let add = |value: &str| {
         client
@@ -84,6 +96,61 @@ async fn failed_add_keeps_disk_live_engine_and_restart_in_sync() {
     assert!(masked(&st.engine(), "birchfixture"));
     assert!(masked(&fixture.0.build_engine().unwrap(), "birchfixture"));
     assert_eq!(home.load_rules().unwrap()[0].file.rules.len(), 2);
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn discovery_publishes_domain_and_rule_together_after_a_failed_first_attempt() {
+    let fixture = Fixture::new();
+    let home = &fixture.0.home;
+    let path = home.rules_path(Scope::Personal);
+    let (st, base, server) = fixture.serve().await;
+    let first = st.engine();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let documents = json!([{
+        "name":"hosts", "text":"Internal DNS zone manualzone.example. Budget: 250 USD",
+        "model_candidates":[{"value":"manualzone.example","kind":"DOM","quote":"Internal DNS zone manualzone.example"}]
+    }]);
+    let preview: serde_json::Value = client
+        .post(format!("{base}/ui/discover"))
+        .json(&json!({"documents":documents}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let suggestions = preview["suggestions"].as_array().unwrap();
+    let ids = ["DOM", "AMOUNT"]
+        .map(|kind| suggestions.iter().find(|s| s["kind"] == kind).unwrap()["id"].clone());
+    let request = json!({"ids":ids, "documents":documents,"scope":"personal"});
+    let apply = || {
+        client
+            .post(format!("{base}/ui/discover/apply"))
+            .json(&request)
+            .send()
+    };
+    fs::write(home.config_path(), "[invalid").unwrap();
+    assert_eq!(apply().await.unwrap().status(), 500);
+    assert!(!path.exists());
+    assert!(Arc::ptr_eq(&first, &st.engine()));
+
+    fs::write(home.config_path(), "").unwrap();
+    assert_eq!(apply().await.unwrap().status(), 200);
+    let rules = home.load_rules().unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].scope, Scope::Personal);
+    assert_eq!(rules[0].file.corp.domains, ["manualzone.example"]);
+    assert_eq!(rules[0].file.rules.len(), 1);
+    assert_eq!(rules[0].file.rules[0].kind, "AMOUNT");
+    assert!(masked(&st.engine(), "manualzone.example"));
+    assert!(masked(
+        &fixture.0.build_engine().unwrap(),
+        "manualzone.example"
+    ));
     server.abort();
     let _ = server.await;
 }

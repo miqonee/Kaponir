@@ -45,10 +45,11 @@ pub enum RuleEditError {
 
 impl RuleEditError {
     pub fn from_edit(err: anyhow::Error) -> Self {
-        if err.to_string() == "rule_list_changed" {
-            Self::Conflict(err)
-        } else {
-            Self::Edit(err)
+        // A vault transaction or a legacy Control method may wrap a typed error.
+        match err.downcast::<Self>() {
+            Ok(typed) => typed,
+            Err(err) if err.to_string() == "rule_list_changed" => Self::Conflict(err),
+            Err(err) => Self::Edit(err),
         }
     }
 }
