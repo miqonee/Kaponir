@@ -13,6 +13,7 @@ pub enum RuleChange<'a> {
         rules: Vec<Rule>,
         domains: &'a [String],
     },
+    ManagedDomains(&'a kaponir_core::rules::CorpSection),
     Emails(Vec<Rule>),
     Domains(&'a [String]),
     Packs(&'a [PublicPack]),

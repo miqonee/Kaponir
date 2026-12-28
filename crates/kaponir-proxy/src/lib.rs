@@ -14,6 +14,7 @@ mod connect_local;
 mod connect_packages;
 mod conversation;
 pub mod dataset;
+pub mod decisions;
 pub mod discovery;
 mod harness;
 use kaponir_documents as documents;
@@ -147,6 +148,18 @@ pub trait Control: Send + Sync {
     fn append_email_rules(&self, _scope: Scope, _rules: Vec<Rule>) -> anyhow::Result<()> {
         anyhow::bail!("read_only")
     }
+    /// Prepare a journal or discovery decision before taking the SQLite writer lock.
+    fn prepare_decision<'a>(
+        &'a self,
+        scope: Scope,
+        revision: Option<&'a str>,
+        change: RuleChange<'a>,
+    ) -> Result<decisions::Prepared<'a>, RuleEditError> {
+        Ok(decisions::Prepared {
+            revision: None,
+            publish: Box::new(move || self.edit_rules(scope, revision, change)),
+        })
+    }
     /// Return the engine for this edit. File-backed controls must validate the
     /// entire candidate before committing. The default keeps in-memory adapters
     /// using the original Control API source-compatible.
@@ -181,6 +194,13 @@ pub trait Control: Send + Sync {
                     self.set_corp_domains(scope, &current)
                         .map_err(RuleEditError::from_edit)?;
                 }
+            }
+            RuleChange::ManagedDomains(corp) => {
+                let revision = revision
+                    .ok_or_else(|| RuleEditError::Conflict(anyhow::anyhow!("rule_list_changed")))?;
+                return self
+                    .set_managed_domains(scope, corp, revision)
+                    .map_err(RuleEditError::from_edit);
             }
             RuleChange::Emails(rules) => self
                 .append_email_rules(scope, rules)

@@ -1,5 +1,9 @@
 //! Apply explicit and automatic decisions, including ownership checks for rollback.
 use super::*;
+use crate::{
+    RuleChange,
+    decisions::{Effect, Update},
+};
 
 pub(super) fn routes() -> Router<Shared> {
     Router::new()
@@ -33,6 +37,7 @@ async fn apply(
         return Err(bad("read_only"));
     }
     let _guard = st.rule_changes.lock().await;
+    st.recover_decisions().map_err(internal)?;
     let key = format!("{origin}:{id}");
     let item = operator_action_item(&st, &origin, &id)
         .map_err(internal)?
@@ -359,6 +364,7 @@ async fn skip_selected(
         return Err(bad("read_only"));
     }
     let _guard = st.rule_changes.lock().await;
+    st.recover_decisions().map_err(internal)?;
     let items = selection
         .resolve(&st, true)
         .map_err(|error| bad(&learning::safe_error(&error)))?;
@@ -506,6 +512,9 @@ pub(super) fn apply_effect(
     {
         return Err(bad("review_stale"));
     }
+    let corp;
+    let indices;
+    let mut edit = None;
     let mut decision = None;
     let mut already_covered = false;
     let status = match action {
@@ -529,7 +538,13 @@ pub(super) fn apply_effect(
                     .ok_or_else(|| bad("use_domain_rules"))?
                     .to_ascii_lowercase();
                 let id = format!("review-{row_id}-{}", random_id().map_err(internal)?);
-                let added = domains::change(st, scope, &domain, &id, true).map_err(internal)?;
+                let planned =
+                    domains::plan(ctl.as_ref(), scope, &domain, &id, true).map_err(internal)?;
+                let added = planned.is_some();
+                if let Some((revision, next)) = planned {
+                    corp = next;
+                    edit = Some((scope, Some(revision), RuleChange::ManagedDomains(&corp)));
+                }
                 already_covered = !added;
                 decision = Some(
                     json!({"action":action, "kind":kind, "scope":scope, "domain":domain,
@@ -549,15 +564,20 @@ pub(super) fn apply_effect(
                     rule.match_type = kaponir_core::rules::MatchType::Email;
                     rule.case_sensitive = false;
                 }
-                if ctl
-                    .rules()
-                    .map_err(internal)?
+                let sets = ctl.rules().map_err(internal)?;
+                if sets
                     .iter()
                     .any(|s| s.file.rules.iter().any(|r| r.id == rule.id))
                 {
                     rule.id = format!("review-{row_id}-{}", random_id().map_err(internal)?);
                 }
-                st.add_rule_locked(scope, rule.clone()).map_err(internal)?;
+                let revision = sets
+                    .iter()
+                    .find(|set| set.scope == scope)
+                    .map(crate::RuleSet::revision)
+                    .transpose()
+                    .map_err(internal)?;
+                edit = Some((scope, revision, RuleChange::add(rule.clone())));
                 decision = Some(
                     json!({"action":action,"kind":kind,"scope":scope,"rule_id":rule.id,"rule":rule,"created":now_ms()}),
                 );
@@ -574,51 +594,58 @@ pub(super) fn apply_effect(
                     .ok_or_else(|| bad("rule_was_edited"))?;
                 let scope = serde_json::from_value(saved["scope"].clone())
                     .map_err(|e| internal(e.into()))?;
-                domains::change(st, scope, domain, id, false).map_err(|e| bad(&e.to_string()))?;
+                if let Some((revision, next)) =
+                    domains::plan(ctl.as_ref(), scope, domain, id, false)
+                        .map_err(|e| bad(&e.to_string()))?
+                {
+                    corp = next;
+                    edit = Some((scope, Some(revision), RuleChange::ManagedDomains(&corp)));
+                }
             } else {
                 let sets = ctl.rules().map_err(internal)?;
-                let mut found = false;
-                for set in sets {
-                    for (index, rule) in set.file.rules.iter().enumerate() {
-                        if json!(set.scope) == saved["scope"] && rule.id == saved["rule_id"] {
-                            if serde_json::to_value(rule).map_err(|e| internal(e.into()))?
-                                != saved["rule"]
-                            {
-                                return Err(bad("rule_was_edited"));
-                            }
-                            let revision = set.revision().map_err(internal)?;
-                            st.set_rule_disabled_locked(set.scope, index, &revision, true)
-                                .map_err(internal)?;
-                            found = true;
-                        }
-                    }
-                }
-                if !found {
+                let set = sets
+                    .iter()
+                    .find(|set| json!(set.scope) == saved["scope"])
+                    .ok_or_else(|| bad("rule_was_edited"))?;
+                let (index, rule) = set
+                    .file
+                    .rules
+                    .iter()
+                    .enumerate()
+                    .find(|(_, rule)| rule.id == saved["rule_id"])
+                    .ok_or_else(|| bad("rule_was_edited"))?;
+                let mut original = rule.clone();
+                original.disabled = false;
+                if json!(original) != saved["rule"] {
                     return Err(bad("rule_was_edited"));
+                }
+                if !rule.disabled {
+                    indices = [index];
+                    edit = Some((
+                        set.scope,
+                        Some(set.revision().map_err(internal)?),
+                        RuleChange::Disabled {
+                            indices: &indices,
+                            disabled: true,
+                        },
+                    ));
                 }
             }
             "open"
         }
         _ => return Err(bad("invalid_action")),
     };
-    st.with_vault(|_, v| {
-        learning::transaction(v, || {
-            v.set_journal_status(row_id, status)?;
-            if let Some(decision) = decision {
-                v.put_app_record(
-                    &format!("review-decision:{key}"),
-                    "review-decision",
-                    &serde_json::to_vec(&decision)?,
-                )?;
-                if automatic && decision["rule_id"].is_string() {
-                    learning::count_applied_rule(v)?;
-                }
-            }
-            v.delete_app_record(&format!("review-deferred:{key}"))?;
-            Ok(())
-        })
-    })
-    .map_err(internal)?;
+    let mut update = Update::new(&row, status).map_err(internal)?;
+    if let Some(decision) = decision {
+        update = update.reviewed(decision, automatic);
+    }
+    let effect = Effect::Journal(vec![update]);
+    if let Some((scope, revision, change)) = edit {
+        st.decide_locked(scope, revision.as_deref(), change, effect)
+            .map_err(crate::web::rule_edit_error)?;
+    } else {
+        st.with_vault(|_, v| effect.save(v)).map_err(internal)?;
+    }
     Ok(Json(
         json!({"ok":true,"state":status,"already_covered":already_covered}),
     ))

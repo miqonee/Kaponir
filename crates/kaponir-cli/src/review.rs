@@ -1,5 +1,9 @@
 //! Inspect journal rows and apply manual or automatic review decisions.
 use super::*;
+use kaponir_proxy::{
+    RuleChange, RuleSet,
+    decisions::{self, Effect},
+};
 
 pub(super) fn review(home: &Home, action: Option<ReviewCmd>, list: ReviewList) -> Result<ExitCode> {
     let vault = open_vault(home)?;
@@ -14,7 +18,11 @@ pub(super) fn review(home: &Home, action: Option<ReviewCmd>, list: ReviewList) -
             return review_auto(home, &vault, save, threshold, list.json);
         }
         ReviewCmd::Mask { sel, kind, scope } => {
-            let rows = select(&vault, &sel)?;
+            let mut rows = select(&vault, &sel)?;
+            decisions::only_open(&mut rows, "masked")?;
+            if rows.is_empty() {
+                return Ok(ExitCode::SUCCESS);
+            }
             let mut masks = Vec::new();
             let mut domains = Vec::new();
             for row in &rows {
@@ -33,18 +41,38 @@ pub(super) fn review(home: &Home, action: Option<ReviewCmd>, list: ReviewList) -
                     masks.push(rule);
                 }
             }
-            let p = home.extend_rules(scope, masks, &domains)?;
+            let p = home.decide(
+                &vault,
+                scope,
+                None,
+                RuleChange::Extend {
+                    rules: masks,
+                    domains: &domains,
+                },
+                Effect::journal(&rows, "masked")?,
+            )?;
             for r in &rows {
-                vault.set_journal_status(r.id, "masked")?;
                 eprintln!("#{}: always mask `{}` → {}", r.id, r.value, p.display());
             }
             let _ = kaponir_cli::s1::auto_train(home);
         }
         ReviewCmd::Keep { sel, scope } => {
-            let rows = select(&vault, &sel)?;
-            let p = home.extend_rules(scope, rows.iter().map(|r| r.keep_rule()).collect(), &[])?;
+            let mut rows = select(&vault, &sel)?;
+            decisions::only_open(&mut rows, "kept")?;
+            if rows.is_empty() {
+                return Ok(ExitCode::SUCCESS);
+            }
+            let p = home.decide(
+                &vault,
+                scope,
+                None,
+                RuleChange::Extend {
+                    rules: rows.iter().map(|r| r.keep_rule()).collect(),
+                    domains: &[],
+                },
+                Effect::journal(&rows, "kept")?,
+            )?;
             for r in &rows {
-                vault.set_journal_status(r.id, "kept")?;
                 eprintln!("#{}: never mask `{}` → {}", r.id, r.value, p.display());
             }
             let _ = kaponir_cli::s1::auto_train(home);
@@ -60,15 +88,23 @@ pub(super) fn review(home: &Home, action: Option<ReviewCmd>, list: ReviewList) -
                 note: "kaponir review template".into(),
                 ..Rule::default()
             };
-            let p = home.append_rule(scope, rule)?;
-            eprintln!("template `{template}` → {}", p.display());
-            // Закрываем записи, чьё значение или контекст целиком покрываются шаблоном.
-            let mut closed = 0;
-            for r in vault.journal(Some("open"), usize::MAX >> 1)? {
-                if r.covered_by(|w| re.is_match(w)) {
-                    vault.set_journal_status(r.id, "masked")?;
-                    closed += 1;
-                }
+            let mut rows = vault.journal(Some("open"), usize::MAX >> 1)?;
+            rows.retain(|r| r.covered_by(|w| re.is_match(w)));
+            let closed = rows.len();
+            let effect = Effect::journal(&rows, "masked")?;
+            let file = home.scope_file(scope)?;
+            if decisions::has_template(&file, &rule) {
+                effect.save(&vault)?;
+            } else {
+                let revision = RuleSet::file_revision(&file)?;
+                let p = home.decide(
+                    &vault,
+                    scope,
+                    Some(&revision),
+                    RuleChange::add(rule),
+                    effect,
+                )?;
+                eprintln!("template `{template}` → {}", p.display());
             }
             eprintln!(
                 "closed {closed} journal entr{}",
@@ -76,8 +112,13 @@ pub(super) fn review(home: &Home, action: Option<ReviewCmd>, list: ReviewList) -
             );
         }
         ReviewCmd::Dismiss { sel } => {
-            for r in select(&vault, &sel)? {
-                vault.set_journal_status(r.id, "dismissed")?;
+            let mut rows = select(&vault, &sel)?;
+            decisions::only_open(&mut rows, "dismissed")?;
+            if rows.is_empty() {
+                return Ok(ExitCode::SUCCESS);
+            }
+            Effect::journal(&rows, "dismissed")?.save(&vault)?;
+            for r in rows {
                 eprintln!("#{}: dismissed", r.id);
             }
         }
@@ -154,31 +195,42 @@ fn review_auto(
             && cls.confidence.is_finite()
             && cls.confidence >= threshold
         {
-            if cls.action == kaponir_core::rules::RuleAction::Mask
-                && cls.kind.eq_ignore_ascii_case("DOM")
-            {
+            let mask = cls.action == kaponir_core::rules::RuleAction::Mask;
+            let status = if mask { "masked" } else { "kept" };
+            let effect = Effect::journal(std::slice::from_ref(r), status)?;
+            let key = (cls.scope, r.value.clone());
+            if mask && cls.kind.eq_ignore_ascii_case("DOM") {
                 saved_this = r.domain_target().is_some_and(|host| {
-                    add_domains(home, cls.scope, &[host.to_ascii_lowercase()]).is_ok()
+                    home.decide(
+                        vault,
+                        cls.scope,
+                        None,
+                        RuleChange::Extend {
+                            rules: Vec::new(),
+                            domains: &[host.to_ascii_lowercase()],
+                        },
+                        effect,
+                    )
+                    .is_ok()
                 });
-            } else if seen.insert((cls.scope, r.value.clone())) {
-                let rule = if cls.action == kaponir_core::rules::RuleAction::Mask {
+            } else if seen.contains(&key) {
+                effect.save(vault)?;
+                saved_this = true;
+            } else {
+                let rule = if mask {
                     r.mask_rule(Some(&cls.kind))
                 } else {
                     r.keep_rule()
                 };
-                if home.add_rule(cls.scope, rule).is_ok() {
+                if home
+                    .decide(vault, cls.scope, None, RuleChange::add(rule), effect)
+                    .is_ok()
+                {
+                    seen.insert(key);
                     saved_this = true;
                 }
-            } else {
-                saved_this = true;
             }
             if saved_this {
-                let status = if cls.action == kaponir_core::rules::RuleAction::Mask {
-                    "masked"
-                } else {
-                    "kept"
-                };
-                vault.set_journal_status(r.id, status)?;
                 auto_saved += 1;
             }
         }

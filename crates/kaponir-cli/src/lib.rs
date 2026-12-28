@@ -658,22 +658,23 @@ impl kaponir_proxy::Control for HomeControl {
         Ok(())
     }
 
+    fn prepare_decision<'a>(
+        &'a self,
+        scope: Scope,
+        revision: Option<&'a str>,
+        change: kaponir_proxy::RuleChange<'a>,
+    ) -> Result<kaponir_proxy::decisions::Prepared<'a>, kaponir_proxy::RuleEditError> {
+        self.home.stage_decision(scope, revision, change)
+    }
+
     fn edit_rules(
         &self,
         scope: Scope,
         revision: Option<&str>,
         change: kaponir_proxy::RuleChange<'_>,
     ) -> Result<Engine, kaponir_proxy::RuleEditError> {
-        if revision.is_none() && matches!(change, kaponir_proxy::RuleChange::Disabled { .. }) {
-            return Err(kaponir_proxy::RuleEditError::Conflict(anyhow!(
-                "rule_list_changed"
-            )));
-        }
-        self.home
-            .commit_rules(scope, revision, |original| {
-                Ok((rule_edits::render(scope, original, change)?, ()))
-            })
-            .map(|(_, engine)| engine)
+        let prepared = self.home.stage_decision(scope, revision, change)?;
+        (prepared.publish)()
     }
 
     fn add_rule(&self, scope: Scope, rule: Rule) -> Result<()> {

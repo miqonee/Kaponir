@@ -14,32 +14,38 @@ pub(crate) fn change(
         .control
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("read_only"))?;
-    let set = ctl
-        .rules()?
-        .into_iter()
-        .find(|s| s.scope == scope)
-        .unwrap_or_else(|| crate::RuleSet {
-            scope,
-            location: String::new(),
-            file: Default::default(),
-        });
-    let revision = set.revision()?;
-    let mut corp = set.file.corp;
+    let Some((revision, corp)) = plan(ctl, scope, domain, id, add)? else {
+        return Ok(false);
+    };
+    st.replace_engine(ctl.set_managed_domains(scope, &corp, &revision)?);
+    Ok(true)
+}
+
+pub(super) fn plan(
+    ctl: &dyn crate::Control,
+    scope: Scope,
+    domain: &str,
+    id: &str,
+    add: bool,
+) -> anyhow::Result<Option<(String, kaponir_core::rules::CorpSection)>> {
+    let file = crate::decisions::scope_file(ctl, scope)?;
+    let revision = crate::RuleSet::file_revision(&file)?;
+    let mut corp = file.corp;
     if add {
         if corp
             .domains
             .iter()
             .map(String::as_str)
-            .chain(set.file.rules.iter().filter_map(|r| r.domain_host()))
+            .chain(file.rules.iter().filter_map(|r| r.domain_host()))
             .any(|host| host.trim_matches('.').eq_ignore_ascii_case(domain))
         {
-            return Ok(false);
+            return Ok(None);
         }
         corp.domains.push(domain.to_owned());
         corp.domain_rule_ids.insert(domain.into(), id.into());
     } else {
         if !corp.domains.iter().any(|d| d == domain) {
-            return Ok(false);
+            return Ok(None);
         }
         anyhow::ensure!(
             corp.domain_rule_ids
@@ -50,6 +56,5 @@ pub(crate) fn change(
         corp.domains.retain(|d| d != domain);
         corp.domain_rule_ids.remove(domain);
     }
-    st.replace_engine(ctl.set_managed_domains(scope, &corp, &revision)?);
-    Ok(true)
+    Ok(Some((revision, corp)))
 }

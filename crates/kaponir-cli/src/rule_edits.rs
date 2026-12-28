@@ -1,6 +1,9 @@
 //! Build the replacement engine from the exact TOML that will be published.
 use super::*;
-use kaponir_proxy::{RuleChange, RuleEditError};
+use kaponir_proxy::{
+    RuleChange, RuleEditError, RuleSet,
+    decisions::{self, Effect, Prepared},
+};
 
 impl Home {
     pub(super) fn commit_rules<T>(
@@ -9,6 +12,16 @@ impl Home {
         revision: Option<&str>,
         edit: impl FnOnce(&str) -> Result<(String, T)>,
     ) -> Result<(T, Engine), RuleEditError> {
+        let (outcome, prepared) = self.prepare_rules(scope, revision, edit)?;
+        Ok((outcome, (prepared.publish)()?))
+    }
+
+    fn prepare_rules<T>(
+        &self,
+        scope: Scope,
+        revision: Option<&str>,
+        edit: impl FnOnce(&str) -> Result<(String, T)>,
+    ) -> Result<(T, Prepared<'static>), RuleEditError> {
         let path = self.rules_path(scope);
         let before = rule_files::read(&path).map_err(RuleEditError::from_edit)?;
         let original = before.as_deref().unwrap_or_default();
@@ -23,6 +36,7 @@ impl Home {
         }
         let (updated, outcome) = edit(original).map_err(RuleEditError::from_edit)?;
         let file = RuleFile::parse(&updated).map_err(|e| RuleEditError::Edit(anyhow!("{e}")))?;
+        let next = RuleSet::file_revision(&file).map_err(RuleEditError::Internal)?;
         let rules = self
             .load_rules_with(Some(ScopedRules { scope, file }))
             .map_err(RuleEditError::Internal)?;
@@ -30,9 +44,62 @@ impl Home {
         let engine = self
             .build_engine_with_rules(&cfg, &rules)
             .map_err(RuleEditError::Internal)?;
-        rule_files::publish(&path, before.as_deref(), &updated)
-            .map_err(RuleEditError::from_edit)?;
-        Ok((outcome, engine))
+        let publish = Box::new(move || {
+            rule_files::publish(&path, before.as_deref(), &updated)
+                .map_err(RuleEditError::from_edit)?;
+            Ok(engine)
+        });
+        Ok((
+            outcome,
+            Prepared {
+                revision: Some(next),
+                publish,
+            },
+        ))
+    }
+
+    pub(super) fn stage_decision(
+        &self,
+        scope: Scope,
+        revision: Option<&str>,
+        change: RuleChange<'_>,
+    ) -> Result<Prepared<'static>, RuleEditError> {
+        if revision.is_none()
+            && matches!(
+                change,
+                RuleChange::Disabled { .. } | RuleChange::ManagedDomains(_)
+            )
+        {
+            return Err(RuleEditError::Conflict(anyhow!("rule_list_changed")));
+        }
+        let (_, prepared) = self.prepare_rules(scope, revision, |original| {
+            Ok((render(scope, original, change)?, ()))
+        })?;
+        Ok(prepared)
+    }
+
+    pub fn scope_file(&self, scope: Scope) -> Result<RuleFile> {
+        let text = rule_files::read(&self.rules_path(scope))?.unwrap_or_default();
+        RuleFile::parse(&text).map_err(|e| anyhow!("{e}"))
+    }
+
+    pub fn recover_decisions(&self, vault: &kaponir_vault::SqliteVault) -> Result<()> {
+        decisions::recover(vault, |scope| {
+            RuleSet::file_revision(&self.scope_file(scope)?)
+        })
+    }
+
+    pub fn decide(
+        &self,
+        vault: &kaponir_vault::SqliteVault,
+        scope: Scope,
+        revision: Option<&str>,
+        change: RuleChange<'_>,
+        effect: Effect,
+    ) -> Result<PathBuf> {
+        let prepared = self.stage_decision(scope, revision, change)?;
+        decisions::commit(vault, scope, prepared, effect, &mut None)?;
+        Ok(self.rules_path(scope))
     }
 }
 
@@ -84,6 +151,7 @@ pub(super) fn render(scope: Scope, original: &str, change: RuleChange<'_>) -> Re
                 add_corp_domains(&updated, domains)
             }
         }
+        RuleChange::ManagedDomains(corp) => write_corp_section(original, corp),
         RuleChange::Emails(rules) => {
             use kaponir_core::{mail::selector, rules::MatchType};
             let file = RuleFile::parse(original).map_err(|e| anyhow!("{e}"))?;

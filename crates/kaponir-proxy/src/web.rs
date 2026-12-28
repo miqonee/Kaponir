@@ -320,7 +320,7 @@ fn control(st: &Shared) -> Result<&dyn crate::Control, ApiError> {
         .ok_or_else(|| rule_edit_error(RuleEditError::ReadOnly))
 }
 
-fn rule_edit_error(err: RuleEditError) -> ApiError {
+pub(crate) fn rule_edit_error(err: RuleEditError) -> ApiError {
     match err {
         RuleEditError::ReadOnly => error(
             StatusCode::NOT_IMPLEMENTED,
@@ -938,74 +938,46 @@ async fn apply_discover(
     // Client supplies IDs, never values, scores or training labels. Applying does not call S1.
     let fresh = (!req.saved).then(|| kaponir_core::discover::analyze(&st.engine(), &req.documents));
     let _guard = st.rule_changes.lock().await;
-    // The profile is saved under the vault lock. Defer the engine swap until
-    // after that lock is released, even if the subsequent profile save failed.
-    let mut committed = None;
-    let applied = st.with_vault(|_, v| {
-        crate::discovery::update(v, |profile| {
-            let report = fresh.as_ref().cloned().unwrap_or_else(|| profile.report());
-            profile
-                .decide(&report, &req.ids, req.action == DiscoverAction::Mask)
-                .map_err(anyhow::Error::msg)?;
-            if req.action == DiscoverAction::Mask {
-                let ctl = st.control.as_deref().ok_or(RuleEditError::ReadOnly)?;
-                let set = ctl
-                    .rules()
-                    .map_err(RuleEditError::Internal)?
-                    .into_iter()
-                    .find(|s| s.scope == req.scope);
-                let revision = set.as_ref().map(crate::RuleSet::revision).transpose()?;
-                let file = set.map(|s| s.file).unwrap_or_default();
-                let existing = file
-                    .rules
-                    .into_iter()
-                    .map(|r| (r.id.clone(), r))
-                    .collect::<std::collections::HashMap<_, _>>();
-                let mut domains = Vec::new();
-                let mut additions = Vec::new();
-                for suggestion in kaponir_core::discover::selected_suggestions(&report, &req.ids)
-                    .map_err(anyhow::Error::msg)?
-                {
-                    if let Some(host) = suggestion.mask_domain().map_err(anyhow::Error::msg)? {
-                        domains.push(host);
-                        continue;
-                    }
-                    let mut rule = suggestion.mask_rule();
-                    rule.id = format!("discovery-{}-{}", req.scope, suggestion.id);
-                    if let Some(old) = existing.get(&rule.id) {
-                        anyhow::ensure!(
-                            serde_json::to_value(old)? == serde_json::to_value(&rule)?,
-                            "rule_was_edited"
-                        );
-                    } else {
-                        additions.push(rule);
-                    }
-                }
-                if !additions.is_empty() || !domains.is_empty() {
-                    committed = Some(ctl.edit_rules(
-                        req.scope,
-                        revision.as_deref(),
-                        RuleChange::Extend {
-                            rules: additions,
-                            domains: &domains,
-                        },
-                    )?);
-                }
-            } else {
-                let mut selected = report;
-                selected.suggestions.retain(|s| req.ids.contains(&s.id));
-                crate::learning::reject_document_findings(v, &selected)?;
-            }
-            Ok(req.ids.len())
+    st.recover_decisions().map_err(internal)?;
+    if req.action == DiscoverAction::Mask && !req.ids.is_empty() {
+        let before = st
+            .with_vault(|_, v| crate::discovery::load(v))
+            .map_err(internal)?;
+        let report = fresh.unwrap_or_else(|| before.report());
+        let file = crate::decisions::scope_file(control(&st)?, req.scope).map_err(internal)?;
+        let revision = crate::RuleSet::file_revision(&file).map_err(internal)?;
+        let mut profile = before.clone();
+        let batch = crate::discovery::approve(&mut profile, &report, &req.ids, req.scope, &file)
+            .map_err(bad)?;
+        if batch.accepted > 0 {
+            let effect = crate::decisions::Effect::discovery(&before, profile).map_err(internal)?;
+            st.decide_locked(
+                req.scope,
+                Some(&revision),
+                RuleChange::Extend {
+                    rules: batch.rules,
+                    domains: &batch.domains,
+                },
+                effect,
+            )
+            .map_err(rule_edit_error)?;
+            st.train_after_rules();
+        }
+    } else if req.action != DiscoverAction::Mask {
+        st.with_vault(|_, v| {
+            crate::discovery::update(v, |profile| {
+                let mut report = fresh.unwrap_or_else(|| profile.report());
+                profile
+                    .decide(&report, &req.ids, false)
+                    .map_err(anyhow::Error::msg)?;
+                report.suggestions.retain(|s| req.ids.contains(&s.id));
+                crate::learning::reject_document_findings(v, &report)?;
+                Ok(())
+            })
         })
-    });
-    if let Some(engine) = committed {
-        st.replace_engine(engine);
+        .map_err(bad)?;
     }
-    let applied = applied.map_err(|e| rule_edit_error(RuleEditError::from_edit(e)))?;
-    if applied > 0 && req.action == DiscoverAction::Mask {
-        st.train_after_rules();
-    }
+    let applied = req.ids.len();
     let report = if req.saved {
         st.with_vault(|_, v| Ok(crate::discovery::load(v)?.report()))
             .map_err(internal)?

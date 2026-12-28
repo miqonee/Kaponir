@@ -1,5 +1,6 @@
 //! Journal queries, decisions, automatic categorization and templates.
 use super::*;
+use crate::decisions::{self, Effect};
 
 pub(super) fn routes() -> Router<Shared> {
     Router::new()
@@ -73,6 +74,7 @@ async fn decide(
 ) -> ApiResult {
     authorized(&st, &headers, true)?;
     let _rules = st.rule_changes.lock().await;
+    st.recover_decisions().map_err(internal)?;
     if req.ids.is_empty() && req.shape.is_none() {
         return Err(bad("specify journal ids or shape"));
     }
@@ -94,63 +96,62 @@ async fn decide(
     {
         return Err(bad("use_domain_rules"));
     }
-    let (status, rules_changed) = match req.action {
-        Decision::Mask | Decision::Keep => {
-            control(&st)?;
-            let mut rules = Vec::new();
-            // Одно правило на значение: одинаковые значения в разных записях не дублируются.
-            let mut seen = std::collections::HashSet::new();
-            for r in &rows {
-                if req.action == Decision::Mask
-                    && req
-                        .kind
-                        .as_deref()
-                        .unwrap_or(&r.kind)
-                        .eq_ignore_ascii_case("DOM")
-                {
-                    let _ = crate::review::apply_journal_domain(&st, r.id, req.scope, false)?;
-                } else if seen.insert(r.value.clone()) {
-                    let rule = if req.action == Decision::Mask {
-                        r.mask_rule(req.kind.as_deref())
-                    } else {
-                        r.keep_rule()
-                    };
-                    rules.push(rule);
-                }
-            }
-            if !rules.is_empty() {
-                st.publish_rules(
-                    req.scope,
-                    None,
-                    RuleChange::Extend {
-                        rules,
-                        domains: &[],
-                    },
-                )
-                .map_err(rule_edit_error)?;
-            }
-            (
-                if req.action == Decision::Mask {
-                    "masked"
-                } else {
-                    "kept"
-                },
-                true,
-            )
-        }
-        Decision::Dismiss => ("dismissed", false),
+    let status = match req.action {
+        Decision::Mask => "masked",
+        Decision::Keep => "kept",
+        Decision::Dismiss => "dismissed",
     };
-    st.with_vault(|_, v| {
-        for r in &rows {
-            v.set_journal_status(r.id, status)?;
+    let closed = rows.len();
+    let mut rows = rows;
+    decisions::only_open(&mut rows, status).map_err(rule_edit_error)?;
+    if rows.is_empty() {
+        return Ok(Json(json!({"closed":closed,"status":status})).into_response());
+    }
+    if req.action == Decision::Dismiss {
+        let effect = Effect::journal(&rows, status).map_err(internal)?;
+        st.with_vault(|_, v| effect.save(v)).map_err(internal)?;
+    } else {
+        control(&st)?;
+        let mut rules = Vec::new();
+        let mut ordinary = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for row in rows {
+            if req.action == Decision::Mask
+                && req
+                    .kind
+                    .as_deref()
+                    .unwrap_or(&row.kind)
+                    .eq_ignore_ascii_case("DOM")
+            {
+                // A managed domain has its own rollback identity and decision.
+                let _ = crate::review::apply_journal_domain(&st, row.id, req.scope, false)?;
+            } else {
+                if seen.insert(row.value.clone()) {
+                    rules.push(if req.action == Decision::Mask {
+                        row.mask_rule(req.kind.as_deref())
+                    } else {
+                        row.keep_rule()
+                    });
+                }
+                ordinary.push(row);
+            }
         }
-        Ok(())
-    })
-    .map_err(internal)?;
-    if rules_changed {
+        if !rules.is_empty() {
+            let effect = Effect::journal(&ordinary, status).map_err(internal)?;
+            st.decide_locked(
+                req.scope,
+                None,
+                RuleChange::Extend {
+                    rules,
+                    domains: &[],
+                },
+                effect,
+            )
+            .map_err(rule_edit_error)?;
+        }
         st.train_after_rules();
     }
-    Ok(Json(json!({"closed": rows.len(), "status": status})).into_response())
+    Ok(Json(json!({"closed": closed, "status": status})).into_response())
 }
 
 #[derive(Deserialize, Default)]
@@ -174,6 +175,7 @@ async fn auto_review(
 ) -> ApiResult {
     authorized(&st, &headers, true)?;
     let _rules = st.rule_changes.lock().await;
+    st.recover_decisions().map_err(internal)?;
     let rows = st
         .with_vault(|_, v| Ok(v.journal(Some("open"), 500)?))
         .map_err(internal)?;
@@ -240,6 +242,11 @@ async fn auto_review(
 
     for (r, cls) in rows.iter().zip(classifications) {
         let mut saved_this = false;
+        let status = if cls.action == RuleAction::Mask {
+            "masked"
+        } else {
+            "kept"
+        };
         if req.auto_save
             && cls.source != "heuristic"
             && cls.confidence.is_finite()
@@ -255,20 +262,19 @@ async fn auto_review(
                 } else {
                     r.keep_rule()
                 };
-                if st.add_rule_locked(cls.scope, rule).is_ok() {
+                let effect = Effect::journal(std::slice::from_ref(r), status).map_err(internal)?;
+                if st
+                    .decide_locked(cls.scope, None, RuleChange::add(rule), effect)
+                    .is_ok()
+                {
                     seen_values.insert((cls.scope, r.value.clone()));
                     saved_this = true;
                 }
             } else {
-                saved_this = true;
+                let effect = Effect::journal(std::slice::from_ref(r), status).map_err(internal)?;
+                saved_this = st.with_vault(|_, v| effect.save(v)).is_ok();
             }
             if saved_this {
-                let status = if cls.action == RuleAction::Mask {
-                    "masked"
-                } else {
-                    "kept"
-                };
-                let _ = st.with_vault(|_, v| Ok(v.set_journal_status(r.id, status)?));
                 auto_saved += 1;
             }
         }
@@ -309,6 +315,7 @@ async fn template(
 ) -> ApiResult {
     authorized(&st, &headers, true)?;
     let _rules = st.rule_changes.lock().await;
+    st.recover_decisions().map_err(internal)?;
     let (re, _) = kaponir_recognizers::rules::compile_template(&req.template)
         .map_err(|e| bad(format!("template: {e}")))?;
     let re = regex::RegexBuilder::new(&format!("^(?:{re})$"))
@@ -320,19 +327,19 @@ async fn template(
         note: "kaponir ui template".into(),
         ..Rule::default()
     };
-    st.publish_rules(req.scope, None, RuleChange::add(rule))
-        .map_err(rule_edit_error)?;
-    let closed = st
-        .with_vault(|_, v| {
-            let mut n = 0;
-            for r in v.journal(Some("open"), usize::MAX >> 1)? {
-                if r.covered_by(|w| re.is_match(w)) {
-                    v.set_journal_status(r.id, "masked")?;
-                    n += 1;
-                }
-            }
-            Ok(n)
-        })
+    let mut rows = st
+        .with_vault(|_, v| Ok(v.journal(Some("open"), usize::MAX >> 1)?))
         .map_err(internal)?;
+    rows.retain(|r| r.covered_by(|w| re.is_match(w)));
+    let closed = rows.len();
+    let effect = Effect::journal(&rows, "masked").map_err(internal)?;
+    let file = decisions::scope_file(control(&st)?, req.scope).map_err(internal)?;
+    if decisions::has_template(&file, &rule) {
+        st.with_vault(|_, v| effect.save(v)).map_err(internal)?;
+    } else {
+        let revision = crate::RuleSet::file_revision(&file).map_err(internal)?;
+        st.decide_locked(req.scope, Some(&revision), RuleChange::add(rule), effect)
+            .map_err(rule_edit_error)?;
+    }
     Ok(Json(json!({"closed": closed})).into_response())
 }

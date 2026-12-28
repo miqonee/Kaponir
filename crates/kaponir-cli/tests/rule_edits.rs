@@ -25,23 +25,38 @@ impl Fixture {
         tokio::task::JoinHandle<anyhow::Result<()>>,
     ) {
         let home = &self.0.home;
-        let st = Arc::new(
-            State::new(
-                self.0.build_engine().unwrap(),
-                SqliteVault::open(&home.vault_path(), &home.master_key().unwrap()).unwrap(),
-                "test",
-                Default::default(),
-            )
-            .unwrap()
-            .with_control(Box::new(HomeControl {
+        serve(
+            home,
+            Box::new(HomeControl {
                 home: Home::new(home.dir.clone()),
-            })),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
-        let server = tokio::spawn(kaponir_proxy::serve_on(st.clone(), listener));
-        (st, base, server)
+            }),
+        )
+        .await
     }
+}
+
+async fn serve(
+    home: &Home,
+    control: Box<dyn Control>,
+) -> (
+    Arc<State>,
+    String,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let st = Arc::new(
+        State::new(
+            control.build_engine().unwrap(),
+            SqliteVault::open(&home.vault_path(), &home.master_key().unwrap()).unwrap(),
+            "test",
+            Default::default(),
+        )
+        .unwrap()
+        .with_control(control),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(kaponir_proxy::serve_on(st.clone(), listener));
+    (st, base, server)
 }
 
 impl Drop for Fixture {
@@ -149,6 +164,9 @@ async fn discovery_publishes_domain_and_rule_together_after_a_failed_first_attem
 
     fs::write(home.config_path(), "").unwrap();
     assert_eq!(apply().await.unwrap().status(), 200);
+    let saved = fs::read(&path).unwrap();
+    assert_eq!(apply().await.unwrap().status(), 200);
+    assert_eq!(fs::read(&path).unwrap(), saved);
     let rules = home.load_rules().unwrap();
     assert_eq!(rules.len(), 1);
     assert_eq!(rules[0].scope, Scope::Personal);
@@ -273,3 +291,51 @@ fn edits_keep_symlinks_comments_and_permissions_and_reject_hard_links() {
     );
     assert_eq!(fs::read_to_string(&shared).unwrap(), text);
 }
+
+fn journal_fixture(home: &Home, value: &str) -> i64 {
+    use kaponir_core::{Category, Vault, journal::JournalEntry, score::Verdict};
+    let mut vault = SqliteVault::open(&home.vault_path(), &home.master_key().unwrap()).unwrap();
+    vault
+        .record(&JournalEntry {
+            kind: "PROJ".into(),
+            category: Category::Infra,
+            recognizer: "fixture".into(),
+            shape: "x".into(),
+            value: value.into(),
+            context: format!("Project {value}"),
+            context_span: None,
+            probability: 0.5,
+            applied: Verdict::Uncertain,
+            evidence: vec![],
+        })
+        .unwrap();
+    vault.journal_id("PROJ", value).unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn retrying_a_journal_decision_does_not_duplicate_rules() {
+    let fixture = Fixture::new();
+    let home = &fixture.0.home;
+    let id = journal_fixture(home, "BirchFixture");
+    let path = home.rules_path(Scope::Team);
+    let (_state, base, server) = fixture.serve().await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let decide = |action: &str| {
+        client
+            .post(format!("{base}/journal/decide"))
+            .json(&json!({"action":action,"ids":[id],"scope":"team"}))
+            .send()
+    };
+    assert_eq!(decide("mask").await.unwrap().status(), 200);
+    let saved = fs::read(&path).unwrap();
+    assert_eq!(decide("mask").await.unwrap().status(), 200);
+    assert_eq!(home.load_rules().unwrap()[0].file.rules.len(), 1);
+    assert_eq!(fs::read(&path).unwrap(), saved);
+    assert_eq!(decide("keep").await.unwrap().status(), 409);
+    assert_eq!(fs::read(&path).unwrap(), saved);
+    server.abort();
+    let _ = server.await;
+}
+
+#[path = "rule_edits/recovery.rs"]
+mod recovery;

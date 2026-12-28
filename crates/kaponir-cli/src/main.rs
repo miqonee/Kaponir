@@ -718,10 +718,11 @@ fn discover(home: &Home, args: &DiscoverArgs) -> Result<ExitCode> {
         discover::analyze_with_options(&discovery_engine, &documents, &Options { use_s1: args.s1 })
     };
     let writing = args.remember || !args.select.is_empty() || !args.reject.is_empty();
-    if writing {
+    if writing && args.select.is_empty() {
         vault.begin()?;
     }
-    let mut profile = kaponir_proxy::discovery::load(&vault)?;
+    let before = kaponir_proxy::discovery::load(&vault)?;
+    let mut profile = before.clone();
     if args.saved {
         report = profile.report();
     }
@@ -737,23 +738,20 @@ fn discover(home: &Home, args: &DiscoverArgs) -> Result<ExitCode> {
     if args.select.iter().any(|id| args.reject.contains(id)) {
         bail!("same id cannot be selected and rejected");
     }
-    let mut domains = Vec::new();
-    let mut rules = Vec::new();
-    for suggestion in
-        discover::selected_suggestions(&report, &args.select).map_err(anyhow::Error::msg)?
-    {
-        if let Some(domain) = suggestion
-            .mask_domain()
-            .map_err(|_| anyhow!("Укажите полный домен для «{}».", suggestion.value))?
-        {
-            domains.push(domain);
-        } else {
-            rules.push(suggestion.mask_rule());
-        }
-    }
-    profile
-        .decide(&report, &args.select, true)
-        .map_err(anyhow::Error::msg)?;
+    let selection = if args.select.is_empty() {
+        None
+    } else {
+        let file = home.scope_file(args.scope)?;
+        let revision = kaponir_proxy::RuleSet::file_revision(&file)?;
+        let batch = kaponir_proxy::discovery::approve(
+            &mut profile,
+            &report,
+            &args.select,
+            args.scope,
+            &file,
+        )?;
+        Some((batch, revision))
+    };
     profile
         .decide(&report, &args.reject, false)
         .map_err(anyhow::Error::msg)?;
@@ -785,15 +783,25 @@ fn discover(home: &Home, args: &DiscoverArgs) -> Result<ExitCode> {
             );
         }
     }
-    if !rules.is_empty() || !domains.is_empty() {
-        home.extend_rules(args.scope, rules, &domains)?;
-    }
-    if args.remember || !args.select.is_empty() || !args.reject.is_empty() {
+    if let Some((batch, revision)) = selection {
+        let effect = kaponir_proxy::decisions::Effect::discovery(&before, profile)?;
+        if batch.accepted > 0 {
+            home.decide(
+                &vault,
+                args.scope,
+                Some(&revision),
+                kaponir_proxy::RuleChange::Extend {
+                    rules: batch.rules,
+                    domains: &batch.domains,
+                },
+                effect,
+            )?;
+        } else if args.remember || !args.reject.is_empty() {
+            effect.save(&vault)?;
+        }
+    } else if writing {
         kaponir_proxy::discovery::save(&vault, &profile)?;
         vault.commit()?;
-    }
-    if !args.select.is_empty() {
-        engine(home)?;
     }
     if !args.select.is_empty() || !args.reject.is_empty() {
         eprintln!(
@@ -836,8 +844,10 @@ fn write_output(file: Option<&Path>, s: &str) -> Result<()> {
 
 fn open_vault(home: &Home) -> Result<SqliteVault> {
     let key = home.master_key()?;
-    SqliteVault::open(&home.vault_path(), &key)
-        .with_context(|| format!("{}", home.vault_path().display()))
+    let vault = SqliteVault::open(&home.vault_path(), &key)
+        .with_context(|| format!("{}", home.vault_path().display()))?;
+    home.recover_decisions(&vault)?;
+    Ok(vault)
 }
 
 fn engine(home: &Home) -> Result<(Config, kaponir_core::Engine)> {
