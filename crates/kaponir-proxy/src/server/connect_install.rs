@@ -345,6 +345,35 @@ impl Step {
         }
     }
 
+    fn after_install(&self, id: &str, name: &str) -> String {
+        let mut steps = vec![if self.english {
+            format!("Restart {name}.")
+        } else {
+            format!("Перезапустите {name}.")
+        }];
+        if id == "codex" {
+            steps.push(
+                self.t(
+                    "В `/hooks` подтвердите доверие к обработчикам Kaponir.",
+                    "Approve the Kaponir hooks in `/hooks`.",
+                )
+                .into(),
+            );
+        }
+        if matches!(id, "codex" | "antigravity") {
+            steps.push(self.t("В терминале отправка чувствительного текста останавливается. Для автозамены откройте чат Kaponir в Zed с адаптером ACP.", "Terminal prompts requiring masking are stopped. For automatic masking, open a Kaponir chat in Zed with the ACP adapter.").into());
+        } else {
+            steps.push(
+                self.t(
+                    "Проверьте защиту в новом чате на тестовом адресе qa@example.org.",
+                    "Test protection in a new chat with the sample address qa@example.org.",
+                )
+                .into(),
+            );
+        }
+        steps.join(" ")
+    }
+
     fn render(&self, status: Option<&Value>, origin: Option<&str>) -> String {
         let Target::App(id, name) = self.target else {
             return self.menu(status, origin);
@@ -397,9 +426,7 @@ impl Step {
                     None => {
                         let action = self.t("Нажмите «Установить» в карточке приложения. Если удобнее терминал, сначала проверьте список изменений.", "Click Install in the app card. If you prefer a terminal, review the plan first.");
                         help.push(format!("{action}\n\n```sh\nkpn install {id} --dry-run\nkpn install {id}\nkpn check\n```"));
-                        if id == "codex" {
-                            help.push(self.t("Перезапустите Codex и подтвердите доверие к обработчикам в `/hooks`.", "Restart Codex and approve the hooks in `/hooks`.").into());
-                        }
+                        help.push(self.after_install(id, name));
                     }
                 }
                 help.push(panel);
@@ -434,6 +461,7 @@ impl Step {
         help.push(format!(
             "{first}\n\n```sh\nkpn setup --client {id}{server}\nkpn check\n```"
         ));
+        help.push(self.after_install(id, name));
         help.push(panel);
         help.join("\n\n")
     }
@@ -516,6 +544,8 @@ mod tests {
                 "/connect-v{VERSION}/kaponir-connect-{VERSION}.tgz"
             )));
             assert_eq!(help.matches("kpn setup").count(), 1);
+            assert_eq!(help.contains("/hooks"), id == "codex");
+            assert_eq!(help.contains("Zed"), matches!(id, "codex" | "antigravity"));
             assert!(!help.contains(".zip"));
         }
         let help = instructions("КПН установи Коннект в Codex").unwrap();
@@ -548,6 +578,7 @@ mod tests {
         let mut state = serde_json::json!({"available":true, "configured":false, "matched":false, "detected":["codex"]});
         let first = step.render(Some(&state), Some("http://127.0.0.1:8787"));
         assert!(first.contains("kpn setup --client codex --server http://127.0.0.1:8787"));
+        assert!(first.contains("/hooks") && first.contains("Zed"));
         assert!(!first.contains("npm install"));
         state["configured"] = true.into();
         let wrong = step.render(Some(&state), None);
@@ -555,6 +586,7 @@ mod tests {
         state["matched"] = true.into();
         let plan = step.render(Some(&state), None);
         assert!(plan.contains("kpn install codex --dry-run") && !plan.contains("kpn setup"));
+        assert!(plan.contains("/hooks") && plan.contains("Zed"));
         state["installations"] = serde_json::json!({"codex":"modified"});
         assert!(
             step.render(Some(&state), None)

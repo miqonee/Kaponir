@@ -14,7 +14,7 @@
   const dialog = $("#connect-dialog");
   const picker = $("#connect-example");
   const guide = $("#connect-guide");
-  let selected = navigator.userAgent.includes("Firefox/") ? "firefox" : "chromium";
+  let selected;
   let packages, loadingPackages, local, snapshot, busy, problem, lastInstall;
   const isLocal = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
 
@@ -51,8 +51,13 @@
   }
 
   function choose(id) {
+    const fromMenu = !selected || dialog.open;
     if (dialog.open) dialog.close();
     showTab("kaponir-connect/" + id);
+    if (fromMenu) {
+      window.scrollTo(0, 0);
+      $("#connect-title").focus({preventScroll:true});
+    }
   }
 
   function renderChooser() {
@@ -130,7 +135,7 @@
     const setup = matched ? "kpn install " + id :
       "kpn setup --client " + id + (server ? " --server " + server : "");
     const steps = [];
-    if (!known || !matched) {
+    if (!known) {
       steps.push(step(tr("Установите kpn"),
         note(tr("Нужен Node.js 22.13 или новее. Откройте терминал в папке загрузок. Если kpn уже установлен, пропустите этот шаг.")),
         file && snippet("npm install -g ./" + file.filename, "connect-npm")));
@@ -232,9 +237,14 @@
     const start = web ? tr("Поле Kaponir") : editor(id) ? apps[id] + " · Zed" : apps[id];
     const download = h("a", {id:"connect-download", class:"primary", href:"connect/download/" + key, download:true},
       icon("download"), web ? tr("Скачать ZIP") : tr("Скачать kpn"));
-    const action = canInstall(id) ? installButton(id, true) :
-      !web && status && local?.matched ? button(tr("Проверить связь через kpn"), () => run("check"),
-        {class:"primary", disabled:!!busy}, "activity") : download;
+    let action = download;
+    if (!web && local?.available) {
+      if (canInstall(id)) action = installButton(id, true);
+      else if (status) action = button(tr("Проверить связь через kpn"), () => run("check"),
+        {class:"primary", disabled:!!busy}, "activity");
+      else action = button(tr("Обновить статус"), () => run("status"),
+        {id:"connect-refresh", class:"secondary", disabled:!!busy}, "refresh");
+    }
     const chat = (I18N.language === "ru" ? "кпн установи в " : "kpn install ") + id;
     const manual = h("ol", {class:"connect-steps"},
       web ? browserSteps(id) : cliSteps(id, file, status));
@@ -254,8 +264,9 @@
 
     display(guide,
       h("div", {class:"connect-head"},
-        h("div", {}, h("h2", {id:"connect-title"}, apps[id]),
+        h("div", {}, h("h2", {id:"connect-title", tabindex:"-1"}, apps[id]),
           note(web ? tr("Расширение браузера · без kpn") :
+            local?.available && !local.configured ? tr("kpn {{0}} уже установлен. Настройте профиль в терминале и обновите статус.", [local.version]) :
             tr("Установка через kpn · Node.js 22.13+"))),
         action),
       h("div", {class:"connect-route"}, h("span", {}, start), "→", h("strong", {}, icon("shield"), "Kaponir"), "→", h("span", {}, target)),
@@ -268,7 +279,7 @@
         h("strong", {}, stateText(id, status)), " · ",
         snapshot && !local?.available ? tr("Снимок из kpn") : tr("Локальная проверка")),
       !web && local?.matched && local.probe === "ok" && note(tr("kpn подтвердил связь и маскирование.")),
-      showManual ? details(tr("Команды для терминала"), manual, action !== download && download) : manual,
+      showManual ? details(tr("Команды для терминала"), manual) : manual,
       showManual && status === "configured" && note(restart(id)),
       showManual && status && status !== "configured" && note(tr("Проверьте изменения перед восстановлением через терминал.")),
       h("div", {class:"connect-help"},
@@ -277,6 +288,7 @@
         chatGuide(chat),
         file && details("Connect " + packages.version + " · SHA-256",
           note(file.filename), snippet(file.sha256),
+          action !== download && download,
           h("a", {href:"connect/download/checksums", download:true}, tr("Скачать контрольные суммы"))),
         !packages && !loadingPackages && button(tr("Загрузить данные пакета повторно"), loadPackages)),
       h("div", {class:"connect-test"}, test, feedback));
@@ -416,9 +428,9 @@
   dialog.addEventListener("close", () => dialog.replaceChildren());
   TABS["kaponir-connect"] = () => {
     const id = location.hash.split("/")[1];
-    panel.classList.toggle("connect-wizard", id === "setup");
-    if (Object.hasOwn(apps, id)) selected = id;
-    renderChooser();
+    selected = Object.hasOwn(apps, id) ? id : null;
+    panel.classList.toggle("connect-wizard", !selected);
+    if (selected) renderChooser();
     if (!packages) loadPackages();
     if (isLocal && local === undefined && !busy) run("status");
     else render();

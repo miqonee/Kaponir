@@ -2574,6 +2574,8 @@
   "Поле Kaponir": "Kaponir field",
   "Скачать ZIP": "Download ZIP",
   "Скачать kpn": "Download kpn",
+  "Обновить статус": "Refresh status",
+  "kpn {{0}} уже установлен. Настройте профиль в терминале и обновите статус.": "kpn {{0}} is already installed. Set up your profile in the terminal, then refresh the status.",
   "Проверить маскирование": "Test masking",
   "Служба заменила тестовый адрес на {{0}}. Приложение проверяется отдельно.": "The service replaced the test address with {{0}}. Test the app separately.",
   "Адрес остался открытым. Проверьте правила маскирования.": "Address left visible. Check your masking rules.",

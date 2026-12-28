@@ -205,7 +205,9 @@ def exercise(browser, origin, token, manifest, home, screenshots, configure):
             install = page.locator('#connect-install')
             expect(page.locator('#connect-count')).to_have_text('0', timeout=15000)
             if fresh:
-                expect(page.locator('#connect-npm')).to_have_text('npm install -g ./' + manifest['cli']['filename'])
+                expect(page.locator('#connect-npm')).to_have_count(0)
+                expect(page.locator('#connect-guide')).to_contain_text('kpn ' + manifest['version'] + ' is already installed')
+                expect(page.locator('#connect-refresh')).to_be_enabled()
                 expect(install).to_have_count(0)
             else:
                 expect(install).to_be_enabled()
@@ -225,6 +227,7 @@ def exercise(browser, origin, token, manifest, home, screenshots, configure):
                 layout(page, token, screenshots, f'{label}-{size}-setup')
                 menu.locator('[data-client=codex]').click()
                 expect(page).to_have_url(base + 'codex')
+                expect(page.locator('#connect-title')).to_be_focused()
                 for client in ('codex', 'opencode', 'codex', 'chromium', 'firefox', 'chromium'):
                     if size == 'mobile':
                         page.locator('#connect-example').select_option(client)
@@ -241,10 +244,10 @@ def exercise(browser, origin, token, manifest, home, screenshots, configure):
                         kind = client
                         url = 'chrome://extensions' if client == 'chromium' else 'about:debugging#/runtime/this-firefox'
                         expect(page.locator('#connect-browser-url')).to_have_text(url)
-                    if kind != 'cli' or fresh:
+                    if kind != 'cli':
                         link = page.locator('#connect-download')
                         expect(link).to_have_js_property('href', origin + DOWNLOAD + kind)
-                        if size == 'desktop' and fresh and client in ('opencode', 'firefox', 'chromium'):
+                        if size == 'desktop' and fresh:
                             with page.expect_download() as download:
                                 link.click()
                             file = download.value
@@ -277,14 +280,17 @@ def exercise(browser, origin, token, manifest, home, screenshots, configure):
                 for size, viewport in [('desktop', DESKTOP), ('mobile', MOBILE)]:
                     page.set_viewport_size(viewport)
                     layout(page, token, screenshots, label + '-' + size + '-connections')
-            page.close()
-            assert not errors, errors
             if fresh:
                 configure()
+                page.locator('#connect-refresh').click()
+                expect(install).to_be_enabled()
+                expect(page.locator('#connect-setup')).to_have_text('kpn install codex')
+            page.close()
+            assert not errors, errors
     assert [a for a in actions if a['action'] == 'install'] == [{'action': 'install', 'client': 'codex'}]
 
 
-def check_manual_mode(browser, origin, token, screenshots):
+def check_manual_mode(browser, origin, token, manifest, screenshots):
     """No local permission. Simulated snapshots are display-only and stay in the tab."""
     page = browser.new_page(locale='ru', viewport=DESKTOP, service_workers='block')
     page.set_default_timeout(12000)
@@ -307,10 +313,20 @@ def check_manual_mode(browser, origin, token, screenshots):
         page.locator('.tabs [data-tab=kaponir-connect]').click()
     assert reply.value.json() == {'available': False}
     expect(page.locator('#connect-count')).to_be_hidden()
+    targets = page.locator('#connect-guide .connect-targets button')
+    expect(targets).to_have_count(8)
+    expect(page.locator('#connect-download')).to_have_count(0)
+    page.locator('.connect-targets [data-client=codex]').click()
+    expect(page.locator('#connect-setup')).to_have_text(f'kpn setup --client codex --server {origin}')
     for client in ('opencode', 'dsh', 'claude', 'copilot', 'antigravity', 'codex'):
         page.locator(f'#connect-apps [data-client={client}]').click()
         expect(page.locator('#connect-setup')).to_have_text(f'kpn setup --client {client} --server {origin}')
-    expect(page.locator('#connect-npm')).to_be_visible()
+    expect(page.locator('#connect-npm')).to_have_text('npm install -g ./' + manifest['cli']['filename'])
+    with page.expect_download() as download:
+        page.locator('#connect-download').click()
+    file = download.value
+    assert file.suggested_filename == manifest['cli']['filename']
+    assert hashlib.sha256(file.path().read_bytes()).hexdigest() == manifest['cli']['sha256']
     layout(page, token, screenshots, 'ru-manual-codex')
     with page.expect_response(lambda r: r.url.endswith('/api/v1/ui/mask')) as resp:
         page.locator('#connect-test').click()
@@ -408,7 +424,7 @@ def main():
                 del manual_env['KAPONIR_LOCAL_CONNECT_CLI']
                 run(binary, 'init', '--without-dataset', environment=manual_env)
                 with proxy(binary, home, manual_env) as second_origin:
-                    check_manual_mode(browser, second_origin, token, args.screenshots)
+                    check_manual_mode(browser, second_origin, token, manifest, args.screenshots)
             finally:
                 browser.close()
             after = json.loads(run(cli, 'status', '--json'))
