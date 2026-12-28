@@ -472,6 +472,20 @@ impl State {
             .await
     }
 
+    pub(crate) async fn add_emails(
+        &self,
+        scope: Scope,
+        rules: Vec<Rule>,
+        revision: Option<&str>,
+    ) -> Result<(), RuleEditError> {
+        self.edit_rules(|ctl| {
+            check_rule_revision(ctl, scope, revision)?;
+            ctl.append_email_rules(scope, rules)
+                .map_err(RuleEditError::from_edit)
+        })
+        .await
+    }
+
     pub(crate) async fn remove_rule(
         &self,
         scope: Scope,

@@ -97,3 +97,12 @@ test("an error from an obsolete Select All request does not interrupt the curren
   assert.equal(task.h.pickedCount(),1);
   assert.equal(task.reloads(),0);
 });
+
+test("folder summaries retain exact records without assigning a prefix",async()=>{
+  const h=harness();
+  const item={key:"a",occurrence_keys:["a","a2","b","c"],
+    folder_group:{parent:"/home/zoe/prj/",files:3,targets:["a","b","c"]}};
+  h.updateReviewPick(item,true,h.explicitReviewMembership());
+  assert.equal(JSON.stringify(await h.selectedPayload()),JSON.stringify({keys:["a","b","c"]}));
+  assert.equal(JSON.stringify(await h.selectedPayload(null,true)),JSON.stringify({keys:["a","a2","b","c"]}));
+});

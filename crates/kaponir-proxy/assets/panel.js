@@ -1465,17 +1465,23 @@ function setConnected(online) {
   state.classList.toggle("offline", !online);
   state.title = state.querySelector("span").textContent = tr(online ? "Прокси доступен" : "Нет соединения");
 }
-async function loadDashboard() {
+async function openLinkedSession(event) {
+  // Jobs and OCR links also need fresh traffic, even with both dashboards hidden.
+  // Never open a dialog from an aborted or superseded read.
+  if (await loadDashboard({forSession:true})) openSession(event);
+}
+async function loadDashboard({forSession=false} = {}) {
   const request = ++dashboardRequest;
   if (!initialInfo) void loadInfo().catch(fail);
   try {
     const metrics = await panelRead("/api/v1/ui/metrics");
-    if (request !== dashboardRequest || ($("#tab-overview").hidden && $("#tab-events").hidden)) return;
+    if (request !== dashboardRequest || (!forSession && $("#tab-overview").hidden && $("#tab-events").hidden)) return;
     if (JSON.stringify(dashboard?.traffic) !== JSON.stringify(metrics.traffic)) ++trafficVersion;
     dashboard = metrics;
     $("#updated-at").textContent = tr("Обновлено {{0}}", [time(Date.now())]);
     setConnected(true);
     $("#connection-error").hidden = true;
+    if (forSession) return true;
     const screen = $("#tab-overview").hidden ? "events" : "overview";
     const version = [trafficVersion, I18N.language, $("#period").value, Math.floor(Date.now()/HOUR_MS)].join("/");
     if (dashboardViews.get(screen) !== version || metrics.traffic?.active?.length || $("#session-dialog").open) {

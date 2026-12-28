@@ -6,6 +6,7 @@ pub(super) struct Page {
     pub pending: usize,
     pub total: usize,
     pub model_count: usize,
+    pub record_count: usize,
     pub snapshot: Option<String>,
     pub offset: usize,
     pub page: Vec<Value>,
@@ -69,6 +70,42 @@ pub(super) fn history(st: &Shared, q: &Filters, limit: usize) -> anyhow::Result<
     } else {
         ordered.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
     }
+    if q.compact == Some(true) {
+        let layout = st
+            .review_cache
+            .history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .selection(st, &rules, &ordered)?;
+        let total = layout.keys.len();
+        let record_count = ordered.len();
+        let model_count = total
+            + layout
+                .path_targets
+                .values()
+                .map(|keys| keys.len() - 1)
+                .sum::<usize>();
+        let offset = q.offset.unwrap_or(0).min(total);
+        let keys = layout.keys[offset..offset.saturating_add(limit).min(total)]
+            .iter()
+            .map(|key| (key.clone(), 0))
+            .collect::<Vec<_>>();
+        let mut page = index::page(st, &keys)?;
+        enrich(st, &mut page, true, &rules)?;
+        for row in &mut page {
+            compact::decorate(row, &layout);
+        }
+        let snapshot = pin(st, q, total, limit, || layout)?;
+        return Ok(Page {
+            pending,
+            total,
+            model_count,
+            record_count,
+            snapshot,
+            offset,
+            page,
+        });
+    }
     let offset = q.offset.unwrap_or(0).min(ordered.len());
     let keys = &ordered[offset..offset.saturating_add(limit).min(ordered.len())];
     let mut page = index::page(st, keys)?;
@@ -82,6 +119,7 @@ pub(super) fn history(st: &Shared, q: &Filters, limit: usize) -> anyhow::Result<
         pending,
         total,
         model_count: total,
+        record_count: total,
         snapshot,
         offset,
         page,

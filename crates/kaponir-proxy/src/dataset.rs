@@ -42,7 +42,10 @@ fn store(v: &SqliteVault, id: &str, kind: &str, value: &Value) -> anyhow::Result
     Ok(v.put_app_record(id, kind, &serde_json::to_vec(value)?)?)
 }
 pub(crate) fn finding_id(item: &Value) -> String {
-    let material = json!([item["key"], item["source"], item["value"], item["context"]]);
+    let original = item["original_component"]
+        .get("value")
+        .unwrap_or(&item["value"]);
+    let material = json!([item["key"], item["source"], original, item["context"]]);
     format!(
         "example/{}",
         blake3::hash(material.to_string().as_bytes()).to_hex()
@@ -80,6 +83,76 @@ fn example_rows(v: &SqliteVault) -> anyhow::Result<Vec<Value>> {
         .map(|(_, bytes)| Ok(serde_json::from_slice(&bytes)?))
         .collect()
 }
+// No re-labelling: only fold a component if exactly one complete address
+// in the same source agrees on both sides of the byte-anchored excerpt.
+fn compact_drafts(
+    rows: &[Value],
+    members: Option<&HashSet<String>>,
+    codec: &kaponir_core::TokenCodec,
+) -> HashSet<usize> {
+    use kaponir_core::mail::{Field, Target};
+    let mut hidden = HashSet::new();
+    let mut full = HashMap::<_, Vec<(&str, &str)>>::new();
+    let mut parts = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let s = &row["spans"][0];
+        if !untouched(row)
+            || s["action"] != "review"
+            || row["spans"].as_array().is_none_or(|a| a.len() != 1)
+            || row["journal_count"].as_u64().unwrap_or(1) > 1
+            || members.is_some_and(|ids| !ids.contains(row["id"].as_str().unwrap_or_default()))
+        {
+            continue;
+        }
+        let (Some(a), Some(b), Some(text), Some(kind), Some(value), Some(source)) = (
+            s["start_byte"].as_u64(),
+            s["end_byte"].as_u64(),
+            row["text"].as_str(),
+            s["kind"].as_str(),
+            s["value"].as_str(),
+            row["source"].as_str(),
+        ) else {
+            continue;
+        };
+        let (a, b) = (a as usize, b as usize);
+        if text.get(a..b) != Some(value) || row["value"] != value {
+            continue;
+        }
+        match Field::new(text, codec).target(a, b, kind) {
+            Target::Tokenized => {
+                hidden.insert(i);
+            }
+            Target::Email(r) if !source.is_empty() => {
+                let key = (source, &text[r.clone()]);
+                let pair = (&text[..r.start], &text[r.end..]);
+                if r == (a..b) && kind == "EMAIL" {
+                    full.entry(key).or_default().push(pair);
+                } else {
+                    parts.push((i, key, pair));
+                }
+            }
+            _ => {}
+        }
+    }
+    for (i, key, (left, right)) in parts {
+        if let Some(matches) = full.get(&key)
+            && matches.len() <= 1024
+            && matches
+                .iter()
+                .filter(|(l, r)| {
+                    (l.ends_with(left) || left.ends_with(l))
+                        && (r.starts_with(right) || right.starts_with(r))
+                })
+                .take(2)
+                .count()
+                == 1
+        {
+            hidden.insert(i);
+        }
+    }
+    hidden
+}
+
 struct Examples {
     rows: Vec<Value>,
     owners: Vec<usize>,
@@ -109,10 +182,87 @@ impl Examples {
             .collect();
         Self { rows, owners }
     }
+    // Folder summaries never participate in editing, export, or owner selection.
+    fn folders(
+        &self,
+        indices: &mut Vec<usize>,
+        groups: &HashMap<usize, Vec<usize>>,
+    ) -> HashMap<usize, Value> {
+        let mut buckets = HashMap::<_, Vec<_>>::new();
+        for &i in indices.iter() {
+            if groups[&i].as_slice() != [i] {
+                continue;
+            }
+            let r = &self.rows[i];
+            if r["kind"] != "PATH"
+                || draft_group(r).is_none()
+                || r["journal_count"].as_u64().unwrap_or(1) > 1
+                || r["spans"].as_array().is_none_or(|a| a.len() != 1)
+            {
+                continue;
+            }
+            let s = &r["spans"][0];
+            let (Some(value), Some(text), Some(start), Some(end), Some(source), Some(action)) = (
+                r["value"].as_str(),
+                r["text"].as_str(),
+                s["start_byte"].as_u64(),
+                s["end_byte"].as_u64(),
+                r["source"].as_str(),
+                s["action"].as_str(),
+            ) else {
+                continue;
+            };
+            if text.get(start as usize..end as usize) != Some(value)
+                || s["kind"] != "PATH"
+                || s["value"] != value
+                || matches!(source, "" | "detector" | "learning")
+            {
+                continue;
+            }
+            let Some(parent) = kaponir_core::mail::parent(value) else {
+                continue;
+            };
+            let source = source.split_once(" · ").map_or(source, |(first, _)| first);
+            buckets.entry((parent, source, action)).or_default().push(i);
+        }
+        let mut summaries = HashMap::new();
+        let mut folded = HashSet::new();
+        for ((parent, source, action), ids) in buckets {
+            if ids.len() < 3 {
+                continue;
+            }
+            let files: Vec<_> = ids
+                .iter()
+                .map(|&i| json!({"id":self.rows[i]["id"],"value":self.rows[i]["value"]}))
+                .collect();
+            folded.extend(ids.iter().skip(1).copied());
+            summaries.insert(ids[0],json!({"folder":parent,"source":source,"action":action,"files":files,"status":"draft"}));
+        }
+        indices.retain(|i| !folded.contains(i));
+        summaries
+    }
+    #[cfg(test)]
     fn list(&self, q: &List, members: Option<&HashSet<String>>) -> Value {
+        self.list_with_codec(q, members, &kaponir_core::TokenCodec::default())
+    }
+
+    fn list_with_codec(
+        &self,
+        q: &List,
+        members: Option<&HashSet<String>>,
+        codec: &kaponir_core::TokenCodec,
+    ) -> Value {
+        let hidden = if q.compact == Some(true) && q.export != Some(true) && q.example.is_none() {
+            compact_drafts(&self.rows, members, codec)
+        } else {
+            HashSet::new()
+        };
         let mut groups = HashMap::<usize, Vec<usize>>::new();
         let mut example = None;
         for (i, row) in self.rows.iter().enumerate() {
+            if hidden.contains(&i) {
+                continue;
+            }
             let owner = self.owners[i];
             let id = row["id"].as_str().unwrap_or_default();
             if members.is_none_or(|m| m.contains(id)) {
@@ -135,6 +285,16 @@ impl Examples {
                     .as_ref()
                     .is_none_or(|s| s == "all" || self.rows[*i]["status"] == *s)
         });
+        let visible = indices.len();
+        let mut folders = if q.folders == Some(true)
+            && q.compact == Some(true)
+            && q.export != Some(true)
+            && q.example.is_none()
+        {
+            self.folders(&mut indices, &groups)
+        } else {
+            HashMap::new()
+        };
         let total = indices.len();
         let page = if q.export == Some(true) {
             indices.as_slice()
@@ -144,6 +304,10 @@ impl Examples {
         };
         let mut items = Vec::with_capacity(page.len());
         for owner in page {
+            if let Some(summary) = folders.remove(owner) {
+                items.push(summary);
+                continue;
+            }
             let sources = &groups[owner];
             // Keep the excerpt inside the requested collection where it has its own untouched draft.
             let displayed = if let Some(requested) = example {
@@ -174,7 +338,7 @@ impl Examples {
             }
             items.push(row);
         }
-        json!({"items":items,"total":total,"checked":checked,"drafts":drafts})
+        json!({"items":items,"total":total,"checked":checked,"drafts":drafts,"folded":hidden.len(),"folded_files":visible-total})
     }
 }
 
@@ -461,6 +625,24 @@ async fn collect(
     } else {
         req.selection.resolve(&st, true).map_err(bad)?
     };
+    // A structural display is not a new annotation or permission to train on
+    // a token. Keep the original fragment and its original review disposition.
+    let items = items
+        .into_iter()
+        .filter_map(|mut row| {
+            if row["structure"] == "tokenized" {
+                return None;
+            }
+            if let Some(component) = row.get_mut("original_component").map(Value::take) {
+                for field in ["value", "kind", "context_span"] {
+                    row[field] = component[field].clone();
+                }
+                row["state"] = json!("pending");
+                row["document_rule"] = Value::Null;
+            }
+            Some(row)
+        })
+        .collect::<Vec<_>>();
     let result = st
         .with_vault(|_, vault| {
             while_enabled(vault, || {
@@ -700,6 +882,8 @@ async fn undo(State(st): State<Shared>, headers: HeaderMap, Path(id): Path<Strin
 }
 #[derive(Default, Deserialize)]
 struct List {
+    compact: Option<bool>,
+    folders: Option<bool>,
     status: Option<String>,
     collection: Option<String>,
     example: Option<String>,
@@ -722,7 +906,8 @@ async fn list(State(st): State<Shared>, headers: HeaderMap, Query(q): Query<List
                     }
                     None => None,
                 };
-                let mut result = Examples::load(v)?.list(&q, members.as_ref());
+                let mut result =
+                    Examples::load(v)?.list_with_codec(&q, members.as_ref(), st.engine().codec());
                 result["editable"] = json!(st.control.is_some());
                 result["capture_review"] = json!(capture_enabled(v)?);
                 Ok(result)
@@ -1009,5 +1194,135 @@ mod tests {
             examples.list(&List::default(), Some(&members))["items"][0]["id"],
             "example/4"
         );
+    }
+}
+
+#[cfg(test)]
+mod structure_tests {
+    use super::*;
+    #[test]
+    fn compact_is_reversible_and_never_uses_ambiguous_evidence() {
+        let text = "alert@corp.net";
+        let row = |id, a, b, kind| {
+            json!({"status":"draft","revision":1,"id":id,"source":"job","value":&text[a..b],"kind":kind,
+            "text":text,"spans":[{"start_byte":a,"end_byte":b,"value":&text[a..b],"kind":kind,"action":"review"}]})
+        };
+        let whole = row("email", 0_usize, text.len(), "EMAIL");
+        let part = row("part", 0, 5, "USER");
+        let mut decided = row("domain", 6, text.len(), "HOST");
+        decided["spans"][0]["action"] = json!("mask");
+        let examples = Examples::new(vec![whole.clone(), part.clone(), decided]);
+        let mut q = List {
+            compact: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(examples.list(&q, None)["total"], 2);
+        q.export = Some(true);
+        assert_eq!(examples.list(&q, None)["total"], 3);
+        assert!(
+            compact_drafts(&[whole.clone(), part, whole], None, &Default::default()).is_empty()
+        );
+    }
+    #[test]
+    fn folders_are_display_only_and_never_combine_decisions() {
+        let rows=(0..4).map(|i|{
+            let value=format!("/src/foo{i}.rs");
+            json!({"status":"draft","revision":1,"id":i.to_string(),"source":"job","value":value,"kind":"PATH","text":value,
+                "spans":[{"start_byte":0,"end_byte":value.len(),"value":value,"kind":"PATH","action":if i==3 {"keep"}else{"mask"}}]})
+        }).collect();
+        let data = Examples::new(rows);
+        let mut q = List {
+            compact: Some(true),
+            folders: Some(true),
+            ..Default::default()
+        };
+        let result = data.list(&q, None);
+        assert_eq!(result["total"], 2);
+        assert_eq!(result["items"][0]["files"].as_array().unwrap().len(), 3);
+        assert_eq!(result["items"][1]["value"], "/src/foo3.rs");
+        q.export = Some(true);
+        assert_eq!(data.list(&q, None)["total"], 4);
+    }
+
+    #[test]
+    #[ignore = "Optional local JSONL regression. Reports counts only."]
+    fn inspect_draft_export() -> anyhow::Result<()> {
+        use kaponir_core::mail::{Field, Target};
+        use std::io::BufRead;
+        let file = std::fs::File::open(std::env::var("KAPONIR_DRAFTS")?)?;
+        let codec = kaponir_core::TokenCodec::default();
+        let mut rows = vec![];
+        let mut groups = 0;
+        // An exported occurrence does not include its own revision. Respect
+        // the exported groups instead of inventing new owners on import.
+        let mut owners = Vec::new();
+        for line in std::io::BufReader::new(file).lines() {
+            let mut row: Value = serde_json::from_str(&line?)?;
+            groups += 1;
+            let owner = rows.len();
+            if let Some(Value::Array(entries)) = row.get_mut("occurrences").map(Value::take) {
+                for mut entry in entries {
+                    for k in ["value", "revision", "status"] {
+                        entry[k] = row[k].clone();
+                    }
+                    rows.push(entry);
+                }
+            } else {
+                rows.push(row);
+            }
+            owners.resize(rows.len(), owner);
+        }
+        let hidden = compact_drafts(&rows, None, &codec);
+        let (mut current, mut tokens, mut whole, mut fragments, mut folded) = (0, 0, 0, 0, 0);
+        let mut mail = HashSet::new();
+        for (i, r) in rows.iter().enumerate() {
+            if !r["finding"].as_str().is_some_and(|s| s.contains(":v126:")) {
+                continue;
+            }
+            current += 1;
+            folded += usize::from(hidden.contains(&i));
+            let s = &r["spans"][0];
+            let (Some(a), Some(b)) = (s["start_byte"].as_u64(), s["end_byte"].as_u64()) else {
+                continue;
+            };
+            let text = r["text"].as_str().unwrap();
+            let kind = s["kind"].as_str().unwrap();
+            match Field::new(text, &codec).target(a as usize, b as usize, kind) {
+                Target::Tokenized => tokens += 1,
+                Target::Email(range) => {
+                    if range == (a as usize..b as usize) && kind == "EMAIL" {
+                        whole += 1;
+                    } else {
+                        fragments += 1;
+                    }
+                    mail.insert(&text[range]);
+                }
+                _ => {}
+            }
+        }
+        let examples = Examples {
+            rows: rows.clone(),
+            owners,
+        };
+        assert_eq!(examples.list(&List::default(), None)["total"], groups);
+        let display = examples.list(
+            &List {
+                compact: Some(true),
+                folders: Some(true),
+                ..Default::default()
+            },
+            None,
+        );
+        println!(
+            "display={} files_folded={}",
+            display["total"], display["folded_files"]
+        );
+        println!(
+            "groups={groups} records={} folded={} v126={current} tokens={tokens} whole={whole} components={fragments} addresses={} v126_folded={folded}",
+            rows.len(),
+            hidden.len(),
+            mail.len()
+        );
+        Ok(())
     }
 }

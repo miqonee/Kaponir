@@ -333,10 +333,8 @@ function renderJob(job, family) {
     context || source.some(Boolean) ? h("p", {class:"job-meta"}, [context, ...source].filter(Boolean).join(" · ")) : null,
     activityBlock(job));
   if (family === "ocr") {
-    card.append(workButton("Открыть переписку",async()=>{
-      await loadDashboard();
-      openSession({session_id:job.session_id,turn_id:job.turn_id,id:job.event_id});
-    },"secondary"),workButton("Изображения",()=>openInspector(job.event_id,"images")));
+    card.append(workButton("Открыть переписку",()=>
+      openLinkedSession({session_id:job.session_id,turn_id:job.turn_id,id:job.event_id}),"secondary"),workButton("Изображения",()=>openInspector(job.event_id,"images")));
     return [...nodes,card];
   }
   if (job.question && job.state === "collecting") {
@@ -418,14 +416,12 @@ function renderJob(job, family) {
         card.append(h("p", {class:"hint"}, tr("Найдено кандидатов · {{0}}", [number(job.progress.found)])));
       const actions = h("div", {class:"form-actions"});
       if (job.question && job.session_id)
-        actions.append(workButton("Открыть вопрос в переписке", async () => {
-          await loadDashboard();
-          openSession({session_id:job.session_id,turn_id:job.question.turn_id,id:job.event_id});
-        }, "secondary"));
+        actions.append(workButton("Открыть вопрос в переписке", () =>
+          openLinkedSession({session_id:job.session_id,turn_id:job.question.turn_id,id:job.event_id}), "secondary"));
       else if (job.event_id != null)
         actions.append(workButton(tr("Открыть запрос №{{0}}", [job.event_id]), () => openInspector(job.event_id), "secondary"));
       else if (job.kind === "session" && job.session_id)
-        actions.append(workButton("Открыть переписку",async()=>{await loadDashboard();openSession({session_id:job.session_id});},"secondary"));
+        actions.append(workButton("Открыть переписку",()=>openLinkedSession({session_id:job.session_id}),"secondary"));
       if ((job.extracted > 0 || job.question?.detector_findings > 0) && ["failed","succeeded"].includes(job.state))
         actions.append(workButton("Открыть находки этого запуска", () => openLearningResults(job.id), "secondary"));
       if (job.retryable) actions.append(workButton("Повторить", () => learningAction(job.id, "retry")));
@@ -668,6 +664,8 @@ async function openRuleFindings(id, scope) {
   openFindingSet(snap);
 }
 function openFindingSet(snap, key = "") {
+  // On narrow screens the open detail pane hides the entire list.
+  if (ReviewUI.detailKey) showFinding(null);
   clearPicking();
   Object.assign(ReviewUI, {
     browseSet: null,
@@ -993,7 +991,7 @@ async function loadVaultDataset(continueAt = null, example = null) {
   const seq = (desk.datasetRequest = (desk.datasetRequest || 0) + 1);
   let data;
   try {
-    data = await panelRead("/api/v1/ui/dataset?" + datasetQuery(example ? {example} : {}), "dataset");
+    data = await panelRead("/api/v1/ui/dataset?" + datasetQuery(example ? {example} : {compact:!desk.rawDrafts,folders:continueAt === null}), "dataset");
   } catch (error) {
     if (error.name !== "AbortError" && seq === desk.datasetRequest && !desk.edit && location.hash === "#dataset")
       $("#vault-dataset").replaceChildren(h("div", {class:"empty-state"}, h("p", {role:"alert"}, error.message),
@@ -1038,6 +1036,12 @@ async function loadVaultDataset(continueAt = null, example = null) {
       }}, tr(label) + " · " + n),
     ),
   );
+  if (desk.rawDrafts || data.folded || data.folded_files) filter.append(workButton(desk.rawDrafts ? "Свернуть повторы" :
+    "Показать без группировки", () => {
+      desk.rawDrafts = !desk.rawDrafts;
+      desk.datasetOffset = 0;
+      return loadVaultDataset();
+    }));
   const file = h("input", {
     type: "file",
     accept: ".jsonl,.ndjson",
@@ -1065,10 +1069,11 @@ async function loadVaultDataset(continueAt = null, example = null) {
       desk.datasetStatus = "draft"; desk.datasetOffset = 0;
       return loadVaultDataset(0);
     }, "primary") : null,
-    workButton("Выгрузить черновики", () => exportRows("draft"), "secondary", !data.drafts),
+    workButton("Выгрузить черновики", () => exportRows("draft"), "secondary", !data.drafts && !data.folded),
     workButton("Выгрузить для обучения", () => exportRows("checked"), "secondary", !data.checked),
   );
   const content = [tools];
+  if (data.folded || data.folded_files) content.push(h("p",{class:"hint"},tr("Строк в списке · {{0}}",[number(data.total)])));
   if (desk.collection) content.push(h("div", {class:"collection-context"},
     h("span", {class:"hint"}, tr("Примеры выбранной подборки")),
     workButton("Весь датасет", () => {
@@ -1086,7 +1091,11 @@ async function loadVaultDataset(continueAt = null, example = null) {
     );
   else content.push(h("table", {class:"dataset-table"},
     h("thead", {}, h("tr", {}, ["Значение","Состояние","Источник"].map(label => h("th", {scope:"col"}, tr(label))))),
-    h("tbody", {}, data.items.map((row, index) => h("tr", {},
+    h("tbody", {}, data.items.map((row, index) => row.folder ? h("tr", {},
+      h("td", {}, h("details", {}, h("summary", {}, row.folder, " · ", tr("Файлов в папке · {{0}}",[row.files.length])),
+        h("ul",{},row.files.map(file=>h("li",{},workButton(file.value,()=>loadVaultDataset(null,file.id),"finding-value")))))),
+      h("td",{},tr(row.action==="mask" ? "Маскировать" : row.action==="keep" ? "Оставлять открытым" : "На проверку")),
+      h("td",{},row.source)) : h("tr", {},
       h("td", {}, workButton(row.value || row.text.slice(0, 70), () => editExample(row, index, data.drafts), "finding-value")),
       h("td", {}, h("span", {class:"dataset-state", "data-state":row.status}, tr(row.status==="checked" ? "Проверено" : "Черновик"))),
       h("td", {}, datasetSource(row), row.occurrences ? h("small", {class:"hint"}, tr("Вхождений · {{0}}", [number(row.occurrences.length)])) : null))))));

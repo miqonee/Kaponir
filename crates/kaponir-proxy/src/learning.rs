@@ -3398,6 +3398,7 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
     let line_quotes = diagnostics::LineQuotes::new(&job.source);
     let original_digest = digest(&job.source);
     let paths = path_review::Paths::new(&filtered, engine.codec(), engine.lexicon());
+    let field = kaponir_core::mail::Field::new(&filtered, engine.codec());
     let document_fingerprint = discovery_fingerprint(
         &analysis,
         &categorization,
@@ -3569,7 +3570,52 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
                 }
             }
         }
-        for (mut c, at) in selected.candidates {
+        for (mut c, mut at) in selected.candidates {
+            use kaponir_core::mail::Target;
+            let classify = |p| field.target(p, p + c.value.len(), &c.kind);
+            let mut promoted = false;
+            let mut address = None;
+            let mut independent = None;
+            let mut mixed = false;
+            for pos in chunk
+                .match_indices(&c.value)
+                .map(|(p, _)| p + offset)
+                .filter(|p| at.is_none_or(|a| a == *p))
+            {
+                if paths.evidence.get(pos..pos + c.value.len()) != Some(&c.value) {
+                    continue;
+                }
+                match classify(pos) {
+                    Target::Original => {
+                        independent.get_or_insert(pos);
+                    }
+                    Target::Tokenized => mixed = true,
+                    Target::Email(range)
+                        if range.start == pos
+                            && range.end == pos + c.value.len()
+                            && c.kind == "EMAIL" =>
+                    {
+                        independent.get_or_insert(pos);
+                    }
+                    Target::Email(range) => {
+                        mixed = true;
+                        address.get_or_insert(range);
+                    }
+                }
+            }
+            if mixed {
+                if let Some(pos) = independent {
+                    at = Some(pos);
+                } else if let Some(range) = address {
+                    at = Some(range.start);
+                    c.value = filtered[range].to_owned();
+                    c.kind = "EMAIL".into();
+                    c.confidence = None;
+                    promoted = true;
+                } else {
+                    continue;
+                }
+            }
             if c.kind == "DOM" && !c.value.contains('.') {
                 let (text, start) = match at {
                     Some(start) => (filtered.as_str(), Some(start)),
@@ -3611,6 +3657,9 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
                 c.confidence,
                 &s.analysis.model,
             );
+            if promoted {
+                entry.validation_reason = "email_component".into();
+            }
             entry.path_suffix = at.is_some_and(|p| paths.in_suffix(p));
             if let Some(q) = &job.question {
                 let pos = at.or_else(|| chunk.find(&entry.value).map(|p| offset + p));
@@ -3980,6 +4029,7 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
             e.reason = "analysis_partial".into();
         }
         let eligible = !blocked
+            && e.validation_reason != "email_component"
             && target.is_some()
             && e.reason.is_empty()
             && !matches!(
@@ -4061,7 +4111,14 @@ fn apply_entry(st: &State, e: &mut Entry, automatic: bool) -> anyhow::Result<()>
     let id_taken = sets
         .iter()
         .any(|s| s.file.rules.iter().any(|r| r.id == e.rule_id));
-    let rules = crate::review::coverage::ActiveRules::new(sets)?;
+    let rules = crate::review::coverage::ActiveRules::with_codec(sets, st.engine().codec())?;
+    if !own && e.state == "pending" {
+        let mut item = crate::review::learning_item(serde_json::to_value(&*e)?);
+        rules.project(&mut item);
+        if !item["structure"].is_null() {
+            anyhow::bail!("review_stale");
+        }
+    }
     if !own
         && let Some(rule) = rules.covering_finding(
             &e.value,
@@ -4119,6 +4176,14 @@ fn apply_entry(st: &State, e: &mut Entry, automatic: bool) -> anyhow::Result<()>
             .get(e.kind.as_str())
             .copied();
         let rule = Rule {
+            match_type: if e.kind == "EMAIL"
+                && !e.value.starts_with('@')
+                && kaponir_core::mail::selector(&e.value).is_some()
+            {
+                kaponir_core::rules::MatchType::Email
+            } else {
+                Default::default()
+            },
             id: e.rule_id.clone(),
             action: RuleAction::Mask,
             kind: e.kind.clone(),
@@ -4163,6 +4228,11 @@ fn disable_owned(st: &State, e: &Entry) -> anyhow::Result<()> {
         {
             let rule = &set.file.rules[index];
             let expected = Rule {
+                match_type: if e.kind == "EMAIL" {
+                    rule.match_type
+                } else {
+                    Default::default()
+                },
                 id: e.rule_id.clone(),
                 kind: e.kind.clone(),
                 value: Some(e.value.clone()),

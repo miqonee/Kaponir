@@ -52,7 +52,7 @@ fn targets(st: &Shared, keys: &[String], skip_reviewed: bool) -> anyhow::Result<
                 continue;
             };
             rules.project(&mut item);
-            if !needs_decision(&item) || item["protected"] == true {
+            if !needs_decision(&item) || !item["structure"].is_null() || item["protected"] == true {
                 continue;
             }
             let fingerprint = fingerprint(&item);
@@ -163,6 +163,7 @@ pub(super) fn apply_mask(
         return Ok(false);
     };
     if !needs_decision(&item)
+        || !item["structure"].is_null()
         || rec["fingerprint"] != fingerprint(&item)
         || item["protected"] == true
         || item["proposal"]["declined"] == true
@@ -170,7 +171,12 @@ pub(super) fn apply_mask(
         || item["reason"] == "analysis_partial"
         || matches!(
             item["validation_reason"].as_str(),
-            Some("numeric_type_corrected" | "type_format_conflict" | "type_rechecked")
+            Some(
+                "email_component"
+                    | "numeric_type_corrected"
+                    | "type_format_conflict"
+                    | "type_rechecked"
+            )
         )
         || item["extraction_confidence"]
             .as_f64()

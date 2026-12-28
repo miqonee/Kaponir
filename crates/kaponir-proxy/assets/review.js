@@ -2,6 +2,7 @@
 const ReviewUI = { data: null, view: "pending", selected: new Map(), excluded: new Set(), resolvedPicks: new Map(), drafts: new Map(), offset: 0, busy: false,
   request: 0, selectionVersion: 0, groups: false, jobs: new Map(), modelSource: "", selectionKey: "", keys: new URLSearchParams(location.search).get("review_keys") || "" };
 const reviewReasons = {
+  email_component: "Модель выделила часть адреса. Проверьте адрес целиком.",
   review_unknown_kind: "В ответе модели неизвестный тип значения.",
   review_invalid_action: "В ответе модели не указано допустимое решение.",
   review_invalid_confidence: "В ответе модели отсутствует оценка уверенности от 0 до 1.",
@@ -43,6 +44,7 @@ function reviewError(code) { return tr(reviewReasons[code] || learningErrors[cod
   review_repeat_inspect:"Откройте этот запрос отдельно. Отклонение или исключение для всего значения здесь недоступно.",
 })[code] || code); }
 function reviewState(item) {
+  if (item.structure === "tokenized") return tr("Уже содержит токен");
   if (item.state === "remembered_conflict") return tr("Разобрано по запомненному решению");
   if (item.document_rule?.path_prefix && item.value.startsWith(item.document_rule.path_prefix)) return tr("Скрывается начало пути");
   if (item.state === "rejected" && item.reason === "human_keep") return tr("Оставлено открытым");
@@ -131,6 +133,7 @@ function reviewIssue(item) {
   return null;
 }
 function decisionStatus(item) {
+  if (item.folder_group) return tr("Файлов в папке · {{0}}",[number(item.folder_group.files)]);
   if (item.path_group) return tr("Проверить общий каталог");
   if (!pendingFinding(item)) return reviewState(item);
   if (item.repeat_review === "requires_review") return tr("Повтор требует проверки");
@@ -156,6 +159,7 @@ function directoryTarget(item, action, kind) {
   return action === "mask" && kind === "PATH" ? item.account_directory : null;
 }
 function defaultDirectory(item) {
+  if (item.folder_group) return null;
   const proposal = item.proposal?.declined ? null : item.proposal;
   return directoryTarget(item, proposal?.action || "mask", proposal?.kind || reviewDraft(item).kind);
 }
@@ -433,6 +437,10 @@ function pathGroupCard(item) {
 
 function reviewCard(item, selectedPane) {
   if (item.path_group) return pathGroupCard(item);
+  if (item.folder_group) return h("article",{class:"panel review-card","data-review-key":item.key},
+    h("h2",{class:"review-value",tabindex:-1},item.folder_group.parent),
+    h("p",{},decisionStatus(item)), h("p",{class:"hint"},tr("Группировка не создаёт правило для папки.")),
+    workButton("Разобрать по одному",()=>openFindingOccurrences(item),"secondary"));
   const pending = pendingFinding(item), proposal = item.proposal, rec = item.recommendation;
   const ro = !ReviewUI.data.editable, currentJob = activeReview(item);
   const hasProposal = pending && proposal && !proposal.declined && !item.proposal_conflict && !currentJob;
@@ -448,6 +456,22 @@ function reviewCard(item, selectedPane) {
     h("h3", {tabindex:-1}, decisionStatus(item)));
   if (item.deferred_at) heading.append(h("small", {class:"hint"}, tr("Отложено")));
   const primary = h("div", {class:"decision-actions"});
+  if (pending && !ro && !unmatched && !currentJob && !item.protected && item.kind === "EMAIL" && /^[^@\s]+@[^@\s]+\.[^@\s]+$/u.test(item.value)) {
+    const domain = item.value.slice(item.value.indexOf("@"));
+    const apply = value => saveMailRules("personal",[value]);
+    const options = h("div",{class:"decision-actions"},
+      workButton("Скрыть адрес",()=>apply(item.value),"secondary"),
+      workButton(tr("Скрывать все адреса {{0}}",[domain]),()=>apply(domain),"secondary"));
+    verdict.append(h("p",{class:"hint"},tr("Личные правила почты")),options);
+  }
+  if (item.structure === "email_component" || item.structure === "tokenized") {
+    if (item.original_component) verdict.append(h("p",{class:"hint"},
+      tr("Исходный фрагмент · {{0}}",[item.original_component.value])));
+    article.append(heading,verdict,h("p",{class:"mono review-value"},item.context));
+    if (item.event_id) article.append(workButton(tr("Открыть запрос {{0}}",[item.event_id]), () => openInspector(item.event_id,"review")));
+    if (item.occurrence_keys) article.append(workButton("Разобрать по одному",()=>openFindingOccurrences(item)));
+    return article;
+  }
   const choices = pending && !unmatched && !item.proposal_conflict && !currentJob
     ? (item.repeat_review === "requires_review" ? ["mask"] : ["mask", "keep"])
       .map(action => findingDecision(item, action, hasProposal ? proposal : null)) : [];
@@ -573,10 +597,7 @@ function reviewCard(item, selectedPane) {
     api("/api/v1/ui/ocr/review-links/" + item.id).then(links=>{
       if (!sourceLinks.isConnected) return;
       for (const link of links) sourceLinks.append(workButton(tr("Открыть область изображения · запрос {{0}}",[link.event_id]),
-        async()=>{
-          await loadDashboard();
-          openSession({id:link.event_id,session_id:link.session_id,turn_id:link.turn_id,imageLocation:link});
-        }));
+        ()=>openLinkedSession({id:link.event_id,session_id:link.session_id,turn_id:link.turn_id,imageLocation:link})));
     }).catch(()=>{});
   }
   if (!item.proposal_conflict && item.occurrence_keys?.length) heading.append(workButton(tr("Показать вхождения · {{0}}", [number(item.occurrence_keys.length)]),
@@ -702,6 +723,7 @@ function reviewStatus() {
 function reviewFilters() {
   const query = {status: reviewStatus(), source: $("#review-source").value, sort: $("#review-sort").value,
     q: $("#review-query").value, kind: $("#review-kind").value, action: $("#review-action").value};
+  if (ReviewUI.view !== "all" && !ReviewUI.filterSet && $("#review-compact")) query.compact = $("#review-compact").checked;
   if (ReviewUI.learningJob) query.learning_job=ReviewUI.learningJob;
   if (ReviewUI.keys) query.keys = ReviewUI.keys;
   if (ReviewUI.filterSet || ReviewUI.browseSet) query.snapshot = ReviewUI.filterSet || ReviewUI.browseSet;
@@ -780,7 +802,7 @@ async function selectedPayload(items, includeOccurrences = false) {
       const remaining=reviewMembers(item).filter(id=>!resolved?.has(id));
       const prefix = item.path_group?.prefix || defaultDirectory(item);
       if (includeOccurrences && prefix) for (const id of remaining) prefixes[id]=prefix;
-      const ids=includeOccurrences ? remaining : item.path_group?.paths.map(path=>path.keys.find(id=>!resolved?.has(id))) || [remaining.includes(item.key) ? item.key : remaining[0]];
+      const ids=includeOccurrences ? remaining : item.folder_group?.targets?.filter(id=>!resolved?.has(id)) || item.path_group?.paths.map(path=>path.keys.find(id=>!resolved?.has(id))) || [remaining.includes(item.key) ? item.key : remaining[0]];
       keys.push(...ids.filter(Boolean));
     }
     return Object.keys(prefixes).length ? {keys,prefixes} : {keys};
@@ -1155,7 +1177,7 @@ function findingRow(item, owners) {
     onchange:event=>selectReviewItem(item,event.target.checked)});
   updateReviewCheck(checkbox,pick);
   const record=h("button",{class:"finding-value",id:"finding-"+item.key,"aria-controls":"finding-detail",
-    "aria-expanded":String(item.key===ReviewUI.detailKey),onclick:()=>showFinding(item)},item.value);
+    "aria-expanded":String(item.key===ReviewUI.detailKey),onclick:()=>showFinding(item)},item.folder_group?.parent || item.value);
   const row=h("tr",{class:pick.selected?"picked":"","data-review-row":item.key,onclick:e=>{
     if (!e.target.closest("button,input,label,a,select") && !e.target.closest("td:first-child") && window.getSelection()?.isCollapsed) showFinding(item);
   }},h("td",{},h("label",{class:"row-check"},checkbox)),
@@ -1221,7 +1243,8 @@ function renderReview() {
   const filtered=!!(filters.q || filters.kind || filters.action || filters.source!=="all" || filters.sort!=="recent");
   const hasFilters = filtered || filters.status !== ReviewUI.view;
   $("#review-clear-filters").hidden = !hasFilters;
-  $("#review-match-count").textContent=tr(ReviewUI.view === "pending" ? "Значений в выборке · {{0}}" : "Находок в выборке · {{0}}", [number(data.total)]);
+  $("#review-match-count").textContent=data.record_count > data.total && filters.compact ?
+    tr("Групп · {{0}} / записей · {{1}}",[number(data.total),number(data.record_count)]) : tr(ReviewUI.view === "pending" ? "Значений в выборке · {{0}}" : "Находок в выборке · {{0}}", [number(data.total)]);
   if (ReviewUI.keys || ReviewUI.filterSet || ReviewUI.jobId || ReviewUI.learningJob) nodes.push(h("div",{class:"inline-notice"},tr(ReviewUI.view === "all" ? "Все вхождения, включая обработанные" : ReviewUI.jobId || ReviewUI.learningJob ? "Результаты выбранного запуска" : "Находки из выбранных источников"),
     workButton("Все находки",()=>showReview())));
   function table(items, title) {
@@ -1288,7 +1311,7 @@ function renderReviewSelection() {
   if (selected) {
     const sizes=ReviewUI.snapshot
       ? Object.entries(ReviewUI.snapshot.path_sizes || {}).filter(([key])=>!ReviewUI.excluded.has(key)).map(([,size])=>size)
-      : [...ReviewUI.selected.values()].filter(item=>item.path_group).map(item=>item.path_group.paths.length);
+      : [...ReviewUI.selected.values()].filter(item=>item.path_group || item.folder_group).map(item=>item.folder_group?.files || item.path_group.paths.length);
     modelCount=selected+sizes.reduce((sum,size)=>sum+size-1,0);
   }
   panel.hidden=!selected || !data.total;
@@ -1312,12 +1335,14 @@ function renderReviewSelection() {
     return button;
   };
   const list = [...ReviewUI.selected.values()];
+  const inspect = ReviewUI.snapshot ? (ReviewUI.snapshot.inspect || []).some(key=>!ReviewUI.excluded.has(key)) :
+    list.some(item=>item.folder_group || item.structure);
   const manualCount = ReviewUI.snapshot ? pickedCount() : list.filter(pendingFinding).length;
   const proposalView = reviewStatus() === "proposals";
   if (ReviewUI.view !== "history" && !proposalView) {
     const label = manualCount && (!ReviewUI.snapshot || ReviewUI.view === "pending")
       ? tr("Создать правила маскирования · {{0}}", [manualCount]) : tr("Создать правила маскирования");
-    if (selected) controls.append(batchButton(label, manualCount === selected ? tr("Скрыть") : label, maskSelectedFindings, "primary", busy || !manualCount));
+    if (selected) controls.append(batchButton(label, manualCount === selected ? tr("Скрыть") : label, maskSelectedFindings, "primary", busy || !manualCount || inspect));
     if (source) controls.append(batchButton(tr(selected || modelCount!==count ? "Проверить моделью · {{0}}" : "Проверить моделью все {{0}}", [modelCount]),
       tr("Проверить"), () => requestReview(), manualCount ? "secondary" : "primary", busy));
   }
@@ -1405,6 +1430,7 @@ function renderReviewSelection() {
       });
     }
     panel.append(selectionHead, controls);
+    if (inspect && ReviewUI.view !== "history") panel.append(h("small",{class:"hint"},tr("Для маскирования откройте сводку папки или почтовый адрес отдельно.")));
     if (closeEffect) panel.append(closeEffect);
   }
   else quick.prepend(controls);
@@ -1449,7 +1475,7 @@ async function closeSelectedFindings() {
 async function maskSelectedFindings() {
   if (ReviewUI.busy || ReviewUI.stale) return;
   const snapshot = ReviewUI.snapshot;
-  let items = [...ReviewUI.selected.values()].filter(pendingFinding);
+  let items = [...ReviewUI.selected.values()].filter(item=>pendingFinding(item) && !item.folder_group && !item.structure);
   if (snapshot) {
     const version = ReviewUI.selectionVersion, excluded = new Set(ReviewUI.excluded);
     items = [];
@@ -1791,6 +1817,7 @@ $("#review-actions-toggle").onclick = event => {
   event.currentTarget.setAttribute("aria-expanded", String(!actions.hidden));
 };
 $("#review-advice-filter").onchange = changedFilter;
+if ($("#review-compact")) $("#review-compact").onchange = changedFilter;
 $("#review-clear-filters").onclick=resetReviewFilters;
 for (const button of document.querySelectorAll("[data-review-view]")) button.onclick = () => {
   ReviewUI.view = button.dataset.reviewView;

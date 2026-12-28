@@ -3,7 +3,7 @@
 //! Шаблон: `{env:prod|stage}-{SVC}-{hash}`. `{KIND}` в верхнем регистре — чувствительный слот,
 //! в нижнем — сохраняемый класс (`hash`, `num`, `word`, `any`, `env`) или перечисление `{name:a|b}`.
 
-use kaponir_core::rules::{RuleAction, ScopedRules};
+use kaponir_core::rules::{MatchType, RuleAction, ScopedRules};
 use kaponir_core::{AnalyzeCtx, Candidate, Category, Input, Origin, Recognizer, TokenForm};
 use regex::{Regex, RegexBuilder, RegexSet};
 use std::collections::HashMap;
@@ -31,6 +31,7 @@ struct Pattern {
 }
 
 pub struct RulesRecognizer {
+    mail: HashMap<String, Vec<usize>>,
     metas: Vec<Meta>,
     literals_ci: Option<Regex>,
     literals_cs: Option<Regex>,
@@ -112,6 +113,7 @@ impl RulesRecognizer {
     }
 
     fn compile(sets: &[ScopedRules], indexed: bool) -> Result<Self, RuleError> {
+        let mut mail = HashMap::<String, Vec<usize>>::new();
         let mut metas = Vec::new();
         let mut by_literal: HashMap<String, Vec<usize>> = HashMap::new();
         let (mut ci, mut cs) = (Vec::new(), Vec::new());
@@ -157,6 +159,24 @@ impl RulesRecognizer {
                     return Err(err(
                         "exactly one of `value`, `template`, `regex` is required".into(),
                     ));
+                }
+                if r.match_type == MatchType::Email {
+                    let key = r
+                        .value
+                        .as_deref()
+                        .and_then(kaponir_core::mail::selector)
+                        .filter(|_| {
+                            r.kind == "EMAIL"
+                                && r.action == RuleAction::Mask
+                                && !r.case_sensitive
+                                && r.form.is_none()
+                                && r.strategy.is_none()
+                        })
+                        .ok_or_else(|| {
+                            err("expected EMAIL mask with an address or @domain".into())
+                        })?;
+                    mail.entry(key).or_default().push(meta);
+                    continue;
                 }
                 if let Some(v) = &r.value {
                     if v.is_empty() {
@@ -230,6 +250,7 @@ impl RulesRecognizer {
                 })
         };
         Ok(Self {
+            mail,
             literals_ci: alt(&mut ci, true)?,
             literals_cs: alt(&mut cs, false)?,
             metas,
@@ -290,6 +311,28 @@ impl Recognizer for RulesRecognizer {
 
     fn analyze(&self, input: &Input<'_>, _ctx: &AnalyzeCtx<'_>, out: &mut Vec<Candidate>) {
         let text = input.text;
+        if !self.mail.is_empty() {
+            for addr in kaponir_core::mail::addresses(text) {
+                let (exact, domain) = addr.keys(text);
+                for key in [exact, domain] {
+                    let Some(ids) = self.mail.get(&key) else {
+                        continue;
+                    };
+                    for (span, kind) in addr.targets(text, _ctx.codec) {
+                        for &meta in ids {
+                            let mut c = self.candidate(meta, kind, span.start, span.end, text);
+                            c.category = kaponir_core::kinds::category(kind);
+                            c.form = if kind == "DOM" {
+                                TokenForm::Dns
+                            } else {
+                                TokenForm::Snake
+                            };
+                            out.push(c);
+                        }
+                    }
+                }
+            }
+        }
         for (re, ci) in [(&self.literals_ci, true), (&self.literals_cs, false)] {
             let Some(re) = re else { continue };
             for m in re.find_iter(text) {
@@ -398,6 +441,54 @@ mod tests {
         let indexed = found(&rules, text);
         rules.prefilter = None;
         assert_eq!(indexed, found(&rules, text));
+    }
+
+    #[test]
+    fn email_rules_preserve_tokens_and_do_not_match_hosts() {
+        use kaponir_core::{Engine, Escape, MaskOptions, MemoryVault, Principal};
+        let rules = rec(
+            r#"
+[[rule]]
+kind="EMAIL"
+match_type="email"
+value="@Example.net"
+[[rule]]
+kind="EMAIL"
+match_type="email"
+value="один@почта.рф"
+"#,
+            Scope::Personal,
+        );
+        let engine = Engine::builder([0; 32])
+            .recognizer(Box::new(rules))
+            .build()
+            .unwrap();
+        let mut vault = MemoryVault::new();
+        let opts = MaskOptions::default();
+        let s = "a+tag@example.net,один@почта.рф ANON_PROJ_242@EXAMPLE.NET b@team.example.net https://example.net два@почта.рф";
+        let masked = engine.mask(&Input::text(s), &opts, &mut vault).unwrap();
+        assert_eq!(
+            masked.text,
+            "ANON_EMAIL_1,ANON_EMAIL_2 ANON_PROJ_242@anon-dom-1 b@team.example.net https://example.net два@почта.рф"
+        );
+        assert_eq!(masked.uncertain, 0);
+        let again = engine
+            .mask(&Input::text(&masked.text), &opts, &mut vault)
+            .unwrap();
+        assert_eq!(again.text, masked.text);
+        assert!(again.replacements.is_empty());
+        assert_eq!(
+            engine
+                .restore(
+                    &masked.text,
+                    &Principal::local(&opts.owner),
+                    &vault,
+                    Escape::None
+                )
+                .unwrap()
+                .text,
+            s
+        );
     }
 
     #[test]

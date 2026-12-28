@@ -275,6 +275,8 @@ pub(crate) fn routes() -> Router<Shared> {
             delete(remove_rule).patch(update_rule_pattern),
         )
         .route("/api/v1/ui/rules/{scope}/domains", put(set_domains))
+        .route("/api/v1/ui/rules/{scope}/emails", post(email_rules))
+        .route("/api/v1/rules/{scope}/emails", post(email_rules))
         .route(
             "/api/v1/rules/{scope}/{index}",
             delete(remove_rule).patch(update_rule_pattern),
@@ -485,7 +487,10 @@ fn info_sync(st: Shared) -> ApiResult {
             s.file.corp.domains.len() + s.file.rules.iter().filter(|r| r.is_domain_rule()).count()
         })
         .sum();
-    let rules = st.review_cache.rules(sets).map_err(internal)?;
+    let rules = st
+        .review_cache
+        .rules(sets, engine.codec())
+        .map_err(internal)?;
     let review_pending = crate::review::pending_count(&st, &rules).map_err(internal)?;
     let uncertain_policy = match engine.policy().uncertain {
         kaponir_core::UncertainAction::Mask => "mask",
@@ -1989,7 +1994,10 @@ async fn preview_rule(
     let mut hits = Vec::new();
     matcher.analyze(
         &Input::text(&req.text),
-        &AnalyzeCtx::new(st.engine().lexicon()),
+        &AnalyzeCtx {
+            codec: st.engine().codec(),
+            ..AnalyzeCtx::new(st.engine().lexicon())
+        },
         &mut hits,
     );
     let mut spans = hits
@@ -2114,6 +2122,78 @@ async fn set_public_packs(
 ) -> ApiResult {
     authorized(&st, &headers, true)?;
     st.set_public_packs(scope, &req.packs, &req.revision)
+        .await
+        .map_err(rule_edit_error)?;
+    Ok(Json(json!({"ok":true})).into_response())
+}
+
+#[derive(Deserialize)]
+struct MailList {
+    values: Vec<String>,
+    revision: Option<String>,
+    #[serde(default)]
+    enforced: bool,
+    preview: Option<String>,
+}
+
+async fn email_rules(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Path(scope): Path<Scope>,
+    Json(req): Json<MailList>,
+) -> ApiResult {
+    use kaponir_core::rules::MatchType;
+    authorized(&st, &headers, true)?;
+    if req.values.is_empty() || req.values.len() > 1000 || (req.enforced && scope != Scope::Global)
+    {
+        return Err(bad("invalid_email_rule"));
+    }
+    let mut keys = std::collections::BTreeSet::new();
+    for value in req.values {
+        keys.insert(
+            kaponir_core::mail::selector(value.trim()).ok_or_else(|| bad("invalid_email_rule"))?,
+        );
+    }
+    let rules = keys
+        .into_iter()
+        .map(|value| Rule {
+            match_type: MatchType::Email,
+            kind: "EMAIL".into(),
+            value: Some(value),
+            enforced: req.enforced,
+            ..Default::default()
+        })
+        .collect();
+    if let Some(text) = req.preview {
+        use kaponir_core::rules::{RuleFile, ScopedRules};
+        if text.len() > 64 * 1024 {
+            return Err(bad("invalid_email_rule"));
+        }
+        let rec = kaponir_recognizers::RulesRecognizer::new(&[ScopedRules {
+            scope,
+            file: RuleFile {
+                rules,
+                ..Default::default()
+            },
+        }])
+        .map_err(|e| internal(e.into()))?;
+        let engine = kaponir_core::Engine::builder([0; 32])
+            .token_prefix(st.engine().codec().prefix().to_owned())
+            .recognizer(Box::new(rec))
+            .build()
+            .map_err(|e| internal(e.into()))?;
+        let masked = engine
+            .mask(
+                &kaponir_core::Input::text(&text),
+                &MaskOptions::default(),
+                &mut kaponir_core::MemoryVault::new(),
+            )
+            .map_err(|e| internal(e.into()))?;
+        return Ok(
+            Json(json!({"text":masked.text,"count":masked.replacements.len()})).into_response(),
+        );
+    }
+    st.add_emails(scope, rules, req.revision.as_deref())
         .await
         .map_err(rule_edit_error)?;
     Ok(Json(json!({"ok":true})).into_response())

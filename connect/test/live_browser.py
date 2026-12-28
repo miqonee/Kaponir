@@ -308,7 +308,7 @@ def configure(browser, service, home, native):
         print("PASS rejected key, old profile retained", flush=True)
 
 
-def enter(browser, kind):
+def enter(browser, kind, expected=None, *, inner=False):
     browser.frame()
     if isinstance(browser, Chromium):
         browser.page.wait_for_timeout(50)
@@ -317,7 +317,13 @@ def enter(browser, kind):
     for index in range(count):
         try:
             browser.frame(index)
-            ready = browser.js("return document.getElementById(arguments[0])?.hidden === false", kind)
+            # A streamed reply can replace the frame immediately after it
+            # becomes visible. Check both the frame and its text in one poll.
+            ready = browser.js("""
+                const el = document.getElementById(arguments[0]);
+                return el?.hidden === false && (arguments[1] === null ||
+                    (arguments[2] ? el.innerText : el.textContent) === arguments[1]);
+            """, kind, expected, inner)
             if ready:
                 return True
         except Exception as exc:
@@ -395,8 +401,7 @@ def exercise_guest(b, page):
     assert b.js("return location.pathname === '/uc/example-1' && calls === 1")
     assert EMAIL not in sent[-1] + b.js("return JSON.stringify(events)+document.documentElement.outerHTML")
     b.js("document.querySelector('li p').textContent += ' ' + arguments[0]", refused)
-    wait(lambda: enter(b, "text") and b.js("return document.getElementById('text').innerText") ==
-         EMAIL + " " + refused, "only confirmed values restored")
+    wait(lambda: enter(b, "text", EMAIL + " " + refused, inner=True), "only confirmed values restored")
     b.frame()
     b.js("document.querySelector('li p').textContent = arguments[0]", sent[-1])
     # A previous identical bubble and a cleared input cannot confirm a new send.
@@ -510,8 +515,7 @@ def exercise(b, service, name, page, output):
     try:
         wait(lambda: sent, "sent")
         assert len(sent) == 1 and "ANON_EMAIL_" in sent[0] and "ANON_SECRET_" in sent[0], "no masks"
-        wait(lambda: enter(b, "text") and b.js("return document.getElementById('text').textContent") ==
-             "Reply to " + EMAIL + ". Done.", "partial response")
+        wait(lambda: enter(b, "text", "Reply to " + EMAIL + ". Done."), "partial response")
     except Exception:
         if enter(b, 'compose'):
             print("composer status", b.js("return document.getElementById('status').textContent"))
@@ -533,8 +537,7 @@ def exercise(b, service, name, page, output):
             b.page.wait_for_timeout(400)
             cdp.detach()
             b.js("document.getElementById('answer').textContent += ' Updated.'")
-            wait(lambda: enter(b, "text") and b.js("return document.getElementById('text').textContent") ==
-                 "Reply to " + EMAIL + ". Done. Updated.", "background recovery")
+            wait(lambda: enter(b, "text", "Reply to " + EMAIL + ". Done. Updated."), "background recovery")
             b.frame()
     evidence = json.dumps(sent) + b.js("return JSON.stringify(events)+document.documentElement.outerHTML")
     assert all(secret not in evidence for secret in [EMAIL, SECRET, service[1]]), "clear text in website"

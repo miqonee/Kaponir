@@ -19,6 +19,7 @@ pub mod engine;
 pub mod journal;
 pub mod kinds;
 pub mod lexicon;
+pub mod mail;
 pub mod metrics;
 pub mod models;
 pub mod onboarding;

@@ -33,6 +33,75 @@ def select_scope(page, scope):
     page.locator(f'#rules-scope label:has(input[value="{scope}"])').click()
 
 
+def check_mail(page, api):
+    from urllib.error import HTTPError
+    select_scope(page, 'personal')
+    page.locator('#scope-mail-tab').click()
+    panel = page.locator('#scope-mail')
+    field = panel.locator('textarea').first
+    sample = panel.locator('textarea').last
+    field.fill('@Example.net\nalerts@example.org\n@example.net')
+    sample.fill('monitor@EXAMPLE.net ANON_PROJ_242@example.net x@team.example.net https://example.net')
+    panel.get_by_role('button', name='Проверить', exact=True).click()
+    expect(panel.locator('output')).to_have_text(
+        'ANON_EMAIL_1 ANON_PROJ_242@anon-dom-1 x@team.example.net https://example.net')
+    rules = lambda: [r for s in api('/api/v1/rules') if s['scope']=='personal'
+                     for r in s['file']['rule'] if r.get('match_type')=='email']
+    assert not rules()
+    try:
+        api('/api/v1/rules/personal/emails', {'values':['@test.net','example.net']})
+        raise AssertionError('invalid selector was accepted')
+    except HTTPError as err:
+        assert err.code == 400
+    assert not rules()
+    panel.get_by_role('button', name='Добавить правила', exact=True).click()
+    expect(panel.locator('li')).to_have_count(2)
+    assert {r['value'] for r in rules()} == {'@example.net','alerts@example.org'}
+    panel.get_by_role('button', name='Отключить', exact=True).first.click()
+    expect(panel.get_by_role('button', name='Включить', exact=True)).to_have_count(1)
+    assert sum(bool(r.get('disabled')) for r in rules()) == 1
+    panel.get_by_role('button', name='Включить', exact=True).click()
+    expect(panel.get_by_role('button', name='Отключить', exact=True)).to_have_count(2)
+    page.locator('#scope-rules-tab').click()
+
+
+def check_compact_findings(page, api, base):
+    review = '/api/v1/ui/review'
+    parent = '/home/zoe/prj/'
+    paths = [parent + name + '.txt' for name in ('alpha', 'beta', 'gamma', 'delta')]
+    protected = '/home/ANON_ORG_1/ANON_USER_38/IdeaProjects/untitled4'
+    def seed(name, text, parts):
+        api('/api/v1/ui/discover', {'remember': True, 'documents': [
+            {'name': name, 'text': text, 'model_candidates': [
+                {'value': value, 'kind': kind, 'quote': text} for value, kind in parts]}]})
+    seed('files.md', 'Read: ' + ', '.join(paths) + ' today', [(p, 'PATH') for p in paths])
+    seed('tokens.txt', 'Read: ' + protected + ' today', [(protected, 'PATH')])
+    seed('mail.txt', 'Read: monitor@office.enterprise, anna@other.enterprise today',
+         [('other.enterprise', 'ORG')])
+    items = api(review + '?status=pending&compact=true')['items']
+    folder = next(i for i in items if i.get('folder_group', {}).get('parent') == parent)
+    assert folder['folder_group']['files'] == 4 and len(folder['occurrence_keys']) == 4
+    assert not folder.get('account_directory') and not any(i['value'] == protected for i in items)
+    snap = api(review + '/selection', {'q': parent, 'status': 'pending', 'compact': True})
+    assert snap['inspect'] == [folder['key']]
+    assert not api(review + '?status=selection&snapshot=' + snap['snapshot'])['items']
+    page.goto(base + '/ui/#review')
+    page.locator('#review-query').fill('anna@other.enterprise')
+    listing = page.locator('#review-list')
+    address = listing.get_by_role('button', name='anna@other.enterprise', exact=True)
+    address.click()
+    detail = page.locator('#finding-detail')
+    detail.get_by_role('button', name='Скрывать все адреса @other.enterprise', exact=True).click()
+    expect(address).to_have_count(0)
+    assert not any(i['value'] == 'anna@other.enterprise'
+                   for i in api(review + '?status=pending&compact=true')['items'])
+    page.locator('#review-query').fill(parent)
+    listing.get_by_role('button', name=parent, exact=True).click()
+    detail.get_by_role('button', name='Разобрать по одному', exact=True).click()
+    for path in paths:
+        expect(listing.get_by_role('button', name=path, exact=True)).to_have_count(1)
+
+
 def check_domains(page, api, output):
     rules_tab = page.locator('#scope-rules-tab')
     domains_tab = page.locator('#scope-domains-tab')
@@ -576,6 +645,8 @@ disabled = true
             page = browser.new_page(viewport={'width':1440,'height':960}, locale='ru-RU', color_scheme='light')
             page.goto(base+'/ui/#rules')
             check_legacy_domains(page, api, args.output)
+            check_mail(page, api)
+            check_compact_findings(page, api, base)
             page.close()
         with server(args.binary):
             current = next(s for s in api('/api/v1/rules') if s['scope'] == 'global')

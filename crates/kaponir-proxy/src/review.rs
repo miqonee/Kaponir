@@ -1,6 +1,7 @@
 //! Model review and decisions for saved findings.
 mod automatic;
 pub(crate) use automatic::review_question;
+mod compact;
 pub(crate) mod coverage;
 pub(crate) mod domains;
 mod index;
@@ -169,6 +170,7 @@ pub(crate) fn active_rules(st: &crate::State) -> anyhow::Result<std::sync::Arc<A
             .map(|ctl| ctl.rules())
             .transpose()?
             .unwrap_or_default(),
+        st.engine().codec(),
     )
 }
 
@@ -231,6 +233,9 @@ fn attach_proposal(
     recommendation: Option<Value>,
     declined: Option<Value>,
 ) {
+    if !item["structure"].is_null() || item["validation_reason"] == "email_component" {
+        return;
+    }
     if let Some(domain) = finding_domain(item) {
         item["domain_target"] = json!(domain.to_ascii_lowercase());
     }
@@ -678,7 +683,7 @@ fn page_details(st: &Shared, rows: &mut [Value]) -> anyhow::Result<()> {
                 object.remove("review_evidence");
             }
             // Display-only path groups already carry the original representative signature.
-            if item["path_group"].is_object() {
+            if item["path_group"].is_object() || item["folder_group"].is_object() {
                 continue;
             }
             item["excerpt_id"] = json!(excerpt_signature(item));
@@ -992,6 +997,7 @@ pub(crate) fn start(st: &Shared) {
 }
 #[derive(Default, Deserialize, Serialize)]
 pub(crate) struct Filters {
+    compact: Option<bool>,
     status: Option<String>,
     source: Option<String>,
     q: Option<String>,
@@ -1167,6 +1173,14 @@ fn filtered(st: &Shared, q: &Filters) -> anyhow::Result<(usize, Vec<Value>)> {
         let order: HashMap<_, _> = keys.into_iter().enumerate().map(|(i, k)| (k, i)).collect();
         selected.sort_by_cached_key(|item| order.get(item["key"].as_str().unwrap()).copied());
     }
+    let compact = q.compact == Some(true)
+        && q.keys.is_none()
+        && q.job_id.is_none()
+        && q.learning_job.is_none()
+        && !matches!(q.status.as_deref(), Some("all" | "proposals"));
+    if compact {
+        selected = compact::group(selected, q.status.as_deref() == Some("history"));
+    }
     if !matches!(q.status.as_deref(), Some("all" | "history")) {
         if q.status.as_deref() != Some("proposals")
             && q.keys.is_none()
@@ -1288,7 +1302,7 @@ fn group_values(rows: Vec<Value>) -> Vec<Value> {
     let mut positions = HashMap::<_, usize>::new();
     let mut groups: Vec<Value> = Vec::new();
     for row in rows {
-        if row["path_group"].is_object() {
+        if row["path_group"].is_object() || row["folder_group"].is_object() {
             groups.push(row);
             continue;
         }
@@ -1316,7 +1330,8 @@ fn group_values(rows: Vec<Value>) -> Vec<Value> {
                     && ["action", "kind", "scope"]
                         .iter()
                         .any(|f| first["proposal"][*f] != row["proposal"][*f]);
-            if row["protected"] == true && first["protected"] != true
+            if first["structure"] == "email_component" && row["structure"].is_null()
+                || row["protected"] == true && first["protected"] != true
                 || row["protected"] == first["protected"] && !proposed(first) && proposed(&row)
             {
                 *first = row;
@@ -1357,6 +1372,18 @@ impl SavedSelection {
                 saved.occurrences.insert(
                     key.clone(),
                     records
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect(),
+                );
+            }
+            // One target per file for re-analysis. A folder summary never
+            // authorizes a directory action, even when selected across pages.
+            if let Some(files) = item["folder_group"]["targets"].as_array() {
+                saved.path_targets.insert(
+                    key.clone(),
+                    files
                         .iter()
                         .filter_map(Value::as_str)
                         .map(str::to_owned)
@@ -1458,8 +1485,13 @@ impl SavedSelection {
                             .map(mark),
                     );
                 }
-            } else {
-                selected.extend(group_values(members).into_iter().map(mark));
+            } else if !self.path_targets.contains_key(key) {
+                selected.extend(
+                    group_values(members)
+                        .into_iter()
+                        .filter(|row| row["structure"].is_null())
+                        .map(mark),
+                );
             }
         }
         selected
@@ -1500,6 +1532,7 @@ fn list_sync(st: Shared, q: Filters) -> ResultJson {
         pending,
         total,
         model_count,
+        record_count,
         snapshot,
         offset,
         mut page,
@@ -1508,7 +1541,16 @@ fn list_sync(st: Shared, q: Filters) -> ResultJson {
     } else {
         let (pending, selected) = filtered(&st, &q).map_err(internal)?;
         let total = selected.len();
+        let record_count = selected
+            .iter()
+            .map(|r| r["occurrence_keys"].as_array().map_or(1, Vec::len))
+            .sum();
         let model_count = total
+            + selected
+                .iter()
+                .filter_map(|r| r["folder_group"]["files"].as_u64())
+                .map(|n| n as usize - 1)
+                .sum::<usize>()
             + selected
                 .iter()
                 .filter_map(|row| row["path_group"]["paths"].as_array())
@@ -1529,6 +1571,7 @@ fn list_sync(st: Shared, q: Filters) -> ResultJson {
             pending,
             total,
             model_count,
+            record_count,
             snapshot,
             offset,
             page,
@@ -1638,7 +1681,7 @@ fn list_sync(st: Shared, q: Filters) -> ResultJson {
         Vec::new()
     };
     Ok(Json(
-        json!({"path_token_example":sample,"model_count":model_count,"capture_review":capture_review,"snapshot":snapshot,"items":page,"total":total,"pending":pending,"offset":offset,"limit":limit,"sources":sources,"jobs":jobs,"editable":st.control.is_some(),"conflict_activity":conflict_activity}),
+        json!({"path_token_example":sample,"record_count":record_count,"model_count":model_count,"capture_review":capture_review,"snapshot":snapshot,"items":page,"total":total,"pending":pending,"offset":offset,"limit":limit,"sources":sources,"jobs":jobs,"editable":st.control.is_some(),"conflict_activity":conflict_activity}),
     ))
 }
 pub(crate) fn random_id() -> anyhow::Result<String> {
@@ -1681,13 +1724,18 @@ fn selection_sync(st: Shared, q: Filters) -> ResultJson {
         &selection_record(&saved),
     )
     .map_err(internal)?;
+    let inspect: Vec<_> = items
+        .iter()
+        .filter(|item| item["folder_group"].is_object() || !item["structure"].is_null())
+        .map(|item| &item["key"])
+        .collect();
     let path_sizes: BTreeMap<_, _> = saved
         .path_targets
         .iter()
         .map(|(key, paths)| (key, paths.len()))
         .collect();
     Ok(Json(
-        json!({"snapshot":id,"total":saved.keys.len(),"grouped":!saved.occurrences.is_empty(),"path_sizes":path_sizes}),
+        json!({"snapshot":id,"total":saved.keys.len(),"grouped":!saved.occurrences.is_empty(),"path_sizes":path_sizes,"inspect":inspect}),
     ))
 }
 
@@ -2349,7 +2397,10 @@ async fn run_packets(
             for target in targets {
                 if let Some(mut item) = automatic::finding(v, &target.key)? {
                     rules.project(&mut item);
-                    if needs_decision(&item) && item["protected"] != true {
+                    if needs_decision(&item)
+                        && item["structure"].is_null()
+                        && item["protected"] != true
+                    {
                         selected.insert(target.key.clone(), item);
                     }
                 }
@@ -2613,7 +2664,10 @@ async fn infer_bounded(st: &Shared, source: &Value, id: &str, batch: &[Target]) 
                     for &target in &part {
                         if let Some(mut row) = automatic::finding(v, &target.key)? {
                             rules.project(&mut row);
-                            if needs_decision(&row) && row["protected"] != true {
+                            if needs_decision(&row)
+                                && row["structure"].is_null()
+                                && row["protected"] != true
+                            {
                                 current.insert(target.key.as_str(), row);
                                 continue;
                             }
@@ -2908,6 +2962,9 @@ async fn apply(
     let item = operator_action_item(&st, &origin, &id)
         .map_err(internal)?
         .ok_or_else(|| bad("entry_not_found"))?;
+    if !item["structure"].is_null() && action != "defer" {
+        return Err(bad("review_stale"));
+    }
     let seen = req.seen_excerpt.is_some();
     if req
         .seen_excerpt
@@ -3302,6 +3359,9 @@ fn apply_effect(
     use_recommendation: bool,
     automatic: bool,
 ) -> ResultJson {
+    if !item["structure"].is_null() && matches!(action, "mask" | "keep" | "reject" | "dismiss") {
+        return Err(bad("review_stale"));
+    }
     if automatic && action != "mask" {
         return Err(bad("automatic_mask_only"));
     }
@@ -3406,6 +3466,14 @@ fn apply_effect(
                 } else {
                     row.keep_rule()
                 };
+                if action == "mask"
+                    && kind == "EMAIL"
+                    && !row.value.starts_with('@')
+                    && kaponir_core::mail::selector(&row.value).is_some()
+                {
+                    rule.match_type = kaponir_core::rules::MatchType::Email;
+                    rule.case_sensitive = false;
+                }
                 if ctl
                     .rules()
                     .map_err(internal)?

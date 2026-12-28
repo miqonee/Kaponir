@@ -139,6 +139,9 @@ pub trait Control: Send + Sync {
     fn set_s1(&self, settings: &kaponir_s1::Settings, key: Option<&str>) -> anyhow::Result<()>;
     /// Проверяет (правило компилируется) и добавляет правило в конец контура.
     fn add_rule(&self, scope: Scope, rule: Rule) -> anyhow::Result<()>;
+    fn append_email_rules(&self, _scope: Scope, _rules: Vec<Rule>) -> anyhow::Result<()> {
+        anyhow::bail!("read_only")
+    }
     /// Удаляет правило по номеру в контуре (как в `rules()`), возвращает удалённое.
     fn remove_rule(&self, scope: Scope, index: usize) -> anyhow::Result<Rule>;
     /// Returns the engine to publish after deletion. Persistent stores can validate the

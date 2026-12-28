@@ -150,3 +150,33 @@ test("the finding card distinguishes a reviewed type from an extraction guess", 
   assert.equal(stageText({categorization_state:"failed"}), "Категоризация завершилась ошибкой");
   assert.equal(stageText({classification_confidence:0.9}), "Тип проверен категоризацией");
 });
+
+test("job and finding links load fresh traffic without painting hidden tabs or reopening cancelled sessions", async () => {
+  const panel = await readFile(new URL("../crates/kaponir-proxy/assets/panel.js", import.meta.url), "utf8");
+  const calls = [], opened = [];
+  const ctx = {
+    dashboard:null, dashboardRequest:0, trafficVersion:0, initialInfo:true,
+    $:()=>({hidden:true}), tr:text=>text, time:()=>"", setConnected(){},
+    panelRead:()=>new Promise((resolve,reject)=>calls.push({resolve,reject})),
+    openSession:event=>opened.push([event.id,ctx.dashboard.traffic.events[0].id]),
+    renderDashboard:()=>assert.fail("hidden dashboard rendered"),
+  };
+  const {openLinkedSession,loadDashboard} = vm.runInNewContext(
+    panel.slice(panel.indexOf("async function openLinkedSession("),panel.indexOf('for (const id of ["overview-refresh"')) +
+    "\n({openLinkedSession,loadDashboard})", ctx);
+  const background = loadDashboard();
+  calls[0].resolve({traffic:{events:[]}});
+  await background;
+  assert.equal(ctx.dashboard,null);
+  const first = openLinkedSession({id:1});
+  const second = openLinkedSession({id:2});
+  calls[2].resolve({traffic:{events:[{id:2}]}});
+  await second;
+  calls[1].resolve({traffic:{events:[{id:1}]}});
+  await first;
+  const cancelled = openLinkedSession({id:3});
+  calls[3].reject({name:"AbortError"});
+  await cancelled;
+  assert.deepEqual(opened,[[2,2]]);
+  assert.equal(ctx.trafficVersion,1);
+});

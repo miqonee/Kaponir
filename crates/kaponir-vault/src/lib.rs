@@ -632,6 +632,17 @@ impl SqliteVault {
             .map_err(db)
     }
 
+    /// Only read the journal metadata needed to invalidate compact history rows.
+    pub fn journal_finding_versions(&self) -> Result<Vec<(i64, String, [u8; 12])>, VaultError> {
+        self.conn
+            .prepare_cached("SELECT id,status,nonce FROM journal")
+            .map_err(db)?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(db)?
+            .collect::<Result<_, _>>()
+            .map_err(db)
+    }
+
     /// The encrypted excerpt is rewritten on every observation, even when
     /// last_seen has not advanced. Closed rows are tracked separately.
     pub fn open_journal_versions(&self) -> Result<Vec<(i64, [u8; 12])>, VaultError> {
