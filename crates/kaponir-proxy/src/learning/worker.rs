@@ -16,14 +16,8 @@ pub(crate) fn start(st: &Shared) {
             if ticks.is_multiple_of(240) {
                 let _ = st.with_vault(|_, v| cleanup(v, now_ms()));
                 let _guard = st.rule_changes.lock().await;
-                if let Ok(entries) = st.with_vault(|_, v| {
-                    let mut entries = list::<Entry>(v, "learning-entry-rolling_back", MAX_JOBS)?;
-                    entries.extend(list::<Entry>(v, "learning-entry-applying", MAX_JOBS)?);
-                    Ok(entries)
-                }) {
-                    for mut e in entries {
-                        let _ = reconcile_entry(&st, &mut e);
-                    }
+                if st.recover_decisions().is_err() || recover_interrupted(&st).is_err() {
+                    eprintln!("kaponir: could not recover pending rule decisions");
                 }
             }
             if ticks.is_multiple_of(4) {

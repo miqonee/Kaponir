@@ -5,7 +5,7 @@ pub(super) fn routes() -> Router<Shared> {
     Router::new().route("/api/v1/ui/learning/{id}/{action}", post(action))
 }
 
-fn learning_rule(e: &Entry) -> Rule {
+pub(super) fn learning_rule(e: &Entry) -> Rule {
     let category = kaponir_core::discover::profile_categories()
         .get(e.kind.as_str())
         .copied();
@@ -160,7 +160,32 @@ pub(super) fn disable_owned(st: &State, e: &Entry) -> anyhow::Result<()> {
     }
     st.reload_rules(ctl.as_ref())
 }
+/// Run before serving requests and during maintenance under rule_changes.
+/// A failure on one saved entry must not block recovery of the rest.
+pub(crate) fn recover_interrupted(st: &State) -> anyhow::Result<()> {
+    if st.control.is_none() {
+        return Ok(());
+    }
+    let entries = st.with_vault(|_, v| {
+        let mut entries = list::<Entry>(v, "learning-entry-rolling_back", MAX_JOBS)?;
+        entries.extend(list::<Entry>(v, "learning-entry-applying", MAX_JOBS)?);
+        Ok(entries)
+    })?;
+    let mut result = Ok(());
+    for mut entry in entries {
+        if let Err(err) = reconcile_entry(st, &mut entry) {
+            result = Err(err);
+        }
+    }
+    result
+}
+
 pub(super) fn reconcile_entry(st: &State, e: &mut Entry) -> anyhow::Result<()> {
+    if !matches!(e.state.as_str(), "applying" | "rolling_back") {
+        return Ok(());
+    }
+    let previous = e.state.clone();
+    let updated = e.updated;
     let was_applying = e.state == "applying";
     if e.state == "rolling_back" {
         match disable_owned(st, e) {
@@ -219,6 +244,12 @@ pub(super) fn reconcile_entry(st: &State, e: &mut Entry) -> anyhow::Result<()> {
     e.updated = now_ms();
     st.with_vault(|_, v| {
         transaction(v, || {
+            let saved =
+                record::<Entry>(v, &e.id)?.ok_or_else(|| anyhow::anyhow!("entry_not_found"))?;
+            if saved.state != previous || saved.updated != updated || saved.rule_id != e.rule_id {
+                *e = saved;
+                return Ok(());
+            }
             store_entry(v, e)?;
             if was_applying && e.state == "active" {
                 counter(v, |c| c.applied += 1)?;
@@ -313,6 +344,9 @@ pub(crate) fn change_entry(
                 .ok_or_else(|| bad(anyhow::anyhow!("entry_not_found")))?,
         ]
     };
+    if action == "rollback" && entries.first().is_some_and(|e| e.state == "rolled_back") {
+        return Ok(Json(json!({"ok":true,"updated":0,"state":"rolled_back"})));
+    }
     let count = entries.len();
     let mut state = None;
     for mut entry in entries {

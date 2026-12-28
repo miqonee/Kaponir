@@ -712,7 +712,10 @@ fn interrupted_application_recovers_once_and_manual_edits_are_preserved() {
             Ok(())
         })
         .unwrap();
+    let mut stale = e.clone();
     reconcile_entry(&state, &mut e).unwrap();
+    reconcile_entry(&state, &mut stale).unwrap();
+    assert_eq!(stale.state, "active");
     reconcile_entry(&state, &mut e).unwrap();
     assert_eq!(e.state, "active");
     assert_eq!(
@@ -738,6 +741,7 @@ fn interrupted_application_recovers_once_and_manual_edits_are_preserved() {
         "rule_was_edited"
     );
     e.state = "applying".into();
+    state.with_vault(|_, v| store_entry(v, &e)).unwrap();
     reconcile_entry(&state, &mut e).unwrap();
     assert_eq!(e.state, "conflict");
     assert_eq!(e.reason, "rule_was_edited");
@@ -1139,4 +1143,55 @@ fn completed_turn_is_enqueued_once_and_cancelled_or_disabled_are_skipped() {
     ev.outcome = "ok".into();
     enqueue_event(&v, &learning, &ev, Some(&one)).unwrap();
     assert_eq!(v.app_record_count("learning-job-queued").unwrap(), 2);
+}
+
+#[test]
+fn startup_resolves_interrupted_learning_before_any_worker_tick() {
+    let vault = vault();
+    let mut entry = new_entry(
+        "fixture-job",
+        "fixture",
+        ("project BirchFixture", None),
+        "BirchFixture",
+        "PROJ",
+        Some(0.99),
+        "fixture",
+    );
+    entry.state = "rolling_back".into();
+    let rule = decisions::learning_rule(&entry);
+    store_entry(&vault, &entry).unwrap();
+    let mut missing = new_entry(
+        "other-job",
+        "fixture",
+        ("project CedarFixture", None),
+        "CedarFixture",
+        "PROJ",
+        Some(0.99),
+        "fixture",
+    );
+    missing.state = "applying".into();
+    store_entry(&vault, &missing).unwrap();
+    let control = TestControl {
+        rules: std::sync::Mutex::new(vec![rule]),
+    };
+    let st = State::new(
+        kaponir_core::Engine::builder([11; 32]).build().unwrap(),
+        vault,
+        "test",
+        Default::default(),
+    )
+    .unwrap()
+    .with_control(Box::new(control));
+    let saved = |id: &str| {
+        st.with_vault(|_, v| record::<Entry>(v, id))
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(saved(&entry.id).state, "rolled_back");
+    assert_eq!(saved(&missing.id).state, "pending");
+    assert_eq!(saved(&missing.id).reason, "interrupted_application");
+    assert!(st.control.as_ref().unwrap().rules().unwrap()[0].file.rules[0].disabled);
+    let response = change_entry(&st, &entry.id, "rollback", Action::default(), false)
+        .unwrap_or_else(|_| panic!("retry must succeed"));
+    assert_eq!(response["updated"], 0);
 }

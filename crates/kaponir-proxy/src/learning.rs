@@ -15,7 +15,7 @@ mod telemetry;
 mod worker;
 
 pub use crate::harness::Mode as SessionContext;
-pub(crate) use decisions::{Action, change_entry, reject_pending};
+pub(crate) use decisions::{Action, change_entry, recover_interrupted, reject_pending};
 pub(crate) use documents::{
     document_keys, queue_sessions, reject_document_findings, retain_findings,
     verified_mask_candidate,
