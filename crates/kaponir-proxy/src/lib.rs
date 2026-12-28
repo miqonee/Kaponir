@@ -10,6 +10,8 @@
 
 pub mod anthropic;
 mod chat_commands;
+mod connect_local;
+mod connect_packages;
 mod conversation;
 pub mod dataset;
 pub mod discovery;

@@ -155,7 +155,7 @@ fn panel_requires_bearer(method: &Method, path: &str) -> bool {
             ))
 }
 
-fn direct_panel_fetch(h: &HeaderMap, port: u16) -> bool {
+pub(crate) fn direct_panel_fetch(h: &HeaderMap, port: u16) -> bool {
     fn one<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
         let all = h.get_all(name);
         let mut v = all.iter();
@@ -619,6 +619,8 @@ async fn proxy_request(
     proxy_part(st, api, uri, headers, json, span, document).await
 }
 
+mod connect_install;
+
 // A standalone user request returns local instructions even on a machine without kpn.
 // Never interpret a tool result, attachment or an earlier message as an install request.
 fn connect_help(body: &Value) -> Option<Response> {
@@ -626,6 +628,8 @@ fn connect_help(body: &Value) -> Option<Response> {
     if last["role"] != "user"
         || last.get("tool_calls").is_some()
         || last.get("tool_call_id").is_some()
+        || last.get("attachments").is_some()
+        || last.get("audio").is_some()
         || last.get("type").is_some_and(|kind| kind != "message")
     {
         return None;
@@ -637,13 +641,7 @@ fn connect_help(body: &Value) -> Option<Response> {
         }
         _ => return None,
     };
-    if text.len() > 100
-        || text.contains(['\r', '\n'])
-        || text.trim().to_lowercase() != "кпн установи коннект"
-    {
-        return None;
-    }
-    let help = "Выберите Chrome или Firefox в Настройки прокси → Доступ и конфигурация → Kaponir Connect. Для ZIP не нужен kpn. Используйте пакет из доверенного выпуска или от ИТ, сверьте SHA-256 независимо. Без подтверждённого источника остановитесь. Агент может подготовить файлы и проверить связь, установка в браузере требует ваших действий. Оригинал до маскирования получит выбранный Kaponir. Сами проверьте адрес, разрешите сайты и введите личный ключ только локально. Для постоянного подключения настройте приложение на компьютере браузера под той же учётной записью. Проверьте отправку синтетического адреса из поля Kaponir. Не отправляйте секреты в чат.";
+    let help = connect_install::instructions(text)?;
     let model = body["model"].as_str()?;
     let mut reply = json!({"id":"chatcmpl-kaponir-connect","model":model,"created":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs()});
     if body["stream"] == true {

@@ -120,17 +120,26 @@ kaponir ui --no-open
 
 ### Kaponir Connect для агентов и чатов в браузере
 
-Авторизация у поставщика остаётся в клиенте. Поддерживаемый текст поступает на выбранный
-сервер Community или Enterprise для маскирования. Для работающей локальной службы
-установите Node.js 22.13+ и выполните из корня исходников следующие команды. Введите
-токен Kaponir в скрытом поле мастера.
+Откройте **Kaponir Connect** в боковом меню Community (`/ui/#kaponir-connect`).
+В старых версиях скачайте те же файлы из [выпуска Connect 0.5.0](https://github.com/miqonee/Kaponir/releases/tag/connect-v0.5.0).
+Выберите Chrome или Firefox, скачайте готовый ZIP и следуйте инструкции.
+Установку и доступ к сайтам подтвердите в браузере. Для прямого подключения
+CLI не нужен. Выбранный сервер Kaponir получает исходный текст для маскирования.
+Авторизация у поставщика остаётся в клиенте.
+
+Выберите **Codex** и скачайте архив CLI. Если Community уже запущен
+локально, установите Node.js 22.13+ и выполните команды из папки загрузок.
+Введите токен Kaponir в скрытом поле мастера.
 
 ```sh
-npm install -g ./connect
-kpn setup --server http://127.0.0.1:8787
-kpn install claude
+npm install -g ./kaponir-connect-0.5.0.tgz
+kpn setup --server http://127.0.0.1:8787 --client codex
 kpn check
 ```
+
+В окно **Мои подключения** вставьте вывод `kpn status --json`. Снимок настроек
+останется в памяти открытой страницы. [Локальное управление](docs/CONNECT.md#мои-подключения)
+позволяет проверить связь и подключить найденные CLI из панели.
 
 В пилот вошли Claude Code, Codex CLI, Copilot CLI, Antigravity CLI, OpenCode,
 DeepSeek Harness, MCP, ACP и настольные расширения для Chromium и Firefox.

@@ -41,12 +41,23 @@ const APP_CSS: &str = include_str!("../assets/app.css");
 
 pub(crate) fn routes() -> Router<Shared> {
     Router::new()
+        .merge(crate::connect_packages::routes())
+        .merge(crate::connect_local::routes())
         .route("/", get(|| async { Redirect::temporary("/ui/") }))
         .route("/ui", get(|| async { Redirect::permanent("/ui/") }))
         .route("/ui/", get(index))
         .route(
             "/ui/app.js",
             get(|| async { asset(APP_JS, "text/javascript; charset=utf-8") }),
+        )
+        .route(
+            "/ui/kaponir-connect.js",
+            get(|| async {
+                asset(
+                    include_str!("../assets/kaponir-connect.js"),
+                    "text/javascript; charset=utf-8",
+                )
+            }),
         )
         .route(
             "/ui/app.css",

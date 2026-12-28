@@ -43,6 +43,31 @@ python3 connect/test/live_mcp.py --community "$community"
 подписанный выпуск с временным ключом, протоколы и адаптеры. Сквозной MCP-тест
 запускает сервер в ограниченном корне и фильтрует отдельный процесс по stdio.
 
+## Встроенные пакеты Community
+
+Панель выдаёт последний проверенный выпуск из `crates/kaponir-proxy/connect-release`.
+При сборке Rust сверяет все три файла с `SHA256SUMS` и контрольной суммой этого списка в `pin`.
+Node.js для сборки Community не требуется.
+
+Для обновления скачайте два ZIP, TGZ и `SHA256SUMS` одного выпуска. Возьмите
+SHA-256 списка из проверенной записи о выпуске независимо от скачанных файлов.
+В корне репозитория выполните
+
+```sh
+python3 scripts/stage_connect.py "$RELEASE_DIR" "$CONNECT_VERSION" "$SUMS_SHA256"
+python3 -B scripts/test_stage_connect.py
+cargo build --locked -p kaponir-cli
+python3 scripts/validate_community_connect.py target/debug/kaponir --screenshots artifacts/connect
+```
+
+Последняя проверка использует Python Playwright, Chromium, Node.js 22.13+ и npm.
+Временный профиль содержит тестовое приложение Codex. Проверка скачивает архивы
+из панели, устанавливает kpn автономно, настраивает обработчики и проверяет
+отсутствие прав на установку при ручной вставке снимка. Для сравнения TGZ с
+локальной сборкой повторите нормализацию прав файлов из
+[процедуры выпуска](../../.github/workflows/connect-stage-assets.yml).
+npm сохраняет права из рабочего каталога в архиве.
+
 ## Нативные клиенты и ACP
 
 Задайте абсолютные пути к установленным клиентам в переменных ниже либо поместите

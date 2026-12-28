@@ -1,0 +1,4 @@
+SHA256SUMS -text
+pin text eol=lf
+*.zip binary
+*.tgz binary

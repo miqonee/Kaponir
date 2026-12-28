@@ -1474,6 +1474,69 @@ async fn discover_preview_and_apply_use_only_fresh_server_suggestions() {
 }
 
 #[tokio::test]
+async fn connect_packages_are_public_pinned_attachments() {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+
+    let base = format!("{}/ui/connect", spawn(Some("private-token")).await);
+    let response = reqwest::get(format!("{base}/packages.json")).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let manifest: Value = response.json().await.unwrap();
+    let version = env!("KAPONIR_CONNECT_VERSION");
+    assert_eq!(manifest["version"], version);
+    assert_eq!(manifest.as_object().unwrap().len(), 4);
+    let mut verified = String::new();
+    for (id, mime, filename) in [
+        (
+            "chromium",
+            "application/zip",
+            format!("kaponir-connect-chromium-{version}.zip"),
+        ),
+        (
+            "firefox",
+            "application/zip",
+            format!("kaponir-connect-firefox-{version}.zip"),
+        ),
+        (
+            "cli",
+            "application/gzip",
+            format!("kaponir-connect-{version}.tgz"),
+        ),
+        (
+            "checksums",
+            "text/plain; charset=utf-8",
+            "SHA256SUMS".to_string(),
+        ),
+    ] {
+        let response = reqwest::get(format!("{base}/download/{id}")).await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], mime);
+        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(
+            response.headers()["content-disposition"],
+            format!("attachment; filename=\"{filename}\"")
+        );
+        let bytes = response.bytes().await.unwrap();
+        if id == "checksums" {
+            assert_eq!(bytes.as_ref(), verified.as_bytes());
+        } else {
+            let mut digest = String::new();
+            for byte in Sha256::digest(&bytes) {
+                write!(digest, "{byte:02x}").unwrap();
+            }
+            assert_eq!(manifest[id], json!({"filename":filename, "sha256":digest}));
+            writeln!(verified, "{digest}  {filename}").unwrap();
+        }
+    }
+    for path in ["pin", "connect-release/cli.tgz", "chromium.zip", "unknown"] {
+        let response = reqwest::get(format!("{base}/download/{path}"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404);
+    }
+}
+
+#[tokio::test]
 async fn assets_and_host_guard() {
     let base = spawn(None).await;
     let r = reqwest::get(format!("{base}/ui/")).await.unwrap();

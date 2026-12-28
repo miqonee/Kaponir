@@ -14,6 +14,11 @@
 <a class="skip-link" data-i18n="Перейти к содержимому" href="#content">Перейти к содержимому</a>
 <svg aria-hidden="true" class="icon-defs" xmlns="http://www.w3.org/2000/svg"><defs>
 <symbol id="i-grid" viewbox="0 0 24 24"><rect height="7" rx="1.5" width="7" x="3" y="3"></rect><rect height="7" rx="1.5" width="7" x="14" y="3"></rect><rect height="7" rx="1.5" width="7" x="3" y="14"></rect><rect height="7" rx="1.5" width="7" x="14" y="14"></rect></symbol>
+<symbol id="i-link" viewBox="0 0 24 24"><path d="m9 15 6-6m-5-2 2-2a5 5 0 0 1 7 7l-2 2m-3 3-2 2a5 5 0 0 1-7-7l2-2"/></symbol>
+<symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
+<symbol id="i-browser" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M2 9h20M6 6.5h.2M9 6.5h.2"/></symbol>
+<symbol id="i-terminal" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m6 9 3 3-3 3m6 0h5"/></symbol>
+<symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></symbol>
 <symbol id="i-plug" viewbox="0 0 24 24"><path d="M8 3v5m8-5v5M6 8h12v3a6 6 0 0 1-12 0Zm6 9v4"></path></symbol>
 <symbol id="i-list" viewbox="0 0 24 24"><path d="M9 5h12M9 12h12M9 19h12M3 5h1M3 12h1M3 19h1"></path></symbol>
 <symbol id="i-shield" viewbox="0 0 24 24"><path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6Zm-4 9 3 3 5-6"></path></symbol>
@@ -52,6 +57,7 @@
 <a href="#rules" data-tab="rules"><svg aria-hidden="true"><use href="#i-shield"></use></svg><span data-i18n="Правила">Правила</span></a>
 <a href="#lab" data-tab="lab"><svg aria-hidden="true"><use href="#i-flask"></use></svg><span data-i18n="Лаборатория">Лаборатория</span></a>
 <div class="nav-divider"></div>
+<a href="#kaponir-connect" data-tab="kaponir-connect"><svg aria-hidden="true"><use href="#i-link"></use></svg><span>Kaponir Connect</span></a>
 <a href="#settings" data-tab="settings"><svg aria-hidden="true"><use href="#i-cpu"></use></svg><span data-i18n="Настройки LLM">Настройки LLM</span></a>
 <a href="#connect" data-tab="connect"><svg aria-hidden="true"><use href="#i-plug"></use></svg><span data-i18n="Настройки прокси">Настройки прокси</span></a>
 <a href="#admin" data-tab="admin"><svg aria-hidden="true"><use href="#i-settings"></use></svg><span data-i18n="Администрирование">Администрирование</span></a>
@@ -312,53 +318,22 @@
 </form>
 <p class="hint ocr-limits" data-i18n="Приложите статический PNG, JPEG, WebP или PDF в теле запроса. PDF пересобирается из обработанных страниц.">Приложите статический PNG, JPEG, WebP или PDF в теле запроса. PDF пересобирается из обработанных страниц.</p>
 </section>
+<section class="tab" hidden id="tab-kaponir-connect">
+  <div class="connect-toolbar">
+    <p data-i18n="Выберите приложение и настройте защиту на своём компьютере.">Выберите приложение и настройте защиту на своём компьютере.</p>
+    <button id="connect-connections" aria-haspopup="dialog" aria-controls="connect-dialog"><svg aria-hidden="true"><use href="#i-layers"></use></svg><span data-i18n="Мои подключения">Мои подключения</span><span id="connect-count" hidden></span></button>
+  </div>
+  <div class="connect-layout">
+    <aside class="panel" id="connect-apps"></aside>
+    <label class="connect-picker"><span data-i18n="Приложение">Приложение</span><select id="connect-example"></select></label>
+    <article class="panel" id="connect-guide" aria-labelledby="connect-title"></article>
+  </div>
+  <dialog id="connect-dialog" aria-labelledby="connect-dialog-title"></dialog>
+</section>
 <section class="tab" hidden id="tab-proxy">
 <div class="settings-grid">
-<article class="panel settings-card connect-guide">
-  <div class="connect-head">
-    <h2>Kaponir Connect</h2>
-    <label class="field"><span data-i18n="Пример для приложения">Пример для приложения</span>
-      <select id="connect-example">
-        <option value="claude">Claude Code</option><option value="codex">Codex</option>
-        <option value="antigravity">Antigravity</option><option value="copilot">Copilot CLI</option>
-        <option value="opencode">OpenCode</option><option value="dsh">DeepSeek Harness</option>
-        <option selected value="chromium">Chrome / Chromium</option><option value="firefox">Firefox</option>
-      </select>
-    </label>
-  </div>
-  <p id="connect-intro" data-i18n="Connect подбирает защиту на вашем компьютере. До подтверждения мастер покажет, что изменится.">Connect подбирает защиту на вашем компьютере. До подтверждения мастер покажет, что изменится.</p>
-  <div aria-live="polite">
-    <div class="connect-flow">
-      <div><span id="connect-source"></span><code>ira@example.org</code></div>
-      <span aria-hidden="true">→</span>
-      <div><span>Kaponir Community</span><small data-i18n="Проверка и замена">Проверка и замена</small></div>
-      <span aria-hidden="true">→</span>
-      <div><span id="connect-recipient"></span><code>ANON_EMAIL_1</code></div>
-    </div>
-    <p id="connect-limit"></p>
-    <div class="connect-command"><span data-i18n="В терминале после установки Connect">В терминале после установки Connect</span><code id="connect-setup"></code></div>
-  </div>
-  <div id="connect-web" hidden>
-    <p><span data-i18n="Оригинал до маскирования получит ваш Kaponir. Проверьте его адрес в расширении. Ввод защищён только в поле Kaponir.">Оригинал до маскирования получит ваш Kaponir. Проверьте его адрес в расширении. Ввод защищён только в поле Kaponir.</span></p>
-    <div class="form-actions">
-      <button type="button" class="primary" aria-expanded="false" aria-controls="connect-direct"><span data-i18n="Установить в браузер">Установить в браузер</span></button>
-      <button type="button" class="secondary" aria-expanded="false" aria-controls="connect-agent"><span data-i18n="Попросить агента">Попросить агента</span></button>
-    </div>
-    <div id="connect-direct" hidden>
-      <p><span data-i18n="Возьмите ZIP пилота из доверенного источника. Сверьте SHA-256 по независимому каналу.">Возьмите ZIP пилота из доверенного источника. Сверьте SHA-256 по независимому каналу.</span></p>
-      <p id="connect-chrome"><span data-i18n="Chrome · Распакуйте ZIP chromium в постоянную папку. В chrome://extensions включите режим разработчика и загрузите папку.">Chrome · Распакуйте ZIP chromium в постоянную папку. В chrome://extensions включите режим разработчика и загрузите папку.</span></p>
-      <p id="connect-firefox"><span data-i18n="Firefox · В about:debugging#/runtime/this-firefox загрузите ZIP firefox как временное дополнение до перезапуска.">Firefox · В about:debugging#/runtime/this-firefox загрузите ZIP firefox как временное дополнение до перезапуска.</span></p>
-      <p><span data-i18n="В настройках расширения укажите адрес своего Kaponir и личный ключ. Выберите сайты и сами подтвердите доступ. После перезапуска ключ потребуется снова.">В настройках расширения укажите адрес своего Kaponir и личный ключ. Выберите сайты и сами подтвердите доступ. После перезапуска ключ потребуется снова.</span></p>
-    </div>
-    <div id="connect-agent" hidden>
-      <p><span data-i18n="Отправьте через Kaponir отдельной строкой в Chat Completions">Отправьте через Kaponir отдельной строкой в Chat Completions</span></p>
-      <code>кпн установи Коннект</code>
-      <p><span data-i18n="Агент может подготовить пакет и проверить связь. Только вы разрешаете доступ в браузере и вводите секрет локально. Не отправляйте ключ в чат.">Агент может подготовить пакет и проверить связь. Только вы разрешаете доступ в браузере и вводите секрет локально. Не отправляйте ключ в чат.</span></p>
-      <p><span data-i18n="Для постоянного подключения настройте приложение на компьютере с браузером под тем же пользователем.">Для постоянного подключения настройте приложение на компьютере с браузером под тем же пользователем.</span></p>
-    </div>
-  </div>
-</article>
 <article class="panel settings-card"><h2 data-i18n="Доступ к прокси">Доступ к прокси</h2><div id="settings-info"></div><button class="secondary" id="proxy-access" data-i18n="Настроить доступ">Настроить доступ</button>
+<a href="#kaponir-connect" data-i18n="Подключить приложение через Kaponir Connect">Подключить приложение через Kaponir Connect</a>
 <details class="auth-help">
   <summary data-i18n="Как открывать панель без токена?">Как открывать панель без токена?</summary>
   <p class="hint"><span data-i18n="Только для бинарника, запущенного напрямую на loopback, без Docker и reverse proxy.">Только для бинарника, запущенного напрямую на loopback, без Docker и reverse proxy.</span>

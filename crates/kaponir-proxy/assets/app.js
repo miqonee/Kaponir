@@ -274,6 +274,7 @@ TABS.documents = async () => {
 function showTab(name, push = true) {
   if (name !== 'documents' && closeDocuments) { closeDocuments(); closeDocuments = null; }
   const route = name || 'overview';
+  if (route.startsWith('kaponir-connect/')) name = 'kaponir-connect';
   if (route.startsWith('jobs/')) name = 'jobs';
   if (name === 's1') name = 'analysis';
   if (name === 'lab') name = 'mask';
@@ -281,13 +282,13 @@ function showTab(name, push = true) {
   if (!TABS[name]) name = 'overview';
   const nav = {mask:'lab',restore:'lab',discover:'lab','image-lab':'lab',analysis:'settings',worker:'settings',documents:'settings',ocr:'settings',categorization:'settings',proxy:'connect',metrics:'connect',setup:'rules'}[name] || name;
   const changed = $('#tab-' + name).hidden;
-  if (changed) for (const dialog of document.querySelectorAll('.inspector-dialog[open], .rules-dialog[open]')) dialog.close();
+  if (changed) for (const dialog of document.querySelectorAll('.inspector-dialog[open], .rules-dialog[open], #connect-dialog[open]')) dialog.close();
   for (const b of document.querySelectorAll('.tabs [data-tab]')) {
     if (b.dataset.tab === nav) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
   }
   for (const s of document.querySelectorAll('.tab')) s.hidden = s.id !== 'tab-' + name;
   hidePop();
-  const hash = '#' + (name === 'jobs' ? route : name);
+  const hash = '#' + (name === 'jobs' || name === 'kaponir-connect' ? route : name);
   if (location.hash !== hash) history[push ? 'pushState' : 'replaceState'](null, '', hash);
   if (typeof panelHeading === 'function') panelHeading(name, nav);
   if (typeof setSidebar === 'function' && (changed || push || !document.activeElement.closest('.sidebar-preferences'))) setSidebar(false);
@@ -2084,41 +2085,3 @@ function relocalizeConstants() {
   Object.assign(VERDICTS, { mask: tr("маскировать"), keep: tr("оставить"), uncertain: tr("спорно") });
 
 }
-
-// A server-side console cannot inspect the workstation. The local wizard checks
-// the available applications before offering to write any configuration.
-function renderConnectGuide() {
-  const select = $('#connect-example')
-  const id = select.value
-  const editor = ['antigravity', 'codex'].includes(id)
-  const web = ['chromium', 'firefox'].includes(id)
-  const provider = ['opencode', 'dsh'].includes(id)
-  const name = select.selectedOptions[0].textContent
-  $('#connect-source').textContent = editor ? tr('Чат Zed') : web ? tr('Поле расширения') : name
-  $('#connect-recipient').textContent = editor ? name : web ? tr('Веб-чат') : tr('Внешняя модель')
-  $('#connect-limit').textContent = editor
-    ? tr('Если Zed и программа запуска агента доступны, откройте новый чат Kaponir в Zed. В обычном терминале запрос с заменами останавливается.')
-    : web ? tr('Загрузите расширение в браузер. Вводите текст в поле Kaponir. Разрешённые контакты видны в расширении, в чате остаются маски.')
-    : provider ? tr('Через API Kaponir достаточно настроить адрес и ключ шлюза. Для других поставщиков Connect проверяет поддерживаемые запросы в приложении.')
-    : tr('Connect заменяет распознанные данные до отправки. Вы входите в модель через само приложение.')
-  $('#connect-web').hidden = !web
-  $('#connect-intro').hidden = web
-  $('#connect-limit').hidden = web
-  $('.connect-command').hidden = web
-  $('#connect-chrome').hidden = id !== 'chromium'
-  $('#connect-firefox').hidden = id !== 'firefox'
-  $('#connect-setup').textContent = 'kpn setup --client ' + id
-}
-const connectActions = document.querySelectorAll('#connect-web button[aria-controls]')
-for (const action of connectActions) {
-  action.addEventListener('click', () => {
-    const open = action.getAttribute('aria-expanded') !== 'true'
-    for (const button of connectActions) {
-      const active = open && button === action
-      button.setAttribute('aria-expanded', String(active))
-      document.getElementById(button.getAttribute('aria-controls')).hidden = !active
-    }
-  })
-}
-$('#connect-example').addEventListener('change', renderConnectGuide)
-renderConnectGuide()

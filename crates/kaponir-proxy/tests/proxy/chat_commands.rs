@@ -369,3 +369,42 @@ async fn one_time_disclosure_bypasses_mask_cache_even_with_a_warm_entry() {
         assert_eq!(cache["misses"], u64::from(index == 0));
     }
 }
+
+#[tokio::test]
+async fn connect_help_requires_auth_and_answers_locally_in_json_and_sse() {
+    let (base, seen) = setup(Some("fixture-token")).await;
+    let url = format!("{base}/v1/chat/completions");
+    let mut body = json!({"model":"m","messages":[user("кпн установи Коннект")]});
+    let denied = post_json(url.clone(), &body, &[]).await;
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+    let auth = [
+        ("authorization", "Bearer fixture-token"),
+        ("x-forwarded-host", "invalid.example"),
+    ];
+    let response: Value = post_json(url.clone(), &body, &auth)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let content = response["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap();
+    assert!(content.contains("kaponir-connect-chromium-"));
+    assert!(content.contains("kaponir-connect-firefox-"));
+    assert!(!content.contains("invalid.example"));
+    assert!(!content.contains("fixture-token"));
+
+    body["stream"] = json!(true);
+    body["messages"] =
+        json!([{"role":"user","content":[{"type":"text","text":"кпн установи в Codex"}]}]);
+    let response = post_json(url, &body, &auth).await;
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    let events = SseParser::default().push(&response.bytes().await.unwrap());
+    let first: Value = serde_json::from_str(&events[0].data).unwrap();
+    let text = first["choices"][0]["delta"]["content"].as_str().unwrap();
+    assert!(text.contains("kpn setup --client codex"));
+    assert!(!text.contains("opencode"));
+    assert_eq!(events.last().unwrap().data, "[DONE]");
+    assert!(seen.lock().unwrap().is_empty());
+}

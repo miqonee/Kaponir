@@ -90,6 +90,7 @@ jobs:
             "$browser_python" connect/test/live_browser.py --family "$family" --binary "$binary" --community "$PWD/target/release/kaponir"
             "$browser_python" connect/test/live_browser.py --family "$family" --binary "$binary" --community "$PWD/target/release/kaponir" --native
           done
+          "$browser_python" scripts/validate_community_connect.py target/release/kaponir --screenshots artifacts/connect
           "$browser_python" scripts/validate_overview_performance.py
           "$browser_python" scripts/validate_console.py target/release/kaponir --output artifacts/console
           "$browser_python" scripts/validate_learning.py target/release/kaponir --output artifacts/learning
@@ -108,6 +109,7 @@ jobs:
           name: console-${{ github.sha }}
           path: |
             artifacts/console
+            artifacts/connect
             artifacts/learning
             artifacts/model-transition
             artifacts/models

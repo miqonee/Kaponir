@@ -9,6 +9,7 @@ function icon(name) {
   return svg;
 }
 const PAGE_META = {
+  "kaponir-connect": ["", "Kaponir Connect", ""],
   admin: ["", "Администрирование", ""],
   overview: ["", "Обзор", ""],
   jobs: ["", "Задания", ""],
@@ -1982,7 +1983,6 @@ $("#language-switch").addEventListener("change", async (e) => {
   relocalizeConstants();
   localizeReviewKinds();
   I18N.apply();
-  renderConnectGuide();
   CommunityUpdates.render();
   refreshFilePickers();
   renderAdhoc();

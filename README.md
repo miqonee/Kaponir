@@ -117,16 +117,26 @@ For file processing, `--dry-run`, and proxy client setup, see the [CLI reference
 
 ### Kaponir Connect for agents and browser chats
 
-Keep the client's provider login and send supported text to a trusted Community
-or Enterprise service for masking. With Node.js 22.13+ and a running local service,
-run these commands from a checkout and enter the Kaponir token at the prompt.
+Open **Kaponir Connect** in the Community sidebar (`/ui/#kaponir-connect`).
+On older builds, get the same files from [Connect 0.5.0](https://github.com/miqonee/Kaponir/releases/tag/connect-v0.5.0).
+Choose Chrome or Firefox to download a ready-to-use ZIP and follow the browser
+steps. You confirm installation and site permissions in the browser. Direct
+connections need no CLI. Your chosen Kaponir server receives the original text
+for masking. Provider login stays in the client.
+
+Select **Codex** to download the CLI archive. With Node.js 22.13+
+and Community running locally, run these commands from your downloads folder.
+Enter the Kaponir token at the hidden prompt.
 
 ```sh
-npm install -g ./connect
-kpn setup --server http://127.0.0.1:8787
-kpn install claude
+npm install -g ./kaponir-connect-0.5.0.tgz
+kpn setup --server http://127.0.0.1:8787 --client codex
 kpn check
 ```
+
+In **My connections**, paste the output of `kpn status --json` to review your
+configuration for this page session. [Optional local controls](docs/CONNECT.md#мои-подключения)
+let you check the connection and add integrations for detected CLI apps.
 
 The pilot includes Claude Code, Codex CLI, Copilot CLI, Antigravity CLI, OpenCode,
 DeepSeek Harness, MCP, ACP and desktop extensions for Chromium and Firefox.
