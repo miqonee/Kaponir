@@ -1242,6 +1242,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaponir-connect-wizard"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "kaponir-core"
 version = "0.1.0"
 dependencies = [
@@ -1298,6 +1305,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "image",
+ "kaponir-connect-wizard",
  "kaponir-core",
  "kaponir-documents",
  "kaponir-packs",
