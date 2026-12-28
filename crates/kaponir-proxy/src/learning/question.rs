@@ -1065,7 +1065,7 @@ mod tests {
 
     #[test]
     fn switching_models_preserves_collecting_and_discard_forgets_pending_content() {
-        use super::super::{QueueAction, queue_counts, switch_queue};
+        use super::super::settings_api::{QueueAction, queue_counts, switch_queue};
         let v = vault();
         let messages = json!([{"role":"user","content":"a pending question"}]);
         let id = step(&v, 1, 100, &messages, false, "");
