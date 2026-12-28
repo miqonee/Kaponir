@@ -737,6 +737,17 @@ fn interrupted_application_recovers_once_and_manual_edits_are_preserved() {
         disable_owned(&state, &e).unwrap_err().to_string(),
         "rule_was_edited"
     );
+    e.state = "applying".into();
+    reconcile_entry(&state, &mut e).unwrap();
+    assert_eq!(e.state, "conflict");
+    assert_eq!(e.reason, "rule_was_edited");
+    assert_eq!(
+        state
+            .with_vault(|_, v| private::<Counters>(v, "learning:counters"))
+            .unwrap()
+            .applied,
+        1
+    );
     assert!(!ctl.rules().unwrap()[0].file.rules[0].disabled);
 }
 #[test]

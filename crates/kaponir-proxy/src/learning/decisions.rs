@@ -5,27 +5,56 @@ pub(super) fn routes() -> Router<Shared> {
     Router::new().route("/api/v1/ui/learning/{id}/{action}", post(action))
 }
 
+fn learning_rule(e: &Entry) -> Rule {
+    let category = kaponir_core::discover::profile_categories()
+        .get(e.kind.as_str())
+        .copied();
+    Rule {
+        match_type: if e.kind == "EMAIL"
+            && !e.value.starts_with('@')
+            && kaponir_core::mail::selector(&e.value).is_some()
+        {
+            kaponir_core::rules::MatchType::Email
+        } else {
+            Default::default()
+        },
+        id: e.rule_id.clone(),
+        action: RuleAction::Mask,
+        kind: e.kind.clone(),
+        value: Some(e.value.clone()),
+        category,
+        note: format!("kaponir learning: {}", e.id),
+        ..Default::default()
+    }
+}
+
+// Recovery and rollback must agree about ownership, including manual edits to
+// the action or pattern. Older email decisions were stored as literal rules.
+fn matches_learning_rule(e: &Entry, rule: &Rule) -> anyhow::Result<bool> {
+    let mut expected = learning_rule(e);
+    if e.kind == "EMAIL" && rule.match_type == kaponir_core::rules::MatchType::Literal {
+        expected.match_type = rule.match_type;
+    }
+    expected.disabled = rule.disabled;
+    Ok(serde_json::to_vec(rule)? == serde_json::to_vec(&expected)?)
+}
+
 pub(super) fn apply_entry(st: &State, e: &mut Entry, automatic: bool) -> anyhow::Result<()> {
     let ctl = st
         .control
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("read_only"))?;
     let sets = ctl.rules()?;
-    let own_note = format!("kaponir learning: {}", e.id);
-    let own = sets.iter().any(|s| {
-        s.scope == e.scope
-            && s.file.rules.iter().any(|r| {
-                !r.disabled
-                    && r.id == e.rule_id
-                    && r.note == own_note
-                    && r.action == RuleAction::Mask
-                    && r.value.as_deref() == Some(&e.value)
-                    && r.kind == e.kind
-            })
-    });
-    let id_taken = sets
-        .iter()
-        .any(|s| s.file.rules.iter().any(|r| r.id == e.rule_id));
+    let mut own = false;
+    let mut id_taken = false;
+    for set in &sets {
+        for rule in set.file.rules.iter().filter(|r| r.id == e.rule_id) {
+            id_taken = true;
+            if set.scope == e.scope && !rule.disabled && matches_learning_rule(e, rule)? {
+                own = true;
+            }
+        }
+    }
     let rules = crate::review::coverage::ActiveRules::with_codec(sets, st.engine().codec())?;
     if !own && e.state == "pending" {
         let mut item = crate::review::learning_item(serde_json::to_value(&*e)?);
@@ -87,27 +116,7 @@ pub(super) fn apply_entry(st: &State, e: &mut Entry, automatic: bool) -> anyhow:
             return Ok(());
         }
     } else if !own {
-        let category = kaponir_core::discover::profile_categories()
-            .get(e.kind.as_str())
-            .copied();
-        let rule = Rule {
-            match_type: if e.kind == "EMAIL"
-                && !e.value.starts_with('@')
-                && kaponir_core::mail::selector(&e.value).is_some()
-            {
-                kaponir_core::rules::MatchType::Email
-            } else {
-                Default::default()
-            },
-            id: e.rule_id.clone(),
-            action: RuleAction::Mask,
-            kind: e.kind.clone(),
-            value: Some(e.value.clone()),
-            category,
-            note: format!("kaponir learning: {}", e.id),
-            ..Default::default()
-        };
-        st.add_rule_locked(e.scope, rule)?;
+        st.add_rule_locked(e.scope, learning_rule(e))?;
     } else {
         // Recovery may have found a rule committed before an interruption.
         st.reload_rules(ctl.as_ref())?;
@@ -142,23 +151,8 @@ pub(super) fn disable_owned(st: &State, e: &Entry) -> anyhow::Result<()> {
             .position(|r| r.id == e.rule_id && !r.disabled)
         {
             let rule = &set.file.rules[index];
-            let expected = Rule {
-                match_type: if e.kind == "EMAIL" {
-                    rule.match_type
-                } else {
-                    Default::default()
-                },
-                id: e.rule_id.clone(),
-                kind: e.kind.clone(),
-                value: Some(e.value.clone()),
-                category: kaponir_core::discover::profile_categories()
-                    .get(e.kind.as_str())
-                    .copied(),
-                note: format!("kaponir learning: {}", e.id),
-                ..Default::default()
-            };
             anyhow::ensure!(
-                set.scope == e.scope && serde_json::to_vec(rule)? == serde_json::to_vec(&expected)?,
+                set.scope == e.scope && matches_learning_rule(e, rule)?,
                 "rule_was_edited"
             );
             return st.set_rule_disabled_locked(set.scope, index, &set.revision()?, true);
@@ -177,11 +171,11 @@ pub(super) fn reconcile_entry(st: &State, e: &mut Entry) -> anyhow::Result<()> {
             }
         }
     } else if e.state == "applying" {
-        let rules = st
+        let ctl = st
             .control
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("read_only"))?
-            .rules()?;
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("read_only"))?;
+        let rules = ctl.rules()?;
         if let Some(domain) = &e.domain {
             let set = rules.iter().find(|s| s.scope == e.scope);
             if set.is_some_and(|s| s.file.corp.domains.contains(domain)) {
@@ -199,10 +193,11 @@ pub(super) fn reconcile_entry(st: &State, e: &mut Entry) -> anyhow::Result<()> {
             }
         } else if let Some(rule) = rules
             .iter()
+            .filter(|s| s.scope == e.scope)
             .flat_map(|s| s.file.rules.iter())
             .find(|r| r.id == e.rule_id)
         {
-            if rule.value.as_deref() != Some(e.value.as_str()) || rule.kind != e.kind {
+            if !matches_learning_rule(e, rule)? {
                 e.state = "conflict".into();
                 e.reason = "rule_was_edited".into();
             } else {
@@ -217,9 +212,9 @@ pub(super) fn reconcile_entry(st: &State, e: &mut Entry) -> anyhow::Result<()> {
             e.state = "pending".into();
             e.reason = "interrupted_application".into();
         }
-    }
-    if was_applying && e.state == "active" {
-        st.replace_engine(st.control.as_ref().unwrap().build_engine()?);
+        if e.state == "active" {
+            st.reload_rules(ctl)?;
+        }
     }
     e.updated = now_ms();
     st.with_vault(|_, v| {

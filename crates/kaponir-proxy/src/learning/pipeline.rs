@@ -541,10 +541,58 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
         }
         finished += 1;
     }
+    if !scored_review {
+        categorize_entries(st, job, s, &categorization, cat_key, &source, &mut entries).await?;
+    }
+    for (pos, entry) in helper_entries {
+        if entries.len() < 256 && occupied.insert(pos) {
+            entries.push(entry);
+        }
+    }
+    save_entries(
+        st,
+        job,
+        s.revision,
+        &engine,
+        &line_quotes,
+        entries,
+        !errors.is_empty(),
+    )
+    .await?;
+    if let Some(code) = errors.first() {
+        anyhow::bail!(code.clone());
+    }
+    st.with_vault(|_, v| {
+        if helper_failed {
+            return Ok(());
+        }
+        complete.push(document_fingerprint);
+        for fingerprint in complete {
+            put(
+                v,
+                &format!("learning:text:{fingerprint}"),
+                "learning-text",
+                &json!({"created":now_ms()}),
+            )?;
+        }
+        Ok(())
+    })?;
+    st.with_vault(|_, v| job_entry_count(v, &job.id))
+}
+
+async fn categorize_entries(
+    st: &Shared,
+    job: &mut Job,
+    s: &Settings,
+    categorization: &CategorizationSettings,
+    cat_key: Option<String>,
+    source: &str,
+    entries: &mut [Entry],
+) -> anyhow::Result<()> {
     let total = entries.len();
     let inference = &s.categorization.inference;
     let mut position = 0;
-    while !scored_review && position < total {
+    while position < total {
         let start = position;
         let budget = inference
             .context_tokens
@@ -615,10 +663,10 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
                 .collect();
             match scenario::check(
                 st,
-                &categorization,
+                categorization,
                 cat_key.clone(),
                 &targets,
-                Some(&source),
+                Some(source),
                 None,
             )
             .await
@@ -706,15 +754,23 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
             }
         }
     }
-    for (pos, entry) in helper_entries {
-        if entries.len() < 256 && occupied.insert(pos) {
-            entries.push(entry);
-        }
-    }
+    Ok(())
+}
+
+async fn save_entries(
+    st: &Shared,
+    job: &mut Job,
+    revision: u64,
+    engine: &kaponir_core::Engine,
+    line_quotes: &diagnostics::LineQuotes,
+    entries: Vec<Entry>,
+    partial: bool,
+) -> anyhow::Result<()> {
+    let source_complete = job.source_complete;
     // A settings change during inference must never apply results under a different policy.
     anyhow::ensure!(st.learning.snapshot().analysis.enabled, "analysis_paused");
     anyhow::ensure!(
-        st.learning.snapshot().revision == s.revision,
+        st.learning.snapshot().revision == revision,
         "configuration_changed"
     );
     report_progress(
@@ -724,10 +780,10 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
             found: entries.len(),
         },
     )?;
-    for mut e in entries.iter().cloned() {
+    for mut e in entries {
         let _guard = st.rule_changes.lock().await;
         anyhow::ensure!(
-            *st.learning.revision_signal.borrow() == s.revision,
+            *st.learning.revision_signal.borrow() == revision,
             "configuration_changed"
         );
         anyhow::ensure!(
@@ -791,10 +847,10 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
         anyhow::ensure!(policy.enabled, "analysis_paused");
         if e.state == "pending"
             && (!source_complete
-                && (diagnostics::only_diagnostic(&job.source, &e.value, &line_quotes)
+                && (diagnostics::only_diagnostic(&job.source, &e.value, line_quotes)
                     || is_git_object_reference(&job.source, &e.value)
                     || is_git_identifier(&job.source, &e.value))
-                || !errors.is_empty() && e.reason.is_empty())
+                || partial && e.reason.is_empty())
         {
             e.reason = "analysis_partial".into();
         }
@@ -839,23 +895,5 @@ async fn discover_in_job(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Re
             apply_entry(st, &mut e, true)?;
         }
     }
-    if let Some(code) = errors.first() {
-        anyhow::bail!(code.clone());
-    }
-    st.with_vault(|_, v| {
-        if helper_failed {
-            return Ok(());
-        }
-        complete.push(document_fingerprint);
-        for fingerprint in complete {
-            put(
-                v,
-                &format!("learning:text:{fingerprint}"),
-                "learning-text",
-                &json!({"created":now_ms()}),
-            )?;
-        }
-        Ok(())
-    })?;
-    st.with_vault(|_, v| job_entry_count(v, &job.id))
+    Ok(())
 }
