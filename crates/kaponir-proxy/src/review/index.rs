@@ -5,12 +5,13 @@ use super::*;
 use kaponir_vault::SqliteVault;
 use std::sync::{Arc, Mutex, Weak};
 
-const MAX_ROWS: usize = 32_768;
+pub(super) const MAX_ROWS: usize = 32_768;
 
 #[derive(Default)]
 pub(crate) struct Cache {
     rules: Mutex<Option<Compiled>>,
     index: Mutex<Index>,
+    pub(super) history: Mutex<compact::History>,
     jobs: Mutex<HashMap<String, JobStamp>>,
 }
 

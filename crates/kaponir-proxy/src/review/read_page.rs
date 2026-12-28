@@ -35,8 +35,7 @@ pub(super) fn pin(
 }
 pub(super) fn recent_history(q: &Filters) -> bool {
     let empty = |v: &Option<String>| v.as_deref().unwrap_or_default().is_empty();
-    q.compact != Some(true)
-        && q.status.as_deref() == Some("history")
+    q.status.as_deref() == Some("history")
         && matches!(q.sort.as_deref(), None | Some("" | "recent"))
         && matches!(q.source.as_deref(), None | Some("all"))
         && empty(&q.q)
@@ -70,6 +69,42 @@ pub(super) fn history(st: &Shared, q: &Filters, limit: usize) -> anyhow::Result<
         ordered.sort_by_key(|(key, _)| order[key]);
     } else {
         ordered.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    }
+    if q.compact == Some(true) {
+        let layout = st
+            .review_cache
+            .history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .selection(st, &rules, &ordered)?;
+        let total = layout.keys.len();
+        let record_count = ordered.len();
+        let model_count = total
+            + layout
+                .path_targets
+                .values()
+                .map(|keys| keys.len() - 1)
+                .sum::<usize>();
+        let offset = q.offset.unwrap_or(0).min(total);
+        let keys = layout.keys[offset..offset.saturating_add(limit).min(total)]
+            .iter()
+            .map(|key| (key.clone(), 0))
+            .collect::<Vec<_>>();
+        let mut page = index::page(st, &keys)?;
+        enrich(st, &mut page, true, &rules)?;
+        for row in &mut page {
+            compact::decorate(row, &layout);
+        }
+        let snapshot = pin(st, q, total, limit, || layout)?;
+        return Ok(Page {
+            pending,
+            total,
+            model_count,
+            record_count,
+            snapshot,
+            offset,
+            page,
+        });
     }
     let offset = q.offset.unwrap_or(0).min(ordered.len());
     let keys = &ordered[offset..offset.saturating_add(limit).min(ordered.len())];

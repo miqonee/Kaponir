@@ -33,43 +33,6 @@ fn decision(item: &Value) -> String {
     .to_string()
 }
 
-fn merge(rows: &mut [Value], ids: &[usize], folder: Option<(String, usize)>) {
-    if ids.len() < 2 {
-        return;
-    }
-    let mut keys = Vec::new();
-    let mut file_keys = BTreeMap::new();
-    for &i in ids {
-        let r = &mut rows[i];
-        if folder.is_some() {
-            file_keys
-                .entry(r["value"].as_str().unwrap().to_owned())
-                .or_insert_with(|| r["key"].clone());
-        }
-        if let Some(members) = r["occurrence_keys"].as_array() {
-            keys.extend(members.iter().cloned());
-        } else {
-            keys.push(r["key"].clone());
-        }
-        if i != ids[0] {
-            *r = Value::Null;
-        }
-    }
-    let first = &mut rows[ids[0]];
-    first["occurrence_keys"] = Value::Array(keys);
-    if let Some((parent, files)) = folder {
-        first["folder_group"] = json!({"parent":parent,"files":files,"targets":file_keys.into_values().collect::<Vec<_>>()});
-        for key in [
-            "account_directory",
-            "proposal",
-            "recommendation",
-            "excerpt_id",
-        ] {
-            first.as_object_mut().unwrap().remove(key);
-        }
-    }
-}
-
 fn eligible(r: &Value) -> bool {
     r["protected"] != true
         && r["unmatched_rule"].is_null()
@@ -80,23 +43,31 @@ fn eligible(r: &Value) -> bool {
         && r["state"] != "conflict"
 }
 
-pub(super) fn group(mut rows: Vec<Value>, history: bool) -> Vec<Value> {
-    let mut folders = HashMap::<_, Vec<usize>>::new();
-    for (i, r) in rows.iter().enumerate() {
-        if r["kind"] != "PATH" || !eligible(r) {
-            continue;
+// Keep only equality keys in memory between page requests. The directory
+// shown to the operator is read from the representative on the current page.
+#[derive(Clone, Copy)]
+struct Shape {
+    repeat: blake3::Hash,
+    folder: Option<blake3::Hash>,
+}
+
+fn shape(r: &Value) -> Option<Shape> {
+    if !eligible(r) {
+        return None;
+    }
+    let value = r["value"].as_str()?;
+    let decision = decision(r);
+    let repeat = blake3::hash(json!([decision, value]).to_string().as_bytes());
+    let folder = (|| {
+        if r["kind"] != "PATH" {
+            return None;
         }
-        let Some(parent) = r["value"].as_str().and_then(kaponir_core::mail::parent) else {
-            continue;
-        };
-        let Some(source) = r["source"]
+        let parent = kaponir_core::mail::parent(value)?;
+        let source = r["source"]
             .as_str()
             .or(r["session"].as_str())
             .or(r["job_id"].as_str())
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
+            .filter(|s| !s.is_empty())?;
         let source = if r["source_type"] == "document" {
             // Imported documents use document/<id>/<start>/<end>. The
             // offsets identify the finding, not the source document.
@@ -107,41 +78,216 @@ pub(super) fn group(mut rows: Vec<Value>, history: bool) -> Vec<Value> {
         } else {
             source.split_once(" · ").map_or(source, |(s, _)| s)
         };
-        folders
-            .entry((source.to_owned(), parent.to_owned(), decision(r)))
-            .or_default()
-            .push(i);
-    }
-    for ((_, parent, _), ids) in folders {
-        let files = ids
-            .iter()
-            .filter_map(|&i| rows[i]["value"].as_str())
-            .collect::<HashSet<_>>()
-            .len();
-        if files >= 3 {
-            merge(&mut rows, &ids, Some((parent, files)));
+        Some(blake3::hash(
+            json!([decision, source, parent]).to_string().as_bytes(),
+        ))
+    })();
+    Some(Shape { repeat, folder })
+}
+
+fn plan(rows: &[(&str, Option<Shape>)], history: bool) -> SavedSelection {
+    let mut groups = SavedSelection::default();
+    let mut folders = HashMap::<_, Vec<usize>>::new();
+    for (i, (_, shape)) in rows.iter().enumerate() {
+        if let Some(folder) = shape.and_then(|s| s.folder) {
+            folders.entry(folder).or_default().push(i);
         }
     }
-    if history {
-        let mut repeats = HashMap::<_, Vec<usize>>::new();
-        for (i, r) in rows.iter().enumerate() {
-            if !r.is_null()
-                && eligible(r)
-                && r["folder_group"].is_null()
-                && let Some(value) = r["value"].as_str()
-            {
-                repeats
-                    .entry((decision(r), value.to_owned()))
-                    .or_default()
-                    .push(i);
+    let mut folded = vec![false; rows.len()];
+    for indexes in folders.into_values() {
+        let mut files = HashSet::new();
+        let targets: Vec<_> = indexes
+            .iter()
+            .copied()
+            .filter(|&i| files.insert(rows[i].1.unwrap().repeat))
+            .map(|i| rows[i].0.to_owned())
+            .collect();
+        if targets.len() < 3 {
+            continue;
+        }
+        let key = rows[indexes[0]].0.to_owned();
+        groups.path_targets.insert(key.clone(), targets);
+        groups.occurrences.insert(
+            key,
+            indexes
+                .into_iter()
+                .map(|i| {
+                    folded[i] = true;
+                    rows[i].0.to_owned()
+                })
+                .collect(),
+        );
+    }
+    let mut repeats = HashMap::new();
+    for (i, &(key, shape)) in rows.iter().enumerate() {
+        if folded[i] {
+            if !groups.path_targets.contains_key(key) {
+                continue;
+            }
+        } else if history && let Some(s) = shape {
+            let first = *repeats.entry(s.repeat).or_insert(key);
+            if first != key {
+                groups
+                    .occurrences
+                    .entry(first.to_owned())
+                    .or_insert_with(|| vec![first.to_owned()])
+                    .push(key.to_owned());
+                continue;
             }
         }
-        for ids in repeats.values() {
-            merge(&mut rows, ids, None);
+        groups.keys.push(key.to_owned());
+    }
+    groups
+}
+
+pub(super) fn decorate(item: &mut Value, plan: &SavedSelection) {
+    let key = item["key"].as_str().unwrap();
+    let Some(members) = plan.occurrences.get(key) else {
+        return;
+    };
+    if let Some(targets) = plan.path_targets.get(key) {
+        let parent = item["value"].as_str().and_then(kaponir_core::mail::parent);
+        item["folder_group"] = json!({"parent":parent,"files":targets.len(),"targets":targets});
+        for key in [
+            "account_directory",
+            "proposal",
+            "recommendation",
+            "excerpt_id",
+        ] {
+            item.as_object_mut().unwrap().remove(key);
         }
     }
-    rows.retain(|r| !r.is_null());
+    item["occurrence_keys"] = json!(members);
+}
+
+pub(super) fn group(mut rows: Vec<Value>, history: bool) -> Vec<Value> {
+    let groups = plan(
+        &rows
+            .iter()
+            .map(|r| (r["key"].as_str().unwrap(), shape(r)))
+            .collect::<Vec<_>>(),
+        history,
+    );
+    let mut visible = groups.keys.iter().peekable();
+    rows.retain_mut(|r| {
+        if visible.peek().is_none_or(|key| r["key"] != key.as_str()) {
+            return false;
+        }
+        visible.next();
+        decorate(r, &groups);
+        true
+    });
     rows
+}
+
+// A record can change without advancing the timestamp. Include the versions
+// of its independently written decision, recommendation and decline too.
+#[derive(Default, PartialEq, Eq)]
+struct Stamp {
+    nonce: [u8; 12],
+    status: String,
+    review: [Option<[u8; 12]>; 3],
+    event: Option<u64>,
+}
+
+#[derive(Default)]
+pub(super) struct History {
+    rules: std::sync::Weak<ActiveRules>,
+    revision: u64,
+    rows: HashMap<String, (Stamp, Option<Shape>)>,
+}
+
+impl History {
+    pub(super) fn selection(
+        &mut self,
+        st: &Shared,
+        rules: &std::sync::Arc<ActiveRules>,
+        ordered: &[(String, u64)],
+    ) -> anyhow::Result<SavedSelection> {
+        let revision = st.learning.snapshot().revision;
+        let current = std::sync::Arc::downgrade(rules);
+        if !self.rules.ptr_eq(&current) || self.revision != revision {
+            self.rows.clear();
+            self.rules = current;
+            self.revision = revision;
+        }
+        let mut stamps = st.with_vault(|_, v| {
+            let mut versions = HashMap::new();
+            for (id, status, nonce) in v.journal_finding_versions()? {
+                versions.insert(
+                    format!("detector:{id}"),
+                    Stamp {
+                        nonce,
+                        status,
+                        ..Stamp::default()
+                    },
+                );
+            }
+            for state in learning::ENTRY_STATES {
+                for (id, nonce) in v.app_record_versions(&format!("learning-entry-{state}"))? {
+                    versions.insert(
+                        format!("learning:{id}"),
+                        Stamp {
+                            nonce,
+                            status: state.to_string(),
+                            ..Stamp::default()
+                        },
+                    );
+                }
+            }
+            for (i, (kind, prefix)) in [
+                ("review-decision", "review-decision:"),
+                ("review-recommendation", "review-rec:"),
+                ("review-declined", "review-declined:"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for (id, nonce) in v.app_record_versions(kind)? {
+                    if let Some(stamp) = id
+                        .strip_prefix(prefix)
+                        .and_then(|key| versions.get_mut(key))
+                    {
+                        stamp.review[i] = Some(nonce);
+                    }
+                }
+            }
+            Ok(versions)
+        })?;
+        for event in st.traffic.summary_snapshot().events {
+            for id in event.usage.review_ids {
+                if let Some(stamp) = stamps.get_mut(&format!("detector:{id}")) {
+                    stamp.event.get_or_insert(event.id);
+                }
+            }
+        }
+        self.rows
+            .retain(|key, (stamp, _)| stamps.get(key) == Some(stamp));
+        let changed: Vec<_> = ordered
+            .iter()
+            .filter(|(k, _)| !self.rows.contains_key(k))
+            .cloned()
+            .collect();
+        let mut page = index::page(st, &changed)?;
+        enrich(st, &mut page, true, rules)?;
+        for ((key, _), item) in changed.into_iter().zip(page) {
+            let version = stamps
+                .remove(&key)
+                .ok_or_else(|| anyhow::anyhow!("review_stale"))?;
+            self.rows.insert(key, (version, shape(&item)));
+        }
+        let groups = plan(
+            &ordered
+                .iter()
+                .map(|(key, _)| (key.as_str(), self.rows[key].1))
+                .collect::<Vec<_>>(),
+            true,
+        );
+        if self.rows.len() > index::MAX_ROWS {
+            self.rows.clear();
+        }
+        Ok(groups)
+    }
 }
 
 #[cfg(test)]

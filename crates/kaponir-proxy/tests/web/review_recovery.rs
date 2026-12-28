@@ -487,3 +487,54 @@ async fn pending_page_keeps_matching_decisions_and_the_exact_group_order() {
     assert_eq!(filtered["items"][0]["key"], current);
     assert_eq!(filtered["items"][0]["decision"]["rule_id"], "r1");
 }
+
+#[tokio::test]
+async fn compact_history_tracks_members_and_independent_decisions_across_pages() {
+    let v = SqliteVault::open_in_memory(&[4; 32]).unwrap();
+    for (i, name) in ["a", "b", "c", "c", "other", "other"].iter().enumerate() {
+        let id = format!("learning:entry:test{i}");
+        let value = format!("/src/{name}");
+        let row = json!({"id":id,"job_id":format!("document/{}/{i}/{}",i/4,i+1),
+            "source":"same-name.txt","created":100+i,"updated":100+i,
+            "value":value,"quote":value,"kind":"PATH","scope":"team","state":"rejected",
+            "model":"","classifier":"","reason":"human_keep","rule_id":"","automatic":false});
+        v.put_app_record(
+            &id,
+            "learning-entry-rejected",
+            &serde_json::to_vec(&row).unwrap(),
+        )
+        .unwrap();
+    }
+    let (st, base) = serve_vault(v).await;
+    let url = format!("{base}/api/v1/ui/review?status=history&compact=true&stable=true&limit=1");
+    let (_, head) = call("GET", url.clone(), None).await;
+    assert_eq!(head["total"], 2, "{head}");
+    assert_eq!(head["record_count"], 6);
+    let snap = head["snapshot"].as_str().unwrap();
+    let (_, tail) = call("GET", format!("{url}&offset=1&snapshot={snap}"), None).await;
+    assert_eq!(tail["items"][0]["folder_group"]["files"], 3);
+    assert_eq!(
+        tail["items"][0]["occurrence_keys"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    let (_, reference) = call("GET", format!("{url}&offset=1&sort=full_recent"), None).await;
+    for field in ["total", "pending", "snapshot", "items", "record_count"] {
+        assert_eq!(tail[field], reference[field], "{field}");
+    }
+    // This write does not touch the entry itself. The warm index must split
+    // the group even if every entry's clock and nonce remain unchanged.
+    st.with_vault(|_, v| {
+        Ok(v.put_app_record(
+            "review-decision:learning:learning:entry:test5",
+            "review-decision",
+            br#"{"action":"keep","scope":"personal"}"#,
+        )?)
+    })
+    .unwrap();
+    let (_, changed) = call("GET", url, None).await;
+    assert_eq!(changed["total"], 3, "{changed}");
+    assert!(changed["items"][0]["occurrence_keys"].is_null());
+}

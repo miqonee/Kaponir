@@ -11,7 +11,7 @@ function harness(started=true) {
   const element = (selector) => {
     if (selector === "#review-result .review-load-error") return elements.get("#review-result")?.querySelector(".review-load-error");
     if (!elements.has(selector)) elements.set(selector, {
-      contains: () => false, inert: false, attrs: new Map(), children: [],
+      inert: false, attrs: new Map(), children: [],
       replaceChildren(...nodes) { this.children=nodes; },
       contains() { return false; },
       setAttribute(name, value) { this.attrs.set(name, value); },
@@ -34,7 +34,7 @@ function harness(started=true) {
   const calls = [];
   const requests = [];
   const loadReview = vm.runInNewContext(source + "\nloadReview", {
-    $: element, URLSearchParams, clearTimeout, I18N:{language:"ru"},
+    $: element, URLSearchParams, clearTimeout,
     document: {querySelectorAll: () => [], activeElement: null},
     ReviewUI: state, captureVersion:0, syncCapturePreference(){},
     reviewFilters: () => ({status:"pending"}),
