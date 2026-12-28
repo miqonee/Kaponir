@@ -8,12 +8,14 @@ served by the supplied binary. The disposable profile and Codex hooks are
 deleted when the test ends. No provider, browser extension or real Codex needed.
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
 import secrets
+from shlex import quote
 import shutil
 import socket
 import subprocess
@@ -76,6 +78,84 @@ def packages(api, tgz):
     return manifest
 
 
+def check_chat(binary, home, env, version, run):
+    """Direct Chat Completions requests must never configure an application."""
+    # Separate the chat fixture from the panel's profile and CLI rate limit.
+    user = home / 'chat-user'
+    user.mkdir()
+    options = dict(env, HOME=str(user), KAPONIR_HOME=str(home / 'chat-server'),
+                   KAPONIR_CONNECT_HOME=str(user / 'profile'))
+    cli = options.pop('KAPONIR_LOCAL_CONNECT_CLI')
+    token = options['KAPONIR_API_TOKEN']
+    run(binary, 'init', '--without-dataset', environment=options)
+
+    # Record invocations, not arguments or output. A redacted reply alone
+    # cannot prove that a forbidden request never launched the real kpn.
+    calls = home / 'chat-calls'
+    observer = home / 'chat-kpn'
+    observer.write_text('#!/bin/sh\n'
+                        'case "$*" in "status --json") echo status;; *) echo other;; esac'
+                        f' >> {quote(str(calls))}\nexec {quote(cli)} "$@"\n')
+    observer.chmod(0o700)
+
+    def files():
+        return {p.relative_to(user): p.stat().st_mtime_ns for p in user.rglob('*')}
+
+    command = {'role': 'user', 'content': 'кпн установи Коннект'}
+
+    def ask(origin, *, extra=None, authenticated=True, history=None):
+        headers = {'Content-Type': 'application/json', **(extra or {})}
+        if authenticated:
+            headers['Authorization'] = 'Bearer ' + token
+        body = json.dumps({'model': 'test', 'messages': history or [command]})
+        before = files()
+        # Do not inherit system proxies or browser headers.
+        with closing(HTTPConnection(origin.removeprefix('http://'), timeout=15)) as conn:
+            conn.request('POST', '/v1/chat/completions', body=body, headers=headers)
+            response = conn.getresponse()
+            raw = response.read().decode()
+        assert token not in raw and str(home) not in raw
+        assert files() == before and not (user / '.codex/hooks.json').exists()
+        if not authenticated:
+            assert response.status == 401
+            return
+        assert response.status == 200, response.status
+        message = json.loads(raw)['choices'][0]['message']
+        assert message['role'] == 'assistant'
+        text = message['content']
+        assert token not in text and str(home) not in text
+        if not history:
+            assert 'Куда установить' in text
+        return text
+
+    cli_opt = {'KAPONIR_LOCAL_CONNECT_CLI': str(observer)}
+    chat_opt = {'KAPONIR_LOCAL_CONNECT_CHAT': '1'}
+    for opt in ({}, cli_opt, chat_opt):
+        with proxy(binary, user, {**options, **opt}) as origin:
+            assert 'Проверил kpn' not in ask(origin)
+            assert not calls.exists()
+
+    with proxy(binary, user, {**options, **cli_opt, **chat_opt}) as origin:
+        ask(origin, authenticated=False)
+        for headers in ({'Origin': origin}, {'X-Forwarded-For': '127.0.0.1'}):
+            assert 'Проверил kpn' not in ask(origin, extra=headers)
+        assert not calls.exists()
+        prompt = ask(origin)
+        assert 'Проверил kpn' in prompt and version in prompt and 'Codex · найдено' in prompt
+        assert origin + '/ui/#kaponir-connect/setup' in prompt
+        assert calls.read_text().splitlines() == ['status']
+
+        # Only the user performs setup. The next turn sends the actual reply.
+        run(cli, 'setup', '--server', origin, '--env', '--yes', environment=options)
+        history = [command, {'role': 'assistant', 'content': prompt}, {'role': 'user', 'content': 'Codex'}]
+        reply = ask(origin, history=history)
+        assert origin + '/ui/#kaponir-connect/codex' in reply
+        assert 'kpn install codex --dry-run' in reply and 'kpn setup' not in reply
+        assert len(calls.read_text().splitlines()) == 2
+        assert set(calls.read_text().splitlines()) == {'status'}
+        assert json.loads(run(cli, 'status', '--json', environment=options))['installations'] == {}
+
+
 def layout(page, token, screenshots, name=None):
     text = page.locator('body').inner_text()
     assert token not in text
@@ -134,6 +214,17 @@ def exercise(browser, origin, token, manifest, home, screenshots, configure):
 
             for size, viewport in [('desktop', DESKTOP), ('mobile', MOBILE)]:
                 page.set_viewport_size(viewport)
+                page.goto(base + 'setup')
+                menu = page.locator('#connect-guide .connect-targets')
+                expect(menu.locator('button')).to_have_count(8)
+                expect(page.locator('#connect-example')).to_be_hidden()
+                expect(page.locator('#connect-apps')).to_be_hidden()
+                expect(menu.locator('button').first).to_contain_text('Codex')
+                expected = 'кпн установи Коннект' if lang == 'ru' else 'kpn install connect'
+                expect(page.locator('#connect-wizard-prompt')).to_have_text(expected)
+                layout(page, token, screenshots, f'{label}-{size}-setup')
+                menu.locator('[data-client=codex]').click()
+                expect(page).to_have_url(base + 'codex')
                 for client in ('codex', 'opencode', 'codex', 'chromium', 'firefox', 'chromium'):
                     if size == 'mobile':
                         page.locator('#connect-example').select_option(client)
@@ -304,6 +395,7 @@ def main():
             before = json.loads(run(cli, 'status', '--json'))
             assert before['version'] == manifest['version'] and before['detected'] == ['codex']
             assert not before['configured'] and before['installations'] == {}
+            check_chat(binary, home, env, manifest['version'], run)
 
             def configure():
                 run(cli, 'setup', '--server', origin, '--env', '--yes')

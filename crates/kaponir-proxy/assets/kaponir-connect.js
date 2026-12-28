@@ -187,7 +187,41 @@
     }
   }
 
+  function chatGuide(direct) {
+    return details(tr("Мастер подключения в чате"),
+      note(tr("Начните с этой команды в чате через Kaponir. Ответьте названием приложения или номером. Чтобы выйти, напишите «отмена».")),
+      snippet(I18N.language === "ru" ? "кпн установи Коннект" : "kpn install connect", "connect-wizard-prompt"),
+      direct && note(tr("Или сразу выберите приложение")),
+      direct && snippet(direct, "connect-prompt"),
+      note(tr("Команды обрабатывает Kaponir без вызова модели. API-ключ вводите только в мастере kpn или в расширении.")),
+      isLocal && details(tr("Как разрешить проверку компьютера из чата?"),
+        note(tr("Для прямого локального подключения перезапустите службу с обязательным токеном и установленным kpn. Пример для Linux и macOS")),
+        snippet('KAPONIR_LOCAL_CONNECT_CHAT=1 KAPONIR_LOCAL_CONNECT_CLI="$(command -v kpn)" kaponir serve --listen 127.0.0.1:8787'),
+        note(tr("Локальные клиенты с токеном смогут запросить состояние kpn и увидеть найденные приложения в истории чата. Установка подтверждается в панели или терминале."))));
+  }
+
+  function renderSetup() {
+    const profile = current();
+    const found = id => !!profile && (profile.detected.includes(id) || !!profile.installations[id]);
+    const choices = [...ids].sort((a, b) => Number(found(b)) - Number(found(a)));
+    const info = busy ? tr("Подождите, kpn выполняет команду…") :
+      local?.available ? tr("Проверили kpn {{0}}. Выберите приложение, чтобы увидеть шаги установки.", [local.version]) :
+      snapshot ? tr("Снимок из kpn") :
+      tr("Выберите приложение. Если kpn уже установлен, можно добавить снимок из терминала в «Мои подключения».");
+    display(guide,
+      h("div", {class:"connect-head"}, h("h2", {id:"connect-title"}, tr("Куда установить Connect?"))),
+      h("div", {class:"connect-result", role:"status"}, info),
+      addressWarning(), problem && warning(problem),
+      h("ul", {class:"connect-list connect-targets"}, choices.map(id => h("li", {},
+        button([icon(browser(id) ? "browser" : "terminal"), h("strong", {}, apps[id]),
+          h("span", {class:"connect-note"}, found(id) ? stateText(id, profile.installations[id]) :
+            browser(id) ? tr("Расширение из ZIP") : tr("Команды для терминала")), icon("chevron")],
+          () => choose(id), {dataset:{client:id}})))),
+      chatGuide());
+  }
+
   function renderGuide() {
+    if (panel.classList.contains("connect-wizard")) return renderSetup();
     const id = selected;
     const web = browser(id);
     const key = web ? id : "cli";
@@ -240,9 +274,7 @@
       h("div", {class:"connect-help"},
         details(tr("Где взять API-ключ?"),
           note(tr("Используйте токен входа в панель. Если ключа ещё нет, задайте KAPONIR_API_TOKEN в окружении службы или serve.api_token в config.toml и перезапустите Kaponir. Не отправляйте ключ в чат."))),
-        details(tr("Инструкция в чате"),
-          note(tr("Отправьте в Chat Completions через Kaponir отдельным сообщением. Служба вернёт ссылки и шаги для {{0}} без вызова модели.", [apps[id]])),
-          snippet(chat, "connect-prompt")),
+        chatGuide(chat),
         file && details("Connect " + packages.version + " · SHA-256",
           note(file.filename), snippet(file.sha256),
           h("a", {href:"connect/download/checksums", download:true}, tr("Скачать контрольные суммы"))),
@@ -384,6 +416,7 @@
   dialog.addEventListener("close", () => dialog.replaceChildren());
   TABS["kaponir-connect"] = () => {
     const id = location.hash.split("/")[1];
+    panel.classList.toggle("connect-wizard", id === "setup");
     if (Object.hasOwn(apps, id)) selected = id;
     renderChooser();
     if (!packages) loadPackages();

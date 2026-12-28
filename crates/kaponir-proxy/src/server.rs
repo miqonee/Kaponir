@@ -471,47 +471,74 @@ fn respond(status: StatusCode, headers: HeaderMap, body: Body) -> Response {
     r
 }
 
+// Read the transport addresses from the actual connection. Host and forwarded
+// headers by themselves cannot establish that a chat client is on this machine.
+#[derive(Clone)]
+struct ProxyRoute {
+    uri: Uri,
+    sockets: Option<(SocketAddr, SocketAddr)>,
+}
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ProxyRoute {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let sockets = parts
+            .extensions
+            .get::<ListeningAddr>()
+            .zip(parts.extensions.get::<ConnectInfo<SocketAddr>>())
+            .map(|(listener, peer)| (listener.0, peer.0));
+        Ok(Self {
+            uri: parts.uri.clone(),
+            sockets,
+        })
+    }
+}
+
 async fn anthropic_messages(
     State(st): State<Shared>,
-    uri: Uri,
+    route: ProxyRoute,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    proxy(st, Api::Anthropic, uri, headers, body)
+    proxy(st, Api::Anthropic, route, headers, body)
         .await
         .unwrap_or_else(IntoResponse::into_response)
 }
 
 async fn openai_chat(
     State(st): State<Shared>,
-    uri: Uri,
+    route: ProxyRoute,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    proxy(st, Api::OpenAi, uri, headers, body)
+    proxy(st, Api::OpenAi, route, headers, body)
         .await
         .unwrap_or_else(IntoResponse::into_response)
 }
 
 async fn openai_responses(
     State(st): State<Shared>,
-    uri: Uri,
+    route: ProxyRoute,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    proxy(st, Api::Responses, uri, headers, body)
+    proxy(st, Api::Responses, route, headers, body)
         .await
         .unwrap_or_else(IntoResponse::into_response)
 }
 async fn proxy(
     st: Shared,
     api: Api,
-    uri: Uri,
+    route: ProxyRoute,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let span = Span::new(st.traffic.clone(), api.protocol());
-    let result = proxy_request(st, api, uri, headers, body, span.clone()).await;
+    let result = proxy_request(st, api, route, headers, body, span.clone()).await;
     span.status.store(
         match &result {
             Ok(r) => r.status().as_u16(),
@@ -536,7 +563,7 @@ fn document_error(failure: crate::documents::Failure) -> ApiError {
 async fn proxy_request(
     st: Shared,
     api: Api,
-    uri: Uri,
+    route: ProxyRoute,
     headers: HeaderMap,
     body: Bytes,
     span: Arc<Span>,
@@ -562,7 +589,7 @@ async fn proxy_request(
     };
     let enabled = settings.as_ref().is_some_and(|s| s.mode != "disabled");
     let mut document = if enabled || crate::documents::requested(&headers, &json) {
-        if api != Api::OpenAi || uri.query().is_some() {
+        if api != Api::OpenAi || route.uri.query().is_some() {
             return Err(error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "unsupported_document_request",
@@ -593,7 +620,7 @@ async fn proxy_request(
         let response = proxy_part(
             st.clone(),
             api,
-            uri.clone(),
+            route.clone(),
             headers.clone(),
             json.clone(),
             span.clone(),
@@ -616,58 +643,22 @@ async fn proxy_request(
         }
         document = Some(job);
     }
-    proxy_part(st, api, uri, headers, json, span, document).await
+    proxy_part(st, api, route, headers, json, span, document).await
 }
 
 mod connect_install;
-
-// A standalone user request returns local instructions even on a machine without kpn.
-// Never interpret a tool result, attachment or an earlier message as an install request.
-fn connect_help(body: &Value) -> Option<Response> {
-    let last = body["messages"].as_array()?.last()?;
-    if last["role"] != "user"
-        || last.get("tool_calls").is_some()
-        || last.get("tool_call_id").is_some()
-        || last.get("attachments").is_some()
-        || last.get("audio").is_some()
-        || last.get("type").is_some_and(|kind| kind != "message")
-    {
-        return None;
-    }
-    let text = match &last["content"] {
-        Value::String(s) => s.as_str(),
-        Value::Array(parts) if parts.len() == 1 && parts[0]["type"] == "text" => {
-            parts[0]["text"].as_str()?
-        }
-        _ => return None,
-    };
-    let help = connect_install::instructions(text)?;
-    let model = body["model"].as_str()?;
-    let mut reply = json!({"id":"chatcmpl-kaponir-connect","model":model,"created":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs()});
-    if body["stream"] == true {
-        reply["object"] = json!("chat.completion.chunk");
-        reply["choices"] =
-            json!([{"index":0,"delta":{"role":"assistant","content":help},"finish_reason":null}]);
-        let mut stream = format!("data: {reply}\n\n");
-        reply["choices"] = json!([{"index":0,"delta":{},"finish_reason":"stop"}]);
-        stream.push_str(&format!("data: {reply}\n\ndata: [DONE]\n\n"));
-        return Some(([(header::CONTENT_TYPE, "text/event-stream")], stream).into_response());
-    }
-    reply["object"] = json!("chat.completion");
-    reply["choices"] =
-        json!([{"index":0,"message":{"role":"assistant","content":help},"finish_reason":"stop"}]);
-    Some(Json(reply).into_response())
-}
+mod connect_reply;
 
 async fn proxy_part(
     st: Shared,
     api: Api,
-    uri: Uri,
+    route: ProxyRoute,
     headers: HeaderMap,
     mut json: Value,
     span: Arc<Span>,
     mut document: Option<crate::documents::Job>,
 ) -> Result<Response, ApiError> {
+    let ProxyRoute { uri, sockets } = route;
     if api == Api::Responses {
         if uri.query().is_some() {
             return Err(error(
@@ -708,14 +699,18 @@ async fn proxy_part(
     if let Some(response) = crate::stop_phrases::gate(&st, &span, &json, api) {
         return Ok(response);
     }
-    if api == Api::OpenAi
-        && document.is_none()
+    if document.is_none()
         && !title_call
         && !count_tokens
-        && let Some(reply) = connect_help(&json)
+        && let Some(text) = connect_reply::last_user(&json, api)
+        && let Some(step) = connect_install::parse(&json, text)
     {
-        return Ok(reply);
+        let help = step.answer(&st, &headers, sockets).await;
+        return Ok(connect_reply::reply(api, &json, &help));
     }
+    // A client can replay local assistant messages as history on its next
+    // normal model call. Keep workstation diagnostics out of that call.
+    connect_install::redact_history(&mut json);
     let original = (document.is_none() && span.retain_inspector_text())
         .then(|| crate::conversation::Transcript::capture(&json));
     let (session, source) = session_id(&headers, client.id, api, &json);

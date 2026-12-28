@@ -117,6 +117,10 @@ For file processing, `--dry-run`, and proxy client setup, see the [CLI reference
 
 ### Kaponir Connect for agents and browser chats
 
+Send **`kpn install connect`** in a chat through Community. Reply with an app name
+or number. The [setup wizard](docs/CONNECT.md#мастер-подключения-в-чате) walks you
+through setup and can check local app settings when explicitly enabled.
+
 Open **Kaponir Connect** in the Community sidebar (`/ui/#kaponir-connect`).
 On older builds, get the same files from [Connect 0.5.0](https://github.com/miqonee/Kaponir/releases/tag/connect-v0.5.0).
 Choose Chrome or Firefox to download a ready-to-use ZIP and follow the browser

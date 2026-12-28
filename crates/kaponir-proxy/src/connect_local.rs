@@ -1,5 +1,6 @@
 //! Optional control of the local user's existing Connect installation.
 //! Only the process owner can select the CLI. Never run setup from the panel.
+//! Chat has a separate opt-in and can only read status, never check or install.
 use crate::{
     Shared,
     server::{ApiError, ListeningAddr, authorized, direct_panel_fetch, error},
@@ -50,17 +51,14 @@ pub(crate) fn routes() -> Router<Shared> {
         .layer(DefaultBodyLimit::max(256))
 }
 
-fn origin(headers: &HeaderMap, listener: SocketAddr, peer: SocketAddr) -> Option<String> {
+fn local_origin(headers: &HeaderMap, listener: SocketAddr, peer: SocketAddr) -> Option<String> {
     let port = listener.port();
     if !listener.ip().is_loopback()
         || !peer.ip().is_loopback()
-        || !direct_panel_fetch(headers, port)
-        || headers.get_all(header::AUTHORIZATION).iter().count() != 1
+        || headers.get_all(header::HOST).iter().count() != 1
     {
         return None;
     }
-    // direct_panel_fetch rejects repeated headers, foreign fetches and forwarding.
-    // Here require Origin even on loopback and exclude aliases such as *.localhost.
     let host = headers.get(header::HOST)?.to_str().ok()?;
     let suffix = if port == 80 {
         String::new()
@@ -74,27 +72,131 @@ fn origin(headers: &HeaderMap, listener: SocketAddr, peer: SocketAddr) -> Option
         "[::1]" if listener.ip() == std::net::Ipv6Addr::LOCALHOST => {}
         _ => return None,
     }
-    let origin = headers.get(header::ORIGIN)?.to_str().ok()?;
-    (origin == format!("http://{host}")).then(|| origin.to_owned())
+    Some(format!("http://{host}"))
 }
 
-fn enabled(st: &Shared, req: &Request) -> Option<(PathBuf, String)> {
+fn origin(headers: &HeaderMap, listener: SocketAddr, peer: SocketAddr) -> Option<String> {
+    if !direct_panel_fetch(headers, listener.port())
+        || headers.get_all(header::AUTHORIZATION).iter().count() != 1
+    {
+        return None;
+    }
+    let server = local_origin(headers, listener, peer)?;
+    (headers.get(header::ORIGIN)?.to_str().ok()? == server).then_some(server)
+}
+
+pub(crate) fn chat_origin(
+    headers: &HeaderMap,
+    listener: SocketAddr,
+    peer: SocketAddr,
+) -> Option<String> {
+    // Chat completions clients can use an explicit gateway token alongside a
+    // provider Authorization header. Never accept ambiguous duplicate headers.
+    let auth = headers.get_all(header::AUTHORIZATION).iter().count();
+    let gateway = headers.get_all("x-kaponir-token").iter().count();
+    if auth > 1 || gateway > 1 || auth + gateway == 0 {
+        return None;
+    }
+    for (name, value) in headers {
+        let name = name.as_str();
+        // Node's fetch adds just this single header even for CLI clients.
+        // Every other browser or proxy marker is still rejected separately.
+        if name == "sec-fetch-mode" && value == "cors" && headers.get_all(name).iter().count() == 1
+        {
+            continue;
+        }
+        if matches!(
+            name,
+            "origin"
+                | "referer"
+                | "forwarded"
+                | "via"
+                | "x-real-ip"
+                | "x-forwarded"
+                | "true-client-ip"
+                | "cf-connecting-ip"
+        ) || [
+            "sec-",
+            "x-forwarded-",
+            "proxy-",
+            "x-proxy-",
+            "x-envoy-",
+            "x-original-",
+        ]
+        .into_iter()
+        .any(|prefix| name.starts_with(prefix))
+        {
+            return None;
+        }
+        if name == "user-agent" {
+            let agent = value.to_str().ok()?.to_ascii_lowercase();
+            if [
+                "mozilla", "webkit", "chrome", "chromium", "firefox", "safari", "opera", "msie",
+            ]
+            .into_iter()
+            .any(|browser| agent.contains(browser))
+            {
+                return None;
+            }
+        }
+    }
+    local_origin(headers, listener, peer)
+}
+
+fn cli_path(st: &Shared) -> Option<PathBuf> {
     if !st.cfg.ui_token_required
-        || st.cfg.api_token.as_deref().is_none_or(str::is_empty)
+        || st
+            .cfg
+            .api_token
+            .as_deref()
+            .is_none_or(|token| token.trim().is_empty())
         || env::var_os("KAPONIR_IN_CONTAINER").is_some()
     {
         return None;
     }
     let path = PathBuf::from(env::var_os("KAPONIR_LOCAL_CONNECT_CLI")?);
-    if !path.is_absolute() {
-        return None;
-    }
+    path.is_absolute().then_some(path)
+}
+
+fn enabled(st: &Shared, req: &Request) -> Option<(PathBuf, String)> {
+    let path = cli_path(st)?;
     let server = origin(
         req.headers(),
         req.extensions().get::<ListeningAddr>()?.0,
         req.extensions().get::<ConnectInfo<SocketAddr>>()?.0,
     )?;
     Some((path, server))
+}
+
+/// Only invoked for the local installer command after the gateway's usual
+/// checks. Missing opt-in or an untrusted request must look like no integration.
+pub(crate) async fn chat_status(
+    st: &Shared,
+    headers: &HeaderMap,
+    listener: SocketAddr,
+    peer: SocketAddr,
+) -> Option<Value> {
+    if env::var("KAPONIR_LOCAL_CONNECT_CHAT").as_deref() != Ok("1") {
+        return None;
+    }
+    let path = cli_path(st)?;
+    let server = chat_origin(headers, listener, peer)?;
+    authorized(st, headers, false).ok()?;
+    Some(chat_result(run(path, server, Action::Status {}).await))
+}
+
+fn chat_result(result: Reply) -> Value {
+    match result {
+        Ok(Json(value)) => value,
+        Err(err) => {
+            let issue = match err.message() {
+                "connect_cli_version" => "version",
+                "connect_cli_busy" => "busy",
+                _ => "unavailable",
+            };
+            json!({"available":false,"issue":issue})
+        }
+    }
 }
 
 fn invalid() -> ApiError {
@@ -123,7 +225,11 @@ async fn local(State(st): State<Shared>, req: Request) -> Reply {
         return Err(invalid());
     }
 
-    // One operation across all tabs, no queue. Keep the guard until the CLI
+    run(path, server, action).await
+}
+
+async fn run(path: PathBuf, server: String, action: Action) -> Reply {
+    // One operation across chat and all tabs, no queue. Keep the guard until the CLI
     // finishes even when the user closes the page during a configuration write.
     let busy = || error(StatusCode::TOO_MANY_REQUESTS, "connect_cli_busy");
     let mut runs = RUNS.try_lock().map_err(|_| busy())?;
@@ -211,16 +317,30 @@ fn known(id: &str) -> bool {
     AGENTS.contains(&id) || matches!(id, "chromium" | "firefox")
 }
 
-// Build a fresh allowlisted reply. CLI diagnostics also contain the server
-// address, OS paths, tool choices and activity, none of which belong here.
+// Build a fresh allowlisted reply. Never include addresses, paths, free-form
+// instructions or activity. VERSION identifies the CLI that actually ran.
+// Connect 0.5.0 does not report its Node runtime, and probing a different
+// executable on PATH would not establish which runtime was used.
 fn summary(status: &Value, server: &str) -> Result<Value, ApiError> {
     if status["version"] != VERSION {
         return Err(error(StatusCode::CONFLICT, "connect_cli_version"));
     }
     let configured = status["configured"].as_bool().ok_or_else(unavailable)?;
     let matched = configured && status["server"] == server;
-    let mut out = json!({"available":true, "configured":configured, "matched":matched,
-                         "installations":{}, "detected":[]});
+    let mut out = json!({"available":true, "version":VERSION, "configured":configured, "matched":matched,
+                         "installations":{}, "detected":[], "modes":{}});
+    // Detection is useful before setup. A different profile is never a
+    // source of local app names, installation state or editor configuration.
+    if matched || (!configured && status.get("server").is_none()) {
+        let detected = status["detected"].as_array().ok_or_else(unavailable)?;
+        let mut ids = Vec::new();
+        for id in detected.iter().filter_map(Value::as_str) {
+            if known(id) && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        out["detected"] = json!(ids);
+    }
     if matched {
         for (id, state) in status["installations"]
             .as_object()
@@ -236,14 +356,16 @@ fn summary(status: &Value, server: &str) -> Result<Value, ApiError> {
                 out["installations"][id] = state.clone();
             }
         }
-        let detected = status["detected"].as_array().ok_or_else(unavailable)?;
-        out["detected"] = json!(
-            detected
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|id| known(id))
-                .collect::<Vec<_>>()
-        );
+        if let Some(choices) = status["choices"].as_array() {
+            for choice in choices {
+                if let Some(id @ ("codex" | "antigravity")) = choice["id"].as_str()
+                    && out["installations"][id] == "configured"
+                    && let Some(mode @ ("editor" | "guard" | "denied")) = choice["mode"].as_str()
+                {
+                    out["modes"][id] = json!(mode);
+                }
+            }
+        }
     }
     Ok(out)
 }
@@ -299,6 +421,7 @@ async fn execute(path: &Path, server: &str, action: Action) -> Reply {
         return Err(error(StatusCode::CONFLICT, "connect_check_failed"));
     }
     status["installations"] = check["installations"].take();
+    status["choices"] = check["choices"].take();
     safe = summary(&status, server)?;
     if let Action::Install { client } = action {
         // The check may have waited for a local keyring prompt. Do not retry
@@ -386,6 +509,75 @@ mod tests {
     }
 
     #[test]
+    fn chat_rejects_browser_proxy_and_ambiguous_requests() {
+        let listener = "127.0.0.1:8787".parse().unwrap();
+        let peer = "127.0.0.1:3456".parse().unwrap();
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "127.0.0.1:8787".parse().unwrap());
+        assert!(chat_origin(&h, listener, peer).is_none());
+        h.insert("x-kaponir-token", "gateway".parse().unwrap());
+        assert_eq!(
+            chat_origin(&h, listener, peer).as_deref(),
+            Some("http://127.0.0.1:8787")
+        );
+        h.insert(header::AUTHORIZATION, "Bearer provider".parse().unwrap());
+        assert!(chat_origin(&h, listener, peer).is_some());
+        for name in ["host", "authorization", "x-kaponir-token"] {
+            let mut bad = h.clone();
+            bad.append(name, h[name].clone());
+            assert!(chat_origin(&bad, listener, peer).is_none());
+        }
+        h.remove("x-kaponir-token");
+        h.insert(header::USER_AGENT, "node".parse().unwrap());
+        h.insert("sec-fetch-mode", "cors".parse().unwrap());
+        assert!(chat_origin(&h, listener, peer).is_some());
+        let mut bad = h.clone();
+        bad.append("sec-fetch-mode", "cors".parse().unwrap());
+        assert!(chat_origin(&bad, listener, peer).is_none());
+        assert!(origin(&h, listener, peer).is_none());
+        assert!(chat_origin(&panel("localhost:8787"), listener, peer).is_none());
+        assert!(chat_origin(&h, "0.0.0.0:8787".parse().unwrap(), peer).is_none());
+        assert!(chat_origin(&h, listener, "10.1.1.1:3456".parse().unwrap()).is_none());
+        for (name, value) in [
+            ("host", "localhost:8080"),
+            ("host", "alias.localhost:8787"),
+            ("user-agent", "Mozilla/5.0"),
+            ("user-agent", "Chrome/129"),
+            ("origin", "http://127.0.0.1:8787"),
+            ("referer", "http://localhost:8787"),
+            ("sec-fetch-mode", "no-cors"),
+            ("sec-fetch-site", "same-origin"),
+            ("sec-fetch-dest", "empty"),
+            ("sec-ch-ua", "default"),
+            ("via", "proxy"),
+            ("proxy-authorization", "proxy"),
+            ("x-real-ip", "127.0.0.1"),
+            ("x-forwarded-host", "localhost"),
+            ("forwarded", "for=127.0.0.1"),
+        ] {
+            let mut bad = h.clone();
+            bad.insert(name, value.parse().unwrap());
+            assert!(chat_origin(&bad, listener, peer).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn chat_errors_do_not_echo_diagnostics() {
+        for (message, issue) in [
+            ("connect_cli_version", "version"),
+            ("connect_cli_busy", "busy"),
+            ("connect_cli_timeout", "unavailable"),
+            ("private path or token", "unavailable"),
+        ] {
+            let err = error(StatusCode::CONFLICT, message);
+            assert_eq!(
+                chat_result(Err(err)),
+                json!({"available":false,"issue":issue})
+            );
+        }
+    }
+
+    #[test]
     fn no_extra_arguments() {
         for input in [
             json!({"action":"status","client":"codex"}),
@@ -410,21 +602,67 @@ mod tests {
         assert_eq!(
             summary(&status, server).ok(),
             Some(json!({
-                "available":true, "configured":true, "matched":true,
+                "available":true, "version":VERSION, "configured":true, "matched":true,
                 "detected":["claude","codex","firefox"],
-                "installations":{"claude":"modified"}
+                "installations":{"claude":"modified"}, "modes":{}
             }))
         );
         assert_eq!(
             summary(&status, "http://127.0.0.1:8787").ok(),
             Some(json!({
-                "available":true, "configured":true, "matched":false, "detected":[], "installations":{}
+                "available":true, "version":VERSION, "configured":true, "matched":false,
+                "detected":[], "installations":{}, "modes":{}
             }))
         );
         status["installations"]["claude"] = json!("private diagnostics");
         assert!(summary(&status, server).is_err());
         status["version"] = json!("0.0.0");
         assert!(summary(&status, "http://127.0.0.1:8787").is_err());
+    }
+
+    #[test]
+    fn before_setup_only_report_known_apps_and_cli_version() {
+        let status = json!({
+            "version":VERSION, "configured":false, "detected":["codex","unknown","codex","chromium"],
+            "installations":{"codex":"configured"}, "choices":[{"id":"codex","mode":"editor"}],
+            "lastActivity":{"codex":{"at":"private"}}
+        });
+        let safe = summary(&status, "http://localhost:8787").ok().unwrap();
+        assert_eq!(
+            safe,
+            json!({
+                "available":true,"version":VERSION,"configured":false,"matched":false,
+                "installations":{},"detected":["codex","chromium"],"modes":{}
+            })
+        );
+        assert!(!eligible(&safe, "codex"));
+    }
+
+    #[test]
+    fn only_known_usable_editor_modes_are_reported() {
+        let server = "http://localhost:8787";
+        let mut status = json!({
+            "version":VERSION, "configured":true, "server":server, "detected":[],
+            "installations":{"codex":"configured","antigravity":"configured","dsh":"configured"},
+            "choices":[
+                {"id":"codex","mode":"editor","reason":"private"},
+                {"id":"antigravity","mode":"guard"},
+                {"id":"dsh","mode":"editor"},
+                {"id":"private","mode":"editor"}
+            ]
+        });
+        let modes = |s: &Value| summary(s, server).ok().unwrap()["modes"].clone();
+        assert_eq!(
+            modes(&status),
+            json!({"codex":"editor","antigravity":"guard"})
+        );
+        status["installations"]["codex"] = json!("modified");
+        status["choices"][1]["mode"] = json!("private");
+        assert_eq!(modes(&status), json!({}));
+        status["choices"][1]["mode"] = json!("denied");
+        assert_eq!(modes(&status), json!({"antigravity":"denied"}));
+        status["server"] = json!("https://example.org");
+        assert_eq!(modes(&status), json!({}));
     }
 
     #[test]

@@ -408,3 +408,98 @@ async fn connect_help_requires_auth_and_answers_locally_in_json_and_sse() {
     assert_eq!(events.last().unwrap().data, "[DONE]");
     assert!(seen.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn connect_wizard_roundtrips_all_three_chat_protocols_without_a_provider() {
+    let (base, seen) = setup(Some("fixture-token")).await;
+    let auth = [("authorization", "Bearer fixture-token")];
+    for path in ["chat/completions", "messages", "responses"] {
+        let url = format!("{base}/v1/{path}");
+        let mut body = json!({"model":"m"});
+        let input = if path == "responses" {
+            "input"
+        } else {
+            "messages"
+        };
+        let kind = if path == "responses" {
+            "input_text"
+        } else {
+            "text"
+        };
+        let command =
+            json!({"role":"user","content":[{"type":kind,"text":"кпн установи Коннект"}]});
+        body[input] = json!([command]);
+        let first = post_json(url.clone(), &body, &auth).await;
+        assert_eq!(first.status(), StatusCode::OK, "{path}");
+        assert_eq!(first.headers()["cache-control"], "no-store");
+        let first: Value = first.json().await.unwrap();
+        let reply = match path {
+            "responses" => first["output"][0].clone(),
+            "messages" => json!({"role":"assistant","content":first["content"]}),
+            _ => first["choices"][0]["message"].clone(),
+        };
+        assert!(
+            reply.to_string().contains("Куда установить"),
+            "{path}: {first}"
+        );
+        body[input] = json!([command, reply, user("1")]);
+        body["stream"] = json!(true);
+        let second = post_json(url.clone(), &body, &auth).await;
+        assert_eq!(second.status(), StatusCode::OK, "{path}");
+        assert_eq!(second.headers()["content-type"], "text/event-stream");
+        let text = second.text().await.unwrap();
+        assert!(text.contains("kpn setup --client codex"), "{path}: {text}");
+        assert!(!text.contains("--client opencode"));
+        let end = match path {
+            "responses" => "response.completed",
+            "messages" => "message_stop",
+            _ => "[DONE]",
+        };
+        assert!(text.contains(end));
+        body[input] = json!([command, reply, user("отмена")]);
+        body["stream"] = json!(false);
+        let cancel = post_json(url, &body, &auth).await;
+        assert!(cancel.text().await.unwrap().contains("Отменено"));
+    }
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn browser_choice_is_scoped_and_local_history_does_not_leak() {
+    let (base, seen) = setup(None).await;
+    let url = format!("{base}/v1/chat/completions");
+    let mut body = json!({"model":"m","messages":[user("кпн установи Коннект")]});
+    let ask = |body: Value| {
+        let url = url.clone();
+        async move {
+            let response = post_json(url, &body, &[]).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let value: Value = response.json().await.unwrap();
+            value["choices"][0]["message"].clone()
+        }
+    };
+    for choice in ["браузер", "2"] {
+        let reply = ask(body.clone()).await;
+        body["messages"]
+            .as_array_mut()
+            .unwrap()
+            .extend([reply, user(choice)]);
+    }
+    let browser = ask(body.clone()).await;
+    assert!(browser.to_string().contains("about:debugging"));
+    assert!(!browser.to_string().contains("chrome://"));
+    assert!(seen.lock().unwrap().is_empty());
+
+    body["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([browser, user("Codex")]);
+    let response = post_json(url, &body, &[]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let calls = seen.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    let sent = &calls[0]["messages"];
+    assert_eq!(sent[1]["content"], "[Kaponir Connect]");
+    assert_eq!(sent[3]["content"], "[Kaponir Connect]");
+    assert_eq!(sent[6]["content"], "Codex");
+}
