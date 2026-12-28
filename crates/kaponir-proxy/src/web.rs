@@ -51,6 +51,15 @@ pub(crate) fn routes() -> Router<Shared> {
             get(|| async { asset(APP_JS, "text/javascript; charset=utf-8") }),
         )
         .route(
+            "/ui/connect-chrome.js",
+            get(|| async {
+                asset(
+                    kaponir_connect_wizard::CHROME_SETUP_JS,
+                    "text/javascript; charset=utf-8",
+                )
+            }),
+        )
+        .route(
             "/ui/kaponir-connect.js",
             get(|| async {
                 asset(

@@ -11,6 +11,9 @@ const WEB_EN: &str = "**Kaponir Connect**\n\nWhich browser would you like to con
 pub const LOCAL_RU: &str = "**Kaponir Connect · настройка приложения**\n\n";
 pub const LOCAL_EN: &str = "**Kaponir Connect · app setup**\n\n";
 
+/// Serve as a same-origin ES module, alongside the panel or portal.
+pub const CHROME_SETUP_JS: &str = include_str!("chrome.mjs");
+
 pub const APPS: [(&str, &str); 8] = [
     ("codex", "Codex"),
     ("claude", "Claude Code"),
@@ -145,7 +148,9 @@ fn application(text: &str) -> Option<Target> {
         return Some(Target::Browsers);
     }
     let id = match text {
-        "chrome" | "chrome / chromium" | "хром" => "chromium",
+        "chrome" | "google chrome" | "chrome / chromium" | "хром" | "гугл хром" => {
+            "chromium"
+        }
         "файрфокс" => "firefox",
         "claude code" | "cc" | "клод" => "claude",
         "codex cli" | "кодекс" => "codex",
@@ -216,6 +221,14 @@ pub fn parse(turns: &[Value], input: &str) -> Option<Step> {
 }
 
 impl Step {
+    /// Only after the caller has authorized Chromium and selected a trusted package.
+    pub fn chrome_setup(&self) -> &'static str {
+        self.t(
+            "В настольном Chrome откройте мастер, нажмите **«Подготовить для Chrome»** и выберите, где хранить расширение. Connect сам скачает, проверит и распакует пакет.\n\nВ `chrome://extensions` включите режим разработчика и нажмите **«Загрузить распакованное расширение»**. Выберите папку, которую покажет мастер.",
+            "Open the wizard in desktop Chrome, click **Prepare for Chrome** and choose where to keep the extension. Connect will download, verify and unpack it.\n\nIn `chrome://extensions`, enable Developer mode, click **Load unpacked** and select the folder shown by the wizard.",
+        )
+    }
+
     pub fn t<'a>(&self, ru: &'a str, en: &'a str) -> &'a str {
         if self.english { en } else { ru }
     }
@@ -303,6 +316,33 @@ pub fn redact_history(messages: &mut [Value]) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn chrome_uses_the_same_guide_for_direct_commands_and_browser_choices() {
+        let target = Target::App("chromium", "Chrome / Chromium");
+        for (command, label) in [
+            ("кпн установи Коннект в Гугл Хром", "Подготовить для Chrome"),
+            ("kpn install connect in Google Chrome", "Prepare for Chrome"),
+        ] {
+            let step = parse(&[], command).unwrap();
+            assert_eq!(step.target, target);
+            assert!(step.chrome_setup().contains(label));
+            assert!(step.chrome_setup().contains("chrome://extensions"));
+        }
+        let question = "кпн установи Коннект в браузер";
+        let menu = parse(&[], question)
+            .unwrap()
+            .menu("", |_| Some(String::new()))
+            .unwrap();
+        let turns = [
+            json!({"role":"user","content":question}),
+            json!({"role":"assistant","content":menu}),
+            Value::Null,
+        ];
+        for reply in ["1", "Chrome", "Хром"] {
+            assert_eq!(parse(&turns, reply).unwrap().target, target);
+        }
+    }
 
     #[test]
     fn numbers_follow_the_visible_menu_even_after_a_policy_change() {

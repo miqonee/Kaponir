@@ -2369,6 +2369,17 @@ button.inline-decision { display:inline; border:0; border-radius:0; min-height:0
   .connect-layout { display:grid; grid-template-columns:minmax(215px, 1fr) minmax(0, 3.5fr); align-items:start; gap:var(--space-4); }
   .connect-toolbar, .connect-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:var(--space-3); }
   .connect-toolbar p, .connect-note, .connect-test { color:var(--text-secondary); margin:0; }
+  #connect-agent { display:grid; grid-template-columns:minmax(0,1fr); gap:var(--space-3); padding:var(--panel-padding); background:var(--surface-selected); border-radius:var(--radius-panel); }
+  #connect-agent h2 { display:flex; align-items:center; gap:var(--space-2); font-size:var(--type-heading); margin:0; }
+  #connect-agent h2 svg { color:var(--action-primary); width:21px; height:21px; }
+  #connect-agent p { margin:0; line-height:1.5; }
+  #connect-chrome { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:var(--space-3); align-items:center; overflow-wrap:anywhere; }
+  #connect-chrome:empty { display:none; }
+  #connect-chrome .connect-snippet { grid-column:1/-1; }
+  @media (max-width:760px) { #connect-chrome { grid-template-columns:minmax(0,1fr); } }
+  .connect-command { display:flex; flex-wrap:wrap; align-items:center; gap:var(--space-3); padding:var(--space-2); border:1px solid var(--border); border-radius:var(--radius-control); background:var(--surface-panel); }
+  .connect-command code { flex:1 1 270px; min-width:0; padding-inline:var(--space-2); font-size:var(--type-body); font-weight:600; overflow-wrap:anywhere; user-select:all; }
+  .connect-command button svg { width:16px; height:16px; }
   .connect-note, .connect-test, #connect-guide details, #connect-dialog details { font-size:var(--type-label); line-height:1.55; }
   #connect-count { background:var(--surface-selected); color:var(--action-primary); padding:0 var(--space-2); border-radius:var(--radius-pill); }
   #connect-apps { padding:var(--space-3); }
@@ -2420,7 +2431,9 @@ button.inline-decision { display:inline; border:0; border-radius:0; min-height:0
   }
   .connect-wizard .connect-picker { display:none; }
   @media(max-width:540px) {
-    #connect-guide, #connect-dialog[open] { padding:var(--space-4); }
+    #connect-guide, #connect-dialog[open], #connect-agent { padding:var(--space-4); }
+    .connect-command code { padding-block-start:var(--space-1); }
+    .connect-command button { width:100%; }
     .connect-route { gap:var(--space-2); font-size:var(--type-caption); }
     .connect-route svg { display:none; }
     .connect-steps li { gap:var(--space-2); }
