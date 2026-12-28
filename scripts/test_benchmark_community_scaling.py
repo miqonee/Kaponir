@@ -71,6 +71,12 @@ class BenchmarkCommunityScalingTests(unittest.TestCase):
                 (100, 250, False, False), (0, 250, True, False), (51, 50, True, False)]:
             self.assertEqual(valid_browser_rows({"rows": rows, "window_navigation": nav}, api), ok)
 
+    def test_virtual_row_count_requires_a_round_trip_scroll(self):
+        partial = {"rows": 24, "window_navigation": False, "virtual": True}
+        self.assertFalse(valid_browser_rows(partial, 1000))
+        self.assertTrue(valid_browser_rows(dict(partial, scroll_verified=True), 1000))
+        self.assertFalse(valid_browser_rows(dict(partial, rows=0, scroll_verified=True), 1000))
+
     def test_samples_outside_and_straddling_window_are_excluded(self):
         review = [span(4, 7), span(5, 8)]
         entries = [span(l, r) | {"body_ms": r - l} for l, r in [(0, 4), (2, 3), (3, 9), (8, 10), (9, 11)]]

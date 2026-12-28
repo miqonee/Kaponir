@@ -13,9 +13,10 @@ function harness(started=true) {
     if (!elements.has(selector)) elements.set(selector, {
       inert: false, attrs: new Map(), children: [],
       replaceChildren(...nodes) { this.children=nodes; },
+      contains() { return false; },
       setAttribute(name, value) { this.attrs.set(name, value); },
       querySelector(name) { return this.children.find(x => x.class === name.slice(1)); },
-      querySelectorAll(selector) { return this.children.filter(x => x.type === "checkbox" || x.type === "button" && selector.includes(".review-window")); },
+      querySelectorAll(selector) { return this.children.filter(x => x.type === "checkbox"); },
       append(child) {
         child.remove = () => { this.children = this.children.filter(x => x !== child); };
         this.children.push(child);
@@ -23,8 +24,8 @@ function harness(started=true) {
     });
     return elements.get(selector);
   };
-  const row = {type: "checkbox", disabled: false}, windowButton={type:"button",disabled:false};
-  element("#review-list").children.push(row,windowButton);
+  const row = {type: "checkbox", disabled: false};
+  element("#review-list").children.push(row);
   element("#review-result").append({class: "saved-feedback"});
   const data = {items:[{key:"detector:1"}], jobs:[], offset:0, limit:50, total:1};
   element("#review-size").value="50";
@@ -37,21 +38,22 @@ function harness(started=true) {
     document: {querySelectorAll: () => [], activeElement: null},
     ReviewUI: state, captureVersion:0, syncCapturePreference(){},
     reviewFilters: () => ({status:"pending"}),
-    api(url) {
+    location:{hash:"#review"}, I18N:{language:"ru"}, skeleton:()=>({}), disposeReviewRows(){},
+    panelRead(url) {
       calls.push(url);
       return new Promise((resolve, reject) => requests.push({resolve, reject}));
     },
-    renderReview() { row.disabled = windowButton.disabled = false; },
+    renderReview() { row.disabled = false; },
     tr: text=>text,
     reviewError: (err) => err,
     workButton: (text, click) => ({text, click}),
     h: (_tag, props, ...parts) => ({...props, parts}),
   });
-  return {data,state,row,windowButton,requests,element,loadReview,calls};
+  return {data,state,row,requests,element,loadReview,calls};
 }
 
 test("failed GET leaves old rows inspectable and keeps saved feedback; retry is GET only", async () => {
-  const {data,row,windowButton,requests,element,loadReview,calls} = harness();
+  const {data,row,requests,element,loadReview,calls} = harness();
   const list = element("#review-list"), result = element("#review-result");
   const loading = loadReview();
   assert.equal(list.inert, true);
@@ -60,7 +62,6 @@ test("failed GET leaves old rows inspectable and keeps saved feedback; retry is 
   assert.equal(list.inert, false);
   assert.equal(list.attrs.get("aria-busy"), "false");
   assert.equal(row.disabled, true);
-  assert.equal(windowButton.disabled,true);
   assert.equal(element("#review-quick-actions").inert, true);
   assert.equal(element("#finding-detail").inert, true);
   assert.ok(result.querySelector(".saved-feedback"));
@@ -72,7 +73,6 @@ test("failed GET leaves old rows inspectable and keeps saved feedback; retry is 
   assert.equal(element("#finding-detail").inert, false);
   assert.equal(element("#review-quick-actions").inert, false);
   assert.equal(row.disabled, false);
-  assert.equal(windowButton.disabled,false);
 });
 
 test("late failure does not unlock or replace a newer request", async () => {
@@ -96,6 +96,40 @@ test("initial loading and failed first request do not render an empty state",asy
   requests[0].reject(new Error("offline")); await get;
   assert.equal(state.data,null);
   assert.equal(element("#review-load-state").textContent,"Не удалось загрузить находки.");
+});
+
+test("unchanged background refresh keeps the displayed result and leaves actions accessible", async () => {
+  const {data, element, state, loadReview, requests} = harness();
+  state.renderedLanguage = "ru";
+  const refresh = loadReview({background:true});
+  assert.equal(element("#review-list").inert, false);
+  requests[0].resolve(structuredClone(data));
+  assert.equal(await refresh, data);
+  assert.equal(state.data, data);
+  assert.equal(element("#review-list").attrs.get("aria-busy"), "false");
+});
+
+test("navigation shares identical reads and aborts superseded filters without deleting a newer read", async () => {
+  const app = await readFile(new URL("../crates/kaponir-proxy/assets/app.js", import.meta.url), "utf8");
+  const calls = [];
+  const {panelRead, cancelPanelRead} = vm.runInNewContext(
+    app.slice(app.indexOf("const panelReads ="),app.indexOf("async function api(")) + "\n({panelRead,cancelPanelRead})", {
+      AbortController,
+      api(path, {signal}) {
+        return new Promise((resolve,reject) => {
+          calls.push({path,signal,resolve});
+          signal.addEventListener("abort", () => reject(signal.reason));
+        });
+      }
+    });
+  const a = panelRead("/review?q=a","review");
+  assert.equal(a,panelRead("/review?q=a","review"));
+  const b = panelRead("/review?q=b","review");
+  await assert.rejects(a, {name:"AbortError"});
+  assert.equal(b,panelRead("/review?q=b","review"));
+  assert.equal(calls.length,2);
+  cancelPanelRead("review");
+  await assert.rejects(b, {name:"AbortError"});
 });
 
 test("the finding card distinguishes a reviewed type from an extraction guess", () => {

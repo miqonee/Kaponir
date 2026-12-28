@@ -109,8 +109,10 @@ window.addEventListener("hashchange", () => {
   if (location.hash !== "#content") showTab(location.hash.slice(1) || "overview", false);
 });
 
+const dashboardViews = new Map();
+let trafficVersion = 0;
 let dashboard = null,
-  dashboardPending = false,
+  dashboardRequest = 0,
   eventFilter = "all",
   eventsView = "sessions";
 const HOUR_MS = 3600000;
@@ -313,7 +315,7 @@ function renderCards(buckets) {
     ),
   );
   $("#summary-cards").setAttribute("aria-busy", "false");
-  $("#welcome-banner").hidden = info.provider_configured === true || wizard.complete;
+  $("#welcome-banner").hidden = !info.version || info.provider_configured === true || wizard.complete;
 }
 // server.rs partitions the input masking timer into mask_us and classifier_us.
 // Older events serialize default-zero timings, so zero alone isn't a sample.
@@ -1464,24 +1466,30 @@ function setConnected(online) {
   state.title = state.querySelector("span").textContent = tr(online ? "Прокси доступен" : "Нет соединения");
 }
 async function loadDashboard() {
-  if (dashboardPending) return;
-  dashboardPending = true;
+  const request = ++dashboardRequest;
+  if (!initialInfo) void loadInfo().catch(fail);
   try {
-    const [metrics] = await Promise.all([api("/api/v1/ui/metrics"), loadInfo()]);
+    const metrics = await panelRead("/api/v1/ui/metrics");
+    if (request !== dashboardRequest || ($("#tab-overview").hidden && $("#tab-events").hidden)) return;
+    if (JSON.stringify(dashboard?.traffic) !== JSON.stringify(metrics.traffic)) ++trafficVersion;
     dashboard = metrics;
     $("#updated-at").textContent = tr("Обновлено {{0}}", [time(Date.now())]);
     setConnected(true);
     $("#connection-error").hidden = true;
-    renderDashboard();
+    const screen = $("#tab-overview").hidden ? "events" : "overview";
+    const version = [trafficVersion, I18N.language, $("#period").value, Math.floor(Date.now()/HOUR_MS)].join("/");
+    if (dashboardViews.get(screen) !== version || metrics.traffic?.active?.length || $("#session-dialog").open) {
+      renderDashboard();
+      if (!$("#session-dialog").open && !$("#inspector-dialog").open) dashboardViews.set(screen, version);
+    }
   } catch (e) {
+    if (e.name === "AbortError" || request !== dashboardRequest) return;
     setConnected(false);
     $("#connection-error").hidden = false;
     $("#connection-error").textContent = tr(
       "Не удалось обновить данные. Показанные ранее значения могут быть устаревшими.",
     );
     throw e;
-  } finally {
-    dashboardPending = false;
   }
 }
 for (const id of ["overview-refresh", "events-refresh"])
@@ -1573,9 +1581,21 @@ function showRulesView(view, refresh = true) {
   $("#rules-packs").hidden = rulesView !== "packs";
   $("#rules-audit").hidden = rulesView !== "audit";
   if (!refresh || $("#tab-rules").hidden) return;
+  if (rulesView !== "list") cancelPanelRead("/api/v1/ui/rules");
+  if (rulesView !== "packs") cancelPanelRead("/api/v1/ui/rule-packs");
+  if (rulesView !== "audit") cancelPanelRead("/api/v1/ui/rules/audit");
   if (rulesView === "list") return loadRules().catch(fail);
   if (rulesView === "packs") return loadPackCatalog();
-  if (rulesView === "audit") return loadAudit().catch(fail);
+  if (rulesView === "audit") {
+    const list = $("#audit-list");
+    const block = !list.childElementCount && skeleton();
+    if (block) list.append(block);
+    list.setAttribute("aria-busy","true");
+    return loadAudit().catch(fail).finally(() => {
+      if (block) block.remove();
+      list.setAttribute("aria-busy","false");
+    });
+  }
 }
 const auditSelection = new Map();
 let auditBusy = false;
@@ -1636,7 +1656,8 @@ async function changeAudit(items, disabled) {
 let auditLoad = 0;
 async function loadAudit() {
   const request = ++auditLoad;
-  const data = await api("/api/v1/ui/rules/audit");
+  const data = await panelRead("/api/v1/ui/rules/audit");
+  if ($("#tab-rules").hidden || rulesView !== "audit") return;
   if (request !== auditLoad) return;
   const focusedRow = document.activeElement.closest("#audit-list tr");
   const focusedKey = focusedRow?.dataset.auditEntry;
@@ -1923,7 +1944,7 @@ let savedSystemPrompt;
 
 async function loadSystemPrompt() {
   const saved = savedSystemPrompt;
-  const { prompt } = await api(systemPromptPath);
+  const { prompt } = await panelRead(systemPromptPath);
   if (saved !== savedSystemPrompt || (saved !== undefined && systemPromptInput.value !== saved)) return;
   systemPromptInput.value = prompt;
   savedSystemPrompt = systemPromptInput.value;

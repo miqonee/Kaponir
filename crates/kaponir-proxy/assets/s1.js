@@ -602,8 +602,8 @@ function readLearningForm(role) {
 }
 async function loadLearningSettings() {
   const [analysis, categorization] = await Promise.all([
-    api("/api/v1/ui/analysis"),
-    api("/api/v1/ui/categorization"),
+    panelRead("/api/v1/ui/analysis"),
+    panelRead("/api/v1/ui/categorization"),
   ]);
   LearningUI.analysis = analysis;
   LearningUI.categorization = categorization;
@@ -960,7 +960,7 @@ async function learningAction(id, action, body = {}) {
   }
 }
 async function loadLearningHistory(force = false) {
-  LearningUI.history = await api("/api/v1/ui/learning");
+  LearningUI.history = await panelRead("/api/v1/ui/learning?summary_only=true");
   $("#queue-updated").textContent = tr("Обновлено {{0}}", [new Date().toLocaleTimeString(I18N.language)]);
   renderLearningWidget();
 }
@@ -986,7 +986,8 @@ setInterval(() => {
       location.hash,
     )
   )
-    loadLearningHistory().catch(() => {
+    loadLearningHistory().catch(error => {
+      if (error.name === "AbortError") return;
       $("#queue-updated").textContent = tr("Не удалось обновить статистику");
     });
 }, 2500);

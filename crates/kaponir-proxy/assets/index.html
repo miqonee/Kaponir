@@ -672,6 +672,14 @@
               <th scope="col"><span class="sr-only" data-i18n="Управление правилом">Управление правилом</span></th>
             </tr></thead>
           </table></div>
+          <div class="finding-footer" id="rules-footer" hidden>
+            <label class="field"><span data-i18n="Строк на странице">Строк на странице</span><select id="rules-size"><option>50</option><option selected>100</option><option>250</option><option>500</option><option>1000</option></select></label>
+            <div class="toolbar" id="rules-pagination">
+              <button type="button" class="secondary" id="rules-prev" data-i18n="Назад">Назад</button>
+              <output class="hint" id="rules-range"></output>
+              <button type="button" class="secondary" id="rules-next" data-i18n="Далее">Далее</button>
+            </div>
+          </div>
           <div id="rules-empty" class="empty-state" hidden><strong></strong><div id="rules-other-matches"></div></div>
         </div>
       </section>

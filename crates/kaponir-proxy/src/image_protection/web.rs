@@ -351,7 +351,7 @@ async fn review_links(
 ) -> ResultResponse {
     authorized(&st, &headers, true)?;
     let exists = st
-        .with_vault(|_, v| Ok(v.journal_states()?.contains_key(&id)))
+        .with_vault(|_, v| Ok(v.journal_states_by_id(&[id])?.contains_key(&id)))
         .map_err(|_| Failure::new(Code::Storage).api())?;
     let mut links = Vec::new();
     let mut seen = std::collections::HashSet::new();

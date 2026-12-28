@@ -5,7 +5,7 @@
 
 use kaponir_core::rules::{RuleAction, ScopedRules};
 use kaponir_core::{AnalyzeCtx, Candidate, Category, Input, Origin, Recognizer, TokenForm};
-use regex::{Regex, RegexBuilder};
+use regex::{Regex, RegexBuilder, RegexSet};
 use std::collections::HashMap;
 
 use crate::{char_after, char_before, is_ident};
@@ -36,6 +36,7 @@ pub struct RulesRecognizer {
     literals_cs: Option<Regex>,
     by_literal: HashMap<String, Vec<usize>>,
     patterns: Vec<Pattern>,
+    prefilter: Option<RegexSet>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -115,6 +116,7 @@ impl RulesRecognizer {
         let mut by_literal: HashMap<String, Vec<usize>> = HashMap::new();
         let (mut ci, mut cs) = (Vec::new(), Vec::new());
         let mut patterns = Vec::new();
+        let mut sources = Vec::new();
         for set in sets {
             for (n, r) in set.file.rules.iter().enumerate() {
                 if r.disabled {
@@ -177,6 +179,10 @@ impl RulesRecognizer {
                         .case_insensitive(!r.case_sensitive)
                         .build()
                         .map_err(|e| err(e.to_string()))?;
+                    if indexed {
+                        let flags = if r.case_sensitive { "" } else { "(?i)" };
+                        sources.push(format!("{flags}{}", re.as_str()));
+                    }
                     patterns.push(Pattern {
                         re,
                         meta,
@@ -192,6 +198,10 @@ impl RulesRecognizer {
                     let slots = (1..re.captures_len())
                         .map(|g| (g, metas[meta].kind.clone()))
                         .collect();
+                    if indexed {
+                        let flags = if r.case_sensitive { "" } else { "(?i)" };
+                        sources.push(format!("{flags}{}", re.as_str()));
+                    }
                     patterns.push(Pattern {
                         re,
                         meta,
@@ -224,6 +234,14 @@ impl RulesRecognizer {
             literals_cs: alt(&mut cs, false)?,
             metas,
             by_literal,
+            // Only indexed review scans the same patterns over thousands of short
+            // excerpts. If the combined automaton exceeds its budget, use the
+            // individual matchers as before. They still handle captures and order.
+            prefilter: if sources.len() >= 8 {
+                RegexSet::new(sources).ok()
+            } else {
+                None
+            },
             patterns,
         })
     }
@@ -291,7 +309,11 @@ impl Recognizer for RulesRecognizer {
                 }
             }
         }
-        for p in &self.patterns {
+        let matches = self.prefilter.as_ref().map(|set| set.matches(text));
+        for (index, p) in self.patterns.iter().enumerate() {
+            if matches.as_ref().is_some_and(|hits| !hits.matched(index)) {
+                continue;
+            }
             for cap in p.re.captures_iter(text) {
                 let whole = cap.get(0).expect("match");
                 if whole.is_empty()
@@ -343,6 +365,39 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn indexed_prefilter_preserves_pattern_order_flags_and_captures() {
+        let mut file = String::from("[[rule]]\ntemplate = \"{env}-{SVC}-{hash}\"\n");
+        for (i, pattern) in [
+            "(abc)",
+            "abc",
+            "(?-i)AbC",
+            "foo(Bar)",
+            "(?i)кириллица",
+            "x+",
+            "a(b)(c)",
+            "missing",
+        ]
+        .iter()
+        .enumerate()
+        {
+            file.push_str(&format!(
+                "[[rule]]\nkind = 'PROJ'\nregex = '{pattern}'\ncase_sensitive = {}\n",
+                i % 2 == 1
+            ));
+        }
+        let mut rules = RulesRecognizer::with_rule_indices(&[ScopedRules {
+            scope: Scope::Team,
+            file: RuleFile::parse(&file).unwrap(),
+        }])
+        .unwrap();
+        let text = "pod prod-billing-auth-7d9f8b-x2v up ABC abc AbC fooBar КИРИЛЛИЦА xxx";
+        assert!(rules.prefilter.is_some());
+        let indexed = found(&rules, text);
+        rules.prefilter = None;
+        assert_eq!(indexed, found(&rules, text));
     }
 
     #[test]

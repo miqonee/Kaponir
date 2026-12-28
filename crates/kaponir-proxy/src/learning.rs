@@ -28,7 +28,7 @@ pub(crate) use scenario::Scenario;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, RwLock},
     time::Duration,
 };
@@ -639,7 +639,7 @@ fn bind_document(v: &SqliteVault, job: &mut Job, key: String) -> anyhow::Result<
     }
     Ok(())
 }
-const ENTRY_STATES: &[&str] = &[
+pub(crate) const ENTRY_STATES: &[&str] = &[
     "pending",
     "active",
     "rejected",
@@ -2991,70 +2991,6 @@ pub(crate) fn retain_findings(
         .collect()
 }
 
-pub(crate) fn pending_values(
-    v: &SqliteVault,
-    rules: &crate::review::coverage::ActiveRules,
-    revision: u64,
-) -> anyhow::Result<HashSet<String>> {
-    let mut values = HashSet::new();
-    let mut tracked = Vec::new();
-    for kind in ["learning-entry-pending", "learning-entry-conflict"] {
-        for (_, bytes) in v.app_records(kind, i64::MAX as usize)? {
-            let entry: Entry = decode(&bytes)?;
-            if entry.review_evidence.is_some() {
-                tracked.push(crate::review::learning_item(serde_json::to_value(&entry)?));
-                continue;
-            }
-            if (entry.state == "pending" || entry.reason == "existing_rule")
-                && rules
-                    .covering_finding(
-                        &entry.value,
-                        &entry.quote,
-                        entry.context_span,
-                        entry.kind == "SECRET",
-                        &entry.kind,
-                    )
-                    .is_none()
-            {
-                values.insert(crate::review::paths::pending_id(
-                    &entry.kind,
-                    entry.scope,
-                    &entry.value,
-                ));
-            }
-        }
-    }
-    crate::review::project_listing_batch(v, &mut tracked, rules, revision)?;
-    for item in tracked
-        .iter()
-        .filter(|item| crate::review::needs_decision(item))
-    {
-        values.insert(crate::review::paths::pending_id(
-            item["kind"].as_str().unwrap_or_default(),
-            serde_json::from_value(item["scope"].clone())?,
-            item["value"].as_str().unwrap_or_default(),
-        ));
-    }
-    Ok(values)
-}
-
-pub(crate) fn review_entries(v: &SqliteVault, candidates_only: bool) -> anyhow::Result<Vec<Value>> {
-    let entries = if candidates_only {
-        let mut entries = list::<Entry>(v, "learning-entry-pending", i64::MAX as usize)?;
-        entries.extend(
-            list::<Entry>(v, "learning-entry-conflict", i64::MAX as usize)?
-                .into_iter()
-                .filter(|e| e.reason == "existing_rule"),
-        );
-        entries
-    } else {
-        learning_entries(v, i64::MAX as usize, true)?
-    };
-    entries
-        .into_iter()
-        .map(|e| Ok(serde_json::to_value(e)?))
-        .collect()
-}
 pub(crate) fn review_source(st: &State, source: &str) -> anyhow::Result<Value> {
     source_for(&st.learning.snapshot(), source)
 }
@@ -4501,42 +4437,33 @@ pub(crate) fn change_entry(
     }
     Ok(Json(json!({"ok":true,"updated":count,"state":state})))
 }
-async fn history(AxumState(st): AxumState<Shared>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
+#[derive(Deserialize)]
+struct HistoryQuery {
+    #[serde(default)]
+    summary_only: bool,
+}
+
+async fn history(
+    AxumState(st): AxumState<Shared>,
+    h: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<HistoryQuery>,
+) -> Result<Json<Value>, ApiError> {
     authorized(&st, &h, true)?;
+    tokio::task::spawn_blocking(move || history_sync(st, q.summary_only))
+        .await
+        .map_err(|e| internal(e.into()))?
+}
+
+fn history_sync(st: Shared, summary_only: bool) -> Result<Json<Value>, ApiError> {
     let rules = crate::review::active_rules(&st).map_err(internal)?;
-    let value = st
+    let pending = crate::review::learning_pending(&st, &rules).map_err(internal)?;
+    let (mut value, jobs, mut entries) = st
         .with_vault(|_, v| {
-            let mut jobs = v
-                .app_records_recent("learning-job-meta", 100)?
-                .into_iter()
-                .map(|(_, b)| decode::<Value>(&b))
-                .collect::<anyhow::Result<Vec<_>>>()?;
             let collecting = v.app_record_count("learning-job-collecting")?;
             let queued = v.app_record_count("learning-job-queued")? + collecting;
             let running = v.app_record_count("learning-job-running")?;
-            jobs.sort_by_key(|j| std::cmp::Reverse(j["created"].as_u64().unwrap_or(0)));
-            jobs.truncate(100);
-            let mut entries = learning_entries(v, 500, true)?;
-            entries.sort_by_key(|e| std::cmp::Reverse(e.created));
-            let pending = pending_values(v, &rules, st.learning.snapshot().revision)?.len();
-            let mut projected = Vec::with_capacity(entries.len());
-            for entry in entries {
-                let mut item = serde_json::to_value(entry)?;
-                item.as_object_mut()
-                    .expect("entry object")
-                    .remove("review_ingress");
-                item.as_object_mut().unwrap().remove("review_evidence");
-                rules.project(&mut item);
-                projected.push(item);
-            }
-            let (mut open, history): (Vec<_>, Vec<_>) =
-                projected.into_iter().partition(|e| e["state"] == "pending");
-            open.truncate(500);
-            open.extend(history.into_iter().take(500));
             let totals: Counters = private(v, "learning:counters")?;
-            Ok(json!({
-                "jobs": jobs,
-                "entries": open,
+            let value = json!({
                 "summary": {
                     "queued": queued,
                     "collecting": collecting,
@@ -4549,9 +4476,41 @@ async fn history(AxumState(st): AxumState<Shared>, h: HeaderMap) -> Result<Json<
                     "activity_since_ms": st.learning.activity_since_ms,
                 },
                 "settings_revision": st.learning.snapshot().revision,
-            }))
+            });
+            if summary_only {
+                return Ok((value, Vec::new(), Vec::new()));
+            }
+            Ok((
+                value,
+                v.app_records_recent("learning-job-meta", 100)?,
+                learning_entries(v, 500, true)?,
+            ))
         })
         .map_err(internal)?;
+    if !summary_only {
+        let mut jobs = jobs
+            .into_iter()
+            .map(|(_, b)| decode::<Value>(&b))
+            .collect::<anyhow::Result<Vec<_>>>()
+            .map_err(internal)?;
+        jobs.sort_by_key(|j| std::cmp::Reverse(j["created"].as_u64().unwrap_or(0)));
+        entries.sort_by_key(|e| std::cmp::Reverse(e.created));
+        let mut projected = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mut item = serde_json::to_value(entry).map_err(|e| internal(e.into()))?;
+            let fields = item.as_object_mut().expect("entry object");
+            fields.remove("review_ingress");
+            fields.remove("review_evidence");
+            rules.project(&mut item);
+            projected.push(item);
+        }
+        let (mut open, history): (Vec<_>, Vec<_>) =
+            projected.into_iter().partition(|e| e["state"] == "pending");
+        open.truncate(500);
+        open.extend(history.into_iter().take(500));
+        value["jobs"] = Value::Array(jobs);
+        value["entries"] = Value::Array(open);
+    }
     Ok(Json(value))
 }
 fn cleanup(v: &SqliteVault) -> anyhow::Result<()> {

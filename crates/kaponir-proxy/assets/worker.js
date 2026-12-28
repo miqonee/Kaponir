@@ -397,12 +397,12 @@ function renderWorker() {
 async function loadWorkerSummary() {
   const request = ++WORKER.request;
   try {
-    const data = await api("/api/v1/ui/worker");
+    const data = await panelRead("/api/v1/ui/worker");
     if (request !== WORKER.request) return;
     WORKER.data = data;
     syncModelChoices();
   } catch (error) {
-    if (request !== WORKER.request) return;
+    if (error.name === "AbortError" || request !== WORKER.request) return;
     WORKER.data = { state: "error", online: false, can_manage: false, error: error.message };
     syncModelChoices();
   }

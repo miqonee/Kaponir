@@ -78,7 +78,7 @@ const stopPhraseEditor = (() => {
   return async () => {
     if (dirty || saving) return;
     const current=++generation;
-    const config=await api(path);
+    const config=await panelRead(path);
     if (current!==generation || dirty || saving) return;
     revision=config.revision; list.replaceChildren(); config.rules.forEach(row); controls();
   };

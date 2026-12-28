@@ -188,7 +188,9 @@ function loadOcrModelOptions(models) {
   $("#ocr-models").replaceChildren(...models.map(value => h("option", { value })));
 }
 
+let ocrDraftChanged = false;
 function renderOcrSettings(data) {
+  ocrDraftChanged = false;
   imageConfig = data;
   const controls = imageSettings.elements;
   $("#ocr-connection").replaceChildren(h("option", {value:""},tr("Выберите подключение")),
@@ -266,8 +268,9 @@ $("#ocr-install-run").addEventListener("click", async () => {
 
 async function loadImageSettings() {
   const seq = ++loadingImageSettings;
-  const data = await api("/api/v1/ui/ocr/settings");
+  const data = await panelRead("/api/v1/ui/ocr/settings");
   if (seq === loadingImageSettings && location.hash === "#ocr") {
+    if (ocrDraftChanged) { updateOcrForm(); watchOcrInstallation(); return; }
     ocrInstallWarning = "";
     renderOcrSettings(data);
   }
@@ -276,6 +279,7 @@ TABS.ocr = loadImageSettings;
 
 imageSettings.addEventListener("input", event => {
   if (!imageConfig) return;
+  ocrDraftChanged = true;
   if (["connection_id", "mode", "node"].includes(event.target.name)) {
     $("#ocr-consent").checked = false;
     proof = null;
@@ -450,7 +454,7 @@ function replaceImageView(host, ...children) {
 }
 
 async function loadImageLab() {
-  const data = await api("/api/v1/ui/ocr/settings");
+  const data = await panelRead("/api/v1/ui/ocr/settings");
   if (location.hash !== "#image-lab") return;
   imageLab.status = data;
   $("#ocr-upload-limits").textContent = tr("PNG, JPEG, WebP, PDF · до {{0}} МиБ · до {{1}} Мп на изображение или страницу · PDF до {{2}} страниц и {{3}} Мп суммарно",

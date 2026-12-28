@@ -59,6 +59,7 @@ function rememberFindings(id) {
     snapshot: ReviewUI.snapshot,
     excluded: [...ReviewUI.excluded],
     offset: ReviewUI.offset,
+    size: $("#review-size").value,
     scroll: scrollY,
     focus: document.activeElement?.id,
   };
@@ -82,9 +83,12 @@ async function returnFindings(id) {
     ["review-action", "action"],
   ])
     $("#" + id).value = f[key] || "";
+  if ([...$("#review-size").options].some(o => o.value === state.size)) $("#review-size").value = state.size;
+  const advice = [...$("#review-advice-filter").querySelectorAll("input")].find(input => input.value === f.status);
+  (advice || $("#review-advice-all")).checked = true;
   clearPicking();
   Object.assign(ReviewUI, {
-    view: f.status,
+    view: advice ? "pending" : f.status,
     filterSet: state.scope,
     browseSet: f.snapshot,
     keys: f.keys || "",
@@ -97,9 +101,11 @@ async function returnFindings(id) {
     detailKey: null,
   });
   for (const key of state.chosen) ReviewUI.selected.set(key, { key });
-  showTab("review");
-  await loadReview();
+  await showTab("review");
+  if (location.hash !== "#review") return;
   window.scrollTo(0, state.scroll);
+  for (const table of reviewTables) table.rows.refresh?.();
+  if (state.focus?.startsWith("finding-")) revealReviewRow(state.focus.slice(8));
   if (state.focus) document.getElementById(state.focus)?.focus({ preventScroll: true });
 }
 function jobRoute(job) {
@@ -474,11 +480,11 @@ async function refreshJobs() {
       offset: section === "jobs" && !family ? desk.offset : 0,
     });
     const [data, detail] = await Promise.all([
-      api("/api/v1/ui/jobs?" + params),
+      panelRead("/api/v1/ui/jobs?" + params, "jobs", section !== "jobs"),
       family === "review" && id
-        ? api("/api/v1/ui/review/jobs/" + id + "?brief=true")
+        ? panelRead("/api/v1/ui/review/jobs/" + id + "?brief=true")
         : family === "learning" && id
-          ? api("/api/v1/ui/jobs?" + new URLSearchParams({ family, id })).then((data) => data.jobs[0])
+          ? panelRead("/api/v1/ui/jobs?" + new URLSearchParams({ family, id })).then((data) => data.jobs[0])
           : Promise.resolve(null),
     ]);
     if (seq !== desk.sequence) return;
@@ -490,7 +496,7 @@ async function refreshJobs() {
       if (seq !== desk.sequence) return;
     }
     renderJobIndicator(data);
-    if (section === "review" && location.hash === "#review" && ReviewUI.data && !ReviewUI.busy &&
+    if (location.hash === "#review" && ReviewUI.data && !ReviewUI.busy &&
         $("#review-list").getAttribute("aria-busy") !== "true" && !document.querySelector("#tab-review dialog[open]")) {
       const activity = data.review_activity || (data.preview || []).filter(job => job.family === "review").map(job => [job.id,job.state,job.completed]);
       const signature = JSON.stringify(activity), previous = desk.reviewProgress;
@@ -514,7 +520,7 @@ async function refreshJobs() {
     if (route !== location.hash.slice(1) || section !== "jobs") return;
     const host = $("#jobs-content");
     host.setAttribute("aria-busy", "false");
-    let nodes, selected;
+    let selected, unavailable;
     if (family && id) {
       selected = detail || data.jobs.find((j) => j.id === id && j.family === family);
       if (!selected && family !== "review") {
@@ -523,57 +529,14 @@ async function refreshJobs() {
         selected = extra.jobs[0];
       }
       if (selected && data.model_activity?.[id]) selected={...selected,inference_activity:data.model_activity[id]};
-      const unavailable = family === "file" && !data.worker_online;
+      unavailable = family === "file" && !data.worker_online;
       if (selected && family === "file") desk.lastFileJob = selected;
       if (!selected && unavailable && desk.lastFileJob?.id === id) selected = desk.lastFileJob;
-      nodes = selected
-        ? renderJob(selected, family)
-        : [
-            h(
-              "p",
-              { class: "empty" },
-              tr(unavailable ? "Файловая служба недоступна" : "Задание больше не хранится"),
-            ),
-            workButton("Все задания", () => showTab("jobs")),
-          ];
-      if (selected && unavailable)
-        nodes.push(h("p", { class: "inline-notice" }, tr("Файловая служба недоступна")));
     } else {
       if (desk.offset && !data.jobs.length) {
         desk.offset = Math.max(0, Math.floor((data.total - 1) / 100) * 100);
         return refreshJobs();
       }
-      nodes = groupedJobs(data.jobs, data);
-      if (!nodes.length)
-        nodes.push(h("div", { class: "panel empty-state" }, icon("clock"),
-          h("strong", {}, tr("Очередь пуста. Запустите проверку из находок.")),
-          workButton("Открыть находки", () => showReview())));
-      if (desk.offset || desk.offset + data.jobs.length < data.total)
-        nodes.push(
-          h(
-            "div",
-            { class: "form-actions" },
-            workButton(
-              "Назад",
-              () => {
-                desk.offset -= 100;
-                return refreshJobs();
-              },
-              "secondary",
-              !desk.offset,
-            ),
-            h("span",{class:"hint"},tr("{{0}}–{{1}} из {{2}}",[number(desk.offset + 1),number(desk.offset + data.jobs.length),number(data.total)])),
-            workButton(
-              "Далее",
-              () => {
-                desk.offset += 100;
-                return refreshJobs();
-              },
-              "secondary",
-              desk.offset + 100 >= data.total,
-            ),
-          ),
-        );
     }
     const sync = $("#jobs-sync");
     sync.hidden = false;
@@ -590,6 +553,53 @@ async function refreshJobs() {
     if (desk.jobSignature !== signature || !host.children.length) {
       const same = route === desk.jobRoute, focus = same && host.contains(document.activeElement) ? document.activeElement : null;
       const open = same && host.querySelector(".inference-details")?.open;
+      let nodes;
+      if (family && id) {
+        nodes = selected
+          ? renderJob(selected, family)
+          : [
+              h(
+                "p",
+                { class: "empty" },
+                tr(unavailable ? "Файловая служба недоступна" : "Задание больше не хранится"),
+              ),
+              workButton("Все задания", () => showTab("jobs")),
+            ];
+        if (selected && unavailable)
+          nodes.push(h("p", { class: "inline-notice" }, tr("Файловая служба недоступна")));
+      } else {
+        nodes = groupedJobs(data.jobs, data);
+        if (!nodes.length)
+          nodes.push(h("div", { class: "panel empty-state" }, icon("clock"),
+            h("strong", {}, tr("Очередь пуста. Запустите проверку из находок.")),
+            workButton("Открыть находки", () => showReview())));
+        if (desk.offset || desk.offset + data.jobs.length < data.total)
+          nodes.push(
+            h(
+              "div",
+              { class: "form-actions" },
+              workButton(
+                "Назад",
+                () => {
+                  desk.offset -= 100;
+                  return refreshJobs();
+                },
+                "secondary",
+                !desk.offset,
+              ),
+              h("span",{class:"hint"},tr("{{0}}–{{1}} из {{2}}",[number(desk.offset + 1),number(desk.offset + data.jobs.length),number(data.total)])),
+              workButton(
+                "Далее",
+                () => {
+                  desk.offset += 100;
+                  return refreshJobs();
+                },
+                "secondary",
+                desk.offset + 100 >= data.total,
+              ),
+            ),
+          );
+      }
       host.replaceChildren(...nodes);
       if (open && host.querySelector(".inference-details")) host.querySelector(".inference-details").open = true;
       if (focus) {
@@ -602,7 +612,7 @@ async function refreshJobs() {
     desk.jobRoute = route;
     host.querySelector(".connection-notice")?.remove();
   } catch (e) {
-    if (seq !== desk.sequence) return;
+    if (e.name === "AbortError" || seq !== desk.sequence) return;
     const trigger = $("#job-indicator");
     trigger.title = trigger.querySelector("span").textContent = tr("Задания") + " · " + tr("Статус недоступен");
     trigger.dataset.compact = tr("Задания") + " · ?";
@@ -706,7 +716,7 @@ const moduleSwitch = $("#admin-module");
 let moduleSaving = false;
 TABS.admin = async () => {
   const version = captureVersion;
-  const [settings] = await Promise.all([api("/api/v1/ui/admin/dataset"), loadInfo()]);
+  const [settings] = await Promise.all([panelRead("/api/v1/ui/admin/dataset"), loadInfo()]);
   if (moduleSaving) return;
   moduleSwitch.setAttribute("aria-checked", String(settings.enabled));
   moduleSwitch.hidden = false;
@@ -983,9 +993,9 @@ async function loadVaultDataset(continueAt = null, example = null) {
   const seq = (desk.datasetRequest = (desk.datasetRequest || 0) + 1);
   let data;
   try {
-    data = await api("/api/v1/ui/dataset?" + datasetQuery(example ? {example} : {}));
+    data = await panelRead("/api/v1/ui/dataset?" + datasetQuery(example ? {example} : {}), "dataset");
   } catch (error) {
-    if (seq === desk.datasetRequest && !desk.edit && location.hash === "#dataset")
+    if (error.name !== "AbortError" && seq === desk.datasetRequest && !desk.edit && location.hash === "#dataset")
       $("#vault-dataset").replaceChildren(h("div", {class:"empty-state"}, h("p", {role:"alert"}, error.message),
         workButton("Повторить", () => loadVaultDataset(continueAt, example))));
     return;
@@ -1167,9 +1177,9 @@ async function loadWorkspaceModels() {
   const box = $("#workspace-models");
   let cfg, worker;
   try {
-    [cfg, worker] = await Promise.all([api("/api/v1/ui/workspace/model"), api("/api/v1/ui/worker").catch(() => ({online:false}))]);
+    [cfg, worker] = await Promise.all([panelRead("/api/v1/ui/workspace/model"), panelRead("/api/v1/ui/worker").catch(() => ({online:false}))]);
   } catch (error) {
-    if (location.hash === "#settings" && request === desk.modelRequest)
+    if (error.name !== "AbortError" && location.hash === "#settings" && request === desk.modelRequest)
       box.replaceChildren(h("section", {class:"panel model-setup"}, h("p", {role:"alert"}, error.message),
         workButton("Повторить", loadWorkspaceModels)));
     return;

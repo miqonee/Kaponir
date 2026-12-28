@@ -60,6 +60,15 @@ pub(crate) fn routes() -> Router<Shared> {
             }),
         )
         .route(
+            "/ui/tables.js",
+            get(|| async {
+                asset(
+                    include_str!("../assets/tables.js"),
+                    "text/javascript; charset=utf-8",
+                )
+            }),
+        )
+        .route(
             "/ui/app.css",
             get(|| async { asset(APP_CSS, "text/css; charset=utf-8") }),
         )
@@ -432,6 +441,12 @@ async fn put_system_prompt(
 
 async fn info(State(st): State<Shared>, headers: HeaderMap) -> ApiResult {
     authorized(&st, &headers, true)?;
+    tokio::task::spawn_blocking(move || info_sync(st))
+        .await
+        .map_err(|e| internal(e.into()))?
+}
+
+fn info_sync(st: Shared) -> ApiResult {
     let engine = st.engine();
     let openai = crate::providers::saved(&st, "openai")?;
     let anthropic = crate::providers::saved(&st, "anthropic")?;
@@ -470,7 +485,7 @@ async fn info(State(st): State<Shared>, headers: HeaderMap) -> ApiResult {
             s.file.corp.domains.len() + s.file.rules.iter().filter(|r| r.is_domain_rule()).count()
         })
         .sum();
-    let rules = crate::review::coverage::ActiveRules::new(sets).map_err(internal)?;
+    let rules = st.review_cache.rules(sets).map_err(internal)?;
     let review_pending = crate::review::pending_count(&st, &rules).map_err(internal)?;
     let uncertain_policy = match engine.policy().uncertain {
         kaponir_core::UncertainAction::Mask => "mask",
@@ -1835,7 +1850,13 @@ async fn update_audit_rule(
 
 async fn rules(State(st): State<Shared>, headers: HeaderMap) -> ApiResult {
     authorized(&st, &headers, true)?;
-    let _rules = st.rule_changes.lock().await;
+    tokio::task::spawn_blocking(move || rules_sync(st))
+        .await
+        .map_err(|e| internal(e.into()))?
+}
+
+fn rules_sync(st: Shared) -> ApiResult {
+    let _rules = st.rule_changes.blocking_lock();
     let sets = control(&st)?.rules().map_err(internal)?;
     let mut result = Vec::with_capacity(sets.len());
     for set in sets {

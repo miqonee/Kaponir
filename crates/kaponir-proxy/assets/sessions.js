@@ -608,7 +608,8 @@ function openSession(event) {
     selection=detailKey;
     const version=++generation;
     updateConversationStatus(group.rows);
-    if (changed) content.textContent=tr("Загрузка…");
+    if (changed) content.replaceChildren(skeleton("form", 4));
+    content.setAttribute("aria-busy","true");
     try {
       const [question,details]=await Promise.all([loadQuestion(row),loadSteps(group.rows)]);
       if (!dialog.open || !requestList.isConnected || version!==generation) return;
@@ -638,6 +639,7 @@ function openSession(event) {
         if (attachments) questionBox.append(attachments);
       }
       if (decision) for (const mark of questionBox.querySelectorAll(".inline-decision")) mark.setAttribute("aria-details",decision.panel.id);
+      content.setAttribute("aria-busy","false");
       content.replaceChildren(h("div",{class:"question-reading"},questionBox,decision?.panel,activityTimeline(group.rows,details)));
       if (historyOpen && questionBox.querySelector(".session-history")) questionBox.querySelector(".session-history").open=true;
       for (const view of content.querySelectorAll("details[data-activity]")) {
@@ -665,6 +667,7 @@ function openSession(event) {
     } catch(error) {
       if (dialog.open && requestList.isConnected && version===generation) {
         stepList(group,stepCache,questionCache);
+        content.setAttribute("aria-busy","false");
         content.replaceChildren(h("p",{},error.message),workButton("Повторить",()=>{selection="";return display(group,issueRow);}));
       }
     }

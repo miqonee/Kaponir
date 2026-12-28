@@ -25,16 +25,19 @@ window.uiReady = (async () => {
         for(const attr of ['title','placeholder','aria-label'])for(const element of document.querySelectorAll('[data-i18n-'+attr+']'))element.setAttribute(attr,tr(element.getAttribute('data-i18n-'+attr)));
       }};
     I18N.apply();
-    for (const file of ['app.js','charts.js','panel.js','kaponir-connect.js','stop-phrases.js','sessions.js','providers.js','s1.js','worker.js','help.js','review.js','dataset.js','workspace.js','ocr.js','updates.js']) {
+    const scripts = [];
+    for (const file of ['tables.js','app.js','charts.js','panel.js','kaponir-connect.js','stop-phrases.js','sessions.js','providers.js','s1.js','worker.js','help.js','review.js','dataset.js','workspace.js','ocr.js','updates.js']) {
       if (file === 'dataset.js' && !document.getElementById('tab-dataset')) continue;
-      await new Promise((resolve, reject) => {
+      scripts.push(new Promise((resolve, reject) => {
         const script = document.createElement('script');
+        script.async = false; // Fetch in parallel, execute in dependency order.
         script.src = file;
         script.onload = resolve;
         script.onerror = reject;
         document.head.append(script);
-      });
+      }));
     }
+    await Promise.all(scripts);
     await startApp();
   }catch(error){
     const main=document.getElementById('content');const message=document.createElement('p');message.textContent=language==='ru'?'Не удалось загрузить панель. Проверьте соединение и обновите страницу.':'Unable to load the panel. Check your connection and reload the page.';main.prepend(message);console.error(error);

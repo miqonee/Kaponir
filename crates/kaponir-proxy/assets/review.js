@@ -836,6 +836,7 @@ async function openFindingRule(item) {
     button.click();
     return;
   }
+  revealRule(scope, id, rule?.index);
   const rowId = "rule-" + scope + "-" + id;
   const row = rule?.index == null ? document.getElementById(rowId) :
     [...$("#rules-list").querySelectorAll("[data-rule-index]")].find(row =>
@@ -1127,7 +1128,7 @@ function showFinding(item, moveFocus = true) {
   if(item.job_recommendation && item.job_recommendation.job_id!==item.recommendation?.job_id){
     card.prepend(h("p",{class:"inline-notice"},tr("Решение в этом задании")," · ",item.job_recommendation.reason||reviewError(item.job_recommendation.error)));
   }
-  const close=workButton("Назад к списку",()=>{revealReviewRow(item.key);showFinding(null);document.getElementById("finding-"+item.key)?.focus();}, "text-button back-to-findings");
+  const close=workButton("Назад к списку",()=>{showFinding(null);revealReviewRow(item.key);document.getElementById("finding-"+item.key)?.focus();}, "text-button back-to-findings");
   const data=ReviewUI.data, position=data.offset+data.items.findIndex(row=>row.key===item.key)+1;
   const nav=h("nav", {class:"finding-pager","aria-label":tr("Просмотр находок")}, close,
     h("span", {class:"hint"}, tr("{{0}} из {{1}}", [position, data.total])),
@@ -1182,19 +1183,28 @@ function refreshReviewChecks() {
     updateReviewCheck(row.querySelector("input"),pick);row.classList.toggle("picked",pick.selected>0);
   }
   syncPageCheck(owners);
+  ReviewUI.renderedSelection=ReviewUI.selectionVersion;
 }
-const REVIEW_WINDOW = 100;
-function reviewWindowFor(index) { return Math.max(0,Math.floor(index/REVIEW_WINDOW)*REVIEW_WINDOW); }
+const reviewTables = [];
+function disposeReviewRows() {
+  for (const table of reviewTables) table.rows.dispose();
+  reviewTables.length = 0;
+}
 function revealReviewRow(key) {
-  const index=ReviewUI.data?.items.findIndex(item=>item.key===key) ?? -1;
-  if (ReviewUI.stale || index<0 || reviewWindowFor(index)===(ReviewUI.windowStart||0)) return;
-  ReviewUI.windowStart=reviewWindowFor(index); renderReview();
+  if (ReviewUI.stale) return;
+  for (const {items, rows, group} of reviewTables) {
+    const index = items.findIndex(item => item.key === key);
+    if (index < 0) continue;
+    if (group) group.open = true;
+    return rows.reveal(index);
+  }
 }
 async function goReviewPage(offset) {
   if (ReviewUI.stale) return;
   ReviewUI.offset=offset;
   const data=await loadReview();
   if (!data || data!==ReviewUI.data || location.hash!=="#review" || document.activeElement!==document.body) return;
+  revealReviewRow(data.items[0]?.key);
   const target=$("#review-list .finding-value") || $("#review-list");
   target.focus({preventScroll:true}); target.scrollIntoView({block:"nearest"});
 }
@@ -1203,8 +1213,9 @@ function renderReview() {
   if (!data) return;
   $("#review-groups").disabled = ReviewUI.stale || !data.items.length;
   const nodes=[];
-  const start=ReviewUI.windowStart=Math.min(ReviewUI.windowStart||0,reviewWindowFor(data.items.length-1));
-  const visible=data.items.slice(start,start+REVIEW_WINDOW);
+  const collapsed = new Set(reviewTables.filter(t => t.group && !t.group.open).map(t => t.items[0].kind));
+  disposeReviewRows();
+  const tables = [];
   const owners=explicitReviewMembership();
   const filters=reviewFilters();
   const filtered=!!(filters.q || filters.kind || filters.action || filters.source!=="all" || filters.sort!=="recent");
@@ -1215,24 +1226,14 @@ function renderReview() {
     workButton("Все находки",()=>showReview())));
   function table(items, title) {
     const columns = ["Выбрать значение", "Значение", "Источник", "Тип / область правила", "Состояние"];
+    const body = h("tbody");
+    tables.push({body, items});
     return h("table", {class:"console-table findings-table"},
       h("caption", {class:"sr-only"}, title),
       h("thead", {}, h("tr", {}, columns.map((label, index) =>
         h("th", {scope:"col", class:index === 2 ? "source-cell" : null},
           index === 0 ? h("span", {class:"sr-only"}, tr(label)) : tr(label))))),
-      h("tbody", {}, items.map(item=>findingRow(item,owners))));
-  }
-  if (data.items.length>REVIEW_WINDOW) {
-    const shift = step => {
-      if (ReviewUI.stale) return;
-      ReviewUI.windowStart=start+step*REVIEW_WINDOW; renderReview();
-      const first=$("#review-list .finding-value");
-      first?.focus({preventScroll:true}); first?.scrollIntoView({block:"nearest"});
-    };
-    nodes.push(h("nav",{class:"review-window","aria-label":tr("Строки загруженной страницы")},
-      workButton("Предыдущие строки",()=>shift(-1),"text-button",ReviewUI.stale || !start),
-      h("span",{class:"hint"},tr("Строки {{0}}–{{1}} из {{2}} на странице",[start+1,start+visible.length,data.items.length])),
-      workButton("Следующие строки",()=>shift(1),"text-button",ReviewUI.stale || start+visible.length>=data.items.length)));
+      body);
   }
   if(!data.items.length) {
     const scoped=!!(ReviewUI.jobId || ReviewUI.learningJob || ReviewUI.keys || ReviewUI.filterSet);
@@ -1248,13 +1249,21 @@ function renderReview() {
   }
   else if(ReviewUI.groups) {
     const groups = new Map();
-    for (const item of visible) {
+    for (const item of data.items) {
       if (!groups.has(item.kind)) groups.set(item.kind, []);
       groups.get(item.kind).push(item);
     }
-    for (const [kind, items] of groups) nodes.push(h("details",{open:true,class:"review-group"},h("summary",{},kindLabel(kind)),table(items,kindLabel(kind))));
-  } else nodes.push(table(visible,tr("Находки")));
+    for (const [kind, items] of groups) nodes.push(h("details",{open:!collapsed.has(kind),class:"review-group"},h("summary",{},kindLabel(kind)),table(items,kindLabel(kind))));
+  } else nodes.push(table(data.items,tr("Находки")));
   $("#review-list").replaceChildren(...nodes);
+  for (const {body,items} of tables) {
+    const rows = pageRows(body, items.length, (i, membership) => findingRow(items[i],membership), {
+      columns:5, estimate:64, virtual:data.limit>100, prepare:explicitReviewMembership,
+    });
+    reviewTables.push({items, rows, group:body.closest("details")});
+  }
+  ReviewUI.renderedLanguage = I18N.language;
+  ReviewUI.renderedSelection = ReviewUI.selectionVersion;
   $("#review-pagination").replaceChildren(workButton("Назад",()=>goReviewPage(data.offset-data.limit),"secondary",!data.offset),
     h("span",{class:"hint"},tr("{{0}}–{{1}} из {{2}}",[data.total?data.offset+1:0,data.offset+data.items.length,data.total])),
     workButton("Далее",()=>goReviewPage(data.offset+data.limit),"secondary",data.offset+data.limit>=data.total));
@@ -1618,6 +1627,17 @@ async function requestReview(item) {
   if (updated && location.hash === "#review" && ReviewUI.detailKey === item.key && document.activeElement === document.body)
     $("#finding-detail .decision-summary h3")?.focus({preventScroll:true});
 }
+function leaveReview() {
+  clearTimeout(ReviewUI.filterTimer);
+  ++ReviewUI.request;
+  ++findingNavigation;
+  $("#review-list").setAttribute("aria-busy","false");
+  if (!ReviewUI.stale) {
+    lockReviewResults(false);
+    $("#finding-detail").inert=ReviewUI.busy;
+    reviewLoadState("");
+  }
+}
 function lockReviewResults(locked) {
   for (const id of ["review-pagination","review-list","review-selection","review-quick-actions","review-select-all"]) $("#" + id).inert=locked;
   for (const name of ["#review-select-page","#review-groups"]) $(name).disabled=locked || !ReviewUI.data?.items.length;
@@ -1665,11 +1685,12 @@ function reviewLoadState(message) {
 }
 async function loadReview(options) {
   clearTimeout(ReviewUI.filterTimer);
+  if (location.hash !== "#review") return;
   const preferenceVersion=captureVersion, request=++ReviewUI.request;
   const filters=reviewFilters(), size=$("#review-size").value;
   const signature=JSON.stringify({...filters,snapshot:ReviewUI.filterSet||null,offset:ReviewUI.offset,limit:size});
   const same=!!ReviewUI.data && ReviewUI.signature===signature;
-  const background=options?.background===true && same;
+  const background=options?.background===true && same && !ReviewUI.stale;
   for (const button of document.querySelectorAll("[data-review-view]"))
     button.setAttribute("aria-pressed",String(button.dataset.reviewView===ReviewUI.view));
   $("#review-advice-filter").hidden=ReviewUI.view!=="pending";
@@ -1679,44 +1700,52 @@ async function loadReview(options) {
     reviewLoadState(same?"Обновляем находки…":"Загружаем находки…");
     if (!same) {
       if (ReviewUI.detailKey) showFinding(null,false);
-      ReviewUI.data=null; ReviewUI.windowStart=0;
-      $("#review-list").replaceChildren();$("#review-pagination").replaceChildren();
+      disposeReviewRows();
+      ReviewUI.data=null;
+      $("#review-list").replaceChildren(skeleton("findings",12));$("#review-pagination").replaceChildren();
       $("#review-match-count").textContent="";
       $("#review-selection").hidden=true;$("#review-quick-actions").hidden=true;
       renderReviewConflictActivity();
     }
   }
+  if (background) reviewLoadState("Обновляем находки…");
   $("#review-list").setAttribute("aria-busy","true");
   try {
     const params=new URLSearchParams({...filters,stable:true,offset:ReviewUI.offset,limit:size});
     if(ReviewUI.snapshot) params.set("selection_snapshot",ReviewUI.snapshot.snapshot);
-    const data=await api("/api/v1/ui/review?"+params);
+    const data=await panelRead("/api/v1/ui/review?"+params, "review");
     if(request!==ReviewUI.request) return;
     if (!data.items.length && data.total && data.offset>=data.total) {
       ReviewUI.offset=Math.floor((data.total-1)/data.limit)*data.limit;
       return loadReview();
     }
+    const unchanged=same && !ReviewUI.stale && ReviewUI.renderedLanguage===I18N.language &&
+      ReviewUI.renderedSelection===ReviewUI.selectionVersion && JSON.stringify(ReviewUI.data)===JSON.stringify(data);
     ReviewUI.activeJobs=new Map();
     for (const job of data.jobs) for(const key of job.page_keys||[]) {
       if(!ReviewUI.activeJobs.has(key))ReviewUI.activeJobs.set(key,job);
     }
     if (preferenceVersion===captureVersion) syncCapturePreference(data.capture_review,data.editable);
-    ReviewUI.data=data;ReviewUI.offset=data.offset;ReviewUI.browseSet=data.snapshot;ReviewUI.signature=signature;
+    if (!unchanged) ReviewUI.data=data;
+    ReviewUI.offset=data.offset;ReviewUI.browseSet=data.snapshot;ReviewUI.signature=signature;
     ReviewUI.stale=false;reviewLoadState("");
     renderReviewConflictActivity(data.conflict_activity);
     $("#review-badge").textContent=data.pending||"";$("#review-badge").hidden=!data.pending;
     const focus=background ? document.activeElement : null;
     const rowId=focus?.closest("#review-list tr")?.querySelector(".finding-value")?.id;
-    lockReviewResults(false);renderReview();
+    lockReviewResults(false);
+    if (!unchanged) renderReview();
     $("#finding-detail").inert=ReviewUI.busy;
-    if(rowId) {
+    if(rowId && !unchanged) {
+      revealReviewRow(rowId.slice(8));
       const value=document.getElementById(rowId);
       (focus.matches("input") ? value?.closest("tr")?.querySelector("input") : value)?.focus({preventScroll:true});
     }
     $("#review-result .review-load-error")?.remove();
-    return data;
+    return ReviewUI.data;
   } catch(e) {
-    if(request!==ReviewUI.request)return;
+    if(request!==ReviewUI.request || e.name==="AbortError")return;
+    if (!same) $("#review-list").replaceChildren();
     if(ReviewUI.snapshot && (e.messageKey||e.message)==="selection_expired") {
       clearPicking();return loadReview();
     }
@@ -1727,7 +1756,7 @@ async function loadReview(options) {
     result.append(h("span",{class:"review-load-error"},reviewError(e.messageKey||e.message),workButton("Повторить",()=>loadReview())));
     if(same && ReviewUI.data) {
       $("#review-list").inert=false;
-      for (const control of $("#review-list").querySelectorAll('input[type="checkbox"], .review-window button')) control.disabled=true;
+      for (const control of $("#review-list").querySelectorAll('input[type="checkbox"]')) control.disabled=true;
     }
   } finally {
     if(request===ReviewUI.request) $("#review-list").setAttribute("aria-busy","false");
@@ -1744,6 +1773,7 @@ function changedFilter(event) {
   if (event?.type !== "input") return loadReview();
   clearTimeout(ReviewUI.filterTimer);
   ++ReviewUI.request;
+  cancelPanelRead("review");
   lockReviewResults(true);$("#finding-detail").inert=true;reviewLoadState("Загружаем находки…");
   $("#review-list").setAttribute("aria-busy", "true");
   ReviewUI.filterTimer = setTimeout(loadReview, 250);
@@ -1770,7 +1800,7 @@ for (const button of document.querySelectorAll("[data-review-view]")) button.onc
 for(const id of ["review-source","review-sort","review-kind","review-action"])$("#"+id).onchange=changedFilter;
 $("#review-query").oninput=changedFilter;
 $("#review-refresh").onclick=()=>{ReviewUI.browseSet=null;loadReview();};
-$("#review-size").value=localStorage.getItem("kaponir-page-size")||"100";
+$("#review-size").value=pageSize("kaponir-page-size");
 $("#review-size").onchange=e=>{localStorage.setItem("kaponir-page-size",e.target.value);ReviewUI.offset=0;loadReview();};
 $("#review-select-page").onchange=event=>{
   if (ReviewUI.stale || !ReviewUI.data) return;
@@ -1778,7 +1808,10 @@ $("#review-select-page").onchange=event=>{
   const owners=explicitReviewMembership();
   for (const item of ReviewUI.data.items) updateReviewPick(item,event.target.checked,owners);
   if(ReviewUI.snapshot && !pickedCount())clearPicking();
-  renderReview();
+  refreshReviewChecks();renderReviewSelection();
 };
 $("#review-groups").onclick=e=>{if(ReviewUI.stale)return;ReviewUI.groups=!ReviewUI.groups;e.currentTarget.setAttribute("aria-pressed",String(ReviewUI.groups));renderReview();};
-TABS.review=loadReview;
+TABS.review=()=>{
+  for (const table of reviewTables) table.rows.refresh?.();
+  return loadReview({background:true});
+};

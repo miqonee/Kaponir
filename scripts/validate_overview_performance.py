@@ -311,6 +311,11 @@ def check_traffic(browser, lang, theme, screenshots):
         expect(slider).to_have_value("22")
         expect(page.locator(".masking-times .trend-readout")).to_contain_text("p95")
         previous = slider.element_handle()
+        # A poll with identical traffic preserves the actual focused element.
+        page.evaluate("loadDashboard()")
+        assert previous.evaluate("el => el === document.activeElement")
+        # A changed response still exercises focus restoration after a rebuild.
+        data["in_flight"] += 1
         page.locator("#overview-refresh").evaluate("el => el.click()")
         page.wait_for_function("el => !el.isConnected", arg=previous)
         expect(slider).to_be_focused()

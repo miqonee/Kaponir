@@ -3,6 +3,8 @@ mod automatic;
 pub(crate) use automatic::review_question;
 pub(crate) mod coverage;
 pub(crate) mod domains;
+mod index;
+pub(crate) use index::Cache;
 mod path_prefixes;
 pub(crate) mod paths;
 mod read_page;
@@ -160,8 +162,8 @@ fn model_proposal(item: &Value) -> Option<Value> {
     );
     Some(proposal)
 }
-pub(crate) fn active_rules(st: &crate::State) -> anyhow::Result<ActiveRules> {
-    ActiveRules::new(
+pub(crate) fn active_rules(st: &crate::State) -> anyhow::Result<std::sync::Arc<ActiveRules>> {
+    st.review_cache.rules(
         st.control
             .as_ref()
             .map(|ctl| ctl.rules())
@@ -170,41 +172,18 @@ pub(crate) fn active_rules(st: &crate::State) -> anyhow::Result<ActiveRules> {
     )
 }
 
-pub(crate) fn pending_count(st: &Shared, rules: &ActiveRules) -> anyhow::Result<usize> {
-    st.with_vault(|_, v| {
-        let mut values = learning::pending_values(v, rules, st.learning.snapshot().revision)?;
-        for row in v.journal(Some("open"), i64::MAX as usize)? {
-            let (context, span) =
-                coverage::detector_context(Some(row.count), &row.context, row.context_span);
-            if rules
-                .covering_finding(
-                    &row.value,
-                    context,
-                    span,
-                    row.category == "credential",
-                    &row.kind,
-                )
-                .is_none()
-                && rules
-                    .published_detector_type(
-                        &row.kind,
-                        &row.value,
-                        context,
-                        span,
-                        row.category == "credential",
-                    )
-                    .is_none()
-            {
-                values.insert(paths::pending_id(
-                    &row.kind,
-                    serde_json::from_value(json!(row.recommended_scope))
-                        .unwrap_or_else(|_| kaponir_core::s1::default_scope_for_kind(&row.kind)),
-                    &row.value,
-                ));
-            }
-        }
-        Ok(values.len())
-    })
+pub(crate) fn pending_count(
+    st: &Shared,
+    rules: &std::sync::Arc<ActiveRules>,
+) -> anyhow::Result<usize> {
+    Ok(index::catalog(st, rules, index::View::Count)?.pending)
+}
+
+pub(crate) fn learning_pending(
+    st: &Shared,
+    rules: &std::sync::Arc<ActiveRules>,
+) -> anyhow::Result<usize> {
+    Ok(index::catalog(st, rules, index::View::LearningCount)?.pending)
 }
 
 fn detector_item(row: &kaponir_vault::JournalRow) -> anyhow::Result<Value> {
@@ -507,21 +486,32 @@ pub(crate) fn items(st: &Shared) -> anyhow::Result<Vec<Value>> {
 /// Raw terminal detector decisions cannot return automatically. Only learning conflicts for an existing
 /// rule and raw pending entries can enter the queue; read every candidate needed for exact grouping.
 fn projection(st: &Shared, candidates_only: bool) -> anyhow::Result<Vec<Value>> {
-    let mut all = st.with_vault(|_, v| {
-        let mut rows = v
-            .journal(candidates_only.then_some("open"), i64::MAX as usize)?
-            .iter()
-            .map(detector_item)
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        rows.extend(
-            learning::review_entries(v, candidates_only)?
-                .into_iter()
-                .map(learning_item),
-        );
-        Ok(rows)
+    let rules = active_rules(st)?;
+    if candidates_only {
+        let mut rows = index::catalog(st, &rules, index::View::Queue)?.queue;
+        enrich(st, &mut rows, true, &rules)?;
+        return Ok(rows);
+    }
+    let (detectors, entries) = st.with_vault(|_, v| {
+        let mut entries = Vec::new();
+        for state in learning::ENTRY_STATES {
+            entries.extend(
+                v.app_records_recent(&format!("learning-entry-{state}"), i64::MAX as usize)?,
+            );
+        }
+        Ok((v.journal(None, i64::MAX as usize)?, entries))
     })?;
+    let mut all = detectors
+        .iter()
+        .map(detector_item)
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    for (_, bytes) in entries {
+        all.push(learning_item(serde_json::to_value(
+            serde_json::from_slice::<learning::Entry>(&bytes)?,
+        )?));
+    }
     if !all.is_empty() {
-        enrich(st, &mut all, candidates_only, &active_rules(st)?)?;
+        enrich(st, &mut all, false, &rules)?;
     }
     Ok(all)
 }
@@ -559,7 +549,7 @@ fn items_by_keys<'a>(
         }
         Ok(rows)
     })?;
-    enrich(st, &mut rows, true, &active_rules(st)?)?;
+    enrich(st, &mut rows, true, active_rules(st)?.as_ref())?;
     page_details(st, &mut rows)?;
     Ok(rows
         .into_iter()
@@ -829,7 +819,7 @@ async fn from_event(
             for entry in selected {
                 v.record(&entry)?;
                 if let Some(id) = v.journal_id(&entry.kind, &entry.value)? {
-                    let status = v.journal_states()?.get(&id).cloned();
+                    let status = v.journal_states_by_id(&[id])?.get(&id).cloned();
                     if status.as_deref() == Some("dismissed") {
                         v.set_journal_status(id, "open")?;
                     }
@@ -893,11 +883,18 @@ pub(crate) fn traffic_summary(st: &Shared) -> Value {
         .unwrap_or_default();
     let relations =
         crate::opencode::session_relations(traffic.events.iter().chain(&traffic.active));
+    let ids: BTreeSet<_> = traffic
+        .events
+        .iter()
+        .chain(&traffic.active)
+        .flat_map(|event| event.usage.review_ids.iter().copied())
+        .collect();
+    let ids: Vec<_> = ids.into_iter().collect();
     let mut snapshot = json!(traffic);
     snapshot["session_titles"] = json!(titles);
     snapshot["session_relations"] = json!(relations);
     let states = st
-        .with_vault(|_, v| Ok(v.journal_states()?))
+        .with_vault(|_, v| Ok(v.journal_states_by_id(&ids)?))
         .unwrap_or_default();
     for field in ["events", "active"] {
         if let Some(events) = snapshot[field].as_array_mut() {
@@ -918,12 +915,13 @@ pub(crate) fn event_detail(st: &Shared, mut event: crate::traffic::Event) -> Val
         .inspector
         .as_ref()
         .and_then(|insp| insp.question_background());
+    let ids = &event.usage.review_ids;
     let mut value = json!(event);
     if let Some(background) = background {
         value["question_background"] = json!(background);
     }
     let states = st
-        .with_vault(|_, v| Ok(v.journal_states()?))
+        .with_vault(|_, v| Ok(v.journal_states_by_id(ids)?))
         .unwrap_or_default();
     decorate_event(&mut value, &states);
     value
@@ -1491,6 +1489,12 @@ async fn list(
     Query(q): Query<Filters>,
 ) -> ResultJson {
     authorized(&st, &headers, true)?;
+    tokio::task::spawn_blocking(move || list_sync(st, q))
+        .await
+        .map_err(|e| internal(e.into()))?
+}
+
+fn list_sync(st: Shared, q: Filters) -> ResultJson {
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
     let read_page::Page {
         pending,
@@ -1661,6 +1665,12 @@ async fn selection(
     Json(q): Json<Filters>,
 ) -> ResultJson {
     authorized(&st, &headers, true)?;
+    tokio::task::spawn_blocking(move || selection_sync(st, q))
+        .await
+        .map_err(|e| internal(e.into()))?
+}
+
+fn selection_sync(st: Shared, q: Filters) -> ResultJson {
     let (_, items) = filtered(&st, &q).map_err(internal)?;
     let saved = SavedSelection::from_items(&items);
     let id = random_id().map_err(internal)?;
@@ -2065,27 +2075,11 @@ async fn jobs(
         }
         return Ok(Json(json!({"jobs":jobs,"total":jobs.len()})));
     }
-    let mut rows = st.with_vault(|_, v| {
-        let mut rows = Vec::new();
-        for kind in ["review-job-running","review-job-queued","review-job-failed","review-job-succeeded","review-job-cancelled","learning-job-meta"] {
-            for (_, bytes) in v.app_records_recent(kind, i64::MAX as usize)? {
-                let j: Value = serde_json::from_slice(&bytes)?;
-                let learning = kind == "learning-job-meta";
-                let mut row = json!({
-                    "family": if learning { "learning" } else { "review" }, "id":j["id"],"kind":j["kind"],
-                    "name":j["name"],"question":j["question"],"state":j["state"],"created":j["created"],"updated":j["updated"],
-                    "started":j["started"],"progress":j["progress"],"last_call":j["last_call"],"source":j["source"],"model":j["model"],"scenario":j["scenario"],
-                    "total":j["total"].as_u64().or_else(||j["targets"].as_array().map(|x|x.len() as u64)),
-                    "completed":j.get("processed").unwrap_or(&j["completed"]),"extracted":j["extracted"],
-                    "active":j["active"],"failed":j["failed"],"manual":j["manual"],"retryable":j["retryable"],"error":j["error"],
-                    "automatic":j["automatic"],"applied":j["applied"]
-                });
-                if learning { learning_job_source(&mut row, queue_wait); }
-                rows.push(row);
-            }
-        }
-        Ok(rows)
-    }).map_err(internal)?;
+    let local = st.clone();
+    let mut rows = tokio::task::spawn_blocking(move || index::jobs(&local, queue_wait))
+        .await
+        .map_err(|e| internal(e.into()))?
+        .map_err(internal)?;
     let worker = match crate::worker::forward(&st, "/workspace/jobs", None).await {
         Ok(result) if result["jobs"].is_array() => Some(result),
         Err(err) if err.message() == "worker unavailable" => None,
@@ -2097,11 +2091,6 @@ async fn jobs(
             .map(|w| &w["measurements"])
             .unwrap_or(&Value::Null),
     );
-    for row in &mut rows {
-        if let Some(live) = row["id"].as_str().and_then(|id| activity.get(id)) {
-            row["inference_activity"] = live.clone();
-        }
-    }
     if let Some(files) = worker.as_ref().and_then(|w| w["jobs"].as_array()) {
         for j in files {
             let download = j["kind"] == "download";
@@ -2148,6 +2137,16 @@ async fn jobs(
         };
         (rank, order)
     });
+    let offset = q.offset.unwrap_or_default();
+    let limit = q.limit.unwrap_or(100).clamp(1, 250);
+    index::hydrate_jobs(&st, &mut rows, offset, limit, queue_wait).map_err(internal)?;
+    for row in &mut rows {
+        if matches!(row["family"].as_str(), Some("learning" | "review"))
+            && let Some(live) = row["id"].as_str().and_then(|id| activity.get(id))
+        {
+            row["inference_activity"] = live.clone();
+        }
+    }
     let active = rows.iter().filter(|r| running(r)).count();
     let collecting = rows.iter().filter(|r| r["state"] == "collecting").count();
     let queued = rows.iter().filter(|r| r["state"] == "queued").count() + collecting;
@@ -2169,12 +2168,7 @@ async fn jobs(
         .map(|j| json!([j["id"], j["state"], j["completed"]]))
         .collect();
     let total = rows.len();
-    let offset = q.offset.unwrap_or_default();
-    let rows: Vec<_> = rows
-        .into_iter()
-        .skip(offset)
-        .take(q.limit.unwrap_or(100).clamp(1, 250))
-        .collect();
+    let rows: Vec<_> = rows.into_iter().skip(offset).take(limit).collect();
     Ok(Json(
         json!({"jobs":rows,"total":total,"active":active,"queued":queued,"collecting":collecting,"preview":preview,"model_activity":activity,"review_activity":review_activity,"api_active":st.api_slots.active(),"updated":now_ms(),"worker_online":worker.as_ref().and_then(|w|w["online"].as_bool())}),
     ))

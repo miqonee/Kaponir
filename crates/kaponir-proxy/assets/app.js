@@ -176,18 +176,46 @@ for (const button of [$('#access-settings'), $('#proxy-access')]) button.addEven
   catch (error) { fail(error); }
 });
 
-async function api(path, { method = 'GET', body, timeoutMs = 45000, withHeaders = false } = {}) {
+// Only explicitly registered navigation reads participate. Never cancel writes,
+// uploads, exports or jobs when the user leaves a screen.
+const panelReads = new Map();
+let writeVersion = 0;
+function cancelPanelRead(key) {
+  panelReads.get(key)?.controller.abort();
+  panelReads.delete(key);
+}
+function panelRead(path, key = path, shared = false) {
+  const prior = panelReads.get(key);
+  if (prior?.path === path && prior.version === writeVersion) return prior.promise;
+  cancelPanelRead(key);
+  const controller = new AbortController();
+  const entry = {path, controller, shared, version:writeVersion};
+  entry.promise = api(path, {signal:controller.signal}).finally(() => {
+    if (panelReads.get(key) === entry) panelReads.delete(key);
+  });
+  panelReads.set(key, entry);
+  return entry.promise;
+}
+
+async function api(path, { method = 'GET', body, timeoutMs = 45000, withHeaders = false, signal } = {}) {
   const headers = {};
   if (body !== undefined) headers['content-type'] = 'application/json';
   if (token) headers.authorization = 'Bearer ' + token;
-  const r = await fetch(path, { method, headers, signal: AbortSignal.timeout(timeoutMs), body: body === undefined ? undefined : JSON.stringify(body) });
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const combined = signal && AbortSignal.any ? AbortSignal.any([signal, timeout]) : timeout;
+  signal?.throwIfAborted();
+  const r = await fetch(path, { method, headers, signal:combined, body: body === undefined ? undefined : JSON.stringify(body) });
+  signal?.throwIfAborted();
   const availability = r.headers.get('x-kaponir-dataset-enabled');
   if (availability !== null && (availability === 'true') !== datasetAvailable) location.reload();
   if (r.status === 401) {
     await askToken();
-    return api(path, { method, body, timeoutMs, withHeaders });
+    return api(path, { method, body, timeoutMs, withHeaders, signal });
   }
   const data = await r.json().catch(() => null);
+  signal?.throwIfAborted();
+  timeout.throwIfAborted();
+  if (method !== 'GET' && r.ok) ++writeVersion;
   if (!r.ok) {
     const messageKey=(data && data.error && data.error.message) || `HTTP ${r.status}`;
     const error = new Error(tr(messageKey));
@@ -208,7 +236,7 @@ function toast(msg, err = false) {
   toast.timer = setTimeout(() => { t.hidden = true; }, err ? 6000 : 3000);
 }
 
-const fail = (e) => toast(e.message || String(e), true);
+const fail = (e) => { if (e.name !== 'AbortError') toast(e.message || String(e), true); };
 
 async function copy(text) {
   try {
@@ -240,7 +268,7 @@ function installedVersionLabel(version, official) {
 let infoRequest = 0;
 async function loadInfo() {
   const request = ++infoRequest;
-  const updated = await api('/api/v1/ui/info');
+  const updated = await panelRead('/api/v1/ui/info', 'info', true);
   if (request !== infoRequest) return;
   info = updated;
   if (typeof CommunityUpdates !== 'undefined') CommunityUpdates.start(info.version, info.official);
@@ -257,9 +285,11 @@ async function loadInfo() {
   $('#rules-new').disabled = !info.editable;
   $('#rules-export').disabled = !info.editable;
   if (typeof setConnected === 'function') setConnected(true);
+  if (!$('#tab-overview').hidden) $('#welcome-banner').hidden = info.provider_configured === true || wizard.complete;
+  if (!$('#tab-review').hidden && ReviewUI.data && !ReviewUI.stale && !ReviewUI.busy && initialInfo) renderReviewSelection();
 }
 
-const TABS = { mask: () => maskRulesDirty ? runMask() : null, restore: () => {}, review: () => Promise.all([loadJournal(), loadInfo()]), rules: () => loadRules(), discover: () => { renderDiscover(); loadSearchMethod(); }, metrics: () => loadMetrics() };
+const TABS = { mask: () => maskRulesDirty ? runMask() : null, restore: () => {}, review: () => Promise.all([loadJournal(), loadInfo()]), rules: () => loadRules(), discover: () => { renderDiscover(); return loadSearchMethod(); }, metrics: () => loadMetrics() };
 
 let closeDocuments;
 TABS.documents = async () => {
@@ -271,6 +301,74 @@ TABS.documents = async () => {
   });
 };
 
+// Reserve space synchronously. A short response never flashes a loader.
+function skeleton(shape = 'rows', count = 8) {
+  const block = h('div', {class:'skeleton skeleton-' + shape, 'aria-hidden':'true'});
+  for (let i=0; i<count; i++) block.append(h('div', {}, h('span'), h('span'), h('span')));
+  setTimeout(() => { if (block.isConnected) block.classList.add('visible'); }, 120);
+  return block;
+}
+
+const panelSlots = {
+  overview:[['summary-cards','cards',4], ['traffic-chart','chart',1], ['recent-events','rows',4]],
+  events:[['events-table']], jobs:[['jobs-content','jobs',5]],
+  metrics:[['metrics-content','rows',5], ['metrics-counters','rows',7]],
+  settings:[['workspace-models','form',5]], connect:[['connection-cards','form',6]],
+  worker:[['worker-jobs','jobs',3]], dataset:[['vault-dataset']],
+  proxy:[['stop-phrases-list','form',2]], 'image-lab':[['ocr-upload-limits','line',1]],
+  discover:[['d-launch-status','line',1]],
+};
+const panelFields = {analysis:'analysis-form', categorization:'categorization-form', ocr:'ocr-settings',
+  admin:'admin-module-label', proxy:'system-prompt', worker:'worker-state'};
+let panelGeneration = 0;
+async function loadPanel(name, route) {
+  const generation = ++panelGeneration;
+  const tab = $('#tab-' + name);
+  tab.querySelector('.panel-load-error')?.remove();
+  const fields = panelFields[name] && $('#' + panelFields[name]);
+  const slots = panelSlots[name] || [];
+  const reserved = [];
+  if (name === 'jobs' && route !== desk.jobRoute) {
+    $('#jobs-content').replaceChildren();
+    desk.jobSignature = null;
+  }
+  for (const [id,shape,count] of slots) {
+    const host = document.getElementById(id);
+    if (!host || host.childElementCount || host.textContent.trim()) continue;
+    const block = skeleton(shape, count);
+    reserved.push(block);
+    host.append(block);
+  }
+  if (fields && !fields.dataset.loaded && !fields.matches(':focus-within')) {
+    fields.classList.add('waiting-fields');
+    fields.inert = true;
+  }
+  tab.setAttribute('aria-busy','true');
+  try {
+    // Metrics and findings have independent endpoints. Editing controls need
+    // the initial capabilities before they can safely be enabled.
+    if (initialInfo && !['overview','events','review','jobs','metrics'].includes(name)) await initialInfo;
+    if (generation !== panelGeneration) return;
+    const data = await TABS[name]();
+    if (fields && generation === panelGeneration) fields.dataset.loaded = 'true';
+    return data;
+  } catch (error) {
+    if (error.name === 'AbortError' || generation !== panelGeneration) return;
+    tab.prepend(h('div', {class:'panel-load-error inline-notice',role:'status'},
+      error.message, h('button', {class:'text-button',onclick:() => showTab(route,false)},tr('Повторить'))));
+  } finally {
+    for (const block of reserved) block.remove();
+    if (generation === panelGeneration || tab.hidden) {
+      tab.setAttribute('aria-busy','false');
+      if (fields?.classList.contains('waiting-fields')) {
+        fields.classList.remove('waiting-fields');
+        fields.inert = false;
+      }
+    }
+  }
+}
+
+let activeRoute, initialInfo;
 function showTab(name, push = true) {
   if (name !== 'documents' && closeDocuments) { closeDocuments(); closeDocuments = null; }
   const route = name || 'overview';
@@ -282,13 +380,19 @@ function showTab(name, push = true) {
   if (!TABS[name]) name = 'overview';
   const nav = {mask:'lab',restore:'lab',discover:'lab','image-lab':'lab',analysis:'settings',worker:'settings',documents:'settings',ocr:'settings',categorization:'settings',proxy:'connect',metrics:'connect',setup:'rules'}[name] || name;
   const changed = $('#tab-' + name).hidden;
+  const destination = name === 'jobs' || name === 'kaponir-connect' ? route : name;
+  if (activeRoute !== destination) {
+    for (const [key, read] of panelReads) if (!read.shared) cancelPanelRead(key);
+    if (activeRoute === 'review') leaveReview();
+    activeRoute = destination;
+  }
   if (changed) for (const dialog of document.querySelectorAll('.inspector-dialog[open], .rules-dialog[open], #connect-dialog[open]')) dialog.close();
   for (const b of document.querySelectorAll('.tabs [data-tab]')) {
     if (b.dataset.tab === nav) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
   }
   for (const s of document.querySelectorAll('.tab')) s.hidden = s.id !== 'tab-' + name;
   hidePop();
-  const hash = '#' + (name === 'jobs' || name === 'kaponir-connect' ? route : name);
+  const hash = '#' + destination;
   if (location.hash !== hash) history[push ? 'pushState' : 'replaceState'](null, '', hash);
   if (typeof panelHeading === 'function') panelHeading(name, nav);
   if (typeof setSidebar === 'function' && (changed || push || !document.activeElement.closest('.sidebar-preferences'))) setSidebar(false);
@@ -299,7 +403,7 @@ function showTab(name, push = true) {
     window.scrollTo(0, 0);
     $('#page-title').focus({preventScroll:true});
   }
-  return Promise.resolve(TABS[name]()).catch(fail);
+  return loadPanel(name, destination);
 }
 
 let tabGroupCount = 0;
@@ -1068,13 +1172,13 @@ async function loadSearchMethod() {
   D.loadingMethod = true;
   showDocumentMethod();
   try {
-    const cfg = await api('/api/v1/ui/workspace/model');
+    const cfg = await panelRead('/api/v1/ui/workspace/model');
     if (request !== D.methodRequest) return;
     D.method = cfg;
     if (!D.overrideMethod) $('#d-mode').value = cfg.analysis_enabled && cfg.analysis ? 'background' : 'fast';
     $('#d-launch-status').replaceChildren();
   } catch (error) {
-    if (request !== D.methodRequest) return;
+    if (request !== D.methodRequest || error.name === 'AbortError') return;
     D.method = null;
     $('#d-mode').value = 'fast';
     $('#d-launch-status').replaceChildren(document.createTextNode(tr('Настройки модели недоступны. Доступен поиск детекторами.')), workButton('Повторить', loadSearchMethod));
@@ -1391,7 +1495,7 @@ rf.addEventListener('submit', async (event) => {
     }
     await afterRulesChanged();
     if (edit && !edit.finding && !edit.fromAudit && !$('#tab-rules').hidden && ruleSection === 'rules' && ruleScope === scope) {
-      const updated = document.getElementById('rule-' + scope + '-' + (edit.rule.id || 'index-' + edit.index));
+      const updated = revealRule(scope, edit.rule.id || 'index-' + edit.index, edit.index);
       if (document.activeElement === document.body) {
         (updated && !updated.hidden ? $('.rule-edit', updated) : $('#rules-query')).focus({preventScroll:true});
       }
@@ -1478,44 +1582,92 @@ function ruleSearchText(rule) {
   return [rule.id, rulePattern(rule)[1], rule.kind, rule.kind && kindLabel(rule.kind), rule.note]
     .filter(Boolean).join(' ').toLocaleLowerCase();
 }
+const rulesPage = {offset:0, items:[]};
+const rulesSize = $('#rules-size');
+rulesSize.value = pageSize('kaponir-rules-page-size');
+rulesSize.onchange = () => {
+  localStorage.setItem('kaponir-rules-page-size',rulesSize.value);
+  rulesPage.offset = 0;
+  renderRulesPage();
+};
+function renderRulesPage() {
+  const {items, set} = rulesPage;
+  const limit = Number(rulesSize.value);
+  const offset = rulesPage.offset = Math.min(rulesPage.offset,
+    Math.floor(Math.max(0,items.length-1) / limit) * limit);
+  const page = items.slice(offset, offset+limit);
+  const table = $('#rules-list table');
+  rulesPage.rows?.dispose();
+  const body = h('tbody', {dataset:{scope:set.scope}});
+  table.replaceChildren(table.tHead, body);
+  $('#rules-list .table-wrap').hidden = !items.length;
+  rulesPage.rows = pageRows(body, page.length, i => ruleRow(set, page[i].rule, page[i].index),
+    {columns:4, estimate:78, virtual:limit>100});
+  $('#rules-footer').hidden = !items.length;
+  $('#rules-prev').disabled = offset === 0;
+  $('#rules-next').disabled = offset+limit >= items.length;
+  $('#rules-range').textContent = tr("{{0}}–{{1}} из {{2}}",[offset+1,offset+page.length,items.length]);
+}
+function goRulesPage(step) {
+  rulesPage.offset += step * Number(rulesSize.value);
+  renderRulesPage();
+  const row = rulesPage.rows.reveal(0);
+  row?.querySelector('.rule-edit')?.focus({preventScroll:true});
+  row?.scrollIntoView({block:'center'});
+}
+$('#rules-prev').onclick = () => goRulesPage(-1);
+$('#rules-next').onclick = () => goRulesPage(1);
+
+function revealRule(scope, id, index) {
+  if (scope !== rulesPage.set?.scope) return;
+  const target = rulesPage.items.findIndex(entry =>
+    (index == null || entry.index === index) && (entry.rule.id || 'index-'+entry.index) === id);
+  if (target < 0) return;
+  const limit = Number(rulesSize.value);
+  const offset = Math.floor(target/limit)*limit;
+  if (rulesPage.offset !== offset) {
+    rulesPage.offset = offset;
+    renderRulesPage();
+  }
+  return rulesPage.rows.reveal(target-offset);
+}
+
 function filterRules() {
+  if (ruleSection !== 'rules' || !catalogSets.length) return;
   const query = $('#rules-query').value.trim().toLocaleLowerCase();
   const state = selectedRuleState().value;
   let count = 0, total = 0;
   const otherMatches = [];
-  const table = $('#rules-list table');
-  const showingRules = ruleSection === 'rules';
-  const bodies = Array.from(table.tBodies);
-  for (const body of bodies) body.hidden = body.dataset.scope !== ruleScope;
   for (const set of catalogSets) {
     const scope = set.scope;
     const rules = set.file.rule || [];
     let matches = 0;
-    if (showingRules && scope === ruleScope) {
-      let body = bodies.find(body => body.dataset.scope === scope);
-      if (!body || !set.revision ||
-          body.dataset.revision !== set.revision || body.dataset.language !== I18N.language) {
-        const rows = rules.map((rule, index) => ruleRow(set, rule, set.rule_indices[index]));
-        const next = h('tbody', {dataset:{scope, revision:set.revision || '', language:I18N.language}}, ...sortRuleRows(rows));
-        if (body) body.replaceWith(next); else table.append(next);
-        body = next;
+    if (scope === ruleScope || query) {
+      if (set.indexLanguage !== I18N.language) {
+        set.searchIndex = rules.map((rule,i) => ({rule, index:set.rule_indices[i], state:ruleState(rule),
+          text:ruleSearchText(rule), value:rulePattern(rule)[1]}));
+        set.indexLanguage = I18N.language;
       }
-      for (const row of body.rows) {
-        const hidden = (state !== 'all' && state !== row.dataset.state) || !row.dataset.ruleSearch.includes(query);
-        if (row.hidden !== hidden) row.hidden = hidden;
-        if (!hidden) matches++;
+      const filter = entry => (state === 'all' || state === entry.state) && entry.text.includes(query);
+      if (scope === ruleScope) {
+        const signature = JSON.stringify([scope, state, query, ruleSortAscending, I18N.language]);
+        if (rulesPage.set !== set || signature !== rulesPage.signature) {
+          const collator = new Intl.Collator(I18N.language, {numeric:true, sensitivity:'base'});
+          const items = set.searchIndex.filter(filter)
+            .sort((a,b) => collator.compare(a.value, b.value) * (ruleSortAscending ? 1 : -1));
+          if (signature !== rulesPage.signature) rulesPage.offset = 0;
+          Object.assign(rulesPage, {set,signature,items});
+          renderRulesPage();
+        }
+        count = matches = rulesPage.items.length;
+        total = rules.length;
+      } else {
+        matches = set.searchIndex.filter(filter).length;
+        if (matches) otherMatches.push([scope, matches]);
       }
-      count = matches;
-      total = rules.length;
-    } else if (showingRules && query) {
-      set.searchIndex ??= rules.map(rule => ({state:ruleState(rule), text:ruleSearchText(rule)}));
-      for (const entry of set.searchIndex) {
-        if ((state === 'all' || state === entry.state) && entry.text.includes(query)) matches++;
-      }
-      if (matches) otherMatches.push([scope, matches]);
     }
     const stats = $('#rules-scope input[value="' + scope + '"]').parentElement.querySelector('small');
-    stats.textContent = query && showingRules
+    stats.textContent = query
       ? tr("Совпадений · {{0}} из {{1}}", [number(matches), number(rules.length)])
       : tr("Правил {{0}} · доменов {{1}}", [number(rules.length), number(set.file.corp.domains.length + (set.file.corp.rule?.length || 0))]);
   }
@@ -1554,16 +1706,11 @@ $('#rules-query').addEventListener('input', () => {
 $('#rules-state').addEventListener('change', filterRules);
 
 let ruleSortAscending = true;
-function sortRuleRows(rows) {
-  const collator = new Intl.Collator(I18N.language, {numeric:true, sensitivity:'base'});
-  return rows.sort((a, b) => collator.compare(a.dataset.value, b.dataset.value) * (ruleSortAscending ? 1 : -1));
-}
 $('#rules-sort').onclick = () => {
   ruleSortAscending = !ruleSortAscending;
   $('#rules-sort').closest('th').setAttribute('aria-sort', ruleSortAscending ? 'ascending' : 'descending');
   $('#rules-sort-arrow').textContent = ruleSortAscending ? '↑' : '↓';
-  for (const group of $('#rules-list table').tBodies)
-    group.replaceChildren(...sortRuleRows(Array.from(group.rows)));
+  filterRules();
 };
 
 function downloadJson(text, name) {
@@ -1728,6 +1875,8 @@ async function loadRules() {
   const notice = $('#rules-notice');
   if (!info.editable) {
     catalogSets = [];
+    rulesPage.rows?.dispose();
+    Object.assign(rulesPage,{set:null, items:[], offset:0});
     table.replaceChildren(table.tHead);
     $('#rules-domains').replaceChildren();
     $('#rules-workspace').hidden = true;
@@ -1735,21 +1884,33 @@ async function loadRules() {
     notice.hidden = false;
     return;
   }
+  const list = $('#rules-list');
+  rulesPage.rows?.refresh?.();
+  const placeholder = !catalogSets.length && skeleton('rows', 10);
+  if (placeholder) {
+    $('#rules-workspace').hidden = false;
+    list.append(placeholder);
+  }
+  list.setAttribute('aria-busy','true');
   let sets;
   try {
-    sets = await api('/api/v1/ui/rules');
+    sets = await panelRead('/api/v1/ui/rules');
   } catch (error) {
-    if (request !== rulesLoad) return;
-    notice.textContent = error.message;
+    if (request !== rulesLoad || error.name === 'AbortError') return;
+    notice.replaceChildren(error.message, h('button',{class:'text-button',onclick:loadRules},tr('Повторить')));
     notice.hidden = false;
-    throw error;
+    return;
+  } finally {
+    if (placeholder) placeholder.remove();
+    if (request === rulesLoad) list.setAttribute('aria-busy','false');
   }
-  if (request !== rulesLoad) return;
+  if (request !== rulesLoad || $('#tab-rules').hidden || rulesView !== 'list') return;
   const groups = scopeInputs.map(input => {
     const scope = input.value;
     const set = sets.find(set => set.scope === scope) || {scope, file:{rule:[], corp:{domains:[]}}, rule_indices:[], domain_indices:[], domain_hosts:[]};
     input.parentElement.title = set.location || '';
-    return set;
+    const previous = catalogSets.find(group => group.scope === scope);
+    return set.revision && previous?.revision === set.revision ? previous : set;
   });
   catalogSets = groups;
   if (!groups.some(set => set.scope === ruleScope)) {
@@ -1958,9 +2119,11 @@ function packCard(pack, isPublic, expanded, editable) {
 async function loadPackCatalog() {
   const request = ++packsRequest;
   const status = $('#packs-status');
-  if (!$('#data-pack-list').childElementCount) status.textContent = tr('Загрузка…');
+  const placeholder = !$('#data-pack-list').childElementCount && skeleton('jobs',5);
+  if (placeholder) status.after(placeholder);
+  $('#rules-packs').setAttribute('aria-busy','true');
   try {
-    const data = await api('/api/v1/ui/rule-packs');
+    const data = await panelRead('/api/v1/ui/rule-packs');
     if (request !== packsRequest) return;
     for (const [list, packs, section, isPublic] of [
       [$('#public-pack-list'), data.public, $('#public-pack-section'), true],
@@ -1977,10 +2140,13 @@ async function loadPackCatalog() {
     }
     status.textContent = data.editable ? '' : tr('Этот сервер показывает загруженные пакеты в режиме просмотра.');
   } catch (error) {
-    if (request !== packsRequest) return;
+    if (request !== packsRequest || error.name === 'AbortError') return;
     status.textContent = error.message;
     for (const b of $('#rules-packs').querySelectorAll('[role=switch], [data-pack-extension]')) b.disabled = true;
     status.append(' ', h('button', {type:'button', class:'text-button', onclick:loadPackCatalog}, tr('Повторить')));
+  } finally {
+    if (placeholder) placeholder.remove();
+    if (request === packsRequest) $('#rules-packs').setAttribute('aria-busy','false');
   }
 }
 
@@ -2026,13 +2192,12 @@ function refreshFilePickers() {
 
 async function startApp() {
   refreshFilePickers();
-  try {
-    await loadInfo();
-  } catch (e) { fail(e); }
+  initialInfo = loadInfo().catch(fail).finally(() => { initialInfo = null; });
   const tab = location.hash.slice(1);
-  showTab(tab || 'overview', false);
+  const ready = showTab(tab || 'overview', false);
   renderAdhoc();
   renderMask();
+  await ready;
 }
 
 
@@ -2041,7 +2206,7 @@ async function loadMetrics() {
   const button = $('#metrics-refresh');
   button.disabled = true;
   try {
-    const m = await api('/api/v1/ui/metrics');
+    const m = await panelRead('/api/v1/ui/metrics');
     const e = m.engine;
     const rows = [[tr("Операция"), tr("Вызовы"), tr("Ошибки"), tr("Среднее время, мс"),
       ...["p50", "p95", "p99"].map(key => key + ", " + tr("мс"))]];
@@ -2073,6 +2238,7 @@ async function loadMetrics() {
       : h('div', { class: 'empty-state' }, icon('shield'), h('strong', {}, tr("Сбоев S1 с запуска сервера не зарегистрировано."))));
     $('#metrics-status').textContent = tr("Обновлено: {{0}}. Сервер работает {{1}} с.", [new Date().toLocaleTimeString(I18N.language), m.uptime_seconds]);
   } catch (e) {
+    if (e.name === 'AbortError') return;
     $('#metrics-status').textContent = tr("Не удалось обновить данные. Показанные ранее значения могут быть устаревшими.");
     throw e;
   } finally { button.disabled = false; }

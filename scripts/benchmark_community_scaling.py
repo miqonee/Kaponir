@@ -33,7 +33,7 @@ MIN_P95_SAMPLES = 40
 TRAFFIC_TIMEOUT = 30
 STREAMS = ("proxy", "jobs_poll")
 API_FIELDS = ("headers_ms", "body_ms")
-BROWSER_FIELDS = ("click_to_paint_ms", "click_to_api_end_ms", "api_ttfb_ms",
+BROWSER_FIELDS = ("feedback_ms", "click_to_paint_ms", "click_to_api_end_ms", "api_ttfb_ms",
                   "api_to_dom_ms", "api_to_paint_ms")
 REVIEW_ONLY_DESIGN = "descriptive_preflight_always_first_not_controlled"
 CACHE_FIELDS = ("hits", "misses", "bypassed", "measured_requests")
@@ -171,6 +171,45 @@ class Fixture:
         self.open, self.closed = self.total("pending"), self.total("history")
         if (self.open, self.closed) != (opened, closed):
             raise RuntimeError(f"fixture expected {opened}/{closed} but got {self.open}/{self.closed}")
+
+    def community(self, profile):
+        """Fixed mixed and regex-heavy histories, in a fresh disposable home."""
+        mixed = profile == "mixed-origin"
+        if mixed:
+            self.prepare(0, 2490)
+            for batch in range(10):
+                documents = [{"name": f"demo-{batch}-{i}.txt",
+                              "text": "\n".join(f"Цена: {j} USD" for j in range(412, 495))}
+                             for i in range(3)]
+                result, _ = call(self.port, "/api/v1/ui/discover", {"documents": documents, "remember": True})
+                if len(result["finding_keys"]) != 249:
+                    raise RuntimeError("unexpected document finding count")
+            selected, _ = call(self.port, REVIEW + "/selection", {"status": "pending"})
+            skipped, _ = call(self.port, REVIEW + "/skip", {"snapshot": selected["snapshot"]})
+            if skipped["skipped"] != 2490:
+                raise RuntimeError("document fixture could not be closed")
+        self.seed(2490 if mixed else 7470, "kpncoveredfixture")
+        self.seed(500, OPEN)
+        bundle, _ = call(self.port, "/api/v1/ui/config/export", {"include_secrets": False})
+        rules = [{"id": "synthetic-path", "kind": "PATH", "regex": "/srv/kpncoveredfixture[a-f0-9]+/config[.]toml"}]
+        rules.extend({"id": f"rule-demo-{i}", "regex": f"/srv/code-{i}/[a-z0-9]+", "kind": "PATH", "action": "mask"}
+                     for i in range(99 if mixed else 499))
+        if mixed:
+            rules.extend({"id": f"review-demo-{i}", "value": f"Km-demo-{i}", "kind": "PROJ", "action": "mask"}
+                         for i in range(900))
+        bundle["rules"]["personal"]["rule"] = rules
+        call(self.port, "/api/v1/ui/config/import", bundle)
+
+    def verify_refresh(self):
+        before, _ = review(self.port, "pending", 100)
+        self.seed(25, OPEN)
+        pinned, _ = review(self.port, "pending", 100, snapshot=before["snapshot"])
+        current, _ = review(self.port, "pending", 100)
+        if (before["total"], pinned["total"], pinned["pending"], current["total"]) != (500, 500, 525, 525):
+            raise RuntimeError("pending badge and pinned membership diverged")
+        if [row["key"] for row in pinned["items"]] != [row["key"] for row in before["items"]]:
+            raise RuntimeError("an insertion changed the pinned page")
+        return {"pinned": pinned["total"], "badge": pinned["pending"], "refreshed": current["total"]}
 
 
 class Mock(http.server.BaseHTTPRequestHandler):
@@ -442,7 +481,7 @@ CLICK = """async (selector) => {
   const list = document.querySelector("#review-list");
   performance.clearResourceTimings();
   return await new Promise((resolve, reject) => {
-    let busy = false, immediate;
+    let busy = false, immediate, feedback;
     const began = performance.now();
     const cutoff = setTimeout(() => { observer.disconnect(); reject(new Error("review did not finish")); }, 55000);
     const observer = new MutationObserver(records => {
@@ -457,7 +496,8 @@ CLICK = """async (selector) => {
           entry => entry.name.includes("/api/v1/ui/review?") && entry.startTime >= began);
         const resource = response.length === 1 ? response[0] : null;
         resolve({
-          immediate,
+          immediate, feedback_ms: feedback - began,
+          virtual: !!list.querySelector(".table-spacer"),
           rows: list.querySelectorAll(".finding-value").length,
           window_navigation: !!list.querySelector(".review-window button:not([disabled])"),
           empty: !!list.querySelector(".empty-state"),
@@ -473,6 +513,7 @@ CLICK = """async (selector) => {
     });
     observer.observe(list, {attributes:true, attributeOldValue:true, attributeFilter:["aria-busy"]});
     document.querySelector(selector).click();
+    requestAnimationFrame(() => { feedback = performance.now(); });
     immediate = {busy:list.getAttribute("aria-busy") === "true",
       list_children:list.children.length,
       previous_rows:list.querySelectorAll(".finding-value").length,
@@ -483,7 +524,8 @@ CLICK = """async (selector) => {
 
 
 def valid_browser_rows(observed, api_rows):
-    return observed["rows"] == api_rows or (0 < observed["rows"] < api_rows and observed["window_navigation"])
+    return observed["rows"] == api_rows or (0 < observed["rows"] < api_rows and (
+        observed["window_navigation"] or observed.get("scroll_verified", False)))
 
 
 def browser_measure(browser, port, status, limit, runs, expected, journal, window):
@@ -496,6 +538,7 @@ def browser_measure(browser, port, status, limit, runs, expected, journal, windo
         page = ctx.new_page()
         page.goto(base + "ui/#overview", wait_until="load")
         page.wait_for_function("() => performance.getEntriesByType('resource').some(x=>x.name.includes('/api/v1/ui/info'))")
+        page.evaluate("window.uiReady")
         options = page.locator("#review-size option").evaluate_all("(options) => options.map(option=>+option.value)")
         if limit not in options:
             return {"requested": limit, "supported": False, "offered": options,
@@ -519,6 +562,15 @@ def browser_measure(browser, port, status, limit, runs, expected, journal, windo
             if not setup:
                 verify_page(result, expected)
             meta = operation(query, result)
+            if row["virtual"] and meta["rows"]:
+                # Outside the timed interval: a partial DOM is only valid if a
+                # real document scroll reaches the last API row and returns.
+                page.evaluate("document.querySelector('#review-list').scrollIntoView({block:'end'})")
+                visible = "key => !!document.getElementById('finding-'+key)"
+                page.wait_for_function(visible, arg=result["items"][-1]["key"])
+                page.evaluate("window.scrollTo(0,0)")
+                page.wait_for_function(visible, arg=result["items"][0]["key"])
+                row["scroll_verified"] = True
             if row["error"] or not valid_browser_rows(row, meta["rows"]) or row["empty"] != (meta["rows"] == 0):
                 raise RuntimeError("browser did not render a valid fresh page")
             row.update(start_ms=start, end_ms=end, operation=meta,
@@ -633,6 +685,8 @@ def parse_args(argv=None):
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--chromium", type=Path, help="optional explicit Chromium executable")
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--profile", choices=["standard", "mixed-origin", "regex-heavy"], default="standard",
+                        help="Use a fixed 7470 handled + 500 open profile instead of sizes and empty-history")
     parser.add_argument("--sizes", type=separated_ints, default=[50, 500, 1500, 4200],
                         help="total rows of mixed fixtures (half handled); empty skips")
     parser.add_argument("--empty-history", type=int, default=4200, help="empty queue with this history size; 0 skips")
@@ -650,7 +704,7 @@ def parse_args(argv=None):
     parser.add_argument("--output", type=Path, help="write JSON report incrementally")
     args = parser.parse_args(argv)
     if (not args.binary.is_file() or args.runs < 2 or not args.limits or args.empty_history < 0
-            or args.context_bytes < 1 or not (args.sizes or args.empty_history)):
+            or args.context_bytes < 1 or not (args.sizes or args.empty_history or args.profile != "standard")):
         parser.error("need a binary, fixture, limits and at least two runs")
     if not (0 < args.traffic_seconds <= threading.TIMEOUT_MAX
             and 0 <= args.proxy_interval <= threading.TIMEOUT_MAX
@@ -702,20 +756,27 @@ def main():
                 fixture = Fixture(port)
                 for label, opened, closed, load in buckets:
                     print(f"seed {label}: {opened} open, {closed} handled", file=sys.stderr, flush=True)
-                    fixture.prepare(opened, closed)
+                    if args.profile == "standard":
+                        fixture.prepare(opened, closed)
+                    else:
+                        fixture.community(args.profile)
                     order = phase_order(load, args.load_order)
                     for index, phase in enumerate(order, 1):
                         result = report_case(args, browser, port, pid, mock, phase, opened, closed)
                         result.update(fixture=label, phase_index=index, phase_order=order)
+                        if args.profile != "standard" and index == len(order):
+                            result["refresh"] = fixture.verify_refresh()
                         report["cases"].append(result)
                         save()
                         print(json.dumps(result, separators=(",", ":"), allow_nan=False), flush=True)
 
-        if args.sizes:
+        if args.profile != "standard":
+            cases([(args.profile, 500, 7470, args.load != "off")])
+        elif args.sizes:
             cases([(f"mixed-{n}", n - n // 2, n // 2,
                    args.load == "all" or (args.load == "largest" and n == max(args.sizes)))
                    for n in sorted(args.sizes)])
-        if args.empty_history:
+        if args.profile == "standard" and args.empty_history:
             cases([(f"empty-pending-{args.empty_history}", 0, args.empty_history, args.load != "off")])
     invalid = any(not case["traffic"]["comparison"]["eligible"] for case in report["cases"] if "traffic" in case)
     report["status"] = "completed_with_ineligible_load_phases" if invalid else "completed"

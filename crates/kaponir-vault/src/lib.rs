@@ -402,6 +402,45 @@ impl SqliteVault {
         Ok(out)
     }
 
+    /// Rewrites, including state changes, get a fresh nonce in put_app_record.
+    /// Keep the same order as app_records_recent.
+    pub fn app_record_versions(&self, kind: &str) -> Result<Vec<(String, [u8; 12])>, VaultError> {
+        self.conn
+            .prepare_cached("SELECT id,nonce FROM app_records WHERE kind=?1 ORDER BY rowid DESC")
+            .map_err(db)?
+            .query_map([kind], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(db)?
+            .collect::<Result<_, _>>()
+            .map_err(db)
+    }
+
+    pub fn app_records_by_id(&self, ids: &[&str]) -> Result<Vec<(String, Vec<u8>)>, VaultError> {
+        let mut records = Vec::new();
+        for chunk in ids.chunks(256) {
+            let params = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut query = self
+                .conn
+                .prepare_cached(&format!(
+                    "SELECT id,kind,nonce,ct FROM app_records WHERE id IN ({params})"
+                ))
+                .map_err(db)?;
+            let mut rows = query.query(rusqlite::params_from_iter(chunk)).map_err(db)?;
+            while let Some(row) = rows.next().map_err(db)? {
+                let id: String = row.get(0).map_err(db)?;
+                let kind: String = row.get(1).map_err(db)?;
+                let data = self.unseal(
+                    &row.get::<_, Vec<u8>>(2).map_err(db)?,
+                    &row.get::<_, Vec<u8>>(3).map_err(db)?,
+                    format!("app:{kind}:{id}").as_bytes(),
+                )?;
+                records.push((id, data));
+            }
+        }
+        Ok(records)
+    }
+
     pub fn app_record_ids(&self, kind: &str) -> Result<Vec<String>, VaultError> {
         let mut stmt = self
             .conn
@@ -591,6 +630,40 @@ impl SqliteVault {
             .map_err(db)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(db)
+    }
+
+    /// The encrypted excerpt is rewritten on every observation, even when
+    /// last_seen has not advanced. Closed rows are tracked separately.
+    pub fn open_journal_versions(&self) -> Result<Vec<(i64, [u8; 12])>, VaultError> {
+        self.conn.prepare_cached("SELECT id,nonce FROM journal WHERE status='open' ORDER BY count DESC, last_seen DESC")
+            .map_err(db)?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(db)?
+            .collect::<Result<_, _>>()
+            .map_err(db)
+    }
+
+    pub fn journal_states_by_id(
+        &self,
+        ids: &[i64],
+    ) -> Result<std::collections::HashMap<i64, String>, VaultError> {
+        let mut states = std::collections::HashMap::new();
+        for chunk in ids.chunks(256) {
+            let params = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut query = self
+                .conn
+                .prepare_cached(&format!(
+                    "SELECT id,status FROM journal WHERE id IN ({params})"
+                ))
+                .map_err(db)?;
+            let mut rows = query.query(rusqlite::params_from_iter(chunk)).map_err(db)?;
+            while let Some(row) = rows.next().map_err(db)? {
+                states.insert(row.get(0).map_err(db)?, row.get(1).map_err(db)?);
+            }
+        }
+        Ok(states)
     }
 
     /// Fetch selected IDs only, and keep below SQLite's historical parameter limit.

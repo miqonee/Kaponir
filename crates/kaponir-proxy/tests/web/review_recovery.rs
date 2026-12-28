@@ -35,6 +35,92 @@ async fn serve_vault(v: SqliteVault) -> (Arc<State>, String) {
 }
 
 #[tokio::test]
+async fn cached_coverage_follows_rules_repeat_observations_and_status_changes() {
+    let mut v = SqliteVault::open_in_memory(&[8; 32]).unwrap();
+    let value = "RepeatedFixture";
+    let key = journal(&mut v, value, "open");
+    let id = key.strip_prefix("detector:").unwrap().parse().unwrap();
+    let (st, base) = serve_vault(v).await;
+    let check = |count: usize| {
+        let api = format!("{base}/api/v1/ui");
+        async move {
+            let (_, info) = call("GET", format!("{api}/info"), None).await;
+            let (_, queue) = call("GET", format!("{api}/review?status=pending"), None).await;
+            let (_, history) = call("GET", format!("{api}/review?status=history"), None).await;
+            assert_eq!(info["review_pending"], count);
+            assert_eq!(queue["total"], count);
+            assert_eq!(history["pending"], count);
+            assert_eq!(history["total"], 1 - count);
+        }
+    };
+    check(1).await;
+    let rule = json!({"scope":"team","rule":{"kind":"PROJ","regex":"example: (RepeatedFixture)"}});
+    assert_eq!(
+        call("POST", format!("{base}/api/v1/rules"), Some(rule))
+            .await
+            .0,
+        200
+    );
+    check(0).await;
+    // A second observation prevents a single excerpt from proving full coverage.
+    st.with_vault(|_, v| {
+        journal(v, value, "open");
+        Ok(())
+    })
+    .unwrap();
+    check(1).await;
+    for (status, count) in [("dismissed", 0), ("open", 1)] {
+        st.with_vault(|_, v| Ok(v.set_journal_status(id, status)?))
+            .unwrap();
+        check(count).await;
+    }
+    let literal = json!({"scope":"team","rule":{"kind":"PROJ","value":value}});
+    assert_eq!(
+        call("POST", format!("{base}/api/v1/rules"), Some(literal))
+            .await
+            .0,
+        200
+    );
+    check(0).await;
+    assert_eq!(
+        call("DELETE", format!("{base}/api/v1/rules/team/1"), None)
+            .await
+            .0,
+        200
+    );
+    check(1).await;
+}
+
+#[tokio::test]
+async fn warm_job_pages_and_summary_match_full_results() {
+    let (st, base) = serve_vault(SqliteVault::open_in_memory(&[9; 32]).unwrap()).await;
+    let api = format!("{base}/api/v1/ui");
+    st.with_vault(|_,v| {
+        for i in 0..12 {
+            let row = json!({"id":format!("id-{i}"), "state":"succeeded","name":format!("Run {i}"),"updated":i});
+            v.put_app_record(&format!("job:{i}"),"review-job-succeeded",&serde_json::to_vec(&row)?)?;
+        }
+        Ok(())
+    }).unwrap();
+    let url = format!("{api}/jobs?offset=6&limit=2&family=review");
+    let (_, first) = call("GET", url.clone(), None).await;
+    let (_, next) = call("GET", url.clone(), None).await;
+    assert_eq!(first["total"], 12);
+    assert_eq!(first["jobs"][0]["name"], "Run 5");
+    assert_eq!(next["jobs"], first["jobs"]);
+    assert_eq!(next["preview"], first["preview"]);
+    st.with_vault(|_, v| Ok(v.delete_app_record("job:5")?))
+        .unwrap();
+    let (_, refreshed) = call("GET", url, None).await;
+    assert_eq!(refreshed["jobs"][0]["name"], "Run 4");
+    let (_, full) = call("GET", format!("{api}/learning"), None).await;
+    let (_, summary) = call("GET", format!("{api}/learning?summary_only=true"), None).await;
+    assert_eq!(summary["summary"]["pending"], full["summary"]["pending"]);
+    assert!(full["entries"].is_array() && full["jobs"].is_array());
+    assert!(summary.get("entries").is_none() && summary.get("jobs").is_none());
+}
+
+#[tokio::test]
 async fn recent_history_has_the_same_page_and_pins_the_old_order() {
     let mut v = SqliteVault::open_in_memory(&[3; 32]).unwrap();
     for i in 0..1002 {

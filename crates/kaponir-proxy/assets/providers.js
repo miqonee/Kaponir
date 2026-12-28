@@ -9,9 +9,9 @@ function updateProviderDraftNote(){const note=$('#provider-draft-note');if(note)
 function chooseProvider(id){const current=providerProfile(),newKey=PROVIDERS.kind+':new';if(!id&&current&&!PROVIDERS.drafts[newKey])PROVIDERS.drafts[newKey]={...profileDraft(current),name:'',enabled:true,all_models:false,auto_models:true,pool:false,retry_on_429:false};PROVIDERS.active[PROVIDERS.kind]=id;PROVIDERS.result=null;PROVIDERS.removing=false;renderProviderConnection();}
 async function loadProviders(){
   if(!PROVIDERS.loaded){
-    $('#connection-cards').replaceChildren(h('p',{role:'status'},tr('Загрузка поставщиков…')));
-    try{const data=await api('/api/v1/ui/connections');PROVIDERS.connections=data.connections;for(const kind of ['openai','anthropic'])PROVIDERS.active[kind]=data.connections.find(p=>p.kind===kind)?.id||null;PROVIDERS.loaded=true;}
-    catch(error){$('#connection-cards').replaceChildren(h('div',{class:'panel connection-card'},h('p',{role:'alert'},error.message),h('button',{onclick:loadProviders},tr('Повторить'))));return;}
+    if (!$('#connection-cards .skeleton')) $('#connection-cards').replaceChildren(skeleton('form',6));
+    try{const data=await panelRead('/api/v1/ui/connections');PROVIDERS.connections=data.connections;for(const kind of ['openai','anthropic'])PROVIDERS.active[kind]=data.connections.find(p=>p.kind===kind)?.id||null;PROVIDERS.loaded=true;}
+    catch(error){if(error.name==='AbortError')return;$('#connection-cards').replaceChildren(h('div',{class:'panel connection-card'},h('p',{role:'alert'},error.message),h('button',{onclick:loadProviders},tr('Повторить'))));return;}
   }
   renderProviderConnection();
 }

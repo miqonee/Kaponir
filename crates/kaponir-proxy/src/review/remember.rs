@@ -553,7 +553,7 @@ pub(super) async fn resolve(
         st.reload_rules(ctl).map_err(internal)?;
         winner = piece
             .covering(
-                &super::active_rules(&st).map_err(internal)?,
+                super::active_rules(&st).map_err(internal)?.as_ref(),
                 protectable(&item),
             )
             .and_then(RuleRef::read)
