@@ -20,6 +20,7 @@ from kaponir_worker import Worker, configuration, handler, FILES, RUNTIME_SHA
 from validate_console import free_port, wait_for
 
 ROOT = Path(__file__).resolve().parent.parent
+PROMPTS = ROOT / 'crates/kaponir-proxy/src/learning/prompts'
 MODELS = ['minicpm5-2b', 'qwen3.5-2b', 'huihui-qwen3.5-2b-abliterated']
 DOCUMENTS = ['01-cost-estimate.md', '02-application.log', '08-public-reference.md']
 
@@ -34,7 +35,7 @@ def request(base, path, body=None, method=None):
 def review_cases(worker, model, include_kind=False):
     cases = json.loads((ROOT/'tests/fixtures/local-model-review.json').read_text())
     kinds = re.findall(r'"([A-Z_]+)"', (ROOT/'crates/kaponir-core/src/kinds.rs').read_text().split('pub const STANDARD:')[1].split('];')[0])
-    prompt = re.search(r'const PROMPT: &str = "([^"]+)";', (ROOT/'crates/kaponir-proxy/src/learning.rs').read_text()).group(1)
+    prompt = (PROMPTS / 'review.txt').read_text(encoding='utf-8')
     results = []
     for start in range(0, len(cases), 2):
         batch = cases[start:start+2]
