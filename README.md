@@ -122,9 +122,16 @@ or number. The [setup wizard](docs/CONNECT.md#мастер-подключени�
 through setup and can check local app settings when explicitly enabled.
 
 Open **Kaponir Connect** in the Community sidebar (`/ui/#kaponir-connect`).
+Use **Copy command** at the top. If your chat is not connected to Kaponir yet,
+choose an app manually below the command.
+
+For Chrome, send **`kpn install connect in Chrome`**. In the wizard click
+**Prepare for Chrome** and select where to keep the extension. Connect downloads,
+verifies and extracts the package. At `chrome://extensions`, enable Developer
+mode, click **Load unpacked** and select the prepared folder. The panel also
+offers ZIP files for manual installation in Chrome and Firefox.
 On older builds, get the same files from [Connect 0.5.0](https://github.com/miqonee/Kaponir/releases/tag/connect-v0.5.0).
-Choose Chrome or Firefox to download a ready-to-use ZIP and follow the browser
-steps. You confirm installation and site permissions in the browser. Direct
+You confirm installation and site permissions in the browser. Direct
 connections need no CLI. Your chosen Kaponir server receives the original text
 for masking. Provider login stays in the client.
 

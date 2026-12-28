@@ -53,7 +53,12 @@ impl Step {
 
     fn panel(&self, id: &str, origin: Option<&str>) -> String {
         let path = format!("/ui/#kaponir-connect/{id}");
-        let label = self.0.t("Открыть Kaponir Connect", "Open Kaponir Connect");
+        let label = if id == "chromium" {
+            self.0
+                .t("Открыть мастер для Chrome", "Open the Chrome wizard")
+        } else {
+            self.0.t("Открыть Kaponir Connect", "Open Kaponir Connect")
+        };
         match origin {
             Some(base) => format!("[{label}]({base}{path})"),
             None => format!("{label} · `{path}`"),
@@ -78,6 +83,11 @@ impl Step {
                     _ => None,
                 };
                 Some(match file {
+                    Some(file) if id == "chromium" => format!(
+                        "{} · [{}]({RELEASE}/{file})",
+                        self.0.t("автоподготовка", "guided setup"),
+                        self.0.t("ZIP вручную", "manual ZIP")
+                    ),
                     Some(file) => format!("[ZIP]({RELEASE}/{file})"),
                     None => self.state_hint(status, id).unwrap_or_default().into(),
                 })
@@ -257,18 +267,16 @@ impl Step {
         let mut help = self.0.t(LOCAL_RU, LOCAL_EN).to_owned();
         if selected == "chromium" {
             let archive = env!("KAPONIR_CONNECT_CHROMIUM_NAME");
-            let (label, steps) = if english {
-                (
-                    "Download Chrome / Chromium ZIP",
-                    "Extract the ZIP to a permanent folder. Open `chrome://extensions`, enable Developer mode, click “Load unpacked” and select that folder.",
-                )
-            } else {
-                (
-                    "Скачать ZIP для Chrome / Chromium",
-                    "Распакуйте ZIP в постоянную папку. В `chrome://extensions` включите режим разработчика, нажмите «Загрузить распакованное расширение» и выберите эту папку.",
-                )
-            };
-            help.push_str(&format!("[{label}]({RELEASE}/{archive})\n\n{steps}\n\n"));
+            let panel = self.panel(selected, origin);
+            let setup = self.0.chrome_setup();
+            let connect = self.0.t(
+                "Нажмите значок Connect → «Напрямую». Сверьте адрес, введите ключ только в расширении и разрешите нужные сайты. После перезапуска ключ нужно ввести снова. Проверьте маскирование на qa@example.org в поле Kaponir.",
+                "Click Connect → Direct. Verify the address, enter your key only in the extension and allow the sites you need. Re-enter the key after restarting. Test masking with qa@example.org in the Kaponir field.",
+            );
+            let manual = self.0.t("Скачать ZIP вручную", "Manual ZIP download");
+            return format!(
+                "{help}{panel}\n\n{setup}\n\n{connect}\n\n[{manual}]({RELEASE}/{archive})"
+            );
         }
         if selected == "firefox" {
             let archive = env!("KAPONIR_CONNECT_FIREFOX_NAME");
@@ -356,6 +364,21 @@ mod tests {
             assert_eq!(help.matches(".zip)").count(), 1);
             assert!(!help.contains("kpn setup"));
         }
+    }
+
+    #[test]
+    fn chrome_preparation_uses_only_a_trusted_origin_and_keeps_the_manual_route() {
+        let step = parse(
+            &serde_json::json!({"model":"m"}),
+            "кпн установи Коннект в Chrome",
+        )
+        .unwrap();
+        let text = step.browser("chromium", Some("http://127.0.0.1:8787"));
+        assert!(text.contains("](http://127.0.0.1:8787/ui/#kaponir-connect/chromium)"));
+        assert!(text.find("Подготовить для Chrome").unwrap() < text.find("Скачать ZIP").unwrap());
+        assert!(text.contains("chrome://extensions") && !text.contains("firefox"));
+        let remote = instructions("kpn install connect in Google Chrome").unwrap();
+        assert!(remote.contains("Prepare for Chrome") && !remote.contains("127.0.0.1"));
     }
 
     #[test]

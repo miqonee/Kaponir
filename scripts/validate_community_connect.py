@@ -10,6 +10,7 @@ deleted when the test ends. No provider, browser extension or real Codex needed.
 import argparse
 from contextlib import closing, contextmanager
 import hashlib
+import io
 from http.client import HTTPConnection
 import json
 import os
@@ -21,6 +22,7 @@ import socket
 import subprocess
 import tempfile
 import time
+import zipfile
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -161,7 +163,7 @@ def layout(page, token, screenshots, name=None):
     assert token not in text
     assert not any(word in text for word in ('undefined', 'null', 'false', '[object Object]'))
     overflow = page.evaluate("""() => [...document.querySelectorAll(
-        'html, #tab-kaponir-connect, .connect-layout, #connect-guide, #connect-dialog[open]'
+        'html, #tab-kaponir-connect, #connect-agent, .connect-command, .connect-layout, #connect-guide, #connect-dialog[open]'
     )].filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.id || el.tagName)""")
     assert not overflow, (page.url, page.viewport_size, overflow)
     if screenshots and name:
@@ -177,6 +179,24 @@ def action(page, selector, name):
     result = response.json()
     assert response.ok and result.get('probe') == 'ok', (name, response.status)
     assert result['installations']['codex'] == 'configured'
+
+
+def check_agent(page, origin, lang, client=None):
+    names = {'codex':'Codex', 'opencode':'OpenCode', 'chromium':'Chrome', 'firefox':'Firefox'}
+    command = 'кпн установи Коннект' if lang == 'ru' else 'kpn install connect'
+    if client:
+        command += (' в ' if lang == 'ru' else ' in ') + names[client]
+    agent = page.locator('#connect-agent')
+    prompt = agent.locator('code')
+    expect(prompt).to_have_text(command)
+    expect(prompt).to_be_in_viewport(ratio=1)
+    assert agent.bounding_box()['y'] < page.locator('.connect-layout').bounding_box()['y']
+    button = agent.get_by_role('button', name='Скопировать команду' if lang == 'ru' else 'Copy command')
+    expect(button).to_be_in_viewport(ratio=1)
+    page.context.grant_permissions(['clipboard-read', 'clipboard-write'], origin=origin)
+    button.click()
+    expect(page.locator('#toast')).to_contain_text('Скопировано' if lang == 'ru' else 'Copied')
+    assert page.evaluate('navigator.clipboard.readText()') == command
 
 
 def exercise(browser, origin, token, manifest, home, screenshots, configure):
@@ -222,9 +242,8 @@ def exercise(browser, origin, token, manifest, home, screenshots, configure):
                 expect(page.locator('#connect-example')).to_be_hidden()
                 expect(page.locator('#connect-apps')).to_be_hidden()
                 expect(menu.locator('button').first).to_contain_text('Codex')
-                expected = 'кпн установи Коннект' if lang == 'ru' else 'kpn install connect'
-                expect(page.locator('#connect-wizard-prompt')).to_have_text(expected)
                 layout(page, token, screenshots, f'{label}-{size}-setup')
+                check_agent(page, origin, lang)
                 menu.locator('[data-client=codex]').click()
                 expect(page).to_have_url(base + 'codex')
                 expect(page.locator('#connect-title')).to_be_focused()
@@ -234,8 +253,7 @@ def exercise(browser, origin, token, manifest, home, screenshots, configure):
                     elif page.url != base + client:
                         page.goto(base + client)
                     expect(page).to_have_url(base + client)
-                    prompt = 'кпн установи в ' if lang == 'ru' else 'kpn install '
-                    expect(page.locator('#connect-prompt')).to_have_text(prompt + client)
+                    check_agent(page, origin, lang, client)
                     if client in ('codex', 'opencode'):
                         command = f'kpn setup --client {client} --server {origin}' if fresh else f'kpn install {client}'
                         expect(page.locator('#connect-setup')).to_have_text(command)
@@ -290,6 +308,84 @@ def exercise(browser, origin, token, manifest, home, screenshots, configure):
     assert [a for a in actions if a['action'] == 'install'] == [{'action': 'install', 'client': 'codex'}]
 
 
+def check_chrome(page, origin, token, manifest, screenshots):
+    """Only substitute the native picker. Chromium does the rest in an isolated file system."""
+    app = origin + '/ui/#kaponir-connect/chromium'
+    archive = origin + DOWNLOAD + 'chromium'
+    command = 'кпн установи Коннект в Chrome'
+    with closing(HTTPConnection(origin.removeprefix('http://'), timeout=10)) as conn:
+        conn.request('POST', '/v1/chat/completions',
+                     body=json.dumps({'model':'test', 'messages':[{'role':'user','content':command}]}),
+                     headers={'Authorization':'Bearer ' + token, 'Content-Type':'application/json'})
+        text = json.loads(conn.getresponse().read())['choices'][0]['message']['content']
+    assert f']({app})' in text and 'Подготовить для Chrome' in text and token not in text
+    page.evaluate("""() => {
+        window.picks = 0;
+        window.showDirectoryPicker = async options => {
+          if (options.mode !== 'readwrite') throw Error('mode');
+          if (!window.picks++) throw new DOMException('Cancel', 'AbortError');
+          return navigator.storage.getDirectory();
+        };
+    }""")
+    page.goto(app)
+    root = page.locator('#connect-chrome')
+    prepare = root.get_by_role('button', name='Подготовить для Chrome')
+    expect(prepare).to_be_enabled()
+    assert page.evaluate('window.picks') == 0
+    prepare.click()
+    expect(root).to_have_attribute('data-state', 'cancelled')
+    page.route(archive, lambda route: route.fulfill(content_type='application/zip', body=b'not the release'))
+    prepare.click()
+    expect(root).to_have_attribute('data-state', 'failed')
+    assert page.evaluate('async () => (await (await navigator.storage.getDirectory()).keys().next()).done')
+    page.unroute(archive)
+    with page.expect_response(archive) as reply:
+        prepare.click()
+    expect(root).to_have_attribute('data-state', 'ready')
+    expect(root).to_contain_text('chrome://extensions')
+    expect(page.locator('#connect-download')).to_be_visible()
+    layout(page, token, screenshots, 'ru-chrome-ready')
+    actual = page.evaluate("""async version => {
+      const base = await navigator.storage.getDirectory();
+      const dir = await base.getDirectoryHandle('Kaponir-Connect-' + version);
+      const result = {};
+      async function visit(root, prefix) {
+        for await (const [name, handle] of root.entries()) {
+          if (handle.kind === 'directory') await visit(handle, prefix + name + '/');
+          else {
+            const bytes = await (await handle.getFile()).arrayBuffer();
+            const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+            result[prefix + name] = Array.from(hash, b => b.toString(16).padStart(2,'0')).join('');
+          }
+        }
+      }
+      await visit(dir, '');
+      window.testFile = await dir.getFileHandle('content.js');
+      return result;
+    }""", manifest['version'])
+    with zipfile.ZipFile(io.BytesIO(reply.value.body())) as bundle:
+        assert actual == {name: hashlib.sha256(bundle.read(name)).hexdigest() for name in bundle.namelist()}
+    for state in ['ready', 'conflict']:
+        page.goto(origin + '/ui/#kaponir-connect/firefox')
+        expect(root).to_have_count(0)
+        if state == 'conflict':
+            page.evaluate("""async () => {
+              const file = await window.testFile.createWritable();
+              await file.write('manual edit');
+              await file.close();
+            }""")
+        page.goto(app)
+        prepare.click()
+        expect(root).to_have_attribute('data-state', state)
+    assert page.evaluate('async () => (await window.testFile.getFile()).text()') == 'manual edit'
+    page.goto(origin + '/ui/#kaponir-connect/setup')
+    expect(root).to_have_count(0)
+    page.evaluate('window.showDirectoryPicker = undefined')
+    page.goto(app)
+    expect(root).to_have_attribute('data-state', 'unsupported')
+    expect(page.locator('#connect-download')).to_be_visible()
+
+
 def check_manual_mode(browser, origin, token, manifest, screenshots):
     """No local permission. Simulated snapshots are display-only and stay in the tab."""
     page = browser.new_page(locale='ru', viewport=DESKTOP, service_workers='block')
@@ -316,6 +412,8 @@ def check_manual_mode(browser, origin, token, manifest, screenshots):
     targets = page.locator('#connect-guide .connect-targets button')
     expect(targets).to_have_count(8)
     expect(page.locator('#connect-download')).to_have_count(0)
+    layout(page, token, screenshots, 'ru-first-visit')
+    check_agent(page, origin, 'ru')
     page.locator('.connect-targets [data-client=codex]').click()
     expect(page.locator('#connect-setup')).to_have_text(f'kpn setup --client codex --server {origin}')
     for client in ('opencode', 'dsh', 'claude', 'copilot', 'antigravity', 'codex'):
@@ -362,6 +460,7 @@ def check_manual_mode(browser, origin, token, manifest, screenshots):
     page.reload()
     expect(page.locator('#connect-count')).to_be_hidden()
     expect(page.locator('#connect-setup')).to_have_text(f'kpn setup --client codex --server {origin}')
+    check_chrome(page, origin, token, manifest, screenshots)
     assert not leaked and all(a == {'action':'status'} for a in actions)
     page.close()
 

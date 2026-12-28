@@ -14,6 +14,7 @@
   const dialog = $("#connect-dialog");
   const picker = $("#connect-example");
   const guide = $("#connect-guide");
+  let chromeTask, chromeReady = false;
   let selected;
   let packages, loadingPackages, local, snapshot, busy, problem, lastInstall;
   const isLocal = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
@@ -94,8 +95,8 @@
 
   function browserSteps(id) {
     const firefox = id === "firefox";
-    return [
-      step(tr("Добавьте расширение в {{0}}", [apps[id]]),
+    const steps = [
+      step(firefox ? tr("Добавьте расширение в {{0}}", [apps[id]]) : tr("Установка вручную из ZIP"),
         note(firefox ?
           tr("Скопируйте адрес ниже в новую вкладку. Нажмите «Загрузить временное дополнение» и выберите скачанный ZIP. Повторите после перезапуска Firefox.") :
           tr("Распакуйте ZIP в постоянную папку. Откройте адрес ниже, включите режим разработчика и нажмите «Загрузить распакованное расширение». Выберите папку с manifest.json.")),
@@ -107,6 +108,7 @@
       step(tr("Проверьте в чате"),
         note(tr("Обновите вкладку чата и отправьте qa@example.org из поля Kaponir. В чате должна появиться маска. Обычное поле сайта расширение не защищает.")))
     ];
+    return !firefox && chromeReady ? steps.slice(1) : steps;
   }
 
   function restart(id) {
@@ -192,17 +194,67 @@
     }
   }
 
-  function chatGuide(direct) {
-    return details(tr("Мастер подключения в чате"),
-      note(tr("Начните с этой команды в чате через Kaponir. Ответьте названием приложения или номером. Чтобы выйти, напишите «отмена».")),
-      snippet(I18N.language === "ru" ? "кпн установи Коннект" : "kpn install connect", "connect-wizard-prompt"),
-      direct && note(tr("Или сразу выберите приложение")),
-      direct && snippet(direct, "connect-prompt"),
-      note(tr("Команды обрабатывает Kaponir без вызова модели. API-ключ вводите только в мастере kpn или в расширении.")),
-      isLocal && details(tr("Как разрешить проверку компьютера из чата?"),
-        note(tr("Для прямого локального подключения перезапустите службу с обязательным токеном и установленным kpn. Пример для Linux и macOS")),
-        snippet('KAPONIR_LOCAL_CONNECT_CHAT=1 KAPONIR_LOCAL_CONNECT_CLI="$(command -v kpn)" kaponir serve --listen 127.0.0.1:8787'),
-        note(tr("Локальные клиенты с токеном смогут запросить состояние kpn и увидеть найденные приложения в истории чата. Установка подтверждается в панели или терминале."))));
+  // Keep the command and its focus independent of package downloads and local status.
+  function renderAgent(id) {
+    chromeTask?.close();
+    chromeTask = undefined;
+    chromeReady = false;
+    const chrome = id === "chromium";
+    const name = id === "chromium" ? "Chrome" : apps[id];
+    const prompt = id ? tr("кпн установи Коннект в {{0}}", [name]) : tr("кпн установи Коннект");
+    const action = button(tr("Скопировать команду"), async () => {
+      const ok = await copy(prompt).catch(() => false);
+      toast(ok ? tr("Скопировано. Вставьте команду в чат с агентом.") :
+        tr("Не удалось скопировать. Выделите текст вручную."), !ok);
+    }, {class:chrome ? "secondary" : "primary"}, "copy");
+    display($("#connect-agent"),
+      h("h2", {id:"connect-agent-title"}, icon("chat"), tr("Установка через агента")),
+      chrome && h("div", {id:"connect-chrome"}),
+      !chrome && h("p", {}, tr("Отправьте команду отдельным сообщением в чат, подключённый к Kaponir."),
+        " ", id ? tr("Мастер покажет шаги для {{0}}.", [name]) : tr("Мастер спросит, куда установить Connect.")),
+      chrome && note(tr("Команда для чата через Kaponir")),
+      h("div", {class:"connect-command"},
+        h("code", {id:id ? "connect-prompt" : "connect-wizard-prompt"}, prompt), action),
+      note(tr("Подтвердите установку на своём устройстве. Не отправляйте в чат ключи и коды.")));
+    if (chrome) loadChrome();
+  }
+
+  async function loadChrome() {
+    const host = $("#connect-chrome");
+    if (!host || !packages?.chromium || host.dataset.state) return;
+    host.dataset.state = "loading";
+    const message = h("p", {role:"status"});
+    const start = button(tr("Подготовить для Chrome"), () => chromeTask.start(),
+      {class:"primary", disabled:true}, "download");
+    display(host, message, start);
+    try {
+      const {chromeSetup} = await import("./connect-chrome.js");
+      if (!host.isConnected || panel.hidden) return;
+      chromeTask = chromeSetup({locale:I18N.language, version:packages.version,
+        url:"connect/download/chromium", sha256:packages.chromium.sha256}, state => {
+        host.dataset.state = state.state;
+        message.textContent = state.message;
+        start.disabled = state.busy;
+        start.hidden = state.done || state.state === "unsupported";
+        if (state.done) {
+          chromeReady = true;
+          host.append(snippet("chrome://extensions", "connect-browser-url"));
+          display($("#connect-agent"),
+            h("h2", {id:"connect-agent-title"}, icon("check"), tr("Файлы подготовлены")), host);
+          renderGuide();
+        }
+      });
+    } catch {
+      start.hidden = true;
+      message.textContent = tr("Мастер недоступен. Скачайте ZIP ниже.");
+    }
+  }
+
+  function localChatHelp() {
+    return isLocal && details(tr("Как разрешить проверку компьютера из чата?"),
+      note(tr("Для прямого локального подключения перезапустите службу с обязательным токеном и установленным kpn. Пример для Linux и macOS")),
+      snippet('KAPONIR_LOCAL_CONNECT_CHAT=1 KAPONIR_LOCAL_CONNECT_CLI="$(command -v kpn)" kaponir serve --listen 127.0.0.1:8787'),
+      note(tr("Локальные клиенты с токеном смогут запросить состояние kpn и увидеть найденные приложения в истории чата. Установка подтверждается в панели или терминале.")));
   }
 
   function renderSetup() {
@@ -210,19 +262,19 @@
     const found = id => !!profile && (profile.detected.includes(id) || !!profile.installations[id]);
     const choices = [...ids].sort((a, b) => Number(found(b)) - Number(found(a)));
     const info = busy ? tr("Подождите, kpn выполняет команду…") :
-      local?.available ? tr("Проверили kpn {{0}}. Выберите приложение, чтобы увидеть шаги установки.", [local.version]) :
-      snapshot ? tr("Снимок из kpn") :
-      tr("Выберите приложение. Если kpn уже установлен, можно добавить снимок из терминала в «Мои подключения».");
+      local?.available ? tr("Локальная проверка") + " · kpn " + local.version :
+      snapshot ? tr("Снимок из kpn") : null;
     display(guide,
-      h("div", {class:"connect-head"}, h("h2", {id:"connect-title"}, tr("Куда установить Connect?"))),
-      h("div", {class:"connect-result", role:"status"}, info),
+      h("div", {class:"connect-head"}, h("h2", {id:"connect-title"}, tr("Выбрать приложение вручную")),
+        info && h("span", {class:"connect-note", role:"status"}, info)),
       addressWarning(), problem && warning(problem),
       h("ul", {class:"connect-list connect-targets"}, choices.map(id => h("li", {},
         button([icon(browser(id) ? "browser" : "terminal"), h("strong", {}, apps[id]),
           h("span", {class:"connect-note"}, found(id) ? stateText(id, profile.installations[id]) :
+            id === "chromium" ? tr("Мастер установки или ZIP") :
             browser(id) ? tr("Расширение из ZIP") : tr("Команды для терминала")), icon("chevron")],
           () => choose(id), {dataset:{client:id}})))),
-      chatGuide());
+      localChatHelp());
   }
 
   function renderGuide() {
@@ -235,8 +287,9 @@
     const status = profile?.matched && profile.installations[id];
     const target = web ? tr("Веб-чат") : tr("Модель");
     const start = web ? tr("Поле Kaponir") : editor(id) ? apps[id] + " · Zed" : apps[id];
-    const download = h("a", {id:"connect-download", class:"primary", href:"connect/download/" + key, download:true},
-      icon("download"), web ? tr("Скачать ZIP") : tr("Скачать kpn"));
+    const chrome = id === "chromium";
+    const download = h("a", {id:"connect-download", class:chrome ? "secondary" : "primary", href:"connect/download/" + key, download:true},
+      icon("download"), chrome ? tr("Скачать ZIP вручную") : web ? tr("Скачать ZIP") : tr("Скачать kpn"));
     let action = download;
     if (!web && local?.available) {
       if (canInstall(id)) action = installButton(id, true);
@@ -245,7 +298,6 @@
       else action = button(tr("Обновить статус"), () => run("status"),
         {id:"connect-refresh", class:"secondary", disabled:!!busy}, "refresh");
     }
-    const chat = (I18N.language === "ru" ? "кпн установи в " : "kpn install ") + id;
     const manual = h("ol", {class:"connect-steps"},
       web ? browserSteps(id) : cliSteps(id, file, status));
     const showManual = !web && (canInstall(id) || status);
@@ -285,7 +337,7 @@
       h("div", {class:"connect-help"},
         details(tr("Где взять API-ключ?"),
           note(tr("Используйте токен входа в панель. Если ключа ещё нет, задайте KAPONIR_API_TOKEN в окружении службы или serve.api_token в config.toml и перезапустите Kaponir. Не отправляйте ключ в чат."))),
-        chatGuide(chat),
+        localChatHelp(),
         file && details("Connect " + packages.version + " · SHA-256",
           note(file.filename), snippet(file.sha256),
           action !== download && download,
@@ -416,7 +468,10 @@
     } catch { /* The download routes remain available independently. */ }
     finally {
       loadingPackages = false;
-      if (!panel.hidden) renderGuide();
+      if (!panel.hidden && selected) {
+        if (selected === "chromium") loadChrome();
+        renderGuide();
+      }
     }
   }
 
@@ -426,10 +481,14 @@
     if (isLocal && local?.available !== false && !busy) run("status");
   });
   dialog.addEventListener("close", () => dialog.replaceChildren());
+  new MutationObserver(() => {
+    if (panel.hidden) chromeTask?.close();
+  }).observe(panel, {attributes:true, attributeFilter:["hidden"]});
   TABS["kaponir-connect"] = () => {
     const id = location.hash.split("/")[1];
     selected = Object.hasOwn(apps, id) ? id : null;
     panel.classList.toggle("connect-wizard", !selected);
+    renderAgent(selected);
     if (selected) renderChooser();
     if (!packages) loadPackages();
     if (isLocal && local === undefined && !busy) run("status");
