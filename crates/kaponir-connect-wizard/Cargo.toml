@@ -1,0 +1,9 @@
+[package]
+name = "kaponir-connect-wizard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Stateless Kaponir Connect setup dialogue"
+
+[dependencies]
+serde_json = "1"
