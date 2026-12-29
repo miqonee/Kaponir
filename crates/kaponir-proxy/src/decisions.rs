@@ -53,7 +53,7 @@ fn digest(value: &impl Serialize) -> Result<String> {
 }
 
 /// Only one current decision can be rolled back. When replacing it, retain
-/// a proof of the last literal in its scope, including any generated suffix.
+/// one proof per retired rule ID in its scope, including generated suffixes.
 /// Old vaults already contain the current snapshot and need no migration.
 #[derive(Serialize, Deserialize)]
 struct LiteralOwner {
@@ -64,6 +64,25 @@ struct LiteralOwner {
 impl LiteralOwner {
     fn key(id: i64, scope: Scope) -> String {
         format!("review-owner:detector:{id}:{}", scope.as_str())
+    }
+
+    fn history(v: &SqliteVault, id: i64, scope: Scope) -> Result<Vec<Self>> {
+        match v.app_record(&Self::key(id, scope))? {
+            Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn archive(self, v: &SqliteVault, id: i64, scope: Scope) -> Result<()> {
+        let mut history = Self::history(v, id, scope)?;
+        history.retain(|entry| entry.rule_id != self.rule_id);
+        history.push(self);
+        v.put_app_record(
+            &Self::key(id, scope),
+            "review-owner",
+            &serde_json::to_vec(&history)?,
+        )?;
+        Ok(())
     }
 
     fn from_decision(decision: &Value) -> Result<Option<(Scope, Self)>> {
@@ -116,11 +135,7 @@ impl Update {
                 && let Some((scope, owner)) =
                     LiteralOwner::from_decision(&serde_json::from_slice(&previous)?)?
             {
-                v.put_app_record(
-                    &LiteralOwner::key(self.id, scope),
-                    "review-owner",
-                    &serde_json::to_vec(&owner)?,
-                )?;
+                owner.archive(v, self.id, scope)?;
             }
             v.put_app_record(&current, "review-decision", &serde_json::to_vec(decision)?)?;
             if self.automatic && decision["rule_id"].is_string() {

@@ -167,24 +167,26 @@ impl Journal<'_> {
             .map_err(RuleEditError::Internal)?
             .flatten()
             .filter(|(s, _)| *s == scope);
-        let owner = match current {
-            Some((_, owner)) => owner,
-            None => self
-                .vault(|v| {
-                    v.app_record(&LiteralOwner::key(row.id, scope))?
-                        .map(|bytes| {
-                            serde_json::from_slice::<LiteralOwner>(&bytes).map_err(Into::into)
-                        })
-                        .transpose()
-                })?
-                .ok_or_else(edited)?,
-        };
-        let previous = existing.get(owner.rule_id.as_str()).ok_or_else(edited)?;
-        if !previous.disabled
-            || previous.value.as_deref() != Some(&row.value)
-            || digest(previous).map_err(RuleEditError::Internal)? != owner.disabled_digest
-        {
-            return Err(edited());
+        let mut history = self.vault(|v| LiteralOwner::history(v, row.id, scope))?;
+        if let Some((_, owner)) = current {
+            history.push(owner);
+        }
+        let owner = history.last().ok_or_else(edited)?;
+        // A later suffix must not hide edits to a retained ancestor. Old
+        // generations that have been deleted are never recreated or claimed.
+        for saved in &history {
+            let Some(previous) = existing.get(saved.rule_id.as_str()) else {
+                if saved.rule_id == owner.rule_id {
+                    return Err(edited());
+                }
+                continue;
+            };
+            if !previous.disabled
+                || previous.value.as_deref() != Some(&row.value)
+                || digest(previous).map_err(RuleEditError::Internal)? != saved.disabled_digest
+            {
+                return Err(edited());
+            }
         }
         Ok(format!(
             "review-{}-{}",

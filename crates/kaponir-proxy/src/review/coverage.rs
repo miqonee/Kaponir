@@ -719,6 +719,49 @@ mod tests {
     }
 
     #[test]
+    fn detector_coverage_and_ui_agree_on_exact_missed_and_structural_occurrences() {
+        use kaponir_core::{Category, Vault, journal::JournalEntry, score::Verdict};
+        let rules = ActiveRules::new(vec![set(Scope::Team, vec![literal("monitor")])]).unwrap();
+        for (text, label) in [
+            ("inspect monitor", "matched"),
+            ("premonitoring", "unmatched"),
+            ("monitor@example.net", "structural"),
+        ] {
+            let at = text.find("monitor").unwrap();
+            let mut vault = kaponir_vault::SqliteVault::open_in_memory(&[42; 32]).unwrap();
+            vault
+                .record(&JournalEntry {
+                    kind: "USER".into(),
+                    category: Category::Identity,
+                    shape: "x".into(),
+                    value: "monitor".into(),
+                    recognizer: "fixture".into(),
+                    context: text.into(),
+                    context_span: Some([at, at + 7]),
+                    evidence: vec![],
+                    probability: 0.5,
+                    applied: Verdict::Uncertain,
+                })
+                .unwrap();
+            let row = vault.journal(Some("open"), 1).unwrap().pop().unwrap();
+            let mut item = crate::review::detector_item(&row).unwrap();
+            rules.project(&mut item);
+            match (label, rules.detector(&row)) {
+                ("matched", Coverage::Matched(rule)) => {
+                    assert_eq!(item["document_rule"], json!(rule))
+                }
+                ("unmatched", Coverage::Unmatched(rule)) => {
+                    assert_eq!(item["unmatched_rule"], json!(rule))
+                }
+                ("structural", Coverage::Structural) => {
+                    assert_eq!(item["structure"], "email_component")
+                }
+                _ => panic!("expected {label} for {text}"),
+            }
+        }
+    }
+
+    #[test]
     fn full_value_and_effective_scope_determine_coverage_across_origins() {
         let mask = literal("M.Fixture");
         let keep = Rule {

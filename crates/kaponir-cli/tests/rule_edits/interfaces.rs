@@ -519,9 +519,11 @@ async fn cross_scope_rollback_remembers_the_owner_after_restart() {
         let _ = server.await;
     }
     let file = home.rules_path(Scope::Team);
+    // Only the oldest rule was changed. A newer suffix in the same scope
+    // must not conceal a manual edit to the original disabled rule.
     let edited = fs::read_to_string(&file)
         .unwrap()
-        .replace("BirchFixture", "ManualFixture");
+        .replacen("BirchFixture", "ManualFixture", 1);
     fs::write(&file, &edited).unwrap();
     let (_, base, server) = fixture.serve().await;
     post(
