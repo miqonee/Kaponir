@@ -300,6 +300,7 @@ const Discovery = (() => {
 
   return Object.freeze({
     get busy() { return D.busy; },
+    get findingKeys() { return [...(D.report?.finding_keys || [])]; },
     showDiscoverView, renderDiscover, methodSummary, loadSearchMethod, analyzeProxySessions,
   });
 })();

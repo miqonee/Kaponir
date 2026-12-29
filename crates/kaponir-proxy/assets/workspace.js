@@ -648,7 +648,7 @@ $("#job-indicator").addEventListener("click", () => {
   if (!("showPopover" in HTMLElement.prototype)) showTab("jobs");
 });
 $("#discover-findings").onclick = async () => {
-  const keys = D.report?.finding_keys || [];
+  const keys = Discovery.findingKeys;
   if (!keys.length) return;
   const snap = await api("/api/v1/ui/review/selection", {
     method: "POST",
@@ -1438,7 +1438,9 @@ async function refreshWorkerReadings() {
 
 if (datasetAvailable) $("#discover-collect").onclick = async () => {
   try {
-    const receipt = await postOnce("/api/v1/ui/dataset/collect", { keys: D.report.finding_keys });
+    const keys = Discovery.findingKeys;
+    if (!keys.length) return;
+    const receipt = await postOnce("/api/v1/ui/dataset/collect", { keys });
     $("#d-source-summary").replaceChildren(
       h("strong", {}, tr("Добавлено {{0}} · уже были {{1}}", [receipt.added, receipt.existing])),
       workButton("Открыть добавленные примеры", () => {
