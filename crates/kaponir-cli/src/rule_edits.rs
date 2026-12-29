@@ -126,6 +126,33 @@ impl Home {
     }
 
     pub fn recover_decisions(&self, vault: &kaponir_vault::SqliteVault) -> Result<()> {
+        // Old profiles may contain rules created before ownership was recorded.
+        // Do this once, even when the previous journal has already expired.
+        const IMPORTED: &str = "journal:legacy-rule-ids:v1";
+        if vault.private_setting(IMPORTED)?.is_none()
+            && let Ok(sets) = self.load_rules()
+        {
+            let last = sets
+                .iter()
+                .flat_map(|s| {
+                    s.file
+                        .rules
+                        .iter()
+                        .map(|r| &r.id)
+                        .chain(s.file.corp.domain_rule_ids.values())
+                })
+                .filter_map(|id| {
+                    id.strip_prefix("review-")?
+                        .split('-')
+                        .next()?
+                        .parse::<i64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or_default();
+            vault.reserve_journal_ids_through(last)?;
+            vault.set_private_setting(IMPORTED, b"1")?;
+        }
         decisions::recover(vault, |scope| {
             RuleSet::file_revision(&self.scope_file(scope)?)
         })
