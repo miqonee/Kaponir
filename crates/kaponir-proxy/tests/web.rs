@@ -3,7 +3,7 @@
 
 use kaponir_core::rules::{Rule, RuleFile, ScopedRules};
 use kaponir_core::{Engine, Lexicon, Scope};
-use kaponir_proxy::{Control, ProxyConfig, RuleSet, State};
+use kaponir_proxy::{ProxyConfig, RuleSet, S1Settings, State};
 use kaponir_vault::SqliteVault;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -37,7 +37,7 @@ impl MemControl {
     }
 }
 
-impl Control for MemControl {
+impl kaponir_proxy::RuleReader for MemControl {
     fn rules(&self) -> anyhow::Result<Vec<RuleSet>> {
         Ok(self
             .scoped()
@@ -49,23 +49,22 @@ impl Control for MemControl {
             })
             .collect())
     }
+}
 
-    fn s1_settings(&self) -> anyhow::Result<kaponir_s1::Settings> {
-        Ok(self.s1.lock().unwrap().0.clone())
+impl kaponir_proxy::DecisionStore for MemControl {
+    fn prepare_decision<'a>(
+        &'a self,
+        scope: kaponir_core::Scope,
+        revision: Option<&'a str>,
+        change: kaponir_proxy::RuleChange<'a>,
+    ) -> Result<kaponir_proxy::decisions::Prepared<'a>, kaponir_proxy::RuleEditError> {
+        Ok(kaponir_proxy::decisions::Prepared::in_memory(
+            self, scope, revision, change,
+        ))
     }
+}
 
-    fn s1_local_model_available(&self) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-
-    fn set_s1(&self, settings: &kaponir_s1::Settings, key: Option<&str>) -> anyhow::Result<()> {
-        let mut settings = settings.clone();
-        settings.http.token = key.map(str::to_owned);
-        kaponir_s1::build(&settings, std::path::Path::new(""), &self.scoped())?;
-        *self.s1.lock().unwrap() = (settings, key.map(str::to_owned));
-        Ok(())
-    }
-
+impl kaponir_proxy::RuleEditor for MemControl {
     fn add_rule(&self, scope: Scope, rule: Rule) -> anyhow::Result<()> {
         kaponir_recognizers::RulesRecognizer::new(&[ScopedRules {
             scope,
@@ -77,14 +76,12 @@ impl Control for MemControl {
         self.file(scope, |f| f.rules.push(rule));
         Ok(())
     }
-
     fn remove_rule(&self, scope: Scope, index: usize) -> anyhow::Result<Rule> {
         self.file(scope, |f| {
             (index < f.rules.len()).then(|| f.rules.remove(index))
         })
         .ok_or_else(|| anyhow::anyhow!("no rule #{index}"))
     }
-
     fn set_rule_disabled(
         &self,
         scope: Scope,
@@ -104,7 +101,6 @@ impl Control for MemControl {
             Ok(())
         })
     }
-
     fn set_corp_domains(&self, scope: Scope, domains: &[String]) -> anyhow::Result<()> {
         self.file(scope, |f| {
             f.corp
@@ -114,7 +110,6 @@ impl Control for MemControl {
         });
         Ok(())
     }
-
     fn set_managed_domains(
         &self,
         scope: Scope,
@@ -124,12 +119,31 @@ impl Control for MemControl {
         self.file(scope, |f| f.corp = corp.clone());
         self.build_engine()
     }
-
     fn build_engine(&self) -> anyhow::Result<Engine> {
         let rules = self.scoped();
         let settings = self.s1_settings()?;
         let s1 = kaponir_s1::build(&settings, std::path::Path::new(""), &rules)?;
         Ok(engine(&rules, s1))
+    }
+}
+
+impl kaponir_proxy::PackManager for MemControl {}
+
+impl kaponir_proxy::SettingsTransfer for MemControl {}
+
+impl kaponir_proxy::S1Settings for MemControl {
+    fn s1_settings(&self) -> anyhow::Result<kaponir_s1::Settings> {
+        Ok(self.s1.lock().unwrap().0.clone())
+    }
+    fn s1_local_model_available(&self) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    fn set_s1(&self, settings: &kaponir_s1::Settings, key: Option<&str>) -> anyhow::Result<()> {
+        let mut settings = settings.clone();
+        settings.http.token = key.map(str::to_owned);
+        kaponir_s1::build(&settings, std::path::Path::new(""), &self.scoped())?;
+        *self.s1.lock().unwrap() = (settings, key.map(str::to_owned));
+        Ok(())
     }
 }
 
@@ -1567,6 +1581,58 @@ async fn assets_and_host_guard() {
             .unwrap()
             .starts_with("text/javascript")
     );
+
+    // Every screen must be included exactly once and before its consumers.
+    let app = js.text().await.unwrap();
+    let panel = reqwest::get(format!("{base}/ui/panel.js"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let screens: std::collections::BTreeMap<String, Vec<String>> =
+        serde_json::from_str(include_str!("../assets/screens.json")).unwrap();
+    for (name, served) in [("app", &app), ("panel", &panel)] {
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let expected: String = screens[name]
+            .iter()
+            .map(|file| std::fs::read_to_string(assets.join(file)).unwrap())
+            .collect();
+        assert!(
+            served == &expected,
+            "static and embedded {name} screens diverged"
+        );
+    }
+    for (script, markers) in [
+        (
+            app,
+            vec![
+                "const Discovery =",
+                "const RuleCatalog =",
+                "async function startApp(",
+            ],
+        ),
+        (
+            panel,
+            vec![
+                "window.openInspector =",
+                "function renderDashboard(",
+                "const RuleAudit =",
+                "const SetupWizard =",
+                "const systemPromptPath =",
+            ],
+        ),
+    ] {
+        let mut start = 0;
+        for marker in markers {
+            assert_eq!(script.matches(marker).count(), 1, "{marker}");
+            let offset = script.find(marker).unwrap();
+            assert!(offset >= start, "{marker}");
+            start = offset + marker.len();
+        }
+    }
 
     // Чужое имя хоста (DNS rebinding) без токена — отказ, даже для статики и прокси.
     let c = reqwest::Client::new();

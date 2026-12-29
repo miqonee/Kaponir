@@ -102,6 +102,33 @@ CREATE TABLE IF NOT EXISTS learning_question_deadlines (
 CREATE INDEX IF NOT EXISTS learning_questions_due ON learning_question_deadlines(deadline);
 CREATE TABLE IF NOT EXISTS finding_review_queue (finding_key TEXT PRIMARY KEY NOT NULL);
 BEGIN IMMEDIATE;
+-- Rule names, decisions and pending jobs can outlive a journal row. Keep
+-- a high-water mark without rewriting encrypted rows or changing existing IDs.
+CREATE TABLE IF NOT EXISTS journal_sequence (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1), last_id INTEGER NOT NULL
+);
+INSERT INTO journal_sequence(singleton, last_id)
+SELECT 1, max(
+    coalesce((SELECT max(id) FROM journal),0),
+    coalesce((SELECT max(CAST(substr(id,length('review-decision:detector:')+1) AS INTEGER))
+              FROM app_records WHERE id GLOB 'review-decision:detector:[0-9]*'),0),
+    coalesce((SELECT max(CAST(substr(id,length('review-owner:detector:')+1) AS INTEGER))
+              FROM app_records WHERE id GLOB 'review-owner:detector:[0-9]*'),0)
+) WHERE NOT EXISTS (SELECT 1 FROM journal_sequence);
+CREATE TRIGGER IF NOT EXISTS advance_journal_sequence AFTER INSERT ON journal
+BEGIN
+    UPDATE journal_sequence SET last_id=max(last_id,NEW.id) WHERE singleton=1;
+END;
+CREATE TRIGGER IF NOT EXISTS expire_journal_ownership AFTER DELETE ON journal
+BEGIN
+    DELETE FROM finding_review_queue WHERE finding_key='detector:' || OLD.id;
+    DELETE FROM app_records WHERE id IN (
+        'review-covered:detector:' || OLD.id, 'review-decision:detector:' || OLD.id, 'review-deferred:detector:' || OLD.id,
+        'review-owner:detector:' || OLD.id || ':global',
+        'review-owner:detector:' || OLD.id || ':team',
+        'review-owner:detector:' || OLD.id || ':personal'
+    );
+END;
 DROP TRIGGER IF EXISTS queue_new_journal_finding;
 CREATE TRIGGER IF NOT EXISTS queue_new_journal_finding_v2 AFTER INSERT ON journal
 WHEN NEW.category != 'credential'
@@ -564,6 +591,22 @@ impl SqliteVault {
         .transpose()
     }
 
+    /// One immediate write transaction. The guard rolls back on early return,
+    /// commit failure or unwind. Preserve the caller's typed application errors.
+    pub fn transaction<T, E: From<VaultError>>(
+        &self,
+        write: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(db)?;
+        let result = write()?;
+        tx.commit().map_err(db)?;
+        Ok(result)
+    }
+
     pub fn begin(&self) -> Result<(), VaultError> {
         self.conn.execute_batch("BEGIN IMMEDIATE").map_err(db)
     }
@@ -632,6 +675,58 @@ impl SqliteVault {
             .map_err(db)
     }
 
+    /// Rebuild the coverage index without reading any finding excerpts.
+    pub fn covered_journal_counts(&self) -> Result<Vec<(i64, i64)>, VaultError> {
+        self.conn
+            .prepare_cached("SELECT id,count FROM journal WHERE status IN ('masked','kept')")
+            .map_err(db)?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(db)?
+            .collect::<Result<_, _>>()
+            .map_err(db)
+    }
+
+    /// Version a group of encrypted links and their journal rows in one
+    /// SQLite snapshot. Each link key is prefix + decimal row ID. Both record
+    /// writers rotate the nonce even for a repeat in the same clock tick.
+    /// Stream metadata only, without collecting or decrypting excerpts.
+    pub fn journal_link_revision(
+        &self,
+        kind: &str,
+        prefix: &str,
+    ) -> Result<Option<[u8; 32]>, VaultError> {
+        let mut query = self
+            .conn
+            .prepare_cached(
+                "SELECT a.id,a.nonce,j.id,j.status,j.count,j.nonce FROM app_records AS a
+             LEFT JOIN journal AS j ON j.id=CAST(substr(a.id,length(?2)+1) AS INTEGER)
+             WHERE a.kind=?1 ORDER BY a.rowid",
+            )
+            .map_err(db)?;
+        let mut rows = query.query(params![kind, prefix]).map_err(db)?;
+        let mut hash = blake3::Hasher::new();
+        let mut any = false;
+        while let Some(row) = rows.next().map_err(db)? {
+            any = true;
+            let key = row.get::<_, String>(0).map_err(db)?;
+            hash.update(&(key.len() as u64).to_le_bytes());
+            hash.update(key.as_bytes());
+            hash.update(&row.get::<_, [u8; 12]>(1).map_err(db)?);
+            if let Some(id) = row.get::<_, Option<i64>>(2).map_err(db)? {
+                hash.update(&[1]);
+                hash.update(&id.to_le_bytes());
+                let status = row.get::<_, String>(3).map_err(db)?;
+                hash.update(&(status.len() as u64).to_le_bytes());
+                hash.update(status.as_bytes());
+                hash.update(&row.get::<_, i64>(4).map_err(db)?.to_le_bytes());
+                hash.update(&row.get::<_, [u8; 12]>(5).map_err(db)?);
+            } else {
+                hash.update(&[0]);
+            }
+        }
+        Ok(any.then(|| *hash.finalize().as_bytes()))
+    }
+
     /// Only read the journal metadata needed to invalidate compact history rows.
     pub fn journal_finding_versions(&self) -> Result<Vec<(i64, String, [u8; 12])>, VaultError> {
         self.conn
@@ -690,6 +785,18 @@ impl SqliteVault {
             )?);
         }
         Ok(rows)
+    }
+
+    /// Filter on public metadata before decrypting excerpts.
+    pub fn open_journal_by_shape(
+        &self,
+        shape: &str,
+        kind: Option<&str>,
+    ) -> Result<Vec<JournalRow>, VaultError> {
+        self.journal_rows(
+            "WHERE status = 'open' AND shape = ?1 AND (?2 IS NULL OR kind = ?2)",
+            params![shape, kind],
+        )
     }
 
     /// Fetch one finding for review without decrypting the entire journal.
@@ -808,6 +915,17 @@ impl SqliteVault {
             out.push(j);
         }
         Ok(out)
+    }
+
+    /// Include legacy rule IDs retained in TOML after a purge on an older release.
+    pub fn reserve_journal_ids_through(&self, id: i64) -> Result<(), VaultError> {
+        self.conn
+            .execute(
+                "UPDATE journal_sequence SET last_id=?1 WHERE singleton=1 AND last_id<?1",
+                [id],
+            )
+            .map_err(db)?;
+        Ok(())
     }
 
     pub fn set_journal_status(&self, id: i64, status: &str) -> Result<bool, VaultError> {
@@ -1353,8 +1471,8 @@ impl Vault for SqliteVault {
         let t = now();
         self.conn
             .execute(
-                "INSERT INTO journal (blind, kind, category, recognizer, shape, probability, applied, first_seen, last_seen, nonce, ct)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10)
+                "INSERT INTO journal (id, blind, kind, category, recognizer, shape, probability, applied, first_seen, last_seen, nonce, ct)
+                 VALUES ((SELECT last_id+1 FROM journal_sequence WHERE singleton=1), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10)
                  ON CONFLICT(blind) DO UPDATE SET count = count + 1, last_seen = ?8, probability = ?6,
                     applied = ?7, nonce = ?9, ct = ?10",
                 params![blind, e.kind, category, e.recognizer, e.shape, f64::from(e.probability), applied, t, nonce, ct],
@@ -1421,6 +1539,27 @@ mod tests {
         assert_eq!(visible["a"], "Новое название");
         vault.purge_sessions(0).unwrap();
         assert!(vault.session_titles(&["a", "b"]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn immediate_transaction_commits_or_rolls_back_every_record() {
+        let v = SqliteVault::open_in_memory(&[5; 32]).unwrap();
+        let change = |value: &[u8], fail: bool| -> Result<(), VaultError> {
+            v.transaction(|| {
+                v.put_app_record("test", "txn", value)?;
+                v.set_private_setting("txn", value)?;
+                if fail {
+                    return Err(VaultError::Other("stop".into()));
+                }
+                Ok(())
+            })
+        };
+        change(b"before", false).unwrap();
+        assert!(change(b"discard", true).is_err());
+        assert_eq!(v.private_setting("txn").unwrap().unwrap(), b"before");
+        assert_eq!(v.app_record("test").unwrap().unwrap(), b"before");
+        change(b"after", false).unwrap();
+        assert_eq!(v.app_record("test").unwrap().unwrap(), b"after");
     }
 
     #[test]
@@ -1602,6 +1741,45 @@ mod tests {
         assert_eq!(rows[0].context_span, Some([5, 9]));
         assert!(v.set_journal_status(rows[0].id, "resolved").unwrap());
         assert!(v.journal(Some("open"), 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn purge_does_not_recycle_numbers_or_retain_rollback_rights() {
+        let mut v = SqliteVault::open_in_memory(&[3; 32]).unwrap();
+        let mut e = JournalEntry {
+            kind: "PROJ".into(),
+            category: kaponir_core::Category::Infra,
+            recognizer: "fixture".into(),
+            value: "old".into(),
+            shape: "x".into(),
+            context: String::new(),
+            context_span: None,
+            probability: 0.6,
+            applied: kaponir_core::Verdict::Mask,
+            evidence: vec![],
+        };
+        v.record(&e).unwrap();
+        let old = v.journal_id("PROJ", "old").unwrap().unwrap();
+        v.queue_finding_review(&format!("detector:{old}")).unwrap();
+        let key = format!("review-owner:detector:{old}:team");
+        v.put_app_record(&key, "review-owner", b"[]").unwrap();
+        v.conn
+            .execute("UPDATE journal SET last_seen=0", [])
+            .unwrap();
+        assert_eq!(v.purge_journal(30 * 86400).unwrap(), 1);
+        assert!(v.app_record(&key).unwrap().is_none());
+        assert!(v.pending_finding_reviews(5).unwrap().is_empty());
+        e.value = "new".into();
+        v.record(&e).unwrap();
+        assert!(v.journal_id("PROJ", "new").unwrap().unwrap() > old);
+        // Simulate an upgrade with a higher, already purged ID in the old vault.
+        v.put_app_record("review-decision:detector:92", "review-decision", b"{}")
+            .unwrap();
+        v.conn.execute("DELETE FROM journal_sequence", []).unwrap();
+        v.conn.execute_batch(SCHEMA).unwrap();
+        e.value = "upgraded".into();
+        v.record(&e).unwrap();
+        assert_eq!(v.journal_id("PROJ", "upgraded").unwrap(), Some(93));
     }
 
     #[test]

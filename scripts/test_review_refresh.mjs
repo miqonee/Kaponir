@@ -152,7 +152,7 @@ test("the finding card distinguishes a reviewed type from an extraction guess", 
 });
 
 test("job and finding links load fresh traffic without painting hidden tabs or reopening cancelled sessions", async () => {
-  const panel = await readFile(new URL("../crates/kaponir-proxy/assets/panel.js", import.meta.url), "utf8");
+  const panel = await readFile(new URL("../crates/kaponir-proxy/assets/dashboard.js", import.meta.url), "utf8");
   const calls = [], opened = [];
   const ctx = {
     dashboard:null, dashboardRequest:0, trafficVersion:0, initialInfo:true,

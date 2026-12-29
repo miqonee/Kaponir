@@ -1,19 +1,91 @@
 //! Resolve a saved finding against the same literal, template and regex matcher as the proxy.
 use crate::RuleSet;
-use kaponir_core::rules::PublicPack;
 use kaponir_core::{
     AnalyzeCtx, Candidate, Engine, Input, Lexicon, Origin, Polarity, Recognizer, rules::ScopedRules,
 };
+use kaponir_core::{
+    Scope,
+    rules::{MatchType, PublicPack, RuleAction},
+};
 use kaponir_recognizers::RulesRecognizer;
+use kaponir_vault::JournalRow;
+use serde::Serialize;
+#[cfg(test)]
 use serde_json::{Value, json};
+
+/// An effective rule and its address. Serialize the existing descriptor only at
+/// the presentation boundary. Decisions depend on the typed action and scope.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct RuleMatch {
+    pub id: Option<String>,
+    pub scope: Scope,
+    pub action: RuleAction,
+    pub kind: String,
+    value: Option<String>,
+    #[serde(flatten)]
+    source: Source,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+enum Source {
+    Domain {
+        domain: String,
+    },
+    Pattern {
+        index: usize,
+        match_type: MatchType,
+        literal: bool,
+        path_prefix: Option<String>,
+    },
+}
+
+impl RuleMatch {
+    fn path_prefix(&self) -> Option<&str> {
+        match &self.source {
+            Source::Pattern { path_prefix, .. } => path_prefix.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) enum Coverage<'a> {
+    None,
+    Matched(&'a RuleMatch),
+    Unmatched(&'a RuleMatch),
+    Published(PublicPack),
+    Structural(Structure),
+}
+
+pub(crate) enum Structure {
+    Tokenized,
+    Component(std::ops::Range<usize>),
+}
+
+/// Shared by the journal, learning and the projection of a finding in Review.
+/// Counts greater than one mean the last excerpt cannot stand for every occurrence.
+#[derive(Clone, Copy)]
+pub(crate) enum SourceKind {
+    Detector(Option<i64>),
+    Learning,
+}
+
+pub(crate) struct Occurrence<'a> {
+    pub value: &'a str,
+    pub kind: &'a str,
+    pub text: &'a str,
+    pub span: Option<[usize; 2]>,
+    pub protected: bool,
+    pub source: SourceKind,
+}
 
 pub(crate) struct ActiveRules {
     codec: kaponir_core::TokenCodec,
     effect_dist_paths: bool,
     public_files: std::collections::HashMap<&'static str, PublicPack>,
-    domains: std::collections::HashMap<String, Value>,
+    domains: std::collections::HashMap<String, RuleMatch>,
     matcher: RulesRecognizer,
-    rules: Vec<Value>,
+    rules: Vec<RuleMatch>,
 }
 
 fn matching_text<'a>(
@@ -37,7 +109,7 @@ fn matching_text<'a>(
 }
 
 /// A journal row aggregates by kind and value and keeps only its latest excerpt.
-pub(super) fn detector_context(
+pub(crate) fn detector_context(
     count: Option<i64>,
     text: &str,
     span: Option<[usize; 2]>,
@@ -71,10 +143,16 @@ impl ActiveRules {
         for set in sets {
             for name in &set.file.corp.domains {
                 let domain = name.trim_matches('.').to_ascii_lowercase();
-                domains.entry(domain.clone()).or_insert_with(|| json!({
-                    "domain":name, "value":name, "kind":"DOM", "action":"mask", "scope":set.scope,
-                    "id":set.file.corp.domain_rule_ids.get(&domain)
-                }));
+                domains.entry(domain.clone()).or_insert_with(|| RuleMatch {
+                    id: set.file.corp.domain_rule_ids.get(&domain).cloned(),
+                    value: Some(name.clone()),
+                    kind: "DOM".into(),
+                    action: RuleAction::Mask,
+                    scope: set.scope,
+                    source: Source::Domain {
+                        domain: name.clone(),
+                    },
+                });
             }
             for (index, rule) in set
                 .file
@@ -83,12 +161,19 @@ impl ActiveRules {
                 .enumerate()
                 .filter(|(_, r)| !r.disabled)
             {
-                let descriptor = json!({
-                    "id": rule.id, "scope": set.scope, "index": index,
-                    "action": rule.action, "kind": rule.kind, "match_type": rule.match_type,
-                    "literal": rule.value.is_some() && rule.match_type==kaponir_core::rules::MatchType::Literal,
-                    "path_prefix": rule.directory_prefix(set.scope), "value": rule.value
-                });
+                let descriptor = RuleMatch {
+                    id: Some(rule.id.clone()),
+                    scope: set.scope,
+                    action: rule.action,
+                    kind: rule.kind.clone(),
+                    value: rule.value.clone(),
+                    source: Source::Pattern {
+                        index,
+                        match_type: rule.match_type,
+                        literal: rule.value.is_some() && rule.match_type == MatchType::Literal,
+                        path_prefix: rule.directory_prefix(set.scope).map(str::to_owned),
+                    },
+                };
                 if let Some(host) = rule.domain_host() {
                     domains
                         .entry(host.to_ascii_lowercase())
@@ -117,11 +202,11 @@ impl ActiveRules {
         context: &str,
         span: Option<[usize; 2]>,
         protected: bool,
-    ) -> Option<&Value> {
+    ) -> Option<&RuleMatch> {
         self.covering_finding(value, context, span, protected, "")
     }
 
-    fn rule_for(&self, candidate: &Candidate) -> Option<&Value> {
+    fn rule_for(&self, candidate: &Candidate) -> Option<&RuleMatch> {
         match &candidate.origin {
             Origin::Rule { id, .. } => self.rules.get(id.parse::<usize>().ok()?),
             _ => None,
@@ -147,7 +232,13 @@ impl ActiveRules {
         candidates.retain(|c| {
             (has_excerpt
                 || self.rule_for(c).is_some_and(|r| {
-                    r["literal"] == true || (kind == "PATH" && r["path_prefix"].is_string())
+                    matches!(r.source, Source::Pattern { literal: true, .. })
+                        // An exact mailbox selector covers the whole stored
+                        // address without relying on the latest excerpt.
+                        || (matches!(r.source, Source::Pattern { match_type: MatchType::Email, .. })
+                            && r.value.as_deref().is_some_and(|v| !v.starts_with('@'))
+                            && c.start == 0 && c.end == text.len())
+                        || (kind == "PATH" && r.path_prefix().is_some())
                 }))
                 && (c.polarity != Polarity::Keep || !protected || c.origin.is_enforced())
         });
@@ -161,7 +252,7 @@ impl ActiveRules {
         span: Option<[usize; 2]>,
         protected: bool,
         kind: &str,
-    ) -> Option<&Value> {
+    ) -> Option<&RuleMatch> {
         self.covering_pattern(value, context, span, protected, kind)
             .or_else(|| {
                 if kind != "DOM" || protected || self.domains.is_empty() {
@@ -186,7 +277,7 @@ impl ActiveRules {
         span: Option<[usize; 2]>,
         protected: bool,
         kind: &str,
-    ) -> Option<&Value> {
+    ) -> Option<&RuleMatch> {
         if self.rules.is_empty() || value.is_empty() {
             return None;
         }
@@ -203,7 +294,7 @@ impl ActiveRules {
                     let rule = self.rule_for(mask)?;
                     let directory = kind == "PATH"
                         && mask.start == start
-                        && rule["path_prefix"].as_str().is_some_and(|p| {
+                        && rule.path_prefix().is_some_and(|p| {
                             super::path_prefixes::directories(value).contains(&p)
                                 && mask.end == start + p.len() - 1
                                 && mask.end < end
@@ -229,18 +320,15 @@ impl ActiveRules {
     }
 
     // An existing rule is a conflict only if the proposed directory matched before precedence.
-    pub(super) fn directory_conflict(
-        &self,
-        item: &Value,
+    pub(crate) fn directory_blocker<'a>(
+        &'a self,
+        value: &'a str,
+        context: &'a str,
+        span: Option<[usize; 2]>,
         directory_id: &str,
         prefix: &str,
-    ) -> Option<Value> {
-        let value = item["value"].as_str()?;
-        let (text, recorded, has_excerpt) = matching_text(
-            value,
-            item["context"].as_str().unwrap_or_default(),
-            serde_json::from_value(item["context_span"].clone()).ok(),
-        );
+    ) -> Option<(&'a RuleMatch, &'a str)> {
+        let (text, recorded, has_excerpt) = matching_text(value, context, span);
         let candidates = self.candidates(text, has_excerpt, false, "PATH");
         let effective = Engine::resolve_rule_matches(candidates.clone());
         let starts = recorded
@@ -251,9 +339,9 @@ impl ActiveRules {
             let proposed = candidates.iter().find(|c| {
                 c.start == start
                     && c.end == end
-                    && self
-                        .rule_for(c)
-                        .is_some_and(|r| r["id"] == directory_id && r["path_prefix"] == prefix)
+                    && self.rule_for(c).is_some_and(|r| {
+                        r.id.as_deref() == Some(directory_id) && r.path_prefix() == Some(prefix)
+                    })
             })?;
             if effective
                 .iter()
@@ -274,16 +362,17 @@ impl ActiveRules {
                     }
                 })
                 .max_by_key(|c| (c.polarity == Polarity::Keep, c.origin.rank(), c.len()))?;
-            return Some(json!({
-                "rule":self.rule_for(blocker)?, "matched":text.get(blocker.start..blocker.end)?
-            }));
+            return Some((
+                self.rule_for(blocker)?,
+                text.get(blocker.start..blocker.end)?,
+            ));
         }
         None
     }
 
     // The draft excerpt can be truncated. Require the complete filename, a
     // following delimiter, and a verified UTF-8 range pointing to its stem.
-    pub(super) fn published_detector_type(
+    pub(crate) fn published_detector_type(
         &self,
         kind: &str,
         value: &str,
@@ -357,100 +446,90 @@ impl ActiveRules {
         self.codec.prefix()
     }
 
-    // A projectable row still has its original identity and immutable source.
-    // Aggregated journal excerpts and ambiguous legacy anchors cannot prove
-    // that every occurrence was part of the same address.
-    fn structural_target(&self, item: &mut Value) {
+    fn structure(
+        &self,
+        value: &str,
+        text: &str,
+        span: Option<[usize; 2]>,
+        kind: &str,
+        window: usize,
+    ) -> Option<Structure> {
         use kaponir_core::mail::{Field, Target};
-        if !matches!(item["state"].as_str(), Some("open" | "pending"))
-            || item["protected"] == true
-            || !item["review_evidence"].is_null()
-            || item["origin"] == "detector" && item["count"] != 1
-        {
-            return;
-        }
-        let text = item["context"]
-            .as_str()
-            .or(item["quote"].as_str())
-            .unwrap_or_default();
-        let kind = item["kind"].as_str().unwrap_or_default();
-        let value = item["value"].as_str().unwrap_or_default();
-        let Ok([a, b]) = serde_json::from_value::<[usize; 2]>(item["context_span"].clone()) else {
-            return;
-        };
+        let [a, b] = span?;
         if text.get(a..b) != Some(value) {
-            return;
+            return None;
         }
         match Field::new(text, &self.codec).target(a, b, kind) {
-            Target::Tokenized => {
-                item["state"] = json!("covered");
-                item["structure"] = json!("tokenized");
-            }
+            Target::Tokenized => Some(Structure::Tokenized),
             Target::Email(range) if range.start != a || range.end != b || kind != "EMAIL" => {
                 // A clipped preview must not broaden a disposition to a different address.
-                let window = if item["origin"] == "detector" { 60 } else { 96 };
                 if (range.start == 0 && a >= window)
                     || (range.end == text.len() && text.len() - b >= window.saturating_sub(3))
                 {
-                    return;
+                    return None;
                 }
-                let address = text[range.clone()].to_owned();
-                item["original_component"] = json!({"value":item["value"],"kind":item["kind"],"context_span":item["context_span"]});
-                item["structure"] = json!("email_component");
-                item["value"] = json!(address);
-                item["kind"] = json!("EMAIL");
-                item["scope"] = json!(kaponir_core::s1::default_scope_for_kind("EMAIL"));
-                item["context_span"] = json!([range.start, range.end]);
+                Some(Structure::Component(range))
             }
-            _ => {}
+            _ => None,
         }
     }
 
-    pub(crate) fn project(&self, item: &mut Value) {
-        self.structural_target(item);
-        if item["structure"] == "tokenized" {
-            return;
-        }
-        let previous_conflict = item["state"] == "conflict" && item["reason"] == "existing_rule";
-        let protected = item["protected"] == true || item["kind"] == "SECRET";
-        let value = item["value"].as_str().unwrap_or_default();
-        let kind = item["kind"].as_str().unwrap_or_default();
-        let mut text = item["context"]
-            .as_str()
-            .or(item["quote"].as_str())
-            .unwrap_or_default();
-        let mut span = serde_json::from_value(item["context_span"].clone()).ok();
-        if item["origin"] == "detector" {
-            (text, span) = detector_context(item["count"].as_i64(), text, span);
-        }
-        let rule = self.covering_finding(value, text, span, protected, kind);
-        if let Some(rule) = rule {
-            item["document_rule"] = rule.clone();
-            if previous_conflict || matches!(item["state"].as_str(), Some("open" | "pending")) {
-                item["state"] = json!("covered");
+    pub(crate) fn assess(
+        &self,
+        occurrence: Occurrence<'_>,
+        pending: bool,
+        has_receipt: bool,
+    ) -> Coverage<'_> {
+        let Occurrence {
+            value,
+            kind,
+            text,
+            span,
+            protected,
+            source,
+        } = occurrence;
+        let (text, span, window) = match source {
+            SourceKind::Detector(count) => {
+                let (text, span) = detector_context(count, text, span);
+                (text, span, 60)
             }
-        } else if matches!(item["state"].as_str(), Some("open" | "pending"))
-            && item["origin"] == "detector"
+            SourceKind::Learning => (text, span, 96),
+        };
+        if pending
+            && !protected
+            && !has_receipt
+            && let Some(target) = self.structure(value, text, span, kind, window)
+        {
+            return Coverage::Structural(target);
+        }
+        let protected = protected || kind == "SECRET";
+        let detector = pending && matches!(source, SourceKind::Detector(_));
+        if let Some(rule) = self.covering_finding(value, text, span, protected, kind) {
+            Coverage::Matched(rule)
+        } else if detector
             && let Some(pack) = self.published_detector_type(kind, value, text, span, protected)
         {
-            item["public_pack"] = json!(pack);
-            item["state"] = json!("covered");
+            Coverage::Published(pack)
+        } else if let Some(rule) = self.covering(value, "", None, protected) {
+            Coverage::Unmatched(rule)
         } else {
-            if previous_conflict {
-                item["state"] = json!("pending");
-                item["reason"] = json!("");
-            }
-            if matches!(item["state"].as_str(), Some("open" | "pending"))
-                && let Some(literal) = self.covering(
-                    item["value"].as_str().unwrap_or_default(),
-                    "",
-                    None,
-                    protected,
-                )
-            {
-                item["unmatched_rule"] = literal.clone();
-            }
+            Coverage::None
         }
+    }
+
+    pub(crate) fn detector(&self, row: &JournalRow) -> Coverage<'_> {
+        self.assess(
+            Occurrence {
+                value: &row.value,
+                kind: &row.kind,
+                text: &row.context,
+                span: row.context_span,
+                protected: row.category == "credential",
+                source: SourceKind::Detector(Some(row.count)),
+            },
+            true,
+            false,
+        )
     }
 }
 
@@ -577,7 +656,7 @@ mod tests {
             let rows = vault.journal(Some("open"), 10).unwrap();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].count, 2);
-            let mut item = super::super::detector_item(&rows[0]).unwrap();
+            let mut item = crate::review::detector_item(&rows[0]).unwrap();
             rules.project(&mut item);
             assert_eq!(item["state"], "open");
             assert!(item["public_pack"].is_null());
@@ -589,6 +668,49 @@ mod tests {
             value: Some(value.into()),
             kind: "USER".into(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn detector_coverage_and_ui_agree_on_exact_missed_and_structural_occurrences() {
+        use kaponir_core::{Category, Vault, journal::JournalEntry, score::Verdict};
+        let rules = ActiveRules::new(vec![set(Scope::Team, vec![literal("monitor")])]).unwrap();
+        for (text, label) in [
+            ("inspect monitor", "matched"),
+            ("premonitoring", "unmatched"),
+            ("monitor@example.net", "structural"),
+        ] {
+            let at = text.find("monitor").unwrap();
+            let mut vault = kaponir_vault::SqliteVault::open_in_memory(&[42; 32]).unwrap();
+            vault
+                .record(&JournalEntry {
+                    kind: "USER".into(),
+                    category: Category::Identity,
+                    shape: "x".into(),
+                    value: "monitor".into(),
+                    recognizer: "fixture".into(),
+                    context: text.into(),
+                    context_span: Some([at, at + 7]),
+                    evidence: vec![],
+                    probability: 0.5,
+                    applied: Verdict::Uncertain,
+                })
+                .unwrap();
+            let row = vault.journal(Some("open"), 1).unwrap().pop().unwrap();
+            let mut item = crate::review::detector_item(&row).unwrap();
+            rules.project(&mut item);
+            match (label, rules.detector(&row)) {
+                ("matched", Coverage::Matched(rule)) => {
+                    assert_eq!(item["document_rule"], json!(rule))
+                }
+                ("unmatched", Coverage::Unmatched(rule)) => {
+                    assert_eq!(item["unmatched_rule"], json!(rule))
+                }
+                ("structural", Coverage::Structural(_)) => {
+                    assert_eq!(item["structure"], "email_component")
+                }
+                _ => panic!("expected {label} for {text}"),
+            }
         }
     }
 
@@ -623,8 +745,9 @@ mod tests {
         assert_eq!(
             rules
                 .covering("m.fixture", "user m.fixture.", None, true)
-                .unwrap()["action"],
-            "mask"
+                .unwrap()
+                .action,
+            RuleAction::Mask
         );
         let rules = ActiveRules::new(vec![set(
             Scope::Team,
@@ -730,7 +853,7 @@ mod tests {
                 "PATH",
             )
             .unwrap();
-        assert_eq!(rule["path_prefix"], prefix);
+        assert_eq!(rule.path_prefix(), Some(prefix));
     }
 
     #[test]

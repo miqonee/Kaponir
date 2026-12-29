@@ -143,6 +143,7 @@ def snapshot_inputs(root):
         'tests/fixtures/context-control-candidates.json', 'tests/docs/expected.json',
         'crates/kaponir-core/src/kinds.rs', 'benchmark/data/models.json',
         'benchmark/data/planned-models.json', 'benchmark/data/validation/manifest.json']]
+    paths.extend((root / 'crates/kaponir-proxy/src/learning/prompts').glob('*.txt'))
     paths.extend((root / 'tests/docs/input').glob('*'))
     paths.extend((root / 'benchmark/data/validation').glob('context-controls--*--result.json.gz'))
     return {path.relative_to(root).as_posix(): file_sha(path) for path in sorted(set(paths)) if path.is_file()}

@@ -77,6 +77,12 @@ fn discover_preview_is_inert_and_selection_applies_exact_mask_rules() {
 
     ok(&temp.0, &["discover", document, "--select", id]);
     let saved = rules(&temp.0);
+    ok(&temp.0, &["discover", document, "--select", id]);
+    assert_eq!(
+        rules(&temp.0),
+        saved,
+        "repeated approval must not append a duplicate"
+    );
     assert!(saved.contains("kind = \"AMOUNT\""));
     assert!(saved.contains("action = \"mask\""));
     assert!(saved.contains("value = \"1 250 000 ₽\""));

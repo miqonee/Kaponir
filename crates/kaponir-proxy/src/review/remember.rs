@@ -76,6 +76,19 @@ fn valid_kind(kind: &str) -> bool {
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
 }
 impl RuleRef {
+    fn matched(rule: &super::coverage::RuleMatch) -> Option<Self> {
+        let id = rule.id.as_ref()?;
+        (!id.is_empty() && id.len() <= 128 && valid_kind(&rule.kind)).then(|| Self {
+            id: id.clone(),
+            kind: rule.kind.clone(),
+            scope: rule.scope,
+            action: match rule.action {
+                kaponir_core::rules::RuleAction::Mask => Action::Mask,
+                kaponir_core::rules::RuleAction::Keep => Action::Keep,
+            },
+        })
+    }
+
     fn read(rule: &Value) -> Option<Self> {
         let saved: Self = serde_json::from_value(rule.clone()).ok()?;
         (!saved.id.is_empty() && saved.id.len() <= 128 && valid_kind(&saved.kind)).then_some(saved)
@@ -127,7 +140,11 @@ impl<'a> Excerpt<'a> {
         ])
     }
 
-    fn covering<'r>(&self, rules: &'r ActiveRules, protected: bool) -> Option<&'r Value> {
+    fn covering<'r>(
+        &self,
+        rules: &'r ActiveRules,
+        protected: bool,
+    ) -> Option<&'r super::coverage::RuleMatch> {
         rules.covering_finding(self.value, self.text, Some(self.span), protected, self.kind)
     }
 }
@@ -219,6 +236,10 @@ fn rule_key(v: &SqliteVault, rule: &RuleRef) -> String {
 }
 
 fn risk(v: &SqliteVault, item: &Value) -> String {
+    risk_fields(v, item, &item["recommendation"], &item["proposal"])
+}
+
+fn risk_fields(v: &SqliteVault, item: &Value, rec: &Value, proposal: &Value) -> String {
     v.review_conflict_fingerprint(&[
         "risk",
         &json!([
@@ -228,16 +249,16 @@ fn risk(v: &SqliteVault, item: &Value) -> String {
             item["validation_reason"],
             item["classification_action"],
             item["scenario_result"]["verdict"],
-            item["recommendation"]["state"],
-            item["recommendation"]["action"],
-            item["recommendation"]["kind"],
-            item["recommendation"]["scope"],
-            item["recommendation"]["reason"],
-            item["proposal"]["action"],
-            item["proposal"]["kind"],
-            item["proposal"]["scope"],
-            item["proposal"]["source"],
-            item["proposal"]["declined"],
+            rec["state"],
+            rec["action"],
+            rec["kind"],
+            rec["scope"],
+            rec["reason"],
+            proposal["action"],
+            proposal["kind"],
+            proposal["scope"],
+            proposal["source"],
+            proposal["declined"],
         ])
         .to_string(),
     ])
@@ -496,7 +517,7 @@ pub(super) async fn resolve(
     let active = ActiveRules::new(sets.clone()).map_err(internal)?;
     if piece
         .covering(&active, protectable(&item))
-        .and_then(RuleRef::read)
+        .and_then(RuleRef::matched)
         != Some(winner.clone())
     {
         return Err(error(StatusCode::CONFLICT, "review_stale"));
@@ -540,7 +561,7 @@ pub(super) async fn resolve(
             .map_err(internal)?;
         let planned = piece
             .covering(&proposed, protectable(&item))
-            .and_then(RuleRef::read);
+            .and_then(RuleRef::matched);
         if planned.is_none_or(|r| {
             r.id != rule_id || r.scope != req.attempt.scope || r.action != Action::Mask
         }) {
@@ -549,14 +570,14 @@ pub(super) async fn resolve(
 
         // This creates an ordinary exact scoped rule. It never edits, removes or
         // disables the current KEEP. Ambiguous precedence was rejected before writing.
-        ctl.add_rule(req.attempt.scope, rule).map_err(internal)?;
-        st.reload_rules(ctl).map_err(internal)?;
+        st.add_rule_locked(req.attempt.scope, rule)
+            .map_err(internal)?;
         winner = piece
             .covering(
                 super::active_rules(&st).map_err(internal)?.as_ref(),
                 protectable(&item),
             )
-            .and_then(RuleRef::read)
+            .and_then(RuleRef::matched)
             .filter(|r| r.id == rule_id && r.scope == req.attempt.scope && r.action == Action::Mask)
             .ok_or_else(|| error(StatusCode::INTERNAL_SERVER_ERROR, "review_mask_unconfirmed"))?;
         created_rule = true;
@@ -598,7 +619,7 @@ pub(super) async fn resolve(
                 }) {
                     return Ok(());
                 }
-                crate::learning::transaction(v, || {
+                v.transaction(|| -> anyhow::Result<_> {
                     if let Some(ingress) = &ingress {
                         update_index(v, &ingress.source, &id, true)?;
                     }
@@ -692,7 +713,7 @@ pub(super) async fn forget(
             if mark.version != req.version {
                 return Ok(false);
             }
-            crate::learning::transaction(v, || {
+            v.transaction(|| -> anyhow::Result<_> {
                 if let Some(ingress) = &mark.ingress {
                     update_index(v, &ingress.source, &id, false)?;
                 }
@@ -829,12 +850,73 @@ pub(crate) fn seal_finding(
     Some(evidence)
 }
 
+fn reviewable(item: &Value) -> bool {
+    item["state"] == "pending" || item["state"] == "conflict" && item["reason"] == "existing_rule"
+}
+
 pub(crate) fn observes_finding(item: &Value) -> bool {
     item["origin"] == "learning"
         && item["source_type"] == "session"
         && item["review_evidence"].is_object()
-        && (item["state"] == "pending"
-            || item["state"] == "conflict" && item["reason"] == "existing_rule")
+        && reviewable(item)
+}
+
+impl FindingEvidence {
+    fn confirmed(&self, item: &Value, protected: bool, risk: &str) -> bool {
+        self.matching_mask
+            && item["kind"] == self.kind
+            && self.scope == Some(super::paths::scope(item))
+            && self.protected == protected
+            && !matches!(
+                item["reason"].as_str(),
+                Some("analysis_partial" | "interrupted_application")
+            )
+            && item["categorization_state"] != "failed"
+            && item["validation_reason"].as_str().is_none_or(str::is_empty)
+            && self.risk == risk
+    }
+
+    /// The legacy per-entry endpoint checks the same encrypted event and risk
+    /// as the panel. Keep the persisted wire format for existing risk hashes.
+    pub(crate) fn requires_inspection(
+        &self,
+        st: &crate::State,
+        entry: &crate::learning::Entry,
+    ) -> anyhow::Result<bool> {
+        let record = serde_json::to_value(entry)?;
+        let (session, event) = super::learning_source(&record);
+        if !session || event != Some(self.event_id) || !reviewable(&record) {
+            return Ok(false);
+        }
+        let protected = record["kind"] == "SECRET";
+        let key = format!("learning:{}", record["id"].as_str().unwrap_or_default());
+        let source = super::ProposalSource {
+            fields: &record,
+            learning: true,
+            key: &json!(key),
+            fingerprint: super::fingerprint_fields(&record, &record["quote"], &json!(protected)),
+            prefix: super::paths::account_directory(&record),
+        };
+        st.with_vault(|_, v| {
+            let load = |prefix: &str| -> anyhow::Result<Option<Value>> {
+                v.app_record(&format!("{prefix}:{key}"))?
+                    .map(|data| Ok(serde_json::from_slice(&data)?))
+                    .transpose()
+            };
+            let (rec, proposal) = source.resolve(
+                st.learning.snapshot().revision,
+                load("review-rec")?,
+                load("review-declined")?,
+            );
+            let risk = risk_fields(
+                v,
+                &record,
+                &rec.unwrap_or_default(),
+                &proposal.unwrap_or_default(),
+            );
+            Ok(!self.confirmed(&record, protected, &risk))
+        })
+    }
 }
 
 pub(super) fn project_finding(v: &SqliteVault, item: &mut Value) -> anyhow::Result<()> {
@@ -842,17 +924,7 @@ pub(super) fn project_finding(v: &SqliteVault, item: &mut Value) -> anyhow::Resu
     if item["event_id"] != proof.event_id {
         return Ok(());
     }
-    let confirmed = proof.matching_mask
-        && item["kind"] == proof.kind
-        && proof.scope == Some(super::paths::scope(item))
-        && proof.protected == protectable(item)
-        && !matches!(
-            item["reason"].as_str(),
-            Some("analysis_partial" | "interrupted_application")
-        )
-        && item["categorization_state"] != "failed"
-        && item["validation_reason"].as_str().is_none_or(str::is_empty)
-        && proof.risk == risk(v, item);
+    let confirmed = proof.confirmed(item, protectable(item), &risk(v, item));
     if confirmed {
         item["state"] = json!("remembered_conflict");
         item["repeat_review"] = json!("same_mask");
@@ -1180,7 +1252,7 @@ mod tests {
 
     #[tokio::test]
     async fn fresh_repeat_findings_use_actual_event_and_current_risk_in_the_normal_queue() {
-        use crate::{Control, ProxyConfig, State, traffic::Span};
+        use crate::{ProxyConfig, State, traffic::Span};
         use kaponir_core::rules::RuleFile;
 
         fn rules() -> Vec<RuleSet> {
@@ -1201,19 +1273,26 @@ mod tests {
             }]
         }
         struct FixtureRules;
-        impl Control for FixtureRules {
+        impl crate::RuleReader for FixtureRules {
             fn rules(&self) -> anyhow::Result<Vec<RuleSet>> {
                 Ok(rules())
             }
-            fn s1_settings(&self) -> anyhow::Result<kaponir_s1::Settings> {
-                anyhow::bail!("read-only fixture")
+        }
+
+        impl crate::DecisionStore for FixtureRules {
+            fn prepare_decision<'a>(
+                &'a self,
+                scope: kaponir_core::Scope,
+                revision: Option<&'a str>,
+                change: crate::RuleChange<'a>,
+            ) -> Result<crate::decisions::Prepared<'a>, crate::RuleEditError> {
+                Ok(crate::decisions::Prepared::in_memory(
+                    self, scope, revision, change,
+                ))
             }
-            fn s1_local_model_available(&self) -> anyhow::Result<bool> {
-                Ok(false)
-            }
-            fn set_s1(&self, _: &kaponir_s1::Settings, _: Option<&str>) -> anyhow::Result<()> {
-                anyhow::bail!("read-only fixture")
-            }
+        }
+
+        impl crate::RuleEditor for FixtureRules {
             fn add_rule(&self, _: Scope, _: Rule) -> anyhow::Result<()> {
                 anyhow::bail!("read-only fixture")
             }
@@ -1227,6 +1306,12 @@ mod tests {
                 Ok(Engine::builder([53; 32]).build()?)
             }
         }
+
+        impl crate::PackManager for FixtureRules {}
+
+        impl crate::SettingsTransfer for FixtureRules {}
+
+        impl crate::S1Settings for FixtureRules {}
         let v = SqliteVault::open_in_memory(&[53; 32]).unwrap();
         let st = Arc::new(
             State::new(
@@ -1358,6 +1443,21 @@ mod tests {
         })
         .unwrap();
 
+        let inspect = |state: &crate::State, suffix: &str| {
+            let data = state
+                .with_vault(|_, v| Ok(v.app_record(&format!("learning:entry:{suffix}"))?.unwrap()))
+                .unwrap();
+            let row: Value = serde_json::from_slice(&data).unwrap();
+            let proof: FindingEvidence =
+                serde_json::from_value(row["review_evidence"].clone()).unwrap();
+            proof
+                .requires_inspection(state, &serde_json::from_slice(&data).unwrap())
+                .unwrap()
+        };
+        assert!(!inspect(&st, "safe"));
+        for suffix in ["raw", "unknown", "changed"] {
+            assert!(inspect(&st, suffix), "{suffix}");
+        }
         let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/api/v1/ui/review", endpoint.local_addr().unwrap());
         let stored = st.clone();
@@ -1452,6 +1552,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        assert!(inspect(&stored, "safe"));
         let changed_risk = client
             .get(format!("{url}?status=pending&keys={safe_key}"))
             .send()

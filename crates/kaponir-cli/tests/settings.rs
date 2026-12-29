@@ -235,7 +235,7 @@ fn removed_provider_keeps_protocol_managed() {
 #[test]
 fn pack_switch_survives_restart_and_preserves_shared_rule_files() {
     use kaponir_cli::HomeControl;
-    use kaponir_proxy::Control;
+    use kaponir_proxy::{PackManager, RuleEditor};
     let tmp = Temp::new();
     let home = &tmp.0;
     let inherited = "public_packs = [\"developer-docs-v1\"]\n# shared selection\n";
@@ -285,7 +285,7 @@ fn pack_switch_survives_restart_and_preserves_shared_rule_files() {
 #[test]
 fn disabled_pack_replaced_by_a_file_does_not_hide_the_catalog() {
     use kaponir_cli::HomeControl;
-    use kaponir_proxy::Control;
+    use kaponir_proxy::{PackManager, RuleEditor};
 
     let tmp = Temp::new();
     let home = &tmp.0;
@@ -320,7 +320,7 @@ fn disabled_pack_replaced_by_a_file_does_not_hide_the_catalog() {
 #[test]
 fn disabled_directory_pack_stays_installed_and_failed_enable_preserves_config() {
     use kaponir_cli::HomeControl;
-    use kaponir_proxy::Control;
+    use kaponir_proxy::{PackManager, RuleEditor};
     let tmp = Temp::new();
     let home = &tmp.0;
     let dir = home.dir.join("sample-pack");
@@ -442,7 +442,7 @@ fn settings_v1_omits_stop_phrases_and_keeps_the_destination_policy() {
 fn filename_exceptions_are_global_opt_in_and_remember_the_selection() {
     use kaponir_cli::HomeControl;
     use kaponir_core::{Input, MaskOptions, MemoryVault};
-    use kaponir_proxy::Control;
+    use kaponir_proxy::{PackManager, RuleEditor};
     let tmp = Temp::new();
     let home = &tmp.0;
     let control = HomeControl {

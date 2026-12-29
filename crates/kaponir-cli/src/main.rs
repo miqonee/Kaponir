@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 use kaponir_cli::{Config, Home, build_engine, format_from_path, load_packs};
-use kaponir_core::rules::{Rule, RuleAction, RuleFile};
+use kaponir_core::rules::{Rule, RuleAction};
 use kaponir_core::{Category, Escape, Format, Input, MaskOptions, Principal, Scope, Strategy};
 use kaponir_vault::{JournalRow, SqliteVault};
 use serde::de::DeserializeOwned;
@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 mod advertised_origin;
+mod review;
+use review::review;
 mod update;
 mod update_agent;
 mod update_attestation;
@@ -716,10 +718,11 @@ fn discover(home: &Home, args: &DiscoverArgs) -> Result<ExitCode> {
         discover::analyze_with_options(&discovery_engine, &documents, &Options { use_s1: args.s1 })
     };
     let writing = args.remember || !args.select.is_empty() || !args.reject.is_empty();
-    if writing {
+    if writing && args.select.is_empty() {
         vault.begin()?;
     }
-    let mut profile = kaponir_proxy::discovery::load(&vault)?;
+    let before = kaponir_proxy::discovery::load(&vault)?;
+    let mut profile = before.clone();
     if args.saved {
         report = profile.report();
     }
@@ -735,23 +738,20 @@ fn discover(home: &Home, args: &DiscoverArgs) -> Result<ExitCode> {
     if args.select.iter().any(|id| args.reject.contains(id)) {
         bail!("same id cannot be selected and rejected");
     }
-    let mut domains = Vec::new();
-    let mut rules = Vec::new();
-    for suggestion in
-        discover::selected_suggestions(&report, &args.select).map_err(anyhow::Error::msg)?
-    {
-        if let Some(domain) = suggestion
-            .mask_domain()
-            .map_err(|_| anyhow!("Укажите полный домен для «{}».", suggestion.value))?
-        {
-            domains.push(domain);
-        } else {
-            rules.push(suggestion.mask_rule());
-        }
-    }
-    profile
-        .decide(&report, &args.select, true)
-        .map_err(anyhow::Error::msg)?;
+    let selection = if args.select.is_empty() {
+        None
+    } else {
+        let file = home.scope_file(args.scope)?;
+        let revision = kaponir_proxy::RuleSet::file_revision(&file)?;
+        let batch = kaponir_proxy::discovery::approve(
+            &mut profile,
+            &report,
+            &args.select,
+            args.scope,
+            &file,
+        )?;
+        Some((batch, revision))
+    };
     profile
         .decide(&report, &args.reject, false)
         .map_err(anyhow::Error::msg)?;
@@ -783,18 +783,25 @@ fn discover(home: &Home, args: &DiscoverArgs) -> Result<ExitCode> {
             );
         }
     }
-    for rule in rules {
-        home.add_rule(args.scope, rule)?;
-    }
-    if !domains.is_empty() {
-        add_domains(home, args.scope, &domains)?;
-    }
-    if args.remember || !args.select.is_empty() || !args.reject.is_empty() {
+    if let Some((batch, revision)) = selection {
+        let effect = kaponir_proxy::decisions::Effect::discovery(&before, profile)?;
+        if batch.accepted > 0 {
+            home.decide(
+                &vault,
+                args.scope,
+                Some(&revision),
+                kaponir_proxy::RuleChange::Extend {
+                    rules: batch.rules,
+                    domains: &batch.domains,
+                },
+                effect,
+            )?;
+        } else if args.remember || !args.reject.is_empty() {
+            effect.save(&vault)?;
+        }
+    } else if writing {
         kaponir_proxy::discovery::save(&vault, &profile)?;
         vault.commit()?;
-    }
-    if !args.select.is_empty() {
-        engine(home)?;
     }
     if !args.select.is_empty() || !args.reject.is_empty() {
         eprintln!(
@@ -837,8 +844,10 @@ fn write_output(file: Option<&Path>, s: &str) -> Result<()> {
 
 fn open_vault(home: &Home) -> Result<SqliteVault> {
     let key = home.master_key()?;
-    SqliteVault::open(&home.vault_path(), &key)
-        .with_context(|| format!("{}", home.vault_path().display()))
+    let vault = SqliteVault::open(&home.vault_path(), &key)
+        .with_context(|| format!("{}", home.vault_path().display()))?;
+    home.recover_decisions(&vault)?;
+    Ok(vault)
 }
 
 fn engine(home: &Home) -> Result<(Config, kaponir_core::Engine)> {
@@ -997,337 +1006,10 @@ fn dedup(v: &[String]) -> Vec<String> {
     out
 }
 
-// ---------- review ----------
-
-fn review(home: &Home, action: Option<ReviewCmd>, list: ReviewList) -> Result<ExitCode> {
-    let vault = open_vault(home)?;
-    if list.auto || list.auto_save {
-        return review_auto(home, &vault, list.auto_save, 0.85, list.json);
-    }
-    let Some(action) = action else {
-        return review_list(&vault, &list);
-    };
-    match action {
-        ReviewCmd::Auto { save, threshold } => {
-            return review_auto(home, &vault, save, threshold, list.json);
-        }
-        ReviewCmd::Mask { sel, kind, scope } => {
-            let rows = select(&vault, &sel)?;
-            let mut masks = Vec::new();
-            for row in &rows {
-                let rule = row.mask_rule(kind.as_deref());
-                let domain =
-                    if rule.kind == "DOM" {
-                        Some(row.domain_target().ok_or_else(|| {
-                            anyhow!("Укажите полный домен для записи #{}", row.id)
-                        })?)
-                    } else {
-                        None
-                    };
-                masks.push((row, rule, domain));
-            }
-            for (r, rule, domain) in masks {
-                let p = if let Some(host) = domain {
-                    add_domains(home, scope, &[host.to_ascii_lowercase()])?;
-                    home.rules_path(scope)
-                } else {
-                    home.append_rule(scope, rule)?
-                };
-                vault.set_journal_status(r.id, "masked")?;
-                eprintln!("#{}: always mask `{}` → {}", r.id, r.value, p.display());
-            }
-            let _ = kaponir_cli::s1::auto_train(home);
-        }
-        ReviewCmd::Keep { sel, scope } => {
-            let rows = select(&vault, &sel)?;
-            for r in &rows {
-                let p = home.append_rule(scope, r.keep_rule())?;
-                vault.set_journal_status(r.id, "kept")?;
-                eprintln!("#{}: never mask `{}` → {}", r.id, r.value, p.display());
-            }
-            let _ = kaponir_cli::s1::auto_train(home);
-        }
-        ReviewCmd::Template { template, scope } => {
-            let (re, _) = kaponir_recognizers::rules::compile_template(&template)
-                .map_err(|e| anyhow!("template: {e}"))?;
-            let re = regex::RegexBuilder::new(&format!("^(?:{re})$"))
-                .case_insensitive(true)
-                .build()?;
-            let rule = Rule {
-                template: Some(template.clone()),
-                note: "kaponir review template".into(),
-                ..Rule::default()
-            };
-            let p = home.append_rule(scope, rule)?;
-            eprintln!("template `{template}` → {}", p.display());
-            // Закрываем записи, чьё значение или контекст целиком покрываются шаблоном.
-            let mut closed = 0;
-            for r in vault.journal(Some("open"), usize::MAX >> 1)? {
-                if r.covered_by(|w| re.is_match(w)) {
-                    vault.set_journal_status(r.id, "masked")?;
-                    closed += 1;
-                }
-            }
-            eprintln!(
-                "closed {closed} journal entr{}",
-                if closed == 1 { "y" } else { "ies" }
-            );
-        }
-        ReviewCmd::Dismiss { sel } => {
-            for r in select(&vault, &sel)? {
-                vault.set_journal_status(r.id, "dismissed")?;
-                eprintln!("#{}: dismissed", r.id);
-            }
-        }
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-fn review_auto(
-    home: &Home,
-    vault: &SqliteVault,
-    auto_save: bool,
-    threshold: f32,
-    as_json: bool,
-) -> Result<ExitCode> {
-    use kaponir_core::s1::{CandidateView, Disclosure, classify_from_score, features};
-    let rows = vault.journal(Some("open"), 500)?;
-    if rows.is_empty() {
-        if as_json {
-            println!("{{\"items\":[],\"auto_saved\":0,\"total\":0}}");
-        } else {
-            eprintln!("nothing to review");
-        }
-        return Ok(ExitCode::SUCCESS);
-    }
-    let (_, eng) = engine(home)?;
-    let lex = eng.lexicon();
-    let views: Vec<CandidateView> = rows
-        .iter()
-        .map(|r| {
-            let cat =
-                serde_json::from_value(serde_json::json!(r.category)).unwrap_or(Category::Custom);
-            let disc = eng
-                .s1_config()
-                .map_or(Disclosure::L0, |s| s.provider.max_disclosure());
-            let disc = if cat == Category::Credential {
-                Disclosure::L0
-            } else {
-                disc
-            };
-            CandidateView {
-                features: features(&r.value, lex.is_word(&r.value)),
-                kind: r.kind.clone(),
-                category: cat,
-                recognizer: r.recognizer.clone(),
-                surface: (disc >= Disclosure::L1).then(|| r.value.clone()),
-                context: (disc >= Disclosure::L2).then(|| r.context.clone()),
-            }
-        })
-        .collect();
-    let fallback = || {
-        rows.iter()
-            .zip(&views)
-            .map(|(r, v)| classify_from_score(v, r.probability as f32, "heuristic"))
-            .collect::<Vec<_>>()
-    };
-    let classifications = eng
-        .s1_config()
-        .and_then(|s| {
-            s.provider
-                .classify(&views, &kaponir_core::s1::disclosure_profile(&s.profile))
-                .ok()
-        })
-        .filter(|c| c.len() == rows.len())
-        .unwrap_or_else(fallback);
-
-    let mut auto_saved = 0usize;
-    let mut items = Vec::with_capacity(rows.len());
-    let mut seen = std::collections::HashSet::new();
-    let threshold = threshold.clamp(0.5, 0.99);
-    for (r, cls) in rows.iter().zip(classifications) {
-        let mut saved_this = false;
-        if auto_save
-            && cls.source != "heuristic"
-            && cls.confidence.is_finite()
-            && cls.confidence >= threshold
-        {
-            if cls.action == kaponir_core::rules::RuleAction::Mask
-                && cls.kind.eq_ignore_ascii_case("DOM")
-            {
-                saved_this = r.domain_target().is_some_and(|host| {
-                    add_domains(home, cls.scope, &[host.to_ascii_lowercase()]).is_ok()
-                });
-            } else if seen.insert((cls.scope, r.value.clone())) {
-                let rule = if cls.action == kaponir_core::rules::RuleAction::Mask {
-                    r.mask_rule(Some(&cls.kind))
-                } else {
-                    r.keep_rule()
-                };
-                if home.add_rule(cls.scope, rule).is_ok() {
-                    saved_this = true;
-                }
-            } else {
-                saved_this = true;
-            }
-            if saved_this {
-                let status = if cls.action == kaponir_core::rules::RuleAction::Mask {
-                    "masked"
-                } else {
-                    "kept"
-                };
-                vault.set_journal_status(r.id, status)?;
-                auto_saved += 1;
-            }
-        }
-        if !as_json {
-            println!(
-                "#{:<5} {:<6} -> {:<10} scope={:<8} conf={:.0}%{}  {}",
-                r.id,
-                if cls.action == kaponir_core::rules::RuleAction::Mask {
-                    "MASK"
-                } else {
-                    "KEEP"
-                },
-                cls.kind,
-                cls.scope.as_str(),
-                cls.confidence * 100.0,
-                if saved_this { " [SAVED]" } else { "" },
-                ellipsize(&r.value, 50)
-            );
-        }
-        items.push(serde_json::json!({
-            "id": r.id,
-            "value": r.value,
-            "action": if cls.action == kaponir_core::rules::RuleAction::Mask { "mask" } else { "keep" },
-            "kind": cls.kind,
-            "scope": cls.scope,
-            "confidence": cls.confidence,
-            "auto_saved": saved_this,
-        }));
-    }
-    if auto_saved > 0 {
-        let _ = kaponir_cli::s1::auto_train(home);
-    }
-    if as_json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "items": items,
-                "auto_saved": auto_saved,
-                "total": rows.len(),
-            }))?
-        );
-    } else {
-        eprintln!(
-            "\nКлассифицировано записей: {}, автоматически сохранено правил (>={:.0}%): {}",
-            rows.len(),
-            threshold * 100.0,
-            auto_saved
-        );
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-fn select(vault: &SqliteVault, sel: &Selection) -> Result<Vec<JournalRow>> {
-    if sel.ids.is_empty() && sel.shape.is_none() {
-        bail!("specify journal ids or --shape");
-    }
-    let all = vault.journal(None, usize::MAX >> 1)?;
-    let mut out = Vec::new();
-    for id in &sel.ids {
-        let r = all
-            .iter()
-            .find(|r| r.id == *id)
-            .ok_or_else(|| anyhow!("no journal entry #{id}"))?;
-        out.push(r.clone());
-    }
-    if let Some(shape) = &sel.shape {
-        let before = out.len();
-        out.extend(
-            all.iter()
-                .filter(|r| r.status == "open" && &r.shape == shape && !sel.ids.contains(&r.id))
-                .cloned(),
-        );
-        if out.len() == before && sel.ids.is_empty() {
-            bail!("no open journal entries with shape `{shape}`");
-        }
-    }
-    Ok(out)
-}
-
-fn review_list(vault: &SqliteVault, list: &ReviewList) -> Result<ExitCode> {
-    let status = (list.status != "all").then_some(list.status.as_str());
-    let rows = vault.journal(status, list.limit)?;
-    if list.json {
-        println!("{}", serde_json::to_string_pretty(&rows)?);
-        return Ok(ExitCode::SUCCESS);
-    }
-    if rows.is_empty() {
-        eprintln!("nothing to review");
-        return Ok(ExitCode::SUCCESS);
-    }
-    if list.group {
-        let mut groups: BTreeMap<(String, String), Vec<&JournalRow>> = BTreeMap::new();
-        for r in &rows {
-            groups
-                .entry((r.kind.clone(), r.shape.clone()))
-                .or_default()
-                .push(r);
-        }
-        let mut groups: Vec<_> = groups.into_iter().collect();
-        groups.sort_by_key(|(_, v)| std::cmp::Reverse(v.iter().map(|r| r.count).sum::<i64>()));
-        for ((kind, shape), v) in groups {
-            let total: i64 = v.iter().map(|r| r.count).sum();
-            let sample: Vec<&str> = v.iter().take(6).map(|r| r.value.as_str()).collect();
-            println!(
-                "{kind:<10} shape {shape:<16} {} value(s), seen {total}×: {}",
-                v.len(),
-                sample.join(", ")
-            );
-            println!(
-                "           kaponir review mask --shape '{shape}' [--kind {kind}]   |   kaponir review keep --shape '{shape}'"
-            );
-        }
-        return Ok(ExitCode::SUCCESS);
-    }
-    for r in &rows {
-        let verdict_note = if r.verdict == "uncertain" {
-            format!(
-                "Спорно (p={:.2}, политика uncertain={})",
-                r.probability, r.applied
-            )
-        } else {
-            format!("{} (p={:.2})", r.applied, r.probability)
-        };
-        println!(
-            "#{:<5} ×{:<4} {:<10} {:<40} [scope: {}] {:<14} {}",
-            r.id,
-            r.count,
-            r.kind,
-            verdict_note,
-            r.recommended_scope.as_str(),
-            r.recognizer,
-            ellipsize(&r.value, 60)
-        );
-        println!("        {}", ellipsize(&r.context, 110));
-    }
-    println!(
-        "\nkaponir review mask <id>… [--kind K] [--scope team] | keep <id>… | auto [--save] | template '<tpl>' | dismiss <id>…  (--group to cluster)"
-    );
-    Ok(ExitCode::SUCCESS)
-}
-
 // ---------- rules ----------
 
 fn add_domains(home: &Home, scope: Scope, domains: &[String]) -> Result<()> {
-    let p = home.rules_path(scope);
-    let existing = std::fs::read_to_string(&p).unwrap_or_default();
-    let current = RuleFile::parse(&existing)
-        .map_err(|e| anyhow!("{}: {e}", p.display()))?
-        .corp
-        .domains;
-    home.set_corp_domains(scope, &[current, domains.to_vec()].concat())?;
+    let p = home.extend_rules(scope, Vec::new(), domains)?;
     eprintln!("corp domains → {}", p.display());
     Ok(())
 }
@@ -1690,6 +1372,9 @@ fn stats(home: &Home) -> Result<ExitCode> {
     let vault = open_vault(home)?;
     let s = vault.stats()?;
     println!("home:      {}", home.dir.display());
+    if let Some(notice) = kaponir_proxy::decisions::last_skipped_recovery(&vault)? {
+        println!("last skipped recovery: {notice}");
+    }
     println!("owner:     {}", cfg.owner);
     println!(
         "vault:     {} entr(ies), {} reserved literal(s)",
@@ -1799,6 +1484,7 @@ fn setup_wizard(home: &Home, language: &str, without_dataset: bool) -> Result<()
     }
     let sets = home.load_rules()?;
     let existing = sets.iter().find(|s| s.scope == Scope::Personal);
+    let mut rules = Vec::new();
     for rule in plan.rules {
         if !existing.is_some_and(|s| {
             s.file.rules.iter().any(|r| {
@@ -1810,11 +1496,11 @@ fn setup_wizard(home: &Home, language: &str, without_dataset: bool) -> Result<()
                         .is_some_and(|(a, b)| a.to_lowercase() == b.to_lowercase())
             })
         }) {
-            home.add_rule(Scope::Personal, rule)?;
+            rules.push(rule);
         }
     }
-    if !plan.domains.is_empty() {
-        add_domains(home, Scope::Personal, &plan.domains)?;
+    if !rules.is_empty() || !plan.domains.is_empty() {
+        home.extend_rules(Scope::Personal, rules, &plan.domains)?;
     }
     if !without_dataset {
         let vault = open_vault(home)?;

@@ -1,8 +1,7 @@
 //! Coalesce proxy calls belonging to the same human turn. Pending text is
 //! encrypted with the job. A claimed batch stays immutable until it succeeds.
 use super::{
-    Job, MAX_SOURCE, Settings, bounded_message_text, digest, put, queue_has_room, record,
-    store_job, transaction,
+    Job, MAX_SOURCE, Settings, bounded_message_text, digest, put, queue_has_room, record, store_job,
 };
 use crate::conversation::{Turn, human_block, tool_result};
 use crate::traffic::Event;
@@ -586,7 +585,7 @@ pub(super) fn release_due(
     if due.is_empty() {
         return Ok(());
     }
-    transaction(v, || {
+    v.transaction(|| {
         for id in due {
             if id
                 .strip_prefix("learning:job:question:")
@@ -1065,7 +1064,7 @@ mod tests {
 
     #[test]
     fn switching_models_preserves_collecting_and_discard_forgets_pending_content() {
-        use super::super::{QueueAction, queue_counts, switch_queue};
+        use super::super::settings_api::{QueueAction, queue_counts, switch_queue};
         let v = vault();
         let messages = json!([{"role":"user","content":"a pending question"}]);
         let id = step(&v, 1, 100, &messages, false, "");

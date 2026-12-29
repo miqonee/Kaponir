@@ -21,6 +21,8 @@ pub const DEFAULT_PACKS: &[&str] = &[
 
 mod domain_rules;
 pub mod ocr;
+mod rule_edits;
+mod rule_files;
 mod rule_packs;
 pub mod s1;
 pub mod settings;
@@ -220,13 +222,16 @@ impl Home {
         {
             s1.http.token = Some(String::from_utf8(bytes).context("S1 token is not UTF-8")?);
         }
-        build_engine(
+        let revision =
+            kaponir_proxy::RuleSet::combined_revision(rules.iter().map(|s| (s.scope, &s.file)))?;
+        let engine = build_engine(
             cfg,
             load_packs(cfg)?,
             rules,
             self.token_key(&master)?,
             kaponir_s1::build(&s1, &self.s1_dir(), rules)?,
-        )
+        )?;
+        Ok(engine.with_rule_revision(revision))
     }
 
     pub fn rules_path(&self, scope: Scope) -> PathBuf {
@@ -267,89 +272,24 @@ impl Home {
     }
 
     pub fn load_rules(&self) -> Result<Vec<ScopedRules>> {
+        self.load_rules_with(None)
+    }
+
+    /// Keep the same scope order on initial load and when creating a missing file.
+    fn load_rules_with(&self, mut candidate: Option<ScopedRules>) -> Result<Vec<ScopedRules>> {
         let mut sets = Vec::new();
         for scope in [Scope::Global, Scope::Team, Scope::Personal] {
+            if let Some(set) = candidate.take_if(|set| set.scope == scope) {
+                sets.push(set);
+                continue;
+            }
             let p = self.rules_path(scope);
-            match std::fs::read_to_string(&p) {
-                Ok(s) => {
-                    let file = RuleFile::parse(&s).map_err(|e| anyhow!("{}: {e}", p.display()))?;
-                    sets.push(ScopedRules { scope, file });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).with_context(|| format!("{}", p.display())),
+            if let Some(s) = rule_files::read(&p)? {
+                let file = RuleFile::parse(&s).map_err(|e| anyhow!("{}: {e}", p.display()))?;
+                sets.push(ScopedRules { scope, file });
             }
         }
         Ok(sets)
-    }
-
-    /// Проверяет, что правило компилируется, и дописывает его в контур.
-    pub fn add_rule(&self, scope: Scope, rule: Rule) -> Result<PathBuf> {
-        kaponir_recognizers::RulesRecognizer::new(&[ScopedRules {
-            scope,
-            file: RuleFile {
-                rules: vec![rule.clone()],
-                ..RuleFile::default()
-            },
-        }])?;
-        self.append_rule(scope, rule)
-    }
-
-    /// Удаляет `index`-е правило контура (нумерация как в `RuleFile::rules`).
-    pub fn remove_rule(&self, scope: Scope, index: usize) -> Result<Rule> {
-        let p = self.rules_path(scope);
-        let existing = std::fs::read_to_string(&p).with_context(|| format!("{}", p.display()))?;
-        let (updated, removed) =
-            remove_rule_block(&existing, index).map_err(|e| anyhow!("{}: {e}", p.display()))?;
-        std::fs::write(&p, updated)?;
-        Ok(removed)
-    }
-
-    pub fn set_corp_domains(&self, scope: Scope, domains: &[String]) -> Result<PathBuf> {
-        let p = self.rules_path(scope);
-        let existing = match std::fs::read_to_string(&p) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e).with_context(|| format!("{}", p.display())),
-        };
-        let updated = set_corp_domains(&existing, domains)?;
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        save_domain_rule_file(&p, &existing, &updated)?;
-        Ok(p)
-    }
-
-    /// Дописывает правило в конец файла контура, не трогая комментарии и остальное содержимое.
-    pub fn append_rule(&self, scope: Scope, rule: Rule) -> Result<PathBuf> {
-        #[derive(Serialize)]
-        struct One {
-            rule: Vec<Rule>,
-        }
-        let p = self.rules_path(scope);
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        let is_domain = rule.is_domain_rule();
-        let text = toml::to_string(&One { rule: vec![rule] })?;
-        // Проверяем, что файл останется валидным.
-        let existing = match std::fs::read_to_string(&p) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e.into()),
-        };
-        let combined = format!("{existing}\n{text}");
-        RuleFile::parse(&combined).map_err(|e| anyhow!("rule would break {}: {e}", p.display()))?;
-        if is_domain {
-            let text = domain_rules::stored(&combined)?;
-            save_domain_rule_file(&p, &existing, &text)?;
-            return Ok(p);
-        }
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&p)?;
-        write!(f, "\n{text}")?;
-        Ok(p)
     }
 }
 
@@ -654,97 +594,7 @@ pub struct HomeControl {
     pub home: Home,
 }
 
-impl HomeControl {
-    fn engine_for_rule_edit(&self, scope: Scope, updated: &str) -> Result<Engine> {
-        let mut rules = self.home.load_rules()?;
-        let set = rules
-            .iter_mut()
-            .find(|set| set.scope == scope)
-            .ok_or_else(|| anyhow!("rule_list_changed"))?;
-        set.file = RuleFile::parse(updated).map_err(|e| anyhow!("{e}"))?;
-        self.home
-            .build_engine_with_rules(&self.home.load_config()?, &rules)
-    }
-}
-
-fn read_rule_file(path: &Path, revision: Option<&str>) -> Result<String> {
-    let original = std::fs::read_to_string(path).with_context(|| format!("{}", path.display()))?;
-    if let Some(revision) = revision {
-        let file = RuleFile::parse(&original).map_err(|e| anyhow!("{e}"))?;
-        let hash = blake3::hash(&serde_json::to_vec(&file)?).to_hex();
-        anyhow::ensure!(hash.as_str() == revision, "rule_list_changed");
-    }
-    Ok(original)
-}
-
-fn check_removal_access(path: &Path) -> Result<()> {
-    // Rename alone would bypass a read-only file and detach any other hard links.
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .with_context(|| format!("{}", path.display()))?;
-    #[cfg(unix)]
-    anyhow::ensure!(
-        std::os::unix::fs::MetadataExt::nlink(&file.metadata()?) == 1,
-        "{} has multiple hard links; atomic deletion would detach its aliases",
-        path.display()
-    );
-    drop(file);
-    Ok(())
-}
-
-fn save_domain_rule_file(path: &Path, original: &str, updated: &str) -> Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    drop(options.open(path)?);
-    check_removal_access(path)?;
-    replace_rule_file(path, original, updated)
-}
-
-fn replace_rule_file(path: &Path, original: &str, updated: &str) -> Result<()> {
-    // Shared rule files can be symlinked into the home. Replace the target in its directory.
-    let target = path.canonicalize()?;
-    let permissions = std::fs::metadata(&target)?.permissions();
-    let tmp = target.with_added_extension(format!("{}.tmp", std::process::id()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut output = options.open(&tmp)?;
-    let written = (|| -> Result<()> {
-        output.set_permissions(permissions)?;
-        output.write_all(updated.as_bytes())?;
-        output.sync_all()?;
-        drop(output);
-        anyhow::ensure!(
-            path.canonicalize()? == target && std::fs::read_to_string(&target)? == original,
-            "rule_list_changed"
-        );
-        std::fs::rename(&tmp, &target)?;
-        Ok(())
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
-}
-
-impl kaponir_proxy::Control for HomeControl {
-    fn data_packs(&self) -> Result<Option<Vec<kaponir_proxy::DataPackSetting>>> {
-        self.home.data_pack_settings().map(Some)
-    }
-    fn toggle_pack(&self, key: &str, enabled: bool) -> Result<Engine> {
-        self.home.toggle_pack(key, enabled)
-    }
-    fn export_settings(&self, include_secrets: bool) -> Result<serde_json::Value> {
-        self.home.export_settings(include_secrets)
-    }
-
-    fn import_settings(&self, bundle: serde_json::Value) -> Result<()> {
-        self.home.import_settings(bundle)
-    }
+impl kaponir_proxy::RuleReader for HomeControl {
     fn rules(&self) -> Result<Vec<kaponir_proxy::RuleSet>> {
         let mut out = Vec::new();
         for scope in [Scope::Global, Scope::Team, Scope::Personal] {
@@ -762,11 +612,166 @@ impl kaponir_proxy::Control for HomeControl {
         }
         Ok(out)
     }
+}
 
+impl kaponir_proxy::DecisionStore for HomeControl {
+    fn prepare_decision<'a>(
+        &'a self,
+        scope: Scope,
+        revision: Option<&'a str>,
+        change: kaponir_proxy::RuleChange<'a>,
+    ) -> Result<kaponir_proxy::decisions::Prepared<'a>, kaponir_proxy::RuleEditError> {
+        self.home.stage_decision(scope, revision, change)
+    }
+}
+
+impl kaponir_proxy::RuleEditor for HomeControl {
+    fn rule_files_stamp(&self) -> Result<Option<u64>> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut stamp = DefaultHasher::new();
+        for scope in [Scope::Global, Scope::Team, Scope::Personal] {
+            let m = match std::fs::metadata(self.home.rules_path(scope)) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    false.hash(&mut stamp);
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            true.hash(&mut stamp);
+            m.len().hash(&mut stamp);
+            m.modified()?.hash(&mut stamp);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()).hash(&mut stamp);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                m.creation_time().hash(&mut stamp);
+            }
+        }
+        Ok(Some(stamp.finish()))
+    }
+
+    fn add_rule(&self, scope: Scope, rule: Rule) -> Result<()> {
+        self.edit_rules(scope, None, kaponir_proxy::RuleChange::add(rule))?;
+        Ok(())
+    }
+    fn append_email_rules(&self, scope: Scope, rules: Vec<Rule>) -> Result<()> {
+        self.edit_rules(scope, None, kaponir_proxy::RuleChange::Emails(rules))?;
+        Ok(())
+    }
+    fn edit_rules(
+        &self,
+        scope: Scope,
+        revision: Option<&str>,
+        change: kaponir_proxy::RuleChange<'_>,
+    ) -> Result<Engine, kaponir_proxy::RuleEditError> {
+        let prepared = self.home.stage_rules(scope, revision, change, false)?;
+        (prepared.publish)()
+    }
+    fn remove_rule(&self, scope: Scope, index: usize) -> Result<Rule> {
+        Ok(self.remove_rule_and_build(scope, index, None)?.0)
+    }
+    fn remove_rule_and_build(
+        &self,
+        scope: Scope,
+        index: usize,
+        revision: Option<&str>,
+    ) -> Result<(Rule, Engine), kaponir_proxy::RuleEditError> {
+        self.home.commit_rules(scope, revision, |original| {
+            remove_rule_block(original, index)
+        })
+    }
+    fn update_rule_pattern(
+        &self,
+        scope: Scope,
+        index: usize,
+        revision: &str,
+        pattern: kaponir_proxy::RulePattern,
+        fields: Option<kaponir_proxy::RuleEditFields>,
+    ) -> Result<Engine> {
+        let (_, engine) = self.home.commit_rules(scope, Some(revision), |original| {
+            Ok((rule_edits::pattern(original, index, pattern, fields)?, ()))
+        })?;
+        Ok(engine)
+    }
+    fn set_rule_disabled(
+        &self,
+        scope: Scope,
+        index: usize,
+        revision: &str,
+        disabled: bool,
+    ) -> Result<()> {
+        self.set_rules_disabled(scope, &[index], revision, disabled)
+    }
+    fn set_rules_disabled(
+        &self,
+        scope: Scope,
+        indices: &[usize],
+        revision: &str,
+        disabled: bool,
+    ) -> Result<()> {
+        self.edit_rules(
+            scope,
+            Some(revision),
+            kaponir_proxy::RuleChange::Disabled { indices, disabled },
+        )?;
+        Ok(())
+    }
+    fn set_corp_domains(&self, scope: Scope, domains: &[String]) -> Result<()> {
+        self.edit_rules(scope, None, kaponir_proxy::RuleChange::Domains(domains))?;
+        Ok(())
+    }
+    fn set_managed_domains(
+        &self,
+        scope: Scope,
+        corp: &kaponir_core::rules::CorpSection,
+        revision: &str,
+    ) -> Result<Engine> {
+        let (_, engine) = self.home.commit_rules(scope, Some(revision), |original| {
+            Ok((write_corp_section(original, corp)?, ()))
+        })?;
+        Ok(engine)
+    }
+    fn set_public_packs(
+        &self,
+        scope: Scope,
+        packs: &[kaponir_core::rules::PublicPack],
+    ) -> Result<()> {
+        self.edit_rules(scope, None, kaponir_proxy::RuleChange::Packs(packs))?;
+        Ok(())
+    }
+    fn build_engine(&self) -> Result<Engine> {
+        let cfg = self.home.load_config()?;
+        self.home.build_engine(&cfg)
+    }
+}
+
+impl kaponir_proxy::PackManager for HomeControl {
+    fn data_packs(&self) -> Result<Option<Vec<kaponir_proxy::DataPackSetting>>> {
+        self.home.data_pack_settings().map(Some)
+    }
+    fn toggle_pack(&self, key: &str, enabled: bool) -> Result<Engine> {
+        self.home.toggle_pack(key, enabled)
+    }
+}
+
+impl kaponir_proxy::SettingsTransfer for HomeControl {
+    fn export_settings(&self, include_secrets: bool) -> Result<serde_json::Value> {
+        self.home.export_settings(include_secrets)
+    }
+    fn import_settings(&self, bundle: serde_json::Value) -> Result<()> {
+        self.home.import_settings(bundle)
+    }
+}
+
+impl kaponir_proxy::S1Settings for HomeControl {
     fn s1_settings(&self) -> Result<kaponir_s1::Settings> {
         Ok(self.home.load_config()?.s1)
     }
-
     fn s1_local_model_available(&self) -> Result<bool> {
         Ok(self
             .home
@@ -774,7 +779,6 @@ impl kaponir_proxy::Control for HomeControl {
             .join(kaponir_s1::ngram::MODEL_FILE)
             .is_file())
     }
-
     fn set_s1(&self, settings: &kaponir_s1::Settings, key: Option<&str>) -> Result<()> {
         let mut checked = settings.clone();
         checked.http.token = key.map(str::to_owned);
@@ -797,266 +801,6 @@ impl kaponir_proxy::Control for HomeControl {
         std::fs::rename(&tmp, &path).with_context(|| format!("{}", path.display()))?;
         Ok(())
     }
-
-    fn add_rule(&self, scope: Scope, rule: Rule) -> Result<()> {
-        self.home.add_rule(scope, rule).map(|_| ())
-    }
-
-    fn append_email_rules(&self, scope: Scope, rules: Vec<Rule>) -> Result<()> {
-        use kaponir_core::{mail::selector, rules::MatchType};
-        #[derive(Serialize)]
-        struct Batch {
-            rule: Vec<Rule>,
-        }
-        let path = self.home.rules_path(scope);
-        let original = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e.into()),
-        };
-        let file = RuleFile::parse(&original).map_err(|e| anyhow!("{e}"))?;
-        let mut saved: std::collections::HashSet<_> = file
-            .rules
-            .iter()
-            .filter(|r| r.match_type == MatchType::Email && !r.disabled)
-            .filter_map(|r| Some((selector(r.value.as_deref()?)?, r.enforced)))
-            .collect();
-        let rule: Vec<_> = rules
-            .into_iter()
-            .filter(|r| saved.insert((r.value.clone().unwrap_or_default(), r.enforced)))
-            .collect();
-        if rule.is_empty() {
-            return Ok(());
-        }
-        let updated = format!("{original}\n{}", toml::to_string(&Batch { rule })?);
-        let file = RuleFile::parse(&updated).map_err(|e| anyhow!("{e}"))?;
-        let mut sets = self.home.load_rules()?;
-        sets.retain(|set| set.scope != scope);
-        sets.push(ScopedRules { scope, file });
-        self.home
-            .build_engine_with_rules(&self.home.load_config()?, &sets)?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        save_domain_rule_file(&path, &original, &updated)
-    }
-
-    fn remove_rule(&self, scope: Scope, index: usize) -> Result<Rule> {
-        self.home.remove_rule(scope, index)
-    }
-
-    fn remove_rule_and_build(
-        &self,
-        scope: Scope,
-        index: usize,
-        revision: Option<&str>,
-    ) -> Result<(Rule, Engine), kaponir_proxy::RuleEditError> {
-        use kaponir_proxy::RuleEditError;
-
-        let path = self.home.rules_path(scope);
-        let original = read_rule_file(&path, revision).map_err(RuleEditError::from_edit)?;
-        let (updated, removed) = remove_rule_block(&original, index)
-            .map_err(|e| RuleEditError::Edit(anyhow!("{}: {e}", path.display())))?;
-        check_removal_access(&path).map_err(RuleEditError::Edit)?;
-        let engine = self
-            .engine_for_rule_edit(scope, &updated)
-            .map_err(RuleEditError::Internal)?;
-        replace_rule_file(&path, &original, &updated).map_err(RuleEditError::from_edit)?;
-        Ok((removed, engine))
-    }
-
-    fn update_rule_pattern(
-        &self,
-        scope: Scope,
-        index: usize,
-        revision: &str,
-        pattern: kaponir_proxy::RulePattern,
-        fields: Option<kaponir_proxy::RuleEditFields>,
-    ) -> Result<Engine> {
-        use kaponir_proxy::RulePattern;
-        use toml_edit::{Item, TableLike, Value};
-
-        let (field, text) = match pattern {
-            RulePattern::Value(text) => ("value", text),
-            RulePattern::Template(text) => ("template", text),
-            RulePattern::Regex(text) => ("regex", text),
-        };
-        anyhow::ensure!(!text.trim().is_empty(), "empty rule pattern");
-        let path = self.home.rules_path(scope);
-        let original = read_rule_file(&path, Some(revision))?;
-
-        let mut doc = domain_rules::indexed(&original)?.parse::<toml_edit::DocumentMut>()?;
-        let table: &mut dyn TableLike = match doc.get_mut("rule") {
-            Some(Item::ArrayOfTables(rules)) => rules.get_mut(index).map(|rule| rule as _),
-            Some(Item::Value(Value::Array(rules))) => rules
-                .get_mut(index)
-                .and_then(Value::as_inline_table_mut)
-                .map(|rule| rule as _),
-            _ => None,
-        }
-        .ok_or_else(|| anyhow!("no rule #{index}"))?;
-        for other in ["value", "template", "regex"] {
-            if other != field {
-                table.remove(other);
-            }
-        }
-        table.insert(field, toml_edit::value(text));
-        if let Some(fields) = fields {
-            let action = match fields.action {
-                kaponir_core::rules::RuleAction::Mask => "mask",
-                kaponir_core::rules::RuleAction::Keep => "keep",
-            };
-            table.insert("action", toml_edit::value(action));
-            table.insert("kind", toml_edit::value(fields.kind));
-            table.insert("case_sensitive", toml_edit::value(fields.case_sensitive));
-            table.insert("enforced", toml_edit::value(fields.enforced));
-            table.insert("note", toml_edit::value(fields.note));
-            if let Some(strategy) = fields.strategy {
-                let name = serde_json::to_value(strategy)?;
-                let name = name.as_str().ok_or_else(|| anyhow!("invalid strategy"))?;
-                table.insert("strategy", toml_edit::value(name));
-            } else {
-                table.remove("strategy");
-            }
-        }
-        let updated = domain_rules::stored(&doc.to_string())?;
-        let engine = self.engine_for_rule_edit(scope, &updated)?;
-        replace_rule_file(&path, &original, &updated)?;
-        Ok(engine)
-    }
-
-    fn set_rule_disabled(
-        &self,
-        scope: Scope,
-        index: usize,
-        revision: &str,
-        disabled: bool,
-    ) -> Result<()> {
-        self.set_rules_disabled(scope, &[index], revision, disabled)
-    }
-
-    fn set_rules_disabled(
-        &self,
-        scope: Scope,
-        indices: &[usize],
-        revision: &str,
-        disabled: bool,
-    ) -> Result<()> {
-        let path = self.home.rules_path(scope);
-        let original = std::fs::read_to_string(&path)?;
-        let file = RuleFile::parse(&original).map_err(|e| anyhow!("{e}"))?;
-        let current = blake3::hash(&serde_json::to_vec(&file)?)
-            .to_hex()
-            .to_string();
-        anyhow::ensure!(current == revision, "rules changed; refresh the audit");
-        let mut doc = domain_rules::indexed(&original)?.parse::<toml_edit::DocumentMut>()?;
-        let tables = doc
-            .get_mut("rule")
-            .and_then(|r| r.as_array_of_tables_mut())
-            .ok_or_else(|| anyhow!("rules not found"))?;
-        for &index in indices {
-            let table = tables
-                .get_mut(index)
-                .ok_or_else(|| anyhow!("rule not found"))?;
-            table.insert("disabled", toml_edit::value(disabled));
-        }
-        let updated = domain_rules::stored(&doc.to_string())?;
-        RuleFile::parse(&updated).map_err(|e| anyhow!("{e}"))?;
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&tmp, updated)?;
-        std::fs::rename(tmp, path)?;
-        Ok(())
-    }
-
-    fn set_public_packs(
-        &self,
-        scope: Scope,
-        packs: &[kaponir_core::rules::PublicPack],
-    ) -> Result<()> {
-        let path = self.home.rules_path(scope);
-        let original = match std::fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e.into()),
-        };
-        let mut doc = original.parse::<toml_edit::DocumentMut>()?;
-        let mut names = toml_edit::Array::new();
-        for pack in kaponir_core::rules::PublicPack::ALL {
-            if packs.contains(&pack) {
-                names.push(
-                    serde_json::to_value(pack)?
-                        .as_str()
-                        .expect("enum serializes to a string"),
-                );
-            }
-        }
-        doc["public_packs"] = toml_edit::value(names);
-        let updated = doc.to_string();
-        RuleFile::parse(&updated).map_err(|e| anyhow!("{e}"))?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension(format!("public-packs.{}.tmp", std::process::id()));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        let result = (|| -> Result<()> {
-            if let Ok(meta) = path.metadata() {
-                f.set_permissions(meta.permissions())?;
-            }
-            f.write_all(updated.as_bytes())?;
-            f.sync_all()?;
-            drop(f);
-            std::fs::rename(&tmp, &path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(tmp);
-        }
-        result
-    }
-
-    fn set_managed_domains(
-        &self,
-        scope: Scope,
-        corp: &kaponir_core::rules::CorpSection,
-        revision: &str,
-    ) -> Result<Engine> {
-        let path = self.home.rules_path(scope);
-        // An empty scope can have no file yet.
-        if !path.exists() {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            match std::fs::File::create_new(&path) {
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
-                result => {
-                    result?;
-                }
-            }
-        }
-        let original = read_rule_file(&path, Some(revision))?;
-        let updated = write_corp_section(&original, corp)?;
-        let engine = self.engine_for_rule_edit(scope, &updated)?;
-        check_removal_access(&path)?;
-        replace_rule_file(&path, &original, &updated)?;
-        Ok(engine)
-    }
-
-    fn set_corp_domains(&self, scope: Scope, domains: &[String]) -> Result<()> {
-        self.home.set_corp_domains(scope, domains).map(|_| ())
-    }
-
-    fn build_engine(&self) -> Result<Engine> {
-        let cfg = self.home.load_config()?;
-        self.home.build_engine(&cfg)
-    }
-
     fn auto_train_s1(&self) -> Result<bool> {
         crate::s1::auto_train(&self.home)
     }

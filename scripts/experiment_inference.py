@@ -14,7 +14,7 @@ import tempfile
 import time
 from kaponir_worker import Worker, configuration, http_json, schema_prompt
 from kaponir_inference import plan_text, split_span, document_hint
-from compare_local_models import ROOT, DOCUMENTS, score_application_review
+from compare_local_models import ROOT, DOCUMENTS, PROMPTS, score_application_review
 from evaluate_external_model import ExternalClient, parse_model_json, explicit_json_contract
 
 
@@ -22,9 +22,8 @@ CURRENT_KIND_SOURCE = ROOT / 'crates/kaponir-core/src/kinds.rs'
 
 
 def prompts_and_kinds(kind_source=None):
-    code=(ROOT/'crates/kaponir-proxy/src/learning.rs').read_text()
-    extract=re.search(r'const EXTRACT_PROMPT: &str = "([^"]+)";',code).group(1)
-    review=re.search(r'const PROMPT: &str = "([^"]+)";',code).group(1)
+    extract = (PROMPTS / 'extract.txt').read_text(encoding='utf-8')
+    review = (PROMPTS / 'review.txt').read_text(encoding='utf-8')
     kinds=re.findall(r'"([A-Z_]+)"',(kind_source or CURRENT_KIND_SOURCE).read_text().split('pub const STANDARD:')[1].split('];')[0])
     return extract,review,kinds
 
@@ -114,7 +113,7 @@ def discover(client,text,prompt,kinds,args,checkpoint=lambda:None,progress=None)
     schema=extraction_schema(kinds,args.candidate_mode,args.max_candidates)
     if isinstance(client,(RemoteClient,LocalClient)):client.planning_schema=schema
     if args.candidate_mode=='lean':
-        prompt=re.search(r'const EXTRACT_VALUES_PROMPT: &str = "([^"]+)";', (ROOT/'crates/kaponir-proxy/src/learning.rs').read_text()).group(1)
+        prompt = (PROMPTS / 'extract_values.txt').read_text(encoding='utf-8')
     hints={}
     def context(offset):
         if offset not in hints:hints[offset]=document_hint(text,offset,args.hint_tokens,client.token_count)

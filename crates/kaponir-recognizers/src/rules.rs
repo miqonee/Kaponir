@@ -78,7 +78,14 @@ pub fn compile_template(t: &str) -> Result<(String, Vec<(usize, String)>), Strin
         } else if name.chars().next().is_some_and(char::is_uppercase) {
             group += 1;
             slots.push((group, name.to_string()));
-            re.push_str(r"([\p{L}\p{N}](?:[\p{L}\p{N}_.\-]*?[\p{L}\p{N}])?)");
+            // Non-terminal slots leave room for the rest of the template.
+            // A final slot must reach the word boundary before the match is
+            // inspected. A lazy two-character prefix fails the boundary check.
+            re.push_str(if close + 1 == rest.len() {
+                r"([\p{L}\p{N}](?:[\p{L}\p{N}_.\-]*[\p{L}\p{N}])?)"
+            } else {
+                r"([\p{L}\p{N}](?:[\p{L}\p{N}_.\-]*?[\p{L}\p{N}])?)"
+            });
         } else {
             re.push_str(match name {
                 "hash" => r"(?:[0-9a-f]{5,16}|[a-z0-9]{5})",
@@ -488,6 +495,20 @@ value="один@почта.рф"
                 .unwrap()
                 .text,
             s
+        );
+    }
+
+    #[test]
+    fn terminal_slot_reaches_the_end_of_the_identifier() {
+        let r = rec("[[rule]]\ntemplate = \"{PROJ}\"\n", Scope::Team);
+        assert_eq!(
+            found(&r, "BirchFixture."),
+            vec![("PROJ".into(), "BirchFixture".into(), false)]
+        );
+        let r = rec("[[rule]]\ntemplate = \"{env}-{SVC}\"\n", Scope::Team);
+        assert_eq!(
+            found(&r, "prod-billing-auth!"),
+            vec![("SVC".into(), "billing-auth".into(), false)]
         );
     }
 

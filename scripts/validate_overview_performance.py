@@ -109,6 +109,18 @@ def dashboard(browser, lang, width, with_cache=True, *, traffic=None, theme="lig
 def check_week(browser):
     page = dashboard(browser, "en-US", 320)
     try:
+        # Screens expose their actions, while mutable selections, request
+        # generations and the setup draft remain local to each screen.
+        assert page.evaluate("""() => {
+            const screens = [Discovery, RuleCatalog, RuleAudit, SetupWizard];
+            return screens.every(Object.isFrozen) && typeof window.openInspector === 'function'
+                && typeof Discovery.showDiscoverView === 'function'
+                && typeof RuleCatalog.openRuleEditor === 'function'
+                && typeof RuleAudit.loadAudit === 'function'
+                && typeof SetupWizard.openWizard === 'function'
+                && [typeof D, typeof catalogSets, typeof auditSelection, typeof wizard,
+                    typeof inspectorGeneration].every(type => type === 'undefined');
+        }""")
         period = page.locator("#period")
         period.select_option("1")
         expect(page.locator("#traffic-view")).to_be_hidden()

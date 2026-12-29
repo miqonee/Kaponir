@@ -5,7 +5,7 @@ import vm from "node:vm";
 
 const path = "../crates/kaponir-proxy/assets/";
 const asset = name => readFile(new URL(path + name, import.meta.url), "utf8");
-const [panel, sessions, app] = await Promise.all([asset("panel.js"), asset("sessions.js"), asset("app.js")]);
+const [panel, sessions, app] = await Promise.all([asset("inspector.js"), asset("sessions.js"), asset("app.js")]);
 const extract = (source, start, end) => source.slice(source.indexOf("function " + start), source.indexOf("function " + end));
 const f = vm.runInNewContext(extract(sessions, "sessionMaskRanges", "sessionReplyRanges") +
   extract(app, "byteMap", "candidateMark") +

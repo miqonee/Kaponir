@@ -622,7 +622,9 @@ def check_rule_removal_recovery(api, home, restart):
         path.chmod(mode)
         try:
             if not os.access(path, os.W_OK):
-                rejected_delete(400)
+                # A valid request failed in the file store. Invalid rule edits
+                # (including the hard-link case above) still return 400.
+                rejected_delete(500)
                 assert_unchanged()
         finally:
             path.chmod(previous_mode)

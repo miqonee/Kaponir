@@ -293,7 +293,7 @@ pub(super) async fn process(st: &Shared, job: &mut Job, s: &Settings) -> anyhow:
     )?;
     let _guard = st.rule_changes.lock().await;
     st.with_vault(|_, v| {
-        transaction(v, || {
+        v.transaction(|| {
             anyhow::ensure!(
                 *st.learning.revision_signal.borrow() == s.revision
                     && st.learning.snapshot().analysis.enabled,
@@ -397,7 +397,7 @@ fn save(
                 scope: None,
             });
             if rejected_value(v, value)? {
-                e.state = "rejected".into();
+                e.state = EntryState::Rejected;
                 e.reason = "previously_rejected".into();
             }
             put(v, &e.id, &format!("learning-entry-{}", e.state), &e)?;

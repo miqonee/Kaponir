@@ -323,7 +323,7 @@ function renderWorker() {
       connection:remote && url && URL.canParse(url) ? new URL(url).origin : "",
       connection_id:remote ? url : "cpu"};
   };
-  $("#worker-method-summary").textContent = configured ? methodSummary(describe(analysis), describe(cat), sessions)
+  $("#worker-method-summary").textContent = configured ? Discovery.methodSummary(describe(analysis), describe(cat), sessions)
     : [mode === "local" ? tr("Быстрые детекторы") : modelName($("#worker-model").value) + " · " + tr("Быстрые детекторы"),
       $("#worker-s1").checked ? "S1" : ""].filter(Boolean).join(" · ");
   const disabledAnalysis = configured && (!analysis?.enabled || analysis.provider === "none");

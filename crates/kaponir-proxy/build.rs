@@ -12,7 +12,33 @@ fn sha256(bytes: &[u8]) -> String {
     hash
 }
 
+// Both the embedded proxy and the static console use this file order.
+// Concatenate byte-for-byte, just like the original include_str! bundles.
+fn bundle_screens() {
+    println!("cargo:rerun-if-changed=assets/screens.json");
+    let manifest: std::collections::BTreeMap<String, Vec<String>> =
+        serde_json::from_slice(&fs::read("assets/screens.json").unwrap()).unwrap();
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let mut seen = std::collections::HashSet::new();
+    assert_eq!(manifest.len(), 2);
+    for bundle in ["app", "panel"] {
+        let mut contents = String::new();
+        let name = format!("{bundle}.js");
+        assert_eq!(manifest[bundle].first(), Some(&name));
+        for file in &manifest[bundle] {
+            assert!(
+                file.ends_with(".js") && !file.contains(['/', '\\']) && seen.insert(file),
+                "invalid or repeated screen {file}"
+            );
+            println!("cargo:rerun-if-changed=assets/{file}");
+            contents.push_str(&fs::read_to_string(format!("assets/{file}")).unwrap());
+        }
+        fs::write(out.join(name), contents).unwrap();
+    }
+}
+
 fn main() {
+    bundle_screens();
     println!("cargo:rerun-if-changed=connect-release");
     let pin = fs::read_to_string("connect-release/pin").expect("missing Connect release pin");
     let (version, hash) = pin

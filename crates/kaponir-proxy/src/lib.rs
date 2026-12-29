@@ -12,8 +12,13 @@ pub mod anthropic;
 mod chat_commands;
 mod connect_local;
 mod connect_packages;
+mod control;
 mod conversation;
+pub use control::{
+    Control, DecisionStore, PackManager, RuleEditor, RuleReader, S1Settings, SettingsTransfer,
+};
 pub mod dataset;
+pub mod decisions;
 pub mod discovery;
 mod harness;
 use kaponir_documents as documents;
@@ -29,6 +34,7 @@ mod opencode;
 pub mod providers;
 mod responses;
 mod review;
+mod rule_policy;
 mod server;
 pub mod sse;
 mod state;
@@ -40,9 +46,9 @@ mod walk;
 mod web;
 mod worker;
 
-use kaponir_core::rules::{Rule, RuleAction, RuleFile};
+use kaponir_core::Scope;
+use kaponir_core::rules::{RuleAction, RuleFile};
 use kaponir_core::score::Strategy;
-use kaponir_core::{Engine, Scope};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -51,7 +57,7 @@ pub use image_protection::Profile as ImageProtectionProfile;
 pub use image_protection::Settings as ImageProtectionSettings;
 pub use image_protection::UrlMask as ImageProtectionUrlMask;
 pub use server::router;
-pub use state::{Cx, RuleEditError, State};
+pub use state::{Cx, RuleChange, RuleEditError, State};
 pub use stop_phrases::omitted_rule_count as omitted_stop_phrase_count;
 
 pub type Shared = Arc<State>;
@@ -83,8 +89,29 @@ pub struct RuleSet {
 }
 
 impl RuleSet {
+    /// Readers include missing files as empty scopes. Builders can omit them.
+    pub fn combined_revision<'a>(
+        sets: impl Iterator<Item = (Scope, &'a RuleFile)> + Clone,
+    ) -> anyhow::Result<[u8; 32]> {
+        let empty = RuleFile::default();
+        let mut hash = blake3::Hasher::new();
+        for scope in [Scope::Global, Scope::Team, Scope::Personal] {
+            let file = sets
+                .clone()
+                .find(|(s, _)| *s == scope)
+                .map_or(&empty, |(_, f)| f);
+            hash.update(Self::file_revision(file)?.as_bytes());
+        }
+        Ok(*hash.finalize().as_bytes())
+    }
+
     pub(crate) fn revision(&self) -> anyhow::Result<String> {
-        Ok(blake3::hash(&serde_json::to_vec(&self.file)?)
+        Self::file_revision(&self.file)
+    }
+
+    /// The panel and the file-backed control use the same normalized revision.
+    pub fn file_revision(file: &RuleFile) -> anyhow::Result<String> {
+        Ok(blake3::hash(&serde_json::to_vec(file)?)
             .to_hex()
             .to_string())
     }
@@ -115,101 +142,6 @@ pub struct DataPackSetting {
     pub version: String,
     pub description: String,
     pub enabled: bool,
-}
-
-/// Хранилище правил контуров и сборка движка из них. Реализуется приложением (файлы в `KAPONIR_HOME`),
-/// прокси о раскладке файлов не знает. После каждого изменения UI пересобирает движок.
-pub trait Control: Send + Sync {
-    fn data_packs(&self) -> anyhow::Result<Option<Vec<DataPackSetting>>> {
-        Ok(None)
-    }
-    fn toggle_pack(&self, _key: &str, _enabled: bool) -> anyhow::Result<Engine> {
-        anyhow::bail!("pack management unavailable")
-    }
-    fn export_settings(&self, _include_secrets: bool) -> anyhow::Result<serde_json::Value> {
-        anyhow::bail!("settings transfer is unavailable")
-    }
-    fn import_settings(&self, _bundle: serde_json::Value) -> anyhow::Result<()> {
-        anyhow::bail!("settings transfer is unavailable")
-    }
-    fn rules(&self) -> anyhow::Result<Vec<RuleSet>>;
-    fn s1_settings(&self) -> anyhow::Result<kaponir_s1::Settings>;
-    fn s1_local_model_available(&self) -> anyhow::Result<bool>;
-    /// Проверяет и сохраняет S1. Ключ нужен только для проверки; Web UI хранит его в vault.
-    fn set_s1(&self, settings: &kaponir_s1::Settings, key: Option<&str>) -> anyhow::Result<()>;
-    /// Проверяет (правило компилируется) и добавляет правило в конец контура.
-    fn add_rule(&self, scope: Scope, rule: Rule) -> anyhow::Result<()>;
-    fn append_email_rules(&self, _scope: Scope, _rules: Vec<Rule>) -> anyhow::Result<()> {
-        anyhow::bail!("read_only")
-    }
-    /// Удаляет правило по номеру в контуре (как в `rules()`), возвращает удалённое.
-    fn remove_rule(&self, scope: Scope, index: usize) -> anyhow::Result<Rule>;
-    /// Returns the engine to publish after deletion. Persistent stores can validate the
-    /// candidate before committing it. The default preserves the existing Control behavior.
-    fn remove_rule_and_build(
-        &self,
-        scope: Scope,
-        index: usize,
-        _revision: Option<&str>,
-    ) -> Result<(Rule, Engine), RuleEditError> {
-        let removed = self
-            .remove_rule(scope, index)
-            .map_err(RuleEditError::Edit)?;
-        let engine = self.build_engine().map_err(RuleEditError::Internal)?;
-        Ok((removed, engine))
-    }
-    fn update_rule_pattern(
-        &self,
-        _scope: Scope,
-        _index: usize,
-        _revision: &str,
-        _pattern: RulePattern,
-        _fields: Option<RuleEditFields>,
-    ) -> anyhow::Result<Engine> {
-        anyhow::bail!("rule editing is unavailable")
-    }
-    fn set_rule_disabled(
-        &self,
-        _scope: Scope,
-        _index: usize,
-        _revision: &str,
-        _disabled: bool,
-    ) -> anyhow::Result<()> {
-        anyhow::bail!("rule audit is unavailable")
-    }
-    fn set_rules_disabled(
-        &self,
-        scope: Scope,
-        indices: &[usize],
-        revision: &str,
-        disabled: bool,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(indices.len() == 1, "bulk rule audit is unavailable");
-        self.set_rule_disabled(scope, indices[0], revision, disabled)
-    }
-    /// Заменяет список корпоративных доменов контура.
-    fn set_corp_domains(&self, scope: Scope, domains: &[String]) -> anyhow::Result<()>;
-    /// Commit a finding's domain and its rollback identity in the same rule-file revision.
-    fn set_managed_domains(
-        &self,
-        _scope: Scope,
-        _corp: &kaponir_core::rules::CorpSection,
-        _revision: &str,
-    ) -> anyhow::Result<Engine> {
-        anyhow::bail!("managed domain storage unavailable")
-    }
-    fn set_public_packs(
-        &self,
-        _scope: Scope,
-        _packs: &[kaponir_core::rules::PublicPack],
-    ) -> anyhow::Result<()> {
-        anyhow::bail!("public packs unavailable")
-    }
-    fn build_engine(&self) -> anyhow::Result<Engine>;
-    /// Автоматическое переобучение локальной модели S1 (ngram) при появлении новых меток.
-    fn auto_train_s1(&self) -> anyhow::Result<bool> {
-        Ok(false)
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -204,7 +204,16 @@ def check_session_conversation(page, api, session_id, output):
     expect(page.locator('#d-list')).to_contain_text('125 000 ₽')
     expect(page.locator('#d-list')).not_to_contain_text('98 500 ₽')
     expect(page.locator('#discover-input-pane')).not_to_be_visible()
-    page.locator('#discover-findings').click()
+    # Both destinations receive the same snapshot. A consumer cannot mutate
+    # the discovery report by editing its copy of the selection.
+    keys = scanned.value.json()['report']['finding_keys']
+    assert keys and page.evaluate("() => { Discovery.findingKeys.pop(); return Discovery.findingKeys; }") == keys
+    with page.expect_response(lambda r: r.url.endswith('/dataset/collect') and r.request.method == 'POST') as collected:
+        page.locator('#discover-collect').click()
+    assert collected.value.ok and collected.value.request.post_data_json['keys'] == keys
+    with page.expect_response(lambda r: r.url.endswith('/review/selection') and r.request.method == 'POST') as selection:
+        page.locator('#discover-findings').click()
+    assert selection.value.ok and selection.value.request.post_data_json['keys'] == ','.join(keys)
     expect(page.locator('#review-list')).to_contain_text('125 000 ₽')
     expect(page.locator('#review-list')).not_to_contain_text('98 500 ₽')
     unknown = api('/api/v1/ui/discover/sessions', {'target': {'session': 'unrecorded-session'}, 'remember': False, 'use_s1': False})
