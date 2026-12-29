@@ -426,3 +426,96 @@ async fn editing_or_disabling_an_owned_rule_never_grants_undo_on_manual_content(
         server.abort();
     }
 }
+
+#[tokio::test]
+async fn the_exact_email_selector_survives_repeated_observations_and_restart() {
+    let fixture = Fixture::new();
+    let home = &fixture.0.home;
+    let value = "BirchFixture@example.net";
+    let id = journal_fixture_kind(home, value, "EMAIL");
+    cli(
+        home,
+        &[
+            "mask",
+            &id.to_string(),
+            "--kind",
+            "email",
+            "--scope",
+            "team",
+        ],
+    );
+    assert_eq!(journal_fixture_kind(home, value, "EMAIL"), id);
+    let (_, base, server) = fixture.serve().await;
+    assert_eq!(rows(&base).await[0]["status"], "masked");
+    post(
+        &base,
+        &format!("ui/review/detector/{id}/rollback"),
+        json!({}),
+        200,
+    )
+    .await;
+    assert_eq!(rows(&base).await[0]["status"], "open");
+    server.abort();
+}
+
+#[tokio::test]
+async fn backup_rule_preserves_coverage_but_never_inherits_rollback() {
+    for source in ["mask", "keep", "template"] {
+        let fixture = Fixture::new();
+        let home = &fixture.0.home;
+        let id = journal_fixture(home, "BirchFixture");
+        let keep = source == "keep";
+        let expected = if keep { "kept" } else { "masked" };
+        let (_, base, server) = fixture.serve().await;
+        if source == "template" {
+            let r = post(
+                &base,
+                "journal/template",
+                json!({"template":"{PROJ:BirchFixture}","scope":"team"}),
+                200,
+            )
+            .await;
+            assert_eq!(r["closed"], 1);
+        } else {
+            post(
+                &base,
+                "journal/decide",
+                json!({"ids":[id],"action":source,"scope":"team"}),
+                200,
+            )
+            .await;
+        }
+        let mut other = project("BirchFixture");
+        other.id = "independent".into();
+        if keep {
+            other.action = RuleAction::Keep;
+            other.kind = "KEEP".into();
+        }
+        home.add_rule(Scope::Global, other.clone()).unwrap();
+        home.remove_rule(Scope::Team, 0).unwrap();
+        assert_eq!(rows(&base).await[0]["status"], expected);
+        server.abort();
+        let _ = server.await;
+
+        let (st, base, server) = fixture.serve().await;
+        assert_eq!(rows(&base).await[0]["status"], expected);
+        assert_eq!(masked(&st.engine(), "BirchFixture"), !keep);
+        let target = format!("ui/review/detector/{id}/rollback");
+        post(&base, &target, json!({}), 400).await;
+        assert_eq!(
+            json!(home.scope_file(Scope::Global).unwrap().rules[0]),
+            json!(other)
+        );
+        if keep {
+            // The higher priority KEEP is the only thing blocking this mask.
+            home.add_rule(Scope::Team, project("BirchFixture")).unwrap();
+            assert_eq!(rows(&base).await[0]["status"], expected);
+            assert!(!masked(&st.engine(), "BirchFixture"));
+        }
+        home.remove_rule(Scope::Global, 0).unwrap();
+        assert_eq!(rows(&base).await[0]["status"], "open");
+        assert_eq!(masked(&st.engine(), "BirchFixture"), keep);
+        post(&base, &target, json!({}), 400).await;
+        server.abort();
+    }
+}

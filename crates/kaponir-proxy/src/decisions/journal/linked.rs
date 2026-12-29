@@ -7,6 +7,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 
 const INDEXED: &str = "journal:covered-index:v2";
+const ACTIVE: &str = "review-coverage-v2";
 const PREFIX: &str = "review-covered:detector:";
 
 #[derive(Serialize, Deserialize)]
@@ -29,10 +30,18 @@ impl Link {
             domain: decision.and_then(|d| d.domain.clone()),
             owned_at: decision.filter(|d| d.rule_id.is_some()).map(|_| count),
         };
+        link.store(v, id)
+    }
+
+    fn store(&self, v: &SqliteVault, id: i64) -> Result<()> {
         v.put_app_record(
-            &format!("{PREFIX}{id}"),
-            "review-covered",
-            &serde_json::to_vec(&link)?,
+            &Self::key(id),
+            if self.retired {
+                "review-retired"
+            } else {
+                ACTIVE
+            },
+            &serde_json::to_vec(self)?,
         )?;
         Ok(())
     }
@@ -62,21 +71,37 @@ fn linked_ids(v: &SqliteVault) -> Result<HashMap<i64, Link>> {
         v.transaction(|| -> Result<()> {
             // v1 only indexed borrowed rules. Old templates had no saved
             // decision at all. Read status metadata without opening excerpts.
-            for (id, status, _) in v.journal_finding_versions()? {
-                if !matches!(status.as_str(), "masked" | "kept") {
+            // Indexing is not proof of ownership. A snapshot from a different
+            // schema must not prevent startup or grant permission to undo.
+            #[derive(Deserialize, Default)]
+            struct Legacy {
+                domain: Option<String>,
+                rule_id: Option<String>,
+            }
+            for (id, count) in v.covered_journal_counts()? {
+                if let Some(data) = v.app_record(&Link::key(id))?
+                    && serde_json::from_slice::<Link>(&data).is_ok()
+                {
+                    // A recovered intent may already have written a v2 link.
                     continue;
                 }
                 let saved = v
                     .app_record(&format!("review-decision:detector:{id}"))?
-                    .map(|data| serde_json::from_slice::<SavedDecision>(&data))
-                    .transpose()?;
-                Link::record(v, id, saved.as_ref(), 0)?;
+                    .map(|data| serde_json::from_slice::<Legacy>(&data))
+                    .transpose()?
+                    .unwrap_or_default();
+                Link {
+                    domain: saved.domain,
+                    retired: false,
+                    owned_at: saved.rule_id.map(|_| count),
+                }
+                .store(v, id)?;
             }
             v.set_private_setting(INDEXED, b"1")?;
             Ok(())
         })?;
     }
-    Link::decode(v.app_records("review-covered", i64::MAX as usize)?, false)
+    Link::decode(v.app_records(ACTIVE, i64::MAX as usize)?, false)
 }
 
 impl Journal<'_> {
@@ -140,11 +165,7 @@ impl Journal<'_> {
                     // clear the marker. It grants no right to roll back anything.
                     let mut link = links.remove(&row.id).ok_or_else(super::super::stale)?;
                     link.retired = true;
-                    v.put_app_record(
-                        &Link::key(row.id),
-                        "review-retired",
-                        &serde_json::to_vec(&link)?,
-                    )?;
+                    link.store(v, row.id)?;
                 }
                 Ok(())
             })

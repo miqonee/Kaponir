@@ -675,6 +675,17 @@ impl SqliteVault {
             .map_err(db)
     }
 
+    /// Rebuild the coverage index without reading any finding excerpts.
+    pub fn covered_journal_counts(&self) -> Result<Vec<(i64, i64)>, VaultError> {
+        self.conn
+            .prepare_cached("SELECT id,count FROM journal WHERE status IN ('masked','kept')")
+            .map_err(db)?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(db)?
+            .collect::<Result<_, _>>()
+            .map_err(db)
+    }
+
     /// Only read the journal metadata needed to invalidate compact history rows.
     pub fn journal_finding_versions(&self) -> Result<Vec<(i64, String, [u8; 12])>, VaultError> {
         self.conn

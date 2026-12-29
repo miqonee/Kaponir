@@ -211,3 +211,46 @@ fn cli_and_api_require_fresh_classification_after_an_independent_edit() {
     );
     assert_eq!(home.scope_file(Scope::Team).unwrap().rules.len(), 1);
 }
+
+#[test]
+fn old_template_and_owned_rows_reopen_without_automatic_restoration() {
+    let fixture = Fixture::new();
+    let home = &fixture.0.home;
+    let ids = ["BirchFixture", "PineFixture"].map(|value| journal_fixture(home, value));
+    let vault = SqliteVault::open(&home.vault_path(), &home.master_key().unwrap()).unwrap();
+    vault
+        .set_private_setting("journal:covered-index:v1", b"1")
+        .unwrap();
+    for id in ids {
+        vault.set_journal_status(id, "masked").unwrap();
+    }
+    // A legacy template had no decision. The other row used a rule snapshot
+    // whose unknown fields cannot serve as proof for a rollback today.
+    vault.put_app_record(&format!("review-decision:detector:{}",ids[1]),"review-decision",
+        br#"{"action":"mask","scope":"team","kind":"PROJ","created":42,"rule_id":"old","rule":{"future":true}}"#).unwrap();
+    home.add_rule(Scope::Global, project("BirchFixture"))
+        .unwrap();
+    let journal = Journal::local(&fixture.0, &vault);
+    journal.reconcile_coverage().unwrap();
+    assert_eq!(vault.journal_row(ids[0]).unwrap().unwrap().status, "masked");
+    assert_eq!(vault.journal_row(ids[1]).unwrap().unwrap().status, "open");
+    home.remove_rule(Scope::Global, 0).unwrap();
+    journal.reconcile_coverage().unwrap();
+    let rows = journal.candidates(&ids).unwrap();
+    assert_eq!(rows.len(), 2);
+    let results = vec![classification(Scope::Team); rows.len()];
+    for policy in [Policy::Cli, Policy::Api] {
+        let report = journal
+            .classified(&rows, &results, policy, true, 0.85)
+            .unwrap();
+        assert_eq!(report.auto_saved, 0);
+        assert!(
+            report
+                .items
+                .iter()
+                .all(|i| i.save_reason == Some(SaveReason::ReviewStale))
+        );
+    }
+    assert!(home.scope_file(Scope::Team).unwrap().rules.is_empty());
+    assert_eq!(journal.candidates(&ids).unwrap().len(), 2);
+}

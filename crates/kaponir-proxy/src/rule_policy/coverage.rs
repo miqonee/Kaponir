@@ -233,6 +233,11 @@ impl ActiveRules {
             (has_excerpt
                 || self.rule_for(c).is_some_and(|r| {
                     matches!(r.source, Source::Pattern { literal: true, .. })
+                        // An exact mailbox selector covers the whole stored
+                        // address without relying on the latest excerpt.
+                        || (matches!(r.source, Source::Pattern { match_type: MatchType::Email, .. })
+                            && r.value.as_deref().is_some_and(|v| !v.starts_with('@'))
+                            && c.start == 0 && c.end == text.len())
                         || (kind == "PATH" && r.path_prefix().is_some())
                 }))
                 && (c.polarity != Polarity::Keep || !protected || c.origin.is_enforced())
