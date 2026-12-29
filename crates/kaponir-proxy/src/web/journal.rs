@@ -96,14 +96,22 @@ async fn decide(
     {
         return Err(bad("use_domain_rules"));
     }
-    let status = match req.action {
-        Decision::Mask => "masked",
-        Decision::Keep => "kept",
-        Decision::Dismiss => "dismissed",
+    let (status, action) = match req.action {
+        Decision::Mask => ("masked", Some(RuleAction::Mask)),
+        Decision::Keep => ("kept", Some(RuleAction::Keep)),
+        Decision::Dismiss => ("dismissed", None),
     };
     let closed = rows.len();
     let mut rows = rows;
-    decisions::only_open(&mut rows, status).map_err(rule_edit_error)?;
+    if let Some(action) = action {
+        let ctl = control(&st)?;
+        decisions::pending_rules(&mut rows, action, req.kind.as_deref(), || {
+            decisions::scope_file(ctl, req.scope)
+        })
+        .map_err(rule_edit_error)?;
+    } else {
+        decisions::only_open(&mut rows, status).map_err(rule_edit_error)?;
+    }
     if rows.is_empty() {
         return Ok(Json(json!({"closed":closed,"status":status})).into_response());
     }
@@ -111,7 +119,6 @@ async fn decide(
         let effect = Effect::journal(&rows, status).map_err(internal)?;
         st.with_vault(|_, v| effect.save(v)).map_err(internal)?;
     } else {
-        control(&st)?;
         let mut rules = Vec::new();
         let mut ordinary = Vec::new();
         let mut seen = std::collections::HashSet::new();

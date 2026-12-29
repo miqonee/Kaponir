@@ -282,6 +282,16 @@ async fn recovered_domain_keeps_its_rollback_identity() {
     assert_eq!(corp.domain_rule_ids["birchzone.example"], owner["rule_id"]);
     post(
         &base,
+        "journal/decide",
+        json!({"action":"mask","ids":[id],"scope":"team","kind":"DOM"}),
+    )
+    .await;
+    assert_eq!(
+        home.scope_file(Scope::Team).unwrap().corp.domain_rule_ids,
+        corp.domain_rule_ids
+    );
+    post(
+        &base,
         &format!("ui/review/detector/{id}/rollback"),
         json!({}),
     )
@@ -329,6 +339,76 @@ fn cli_review_resumes_an_interrupted_batch_without_duplicates() {
         assert_eq!(home.scope_file(Scope::Team).unwrap().rules.len(), 2);
         assert_eq!(v.app_record_count("rule-decision-pending").unwrap(), 0);
     }
+}
+
+#[tokio::test]
+async fn journal_retries_must_match_the_active_kind_and_scope() {
+    let fixture = Fixture::new();
+    let home = &fixture.0.home;
+    let id = journal_fixture(home, "BirchFixture");
+    let other = journal_fixture(home, "MapleFixture");
+    let (_, base, server) = fixture.serve().await;
+    let request = |scope: &str, kind: &str, ids: Vec<i64>| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(format!("{base}/journal/decide"))
+            .json(&json!({"action":"mask","scope":scope,"kind":kind,"ids":ids}))
+            .send()
+    };
+    assert_eq!(
+        request("team", "svc", vec![id]).await.unwrap().status(),
+        200
+    );
+    let path = home.rules_path(Scope::Team);
+    let saved = fs::read(&path).unwrap();
+    for (scope, kind, status) in [
+        ("team", "SVC", 200),
+        ("team", "PROJ", 409),
+        ("personal", "SVC", 409),
+    ] {
+        assert_eq!(
+            request(scope, kind, vec![id]).await.unwrap().status(),
+            status
+        );
+        let out = Command::new(env!("CARGO_BIN_EXE_kaponir"))
+            .arg("--home")
+            .arg(&home.dir)
+            .args([
+                "review",
+                "mask",
+                "--scope",
+                scope,
+                "--kind",
+                kind,
+                &id.to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), status == 200);
+    }
+    // Validate the closed part of a mixed batch before applying any open row.
+    assert_eq!(
+        request("team", "PROJ", vec![other, id])
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert_eq!(
+        vault(home).journal_row(other).unwrap().unwrap().status,
+        "open"
+    );
+    assert_eq!(fs::read(&path).unwrap(), saved);
+    assert!(home.scope_file(Scope::Personal).unwrap().rules.is_empty());
+    fs::write(&path, "").unwrap();
+    assert_eq!(
+        request("team", "SVC", vec![id]).await.unwrap().status(),
+        409
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"");
+    server.abort();
 }
 
 #[tokio::test]

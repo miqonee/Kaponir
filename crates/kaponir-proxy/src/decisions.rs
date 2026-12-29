@@ -6,11 +6,15 @@
 //! only the exact published revision authorizes replay. Recovery never writes TOML.
 use crate::{Control, RuleChange, RuleEditError, RuleSet, State, discovery, learning};
 use anyhow::{Result, anyhow, ensure};
-use kaponir_core::{Engine, Scope, discover::Profile, rules::RuleFile};
+use kaponir_core::{
+    Engine, Scope,
+    discover::Profile,
+    rules::{RuleAction, RuleFile},
+};
 use kaponir_vault::{JournalRow, SqliteVault};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const PENDING: &str = "rule-decision:pending:v1";
 
@@ -177,8 +181,7 @@ impl Effect {
     fn current(&self, v: &SqliteVault) -> Result<bool> {
         match self {
             Self::Journal(rows) => {
-                let expected: std::collections::HashMap<_, _> =
-                    rows.iter().map(|r| (r.id, &r.before)).collect();
+                let expected: HashMap<_, _> = rows.iter().map(|r| (r.id, &r.before)).collect();
                 if expected.len() != rows.len() {
                     return Ok(false);
                 }
@@ -285,10 +288,60 @@ pub fn commit(
     result
 }
 
-/// Explicit IDs also select closed rows. A retry is a no-op, and a
-/// contradictory action must go through rollback or reopen first.
+/// A matching journal status alone cannot confirm a retry. The requested
+/// scope must still contain the active rule for this value and kind.
+pub fn pending_rules(
+    rows: &mut Vec<JournalRow>,
+    action: RuleAction,
+    kind: Option<&str>,
+    file: impl FnOnce() -> Result<RuleFile>,
+) -> Result<(), RuleEditError> {
+    let status = match action {
+        RuleAction::Mask => "masked",
+        RuleAction::Keep => "kept",
+    };
+    if rows.iter().any(|row| row.status == status) {
+        let file = file().map_err(RuleEditError::Internal)?;
+        // A grouped decision can share a single rule across several IDs.
+        let active: HashSet<_> = file
+            .rules
+            .iter()
+            .filter(|rule| {
+                !rule.disabled && rule.action == action && rule.id.starts_with("review-")
+            })
+            .filter_map(|rule| Some((rule.value.as_deref()?, rule.kind.as_str())))
+            .collect();
+        let domains: HashSet<_> = file
+            .corp
+            .domains
+            .iter()
+            .map(String::as_str)
+            .chain(file.rules.iter().filter_map(|rule| rule.domain_host()))
+            .map(|host| host.trim_matches('.').to_ascii_lowercase())
+            .collect();
+        for row in rows.iter().filter(|row| row.status == status) {
+            let kind = match action {
+                RuleAction::Mask => kind.unwrap_or(&row.kind).to_ascii_uppercase(),
+                RuleAction::Keep => "KEEP".into(),
+            };
+            let matches = if kind == "DOM" {
+                row.domain_target()
+                    .is_some_and(|host| domains.contains(&host.to_ascii_lowercase()))
+            } else {
+                active.contains(&(row.value.as_str(), kind.as_str()))
+            };
+            if !matches {
+                return Err(stale());
+            }
+        }
+    }
+    only_open(rows, status)
+}
+
+/// Explicit IDs also select closed rows. A contradictory action must go
+/// through rollback or reopen first.
 pub fn only_open(rows: &mut Vec<JournalRow>, status: &str) -> Result<(), RuleEditError> {
-    let mut ids = std::collections::HashSet::new();
+    let mut ids = HashSet::new();
     if rows
         .iter()
         .any(|r| r.status != "open" && r.status != status)

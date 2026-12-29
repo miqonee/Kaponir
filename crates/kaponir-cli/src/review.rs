@@ -19,7 +19,9 @@ pub(super) fn review(home: &Home, action: Option<ReviewCmd>, list: ReviewList) -
         }
         ReviewCmd::Mask { sel, kind, scope } => {
             let mut rows = select(&vault, &sel)?;
-            decisions::only_open(&mut rows, "masked")?;
+            decisions::pending_rules(&mut rows, RuleAction::Mask, kind.as_deref(), || {
+                home.scope_file(scope)
+            })?;
             if rows.is_empty() {
                 return Ok(ExitCode::SUCCESS);
             }
@@ -58,7 +60,7 @@ pub(super) fn review(home: &Home, action: Option<ReviewCmd>, list: ReviewList) -
         }
         ReviewCmd::Keep { sel, scope } => {
             let mut rows = select(&vault, &sel)?;
-            decisions::only_open(&mut rows, "kept")?;
+            decisions::pending_rules(&mut rows, RuleAction::Keep, None, || home.scope_file(scope))?;
             if rows.is_empty() {
                 return Ok(ExitCode::SUCCESS);
             }
