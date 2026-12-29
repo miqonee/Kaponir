@@ -482,6 +482,8 @@ struct Job {
     error: String,
     #[serde(default)]
     inference: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    diagnostics: Option<session::Diagnostics>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Entry {
@@ -628,10 +630,12 @@ impl Job {
 
     fn requeue(&mut self) {
         self.state = "queued".into();
+        self.error.clear();
         self.started = None;
         self.progress = None;
         self.last_call = None;
         self.inference.clear();
+        self.diagnostics = None;
         self.updated = now_ms();
     }
 }
@@ -645,11 +649,19 @@ fn store_job(v: &SqliteVault, j: &Job) -> anyhow::Result<()> {
 }
 
 fn store_job_meta(v: &SqliteVault, j: &Job, question: Option<Value>) -> anyhow::Result<()> {
+    let session = j.kind == "session" || j.kind == "turn" && j.scenario.is_none();
     put(
         v,
         &format!("meta:{}", j.id),
         "learning-job-meta",
-        &json!({"id":j.id,"question":question,"request_key":j.request_key,"name":j.name,"model":j.model,"scenario":j.scenario,"harness":(j.kind=="session"||j.kind=="turn"&&j.scenario.is_none()).then_some("126.3"),"kind":j.kind,"state":j.state,"created":j.created,"updated":j.updated,"started":j.started,"progress":j.progress,"last_call":j.last_call,"extracted":j.extracted,"error":j.error,"inference":j.inference,"retryable":j.has_claimed_input()&&j.state=="failed"}),
+        &json!({
+            "id":j.id, "question":question, "request_key":j.request_key, "name":j.name,
+            "model":j.model, "scenario":j.scenario, "harness":session.then_some("126.3"),
+            "kind":j.kind, "state":j.state, "created":j.created, "updated":j.updated,
+            "started":j.started, "progress":j.progress, "last_call":j.last_call,
+            "extracted":j.extracted, "error":j.error, "inference":j.inference,
+            "diagnostics":j.diagnostics, "retryable":j.has_claimed_input() && j.state=="failed"
+        }),
     )
 }
 fn forget_alias(v: &SqliteVault, id: &str, key: Option<&str>) -> anyhow::Result<()> {
@@ -1120,6 +1132,7 @@ pub(crate) fn enqueue_event(
         extracted: 0,
         error: String::new(),
         inference: Vec::new(),
+        diagnostics: None,
     };
     if enqueue(v, job)? {
         cursor.seen.extend(seen);

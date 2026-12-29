@@ -1002,6 +1002,9 @@ async fn proxy_part(
         );
         capture.commands = commands;
     }
+    if let Some(capture) = &mut learning {
+        capture.bind_session(&session);
+    }
     *span
         .learning_input
         .lock()

@@ -253,6 +253,11 @@ pub struct Stats {
     pub journal_total: i64,
 }
 
+/// Opaque lookup for a specific masking session. Queued work can be resumed
+/// without copying the client session identifier or its remembered values.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SessionRef(Vec<u8>);
+
 pub struct SqliteVault {
     conn: Connection,
     cipher: ChaCha20Poly1305,
@@ -955,7 +960,15 @@ impl SqliteVault {
     /// Память сессии прокси: значения, уже замаскированные или восстановленные в разговоре.
     /// Переживает перезапуск, иначе восстановленный оригинал ушёл бы из истории открытым.
     pub fn load_session(&self, id: &str) -> Result<Vec<Known>, VaultError> {
-        let blind = self.blind(&["session", id]);
+        self.load_session_ref(&self.session_ref(id))
+    }
+
+    pub fn session_ref(&self, id: &str) -> SessionRef {
+        SessionRef(self.blind(&["session", id]))
+    }
+
+    pub fn load_session_ref(&self, session: &SessionRef) -> Result<Vec<Known>, VaultError> {
+        let blind = &session.0;
         let row: Option<(Vec<u8>, Vec<u8>)> = self
             .conn
             .query_row(
@@ -968,7 +981,7 @@ impl SqliteVault {
         let Some((nonce, ct)) = row else {
             return Ok(Vec::new());
         };
-        let plain = self.unseal(&nonce, &ct, &blind)?;
+        let plain = self.unseal(&nonce, &ct, blind)?;
         serde_json::from_slice(&plain).map_err(|e| VaultError::Other(e.to_string()))
     }
 
@@ -1038,7 +1051,7 @@ impl SqliteVault {
     }
 
     pub fn save_session(&self, id: &str, known: &[Known]) -> Result<(), VaultError> {
-        let blind = self.blind(&["session", id]);
+        let SessionRef(blind) = self.session_ref(id);
         let payload = serde_json::to_vec(known).map_err(|e| VaultError::Other(e.to_string()))?;
         let (nonce, ct) = self.seal(&payload, &blind)?;
         self.conn

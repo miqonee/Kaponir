@@ -177,6 +177,8 @@ async fn sessions_use_v126_without_a_scenario_switch() -> anyhow::Result<()> {
         s.analysis.model = "fixture".into();
         s.analysis.session_context = mode;
         s.analysis.auto_review = true;
+        s.analysis.auto_apply = true;
+        s.analysis.threshold = 0.75;
         let mut v = vault();
         kaponir_core::vault::Vault::record(
             &mut v,
@@ -239,6 +241,14 @@ async fn sessions_use_v126_without_a_scenario_switch() -> anyhow::Result<()> {
         assert_eq!(count, 1);
         let sent = packets.lock().unwrap();
         assert_eq!(sent.len(), 2 + usize::from(transient));
+        let diagnostics = serde_json::to_value(&j.diagnostics)?;
+        assert_eq!(diagnostics["attempt_count"], sent.len());
+        assert_eq!(diagnostics["input_tokens"], 12);
+        assert_eq!(diagnostics["provider_http_status"], 200);
+        assert_eq!(diagnostics["response_format"], "json_object");
+        assert_eq!(diagnostics["input_events"], 2);
+        assert!(diagnostics["error_stage"].is_null());
+        assert!(!diagnostics.to_string().contains("ada@company.test"));
         if transient {
             assert_eq!(sent[1], sent[2]);
         }
@@ -274,6 +284,8 @@ async fn sessions_use_v126_without_a_scenario_switch() -> anyhow::Result<()> {
                 ("ada@company.test", "EMAIL", "v126.3")
             );
             assert_eq!(e.event_id, Some(12));
+            assert_eq!(e.state, EntryState::Pending);
+            assert!(e.confidence.is_none());
             assert_eq!(e.scenario_result.unwrap().verdict, "mask");
             Ok(())
         })?;
@@ -284,21 +296,19 @@ async fn sessions_use_v126_without_a_scenario_switch() -> anyhow::Result<()> {
 #[test]
 fn snapshot_keeps_text_and_tool_links_without_private_transport_identifiers() {
     let input = json!({"system":"policy","messages":[
-        {"role":"user","content":"earlier"},
-        {"role":"assistant","reasoning_content":"private-thought","tool_calls":[{"id":"private-id","function":{"arguments":"{}"}}]},
-        {"role":"tool","tool_call_id":"private-id","content":"output"},
         {"role":"user","content":[{"type":"text","text":"read"},{"type":"document","source":{"type":"text","data":"attachment content"}},
-        {"type":"image","source":{"data":"private-image"}}]}]});
+        {"type":"image","source":{"data":"private-image"}}]},
+        {"role":"assistant","reasoning_content":"private-thought","tool_calls":[{"id":"private-id","function":{"arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"private-id","content":"output"}]});
     let events = question::for_analysis(&input, true).into_input();
     assert_eq!(
         events["session_events"],
         json!([
             ["system", "policy"],
-            ["user", "earlier"],
-            ["tool_call#t1", "{}"],
-            ["tool_result#t1", "output"],
             ["user", "read"],
-            ["attachment", "attachment content"]
+            ["attachment", "attachment content"],
+            ["tool_call#t1", "{}"],
+            ["tool_result#t1", "output"]
         ])
     );
     assert!(
@@ -614,8 +624,53 @@ fn job(id: usize, kind: &str) -> Job {
         extracted: 0,
         error: String::new(),
         inference: Vec::new(),
+        diagnostics: None,
     }
 }
+#[tokio::test]
+async fn failed_preparation_records_zero_sends_and_keeps_retry_input_private() -> anyhow::Result<()>
+{
+    let mut settings = Settings::default();
+    settings.analysis.enabled = true;
+    settings.analysis.provider = "api".into();
+    settings.analysis.session_context = SessionContext::Full;
+    let v = vault();
+    v.set_private_setting(SETTINGS, &serde_json::to_vec(&settings)?)?;
+    let st = Arc::new(State::new(
+        kaponir_core::Engine::builder([3; 32]).build()?,
+        v,
+        "test",
+        Default::default(),
+    )?);
+    let settings = st.learning.snapshot();
+    // A retained input rejected by the host, before producing a request.
+    let mut j = job(37, "turn");
+    j.revision = settings.revision;
+    j.snapshot = true;
+    j.source = serde_json::to_string(&vec![("user", "private example"); 8193])?;
+    j.state = "running".into();
+    st.with_vault(|_, v| store_job(v, &j))?;
+    worker::run_job(st.clone(), j.clone(), settings).await;
+    st.with_vault(|_, v| {
+        let meta = record::<Value>(v, &format!("meta:{}", j.id))?.unwrap();
+        assert_eq!(meta["state"], "failed");
+        assert_eq!(meta["retryable"], true);
+        assert_eq!(meta["error"], "harness_input_limit");
+        assert!(!meta.to_string().contains("private example"));
+        let d = &meta["diagnostics"];
+        assert_eq!(d["error_stage"], "harness_start");
+        assert_eq!(d["error_kind"], meta["error"]);
+        assert_eq!(d["attempt_count"], 0);
+        assert!(d["provider_http_status"].is_null() && d["input_tokens"].is_null());
+        assert_eq!(d["input_lines"], 8193);
+        let mut failed = record::<Job>(v, &j.id)?.unwrap();
+        failed.requeue();
+        assert_eq!(failed.source, j.source);
+        assert!(failed.diagnostics.is_none() && failed.error.is_empty());
+        Ok(())
+    })
+}
+
 #[derive(Default)]
 struct TestControl {
     rules: std::sync::Mutex<Vec<Rule>>,

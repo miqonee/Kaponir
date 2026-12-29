@@ -2,10 +2,16 @@
 //! Rust owns endpoint selection, disclosure policy, HTTP and the mapping back
 //! to original fields. Each session has a separate, bounded JS heap.
 use anyhow::{Result, ensure};
-use rquickjs::{Context, Function, Runtime};
+use rquickjs::{Context, Ctx, Function, Runtime};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 /// Retry only a known, temporary rejection. An ambiguous delivery, a refusal
 /// and a completed (even malformed) generation must not be sent again here.
@@ -111,11 +117,18 @@ impl Outcome {
     }
 }
 
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug)]
 pub(crate) enum Step {
     Request(Value),
     Result(Outcome),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum BridgeStep {
+    Request(Value),
+    Result(Outcome),
+    Error(String),
 }
 
 pub(crate) struct Harness {
@@ -126,12 +139,82 @@ pub(crate) struct Harness {
     calls: usize,
 }
 
-fn budget(rt: &Runtime) {
-    let stop = Instant::now() + Duration::from_secs(8);
-    rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= stop)));
+const STEP_LIMIT: Duration = Duration::from_secs(8);
+
+// Use the actual interrupt signal. Elapsed time alone is insufficient to
+// distinguish interrupted evaluation from a rejected protected rendering.
+fn bounded<T>(rt: &Runtime, limit: Duration, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    let stop = Instant::now() + limit;
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let flag = interrupted.clone();
+    rt.set_interrupt_handler(Some(Box::new(move || {
+        if Instant::now() < stop {
+            return false;
+        }
+        flag.store(true, Ordering::Relaxed);
+        true
+    })));
+    let result = work();
+    rt.set_interrupt_handler(None);
+    ensure!(!interrupted.load(Ordering::Relaxed), "harness_timeout");
+    result
 }
-fn invalid<T>(_: T) -> anyhow::Error {
-    anyhow::anyhow!("harness_v126_failed")
+
+fn exception(value: Option<rquickjs::Value<'_>>) -> anyhow::Error {
+    let message = value.and_then(|v| v.as_exception()?.message());
+    match message.as_deref() {
+        Some("out of memory") => anyhow::anyhow!("harness_memory_limit"),
+        Some("stack overflow") => anyhow::anyhow!("harness_stack_limit"),
+        _ => anyhow::anyhow!("harness_runtime_error"),
+    }
+}
+
+fn js_error(ctx: &Ctx<'_>, error: rquickjs::Error) -> anyhow::Error {
+    match error {
+        rquickjs::Error::Allocation => anyhow::anyhow!("harness_memory_limit"),
+        rquickjs::Error::Exception => exception(Some(ctx.catch())),
+        _ => anyhow::anyhow!("harness_runtime_error"),
+    }
+}
+
+fn init_error(error: rquickjs::Error) -> anyhow::Error {
+    match error {
+        rquickjs::Error::Allocation => anyhow::anyhow!("harness_memory_limit"),
+        _ => anyhow::anyhow!("harness_init_failed"),
+    }
+}
+
+fn install(c: &Ctx<'_>, reuse_patterns: bool) -> rquickjs::Result<()> {
+    c.globals().set(
+        "sha256",
+        Function::new(c.clone(), |text: String| {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(text.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        })?,
+    )?;
+    c.globals()
+        .set("utf8Length", Function::new(c.clone(), |s: String| s.len())?)?;
+    c.globals().set(
+        "ipVersion",
+        Function::new(c.clone(), |s: String| match s.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(_)) => 4,
+            Ok(std::net::IpAddr::V6(_)) => 6,
+            Err(_) => 0,
+        })?,
+    )?;
+    if reuse_patterns {
+        c.eval::<(), _>(include_str!("regexp.js"))?;
+    }
+    c.eval::<(), _>(concat!(
+        include_str!("prelude.js"),
+        "\n",
+        include_str!("runtime.js"),
+        "\n",
+        include_str!("bridge.js")
+    ))
 }
 
 impl Harness {
@@ -140,6 +223,16 @@ impl Harness {
         mode: Mode,
         events: &[(String, String)],
         cuts: &[Hit],
+    ) -> Result<(Self, Step)> {
+        Self::start_inner(model, mode, events, cuts, true)
+    }
+
+    fn start_inner(
+        model: &str,
+        mode: Mode,
+        events: &[(String, String)],
+        cuts: &[Hit],
+        reuse_patterns: bool,
     ) -> Result<(Self, Step)> {
         ensure!(
             !events.is_empty()
@@ -151,41 +244,13 @@ impl Harness {
         for h in cuts {
             h.text(events)?;
         }
-        let rt = Runtime::new().map_err(invalid)?;
+        let rt = Runtime::new().map_err(init_error)?;
         rt.set_memory_limit(96 * 1024 * 1024);
         rt.set_max_stack_size(512 * 1024);
-        budget(&rt);
-        let ctx = Context::full(&rt).map_err(invalid)?;
-        ctx.with(|c| -> rquickjs::Result<()> {
-            c.globals().set(
-                "sha256",
-                Function::new(c.clone(), |text: String| {
-                    use sha2::{Digest, Sha256};
-                    Sha256::digest(text.as_bytes())
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>()
-                })?,
-            )?;
-            c.globals()
-                .set("utf8Length", Function::new(c.clone(), |s: String| s.len())?)?;
-            c.globals().set(
-                "ipVersion",
-                Function::new(c.clone(), |s: String| match s.parse::<std::net::IpAddr>() {
-                    Ok(std::net::IpAddr::V4(_)) => 4,
-                    Ok(std::net::IpAddr::V6(_)) => 6,
-                    Err(_) => 0,
-                })?,
-            )?;
-            c.eval::<(), _>(concat!(
-                include_str!("prelude.js"),
-                "\n",
-                include_str!("runtime.js"),
-                "\n",
-                include_str!("bridge.js")
-            ))
-        })
-        .map_err(invalid)?;
+        let ctx = Context::full(&rt).map_err(init_error)?;
+        bounded(&rt, STEP_LIMIT, || {
+            ctx.with(|c| install(&c, reuse_patterns).map_err(|e| js_error(&c, e)))
+        })?;
         let name = model.to_ascii_lowercase();
         let deepseek = name.contains("deepseek") || name.starts_with("ds/") || name == "ds";
         let mut h = Self {
@@ -222,16 +287,28 @@ impl Harness {
         input: &Value,
         events: &[(String, String)],
     ) -> Result<Step> {
-        budget(&self.rt);
-        let raw = self.ctx.with(|c| -> Result<String> {
-            let f: Function = c.globals().get(method).map_err(invalid)?;
-            f.call::<_, ()>((input.to_string(),)).map_err(invalid)?;
-            c.drain_jobs().map_err(invalid)?;
-            c.eval("poll()").map_err(invalid)
+        let raw = bounded(&self.rt, STEP_LIMIT, || {
+            self.ctx.with(|c| -> Result<String> {
+                let failure = |e| js_error(&c, e);
+                let f: Function = c.globals().get(method).map_err(failure)?;
+                f.call::<_, ()>((input.to_string(),)).map_err(failure)?;
+                c.drain_jobs()
+                    .map_err(|e| exception(e.into_value(&c).ok()))?;
+                c.eval("poll()").map_err(failure)
+            })
         })?;
-        let mut step: Step = serde_json::from_str(&raw).map_err(invalid)?;
-        match &mut step {
-            Step::Request(body) => {
+        let step: BridgeStep =
+            serde_json::from_str(&raw).map_err(|_| anyhow::anyhow!("invalid_harness_result"))?;
+        match step {
+            BridgeStep::Error(code) => Err(anyhow::anyhow!(match code.as_str() {
+                "memory" => "harness_memory_limit",
+                "stack" => "harness_stack_limit",
+                "capacity" => "harness_capacity",
+                "unsafe" => "harness_unsafe_render",
+                "review_format" => "harness_review_format",
+                _ => "harness_runtime_error",
+            })),
+            BridgeStep::Request(mut body) => {
                 self.calls += 1;
                 ensure!(
                     self.calls <= 6
@@ -246,8 +323,9 @@ impl Harness {
                 if self.deepseek {
                     body["thinking"] = json!({"type":"disabled"});
                 }
+                Ok(Step::Request(body))
             }
-            Step::Result(out) => {
+            BridgeStep::Result(out) => {
                 ensure!(
                     self.calls >= 2 && out.masks.len() + out.review.len() <= 9000,
                     "invalid_harness_result"
@@ -277,9 +355,9 @@ impl Harness {
                         "invalid_harness_type"
                     );
                 }
+                Ok(Step::Result(out))
             }
         }
-        Ok(step)
     }
 }
 
@@ -288,6 +366,154 @@ mod tests {
     use super::*;
     fn reply(s: &str) -> Value {
         json!({"choices":[{"finish_reason":"stop","message":{"content":s}}]})
+    }
+
+    #[test]
+    fn interrupted_step_is_distinct_from_an_ordinary_exception() -> Result<()> {
+        let rt = Runtime::new()?;
+        let ctx = Context::full(&rt)?;
+        for (limit, program, expected) in [
+            (Duration::ZERO, "for(;;){}", "harness_timeout"),
+            (
+                STEP_LIMIT,
+                "throw Error('private fixture')",
+                "harness_runtime_error",
+            ),
+            (
+                STEP_LIMIT,
+                "throw InternalError('out of memory')",
+                "harness_memory_limit",
+            ),
+        ] {
+            let err = bounded(&rt, limit, || {
+                ctx.with(|c| c.eval::<(), _>(program).map_err(|e| js_error(&c, e)))
+            })
+            .unwrap_err();
+            assert_eq!(err.to_string(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_unsafe_input_before_send_and_distinguishes_bad_review() -> Result<()> {
+        let events = vec![("user".into(), "first\nsecond".into())];
+        let cut = Hit {
+            e: 1,
+            a: 0,
+            b: 12,
+            k: "CUSTOM".into(),
+        };
+        let error = Harness::start("fixture", Mode::Protected, &events, &[cut])
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "harness_unsafe_render");
+        let events = vec![("user".into(), "Use bellanor".into())];
+        let (mut h, _) = Harness::start("fixture", Mode::Full, &events, &[])?;
+        for answer in [r#"{"CUSTOM":["bellanor"]}"#, "bad"] {
+            assert!(matches!(
+                h.reply(&reply(answer), &events)?,
+                Step::Request(_)
+            ));
+        }
+        let error = h
+            .reply(&reply("invalid private reply"), &events)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "harness_review_format");
+        Ok(())
+    }
+
+    #[test]
+    fn reuse_preserves_requests_retries_and_exact_decisions() -> Result<()> {
+        let events = vec![
+            ("user".into(), "Контакт отдела 👩‍💻\nПроверь снова".into()),
+            ("tool_call#t1".into(), r#"{"page":1}"#.into()),
+            ("tool_result#t1".into(), "email=ada@company.test".into()),
+        ];
+        let cut = Hit {
+            e: 3,
+            a: 6,
+            b: 22,
+            k: "EMAIL".into(),
+        };
+        for mode in [Mode::Full, Mode::Protected] {
+            let run = |reuse| -> Result<_> {
+                let (mut h, mut step) = Harness::start_inner(
+                    "deepseek",
+                    mode,
+                    &events,
+                    std::slice::from_ref(&cut),
+                    reuse,
+                )?;
+                let mut requests = Vec::new();
+                for answer in ["bad", "{}", r#"{"s1":"M","q1":"M/EMAIL"}"#] {
+                    let Step::Request(body) = step else {
+                        panic!("premature result")
+                    };
+                    requests.push(serde_json::to_vec(&body)?);
+                    step = h.reply(&reply(answer), &events)?;
+                }
+                let Step::Result(out) = step else {
+                    panic!("unexpected retry")
+                };
+                assert_eq!(out.masks.as_slice(), std::slice::from_ref(&cut));
+                Ok((requests, out.masks, out.review, out.incomplete))
+            };
+            assert_eq!(run(false)?, run(true)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn matcher_copies_keep_flags_state_and_empty_matches() -> Result<()> {
+        let ctx = Context::full(&Runtime::new()?)?;
+        ctx.with(|c| -> Result<()> {
+            let check = r#"(() => {
+                const r = /(?<letter>\p{L})/dgiu;
+                r.lastIndex = 1;
+                const rows = [..."a🌍Яb".matchAll(r)].map(m=>[m.index,m.indices.groups.letter,m.groups.letter]);
+                return JSON.stringify([rows, r.lastIndex, [..."a🌍".matchAll(/(?:)/gu)].map(m=>m.index),
+                    "ab:cd:ef".split(/(:)/u), "xyz".split(/x/iy)]);
+            })()"#;
+            let native:String=c.eval(check)?;
+            c.eval::<(),_>(include_str!("regexp.js"))?;
+            assert_eq!(native,c.eval::<String,_>(check)?);
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "release performance check with a wall-clock budget"]
+    fn multiline_tool_history_fits_step_budget() -> Result<()> {
+        let mut events = vec![("user".into(), "Проверь таблицу.".into())];
+        let mut cuts = Vec::new();
+        for i in 0..7 {
+            events.push((format!("tool_call#t{i}"), json!({"page":i}).to_string()));
+            let mut text = String::new();
+            if i < 2 {
+                cuts.push(Hit {
+                    e: events.len() + 1,
+                    a: 6,
+                    b: 22,
+                    k: "EMAIL".into(),
+                });
+                text.push_str("email=ada@company.test\n");
+            }
+            for n in 0..300 {
+                text.push_str(&format!(
+                    "sample {i}.{n} record, data processing completed without errors.\n"
+                ));
+            }
+            events.push((format!("tool_result#t{i}"), text));
+        }
+        let start = Instant::now();
+        let (_, Step::Request(body)) = Harness::start("deepseek", Mode::Protected, &events, &cuts)?
+        else {
+            panic!()
+        };
+        eprintln!("2100 lines prepared in {:?}", start.elapsed());
+        assert!(!body.to_string().contains("ada@company.test"));
+        assert!(body.to_string().contains("sample 6.299"));
+        Ok(())
     }
     #[test]
     fn only_explicit_temporary_failures_are_retryable() {

@@ -37,6 +37,9 @@ def check_browser(base, api, output, partial_job):
         page.wait_for_function("() => location.hash==='#review' && document.querySelector('#review-source').value==='learning'")
         page.goto(base+'/ui/#analysis')
         page.wait_for_function("() => document.querySelector('#analysis-provider')?.value==='api'")
+        note = page.locator('#analysis-session-rules')
+        expect(note).to_be_visible()
+        expect(note).to_contain_text('Для применения порога требуется доработка Harness')
         page.locator('#analysis-parallelism').fill('10')
         page.locator('#analysis-form details.advanced-settings').evaluate('(node)=>node.open=true')
         page.locator('#analysis-context-tokens').fill('8192')
@@ -175,6 +178,9 @@ def main():
                     source=body['messages'][-1]['content']
                     with lock:
                         session_calls.append((stage, source))
+                    if 'RejectedFixturePayload' in source:
+                        self.reply({'error': {'message': 'SensitiveProviderDetails'}}, status=400)
+                        return
                     if stage=='scan':
                         started.set()
                         allow.wait(timeout=15)
@@ -321,6 +327,8 @@ def main():
             assert [stage for stage, _ in session_calls] == ['scan','review','scan','review'], session_calls
             assert session_calls[0][1].count('Internal label CedarFirst86') == 2
             assert session_calls[2][1].count('Internal label CedarFirst86') == 1
+            follow_up = api('/api/v1/ui/jobs?family=learning&id='+queued['id'])['jobs'][0]
+            assert follow_up['extracted']==0 and follow_up['diagnostics']['context_events']==2
             first_entry=next(e for e in result['entries'] if e['value']=='CedarFirst86')
             assert first_entry['state']=='pending' and first_entry['scenario_result']['verdict']=='mask',first_entry
             assert first_entry.get('confidence') is None
@@ -556,7 +564,7 @@ def main():
             assert any(rule.get('value')=='CedarAutoAdviceOnly' for rule in scoped_file('team')['rule'])
             assert finding('batchmanual.example','history')['decision']['domain']=='batchmanual.example'
             assert finding('advicezone.example','history')['automatic'] is False
-            configure('analysis',auto_review=False,background=True)
+            configure('analysis',auto_review=False,background=True,auto_apply=True,threshold=.75)
             check_question_jobs(base, api, session_calls, completed, args.output)
             report={'passed':True,'nonblocking_request_seconds':round(elapsed,3),'model_peak_concurrency':peak,'summary':result['summary'],'checks':['SSE completion','no LLM wait','history deduplication','strict 85%','grounding','manual approval','rollback','revocation','high confidence after manual edit through both APIs','parallelism','pause','encrypted queue','restart','source deletion','automatic finding review','agent tool chain in one question job','open the original question from Jobs']}
             (args.output/'result.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n');print(json.dumps(report,ensure_ascii=False))
@@ -619,18 +627,55 @@ def check_question_jobs(base, api, session_calls, completed, output):
         finding = next(e for e in api('/api/v1/ui/learning')['entries'] if e['value'] == 'CedarQuestionSample')
         assert finding['job_id'] == job['id'] and finding['event_id'] == first_tool_request != finished['event_id']
         assert finished['extracted'] == 1
+        assert finding['state'] == 'pending' and finding.get('confidence') is None
+        stats = finished['diagnostics']
+        assert stats['attempt_count'] == 2 and stats['provider_http_status'] == 200
+        assert stats['input_events'] == 8 and stats['context_events'] == 0
+        assert 'CedarQuestionSample' not in json.dumps(stats)
         messages.append({'role': 'user', 'content': 'Another question in the same session.'})
         api('/v1/chat/completions', {'model':'fixture-model', 'messages':messages}, headers=headers)
         wait_for(completed)
+        assert 'Review both samples.' in session_calls[before+2][1]
+        assert 'Both samples reviewed.' in session_calls[before+2][1]
+        assert 'CedarQuestionSample' not in session_calls[before+2][1]
         session_jobs = [j for j in api('/api/v1/ui/jobs')['jobs'] if j.get('session_id') == job['session_id']]
         assert {j['question']['number'] for j in session_jobs} == {1, 2} and len(session_jobs) == 2
         expect(detail.locator('.job-state')).to_have_text('Завершено')
+        expect(detail.locator('.session-diagnostics')).to_contain_text('Обращений к модели анализа')
+        expect(detail).to_contain_text('требуется доработка Harness')
         page.screenshot(path=str(output/'question-analyzed.png'))
         detail.get_by_role('button', name='Открыть вопрос в переписке').click()
         dialog = page.locator('#session-dialog')
         expect(dialog).to_be_visible()
         expect(dialog.locator('.conversation-requests input:checked')).to_have_value('turn-' + job['question']['turn_id'])
         expect(dialog.locator('.session-messages')).to_contain_text('Review both samples.')
+        page.keyboard.press('Escape')
+        api('/v1/chat/completions', {'model':'fixture-model',
+            'messages':[{'role':'user','content':'RejectedFixturePayload'}]},
+            headers={'X-Kaponir-Session':'rejected-fixture'})
+        wait_for(completed)
+        rejected = next(j for j in api('/api/v1/ui/jobs')['jobs']
+                        if j['kind']=='turn' and j['state']=='failed')
+        failure = api('/api/v1/ui/jobs?family=learning&id='+rejected['id'])['jobs'][0]
+        assert all(text not in json.dumps(failure) for text in
+                   ('RejectedFixturePayload','SensitiveProviderDetails','detection-fixture'))
+        d = failure['diagnostics']
+        assert d['error_stage']=='model_request' and d['error_kind']=='model_http_error'
+        assert d['attempt_count']==1 and d['provider_http_status']==400
+        page.goto(base + '/ui/#jobs/learning/' + rejected['id'])
+        expect(detail.locator('.job-state')).to_have_text('Ошибка')
+        expect(detail.locator('.session-diagnostics')).to_contain_text('Обращение к модели')
+        expect(detail.locator('.session-diagnostics')).to_contain_text('400')
+        page.screenshot(path=str(output/'question-failed.png'))
+        page.set_viewport_size({'width':390,'height':844})
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        page.goto(base + '/ui/#analysis')
+        expect(page.locator('#analysis-threshold')).to_have_value('75')
+        expect(page.locator('#analysis-auto')).to_be_checked()
+        note = page.locator('#analysis-session-rules')
+        expect(note).to_be_visible()
+        note.scroll_into_view_if_needed()
+        page.screenshot(path=str(output/'question-rule-threshold.png'))
         browser.close()
 
 

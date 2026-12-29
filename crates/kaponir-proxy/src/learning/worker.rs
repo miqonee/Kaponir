@@ -112,7 +112,7 @@ pub(crate) fn start(st: &Shared) {
         }
     });
 }
-async fn run_job(st: Shared, mut job: Job, settings: Settings) {
+pub(super) async fn run_job(st: Shared, mut job: Job, settings: Settings) {
     let started = std::time::Instant::now();
     job.inference.clear();
     let mut revision = st.learning.revision_signal.subscribe();

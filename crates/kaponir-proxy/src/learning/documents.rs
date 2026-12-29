@@ -86,6 +86,7 @@ pub(super) async fn queue_documents(
                         extracted: 0,
                         error: String::new(),
                         inference: Vec::new(),
+                        diagnostics: None,
                     };
                     bind_document(v, &mut job, key)?;
                     if enqueue(v, job)? {
