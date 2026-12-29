@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, time::Duration};
 
+mod window;
+
 pub(crate) struct Capture {
     messages: Value,
     pub answer: Answer,
@@ -18,6 +20,13 @@ pub(crate) struct Capture {
 }
 
 impl Capture {
+    // Used only by the local event transaction to derive a vault reference.
+    pub(crate) fn bind_session(&mut self, session: &str) {
+        if self.messages["session_events"].is_array() {
+            self.messages["memory_session"] = Value::String(session.to_owned());
+        }
+    }
+
     pub(crate) fn record_plain_user(&mut self) {
         if let Some(input) = self.messages.as_object_mut() {
             input.insert("exact_openai_user".into(), Value::Bool(true));
@@ -42,12 +51,14 @@ impl Capture {
                     .remove("exact_openai_user");
             }
             self.commands.redact_for_learning(&mut self.answer.text);
-            if let Some(snapshot) = self
-                .messages
-                .get_mut("session_events")
-                .and_then(Value::as_array_mut)
-            {
-                for part in snapshot {
+            for key in ["session_events", "previous_exchange"] {
+                for part in self
+                    .messages
+                    .get_mut(key)
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                {
                     if let Some(Value::String(text)) = part.get_mut(1) {
                         self.commands.redact_for_learning(text);
                     }
@@ -95,41 +106,38 @@ fn human_message(message: &Value) -> bool {
                 .is_some_and(|a| a.iter().any(human_block)))
 }
 
-/// Capture the question and the tool results being delivered on this call.
-/// Earlier tool exchanges already crossed the proxy. Never copy replayed chat
-/// history, reasoning, tool arguments or binary attachments into the queue.
-pub(crate) fn capture(messages: &Value) -> Capture {
+/// Capture once on the proxy path. The current question, its number, and
+/// optional context must all use the same structured message boundaries.
+pub(crate) fn for_analysis(body: &Value, background: bool) -> Capture {
     Capture {
-        messages: capture_parts(messages),
+        messages: capture_parts(&body["messages"], background.then_some(body)),
         answer: Answer::default(),
         commands: Default::default(),
     }
 }
 
-/// Only enabled background analysis captures a session. Use the same command
-/// redaction as ordinary messages, including for arguments and previous turns.
-pub(crate) fn for_analysis(body: &Value, background: bool) -> Capture {
-    let mut result = capture(&body["messages"]);
-    if background && result.messages.is_object() {
-        match super::session::transcript(body) {
-            Some(events) => result.messages["session_events"] = json!(events),
-            None => result.messages = json!({"too_large":true}),
-        }
+#[cfg(test)]
+pub(crate) fn capture(messages: &Value) -> Capture {
+    Capture {
+        messages: capture_parts(messages, None),
+        answer: Answer::default(),
+        commands: Default::default(),
     }
-    result
 }
 
-fn capture_parts(messages: &Value) -> Value {
+fn capture_parts(messages: &Value, session: Option<&Value>) -> Value {
     let Some(messages) = messages.as_array() else {
         return Value::Null;
     };
     let mut number = 0;
     let mut start = 0;
+    let mut previous = None;
     for (i, _) in messages
         .iter()
         .enumerate()
         .filter(|(_, m)| human_message(m))
     {
+        previous = (number > 0).then_some(start);
         number += 1;
         start = i;
     }
@@ -179,6 +187,16 @@ fn capture_parts(messages: &Value) -> Value {
     if partial {
         input["partial"] = Value::Bool(true);
     }
+    if let Some(body) = session {
+        let active = if previous.is_some() { tail } else { messages };
+        let Some(events) = super::session::transcript(body, active, previous.is_none()) else {
+            return json!({"too_large":true});
+        };
+        input["session_events"] = json!(events);
+        if let Some(prev) = previous {
+            input["previous_exchange"] = Value::Array(window::previous(&messages[prev..start]));
+        }
+    }
     input
 }
 
@@ -209,6 +227,8 @@ enum Release {
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Question {
     session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) memory: Option<kaponir_vault::SessionRef>,
     turn_id: String,
     number: usize,
     events: BTreeSet<u64>,
@@ -239,6 +259,12 @@ pub(super) struct Question {
     capture_complete: bool,
     #[serde(default)]
     pending_snapshot: bool,
+    // Only the immutable batch advances the cursor. Arrivals during inference
+    // compare against that batch, never against an unclaimed replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_window: Option<window::Window>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window: Option<window::Window>,
     // A structured transcript has message positions, not byte offsets into Job.source.
     // Keep an in-flight batch separate from the next copy of the conversation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -301,6 +327,9 @@ impl Question {
     pub(super) fn clear_input(&mut self) {
         self.pending.clear();
         self.pending_snapshot = false;
+        self.pending_window = None;
+        self.window = None;
+        self.memory = None;
         self.pending_event_ids.clear();
         self.snapshot_event_ids.clear();
         self.snapshot_user_event = None;
@@ -332,9 +361,21 @@ impl Question {
     }
 
     pub(super) fn snapshot_origin(&self, position: usize) -> Option<u64> {
+        if position <= self.context_len() {
+            return None;
+        }
         self.snapshot_event_ids
             .get(position.checked_sub(1)?)
             .copied()
+    }
+
+    pub(super) fn context_len(&self) -> usize {
+        self.window.as_ref().map_or(0, |w| w.context)
+    }
+
+    pub(super) fn turn_position(&self, position: usize) -> Option<usize> {
+        let w = self.window.as_ref()?;
+        (position > w.context).then(|| w.skipped + (position - w.context))
     }
 
     pub(super) fn exact_snapshot_user(&self, event: u64) -> bool {
@@ -344,27 +385,31 @@ impl Question {
     fn replace_snapshot(
         &mut self,
         event: u64,
-        text: String,
-        messages: &[Value],
-        has_answer: bool,
+        batch: window::Batch<'_>,
         exact_user: bool,
     ) -> anyhow::Result<()> {
         // Only an unchanged prefix is known to have crossed the proxy earlier.
         // Equal values later in the transcript can belong to different calls.
         let shared = if self.pending_snapshot
+            && self.pending_window.as_ref().is_none_or(|w| {
+                w.skipped == batch.window.skipped && w.context == batch.window.context
+            })
             && let [previous] = self.pending.as_slice()
         {
             let old: Vec<Value> = serde_json::from_str(&previous.text)?;
-            old.iter().zip(messages).take_while(|(a, b)| a == b).count()
+            old.iter()
+                .zip(batch.events.iter().copied())
+                .take_while(|(a, b)| a == b)
+                .count()
         } else {
             0
         };
         self.pending_event_ids.truncate(shared);
-        self.pending_event_ids
-            .resize(messages.len() + usize::from(has_answer), event);
+        self.pending_event_ids.resize(batch.events.len(), event);
+        self.pending_window = Some(batch.window);
         self.pending = vec![Piece {
             event,
-            text,
+            text: batch.text,
             user: false,
             review_eligible: exact_user,
         }];
@@ -391,18 +436,16 @@ pub(super) fn encode_snapshot(
     if input["answer_truncated"] == true {
         return Ok(None);
     }
-    let mut session = input["session_events"].clone();
-    let Some(events) = session.as_array_mut() else {
+    let Some(events) = input["session_events"].as_array() else {
         return Ok(None);
     };
-    if let Some(text) = answer {
-        events.push(json!(["assistant", text]));
-    }
-    if events.is_empty() || events.len() > 8192 {
-        return Ok(None);
-    }
-    let text = serde_json::to_string(&session)?;
-    Ok((text.len() <= MAX_SOURCE).then_some(text))
+    // Without a turn there is no place to persist context provenance.
+    // Only the active exchange may contribute findings.
+    let reply = answer.map(|t| json!(["assistant", t]));
+    Ok(match window::select(events, &[], reply.as_ref(), None)? {
+        window::Selection::Batch(batch) => Some(batch.text),
+        _ => None,
+    })
 }
 
 pub(super) fn collect(
@@ -452,8 +495,10 @@ pub(super) fn collect(
             context: String::new(),
             error: String::new(),
             inference: Vec::new(),
+            diagnostics: None,
             question: Some(Question {
                 session_id,
+                memory: None,
                 turn_id: turn.id.clone(),
                 number: input["number"].as_u64().unwrap_or(0) as usize,
                 events: BTreeSet::new(),
@@ -475,6 +520,8 @@ pub(super) fn collect(
                 partial: false,
                 capture_complete: true,
                 pending_snapshot: false,
+                pending_window: None,
+                window: None,
                 pending_event_ids: Vec::new(),
                 snapshot_event_ids: Vec::new(),
                 snapshot_user_event: None,
@@ -486,26 +533,30 @@ pub(super) fn collect(
         return Ok(());
     }
     let final_answer = answer(event, input);
-    if settings.analysis.review_after_answer() {
-        q.pending_review.extend(
-            event
-                .usage
-                .review_ids
-                .iter()
-                .chain(&event.usage.learning_review_ids)
-                .copied()
-                .filter(|id| !q.reviewed.contains(id) && !q.current_review.contains(id)),
-        );
-    }
     if settings.analysis.background
         && let Some(messages) = input["session_events"].as_array()
     {
         // A replayed history replaces the unclaimed snapshot, never the one
         // being analyzed. Older concurrent completions cannot roll it back.
         if q.events.last() == Some(&event.id) {
-            let Some(text) = encode_snapshot(input, final_answer)? else {
-                super::counter(v, |c| c.skipped += 1)?;
-                return Ok(());
+            let reply = final_answer.map(|t| json!(["assistant", t]));
+            let context = input["previous_exchange"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            let selection = if input["answer_truncated"] == true {
+                window::Selection::Unavailable
+            } else {
+                window::select(messages, context, reply.as_ref(), q.window.as_ref())?
+            };
+            let batch = match selection {
+                window::Selection::Batch(batch) => batch,
+                // Count a real proxy call even when the analyst has already
+                // seen the identical transcript. Leave any later batch intact.
+                window::Selection::Unchanged => return store_arrival(v, job, now, previous_state),
+                window::Selection::Unavailable => {
+                    super::counter(v, |c| c.skipped += 1)?;
+                    return Ok(());
+                }
             };
             let exact_user = input["exact_openai_user"] == true
                 && complete_capture(input)
@@ -513,7 +564,12 @@ pub(super) fn collect(
                 && matches!((messages.as_slice(), parts.as_slice()), ([msg], [part])
                     if msg[0] == "user" && part["role"] == "user"
                     && msg[1].is_string() && msg[1] == part["content"]);
-            q.replace_snapshot(event.id, text, messages, final_answer.is_some(), exact_user)?;
+            q.replace_snapshot(event.id, batch, exact_user)?;
+            if let Some(session) = input["memory_session"].as_str()
+                && crate::server::session_tag(session) == q.session_id
+            {
+                q.memory = Some(v.session_ref(session));
+            }
         }
     } else if settings.analysis.background {
         for part in parts {
@@ -536,6 +592,17 @@ pub(super) fn collect(
             q.add(event.id, text, false, false);
         }
     }
+    if settings.analysis.review_after_answer() {
+        q.pending_review.extend(
+            event
+                .usage
+                .review_ids
+                .iter()
+                .chain(&event.usage.learning_review_ids)
+                .copied()
+                .filter(|id| !q.reviewed.contains(id) && !q.current_review.contains(id)),
+        );
+    }
     if q.events.last() == Some(&event.id) && (q.has_pending() || final_answer.is_some()) {
         q.deadline = now + IDLE_MS;
         q.release = final_answer.is_some().then_some(Release::Answer);
@@ -555,6 +622,15 @@ pub(super) fn collect(
         job.model.clone_from(&settings.analysis.model);
         job.scenario = (!settings.analysis.background).then_some(settings.categorization.scenario);
     }
+    store_arrival(v, job, now, previous_state)
+}
+
+fn store_arrival(
+    v: &SqliteVault,
+    mut job: Job,
+    now: u64,
+    previous_state: Option<String>,
+) -> anyhow::Result<()> {
     job.updated = now;
     if job.state != "succeeded" && !queue_has_room(v, &job, previous_state.as_deref())? {
         return Ok(());
@@ -617,6 +693,7 @@ pub(super) fn claim(job: &mut Job) {
     } // retry or process restart
     let Some(q) = &mut job.question else { return };
     job.snapshot = std::mem::take(&mut q.pending_snapshot);
+    q.window = q.pending_window.take();
     q.snapshot_event_ids = std::mem::take(&mut q.pending_event_ids);
     q.snapshot_user_event = match q.pending.as_slice() {
         [part] if job.snapshot && part.review_eligible => Some(part.event),
@@ -671,6 +748,7 @@ pub(super) fn finish(
     let batch_release = q.current_release.take();
     if !q.has_pending() {
         q.release = batch_release.or(q.release);
+        q.memory = None;
     }
     let extracted = job.extracted.saturating_sub(q.counted);
     q.counted = job.extracted;
@@ -913,6 +991,118 @@ mod tests {
     }
 
     #[test]
+    fn bounded_previous_exchange_excludes_old_tools_and_hidden_fields() {
+        let body = json!({"system":"old policy", "messages":[
+            {"role":"user","content":"first"},
+            {"role":"assistant","content":"reply"},
+            {"role":"user","content":[{"type":"text","text":"previous"},
+                {"type":"document","source":{"type":"text","data":"old file"}}]},
+            {"role":"assistant","tool_calls":[{"id":"a","function":{"arguments":"old args"}}]},
+            {"role":"tool","tool_call_id":"a","content":"x".repeat(MAX_SOURCE + 10)},
+            {"role":"assistant","content":[{"type":"thinking","text":"private"},
+                {"type":"text","text":"short reply"},{"type":"text","text":"я".repeat(2048)}]},
+            {"role":"user","content":"current"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"b","input":{"x":1}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"b","content":"new result"}]}
+        ]});
+        let captured = for_analysis(&body, true).into_input();
+        assert_eq!(
+            captured["previous_exchange"],
+            json!([["user", "previous"], ["assistant", "short reply"]])
+        );
+        assert_eq!(
+            captured["session_events"],
+            json!([
+                ["user", "current"],
+                ["tool_call#t1", r#"{"x":1}"#],
+                ["tool_result#t1", "new result"]
+            ])
+        );
+        assert_eq!(captured["number"], 3);
+        assert!(captured.to_string().len() < 1024);
+    }
+
+    #[test]
+    fn late_tools_use_claimed_prefix_across_restart_and_edits() {
+        let v = vault();
+        let mut body = json!({"messages":[
+            {"role":"user","content":"previous"},
+            {"role":"assistant","content":"reply"},
+            {"role":"user","content":"current"},
+            {"role":"assistant","tool_calls":[{"id":"a","function":{"arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"a","content":"old result"}
+        ]});
+        let turn = Turn::from_payload("session", &body).unwrap();
+        let id = format!("learning:job:question:{}", turn.id);
+        let send = |call: u64, body: &Value, answer: &str| {
+            assert_eq!(turn.id, Turn::from_payload("session", body).unwrap().id);
+            let mut input = for_analysis(body, true);
+            input.answer.append([0, 0], answer);
+            let mut event: Event = serde_json::from_value(json!({"id":call,"time_ms":call,
+                "provider":"openai","status":200,"outcome":"ok","duration_ms":1,
+                "sent":true,"usage":Usage::default(),"session_id":"session"}))
+            .unwrap();
+            event.streaming = true;
+            event.usage.record_finish(!answer.is_empty());
+            collect(
+                &v,
+                &Settings::default(),
+                &event,
+                &turn,
+                &input.into_input(),
+                call,
+            )
+            .unwrap();
+        };
+        send(1, &body, "");
+        assert_eq!(read(&v, &id).state, "collecting");
+        release_due(&v, IDLE_MS + 1, &BTreeSet::new()).unwrap();
+        let first = start_job(&v, &id);
+        let q = first.question.as_ref().unwrap();
+        assert_eq!(q.context_len(), 2);
+        assert_eq!(q.snapshot_origin(1), None);
+        assert_eq!(q.snapshot_origin(3), Some(1));
+        assert_eq!(q.turn_position(5), Some(3));
+        body["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","tool_calls":[{"id":"b","function":{"arguments":"new args"}}]}),
+            json!({"role":"tool","tool_call_id":"b","content":"new result"})
+        ]);
+        send(2, &body, "");
+        send(3, &body, "done");
+        // Restart with an immutable pass and unclaimed arrivals. Retrying
+        // must never advance the prefix until that pass completes.
+        Learning::load(&v).unwrap();
+        let mut restored = start_job(&v, &id);
+        assert_eq!(first.source, restored.source);
+        assert_eq!(complete(&v, &mut restored, 4), (false, 0));
+        let mut next = start_job(&v, &id);
+        assert_eq!(
+            serde_json::from_str::<Value>(&next.source).unwrap(),
+            json!([
+                ["user", "current"],
+                ["tool_call#t2", "new args"],
+                ["tool_result#t2", "new result"],
+                ["assistant", "done"]
+            ])
+        );
+        let q = next.question.as_ref().unwrap();
+        assert_eq!(q.snapshot_origin(1), None);
+        assert_eq!(q.snapshot_origin(3), Some(2));
+        assert_eq!(q.snapshot_origin(4), Some(3));
+        assert_eq!(q.turn_position(3), Some(5));
+        assert_eq!(complete(&v, &mut next, 5), (true, 0));
+        send(6, &body, "done");
+        let replay = read(&v, &id);
+        assert_eq!(replay.state, "succeeded");
+        assert_eq!(replay.question.unwrap().summary()["requests"], 4);
+        body["messages"][4]["content"] = json!("edited");
+        send(7, &body, "done");
+        let edited = start_job(&v, &id);
+        assert!(edited.source.contains("edited"));
+        assert_eq!(edited.question.unwrap().turn_position(5), Some(3));
+    }
+
+    #[test]
     fn snapshot_keeps_request_links_only_for_the_unchanged_prefix() {
         let v = vault();
         let input = json!({"messages":[{"role":"user","content":"read both"}]});
@@ -1037,7 +1227,7 @@ mod tests {
         let history = json!([{"role":"user","content":"older question"},{"role":"assistant","content":"old answer"},user,
             {"role":"assistant","content":[{"type":"thinking","thinking":"scratchpad"},{"type":"tool_use","id":"a","input":{"text":"arguments"}}]},
             {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"tool result"},{"type":"image","source":{"data":"binary"}}]}]}]);
-        let input = capture_parts(&history);
+        let input = capture_parts(&history, None);
         assert_eq!(
             input,
             json!({"number":2,"parts":[{"role":"user","content":"question"},{"role":"tool","content":"tool result"}],"source_complete":true})

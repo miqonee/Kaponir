@@ -4,7 +4,47 @@ use super::*;
 use crate::harness::{Events, Harness, Hit, Mode, Outcome, Step};
 use kaponir_core::{Input, MaskOptions, MemoryVault};
 
-pub(super) fn transcript(body: &Value) -> Option<Events> {
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Stage {
+    #[default]
+    Snapshot,
+    Protection,
+    HarnessStart,
+    ModelRequest,
+    HarnessReply,
+    Saving,
+}
+
+/// Per run, not per question. No provider text, role strings, URLs or JS errors.
+/// A missing usage count is different from a measured zero.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct Diagnostics {
+    #[serde(skip)]
+    stage: Stage,
+    error_stage: Option<Stage>,
+    error_kind: Option<String>,
+    elapsed_ms: u64,
+    input_events: usize,
+    input_bytes: usize,
+    input_lines: usize,
+    context_events: usize,
+    attempt_count: usize,
+    provider_http_status: Option<u16>,
+    input_tokens: Option<u64>,
+    response_format: Option<String>,
+}
+
+impl Diagnostics {
+    fn sending(&mut self, api: bool) {
+        self.attempt_count += 1;
+        self.provider_http_status = None;
+        self.input_tokens = None;
+        self.response_format = api.then(|| "json_object".into());
+    }
+}
+
+pub(super) fn transcript(body: &Value, messages: &[Value], first_question: bool) -> Option<Events> {
     let mut events = Events::new();
     let mut budget = MAX_SOURCE;
     let mut labels = BTreeMap::<String, usize>::new();
@@ -24,17 +64,22 @@ pub(super) fn transcript(body: &Value) -> Option<Events> {
         }
         Some(())
     };
-    if let Some(text) = body["system"].as_str() {
+    let system = if first_question {
+        &body["system"]
+    } else {
+        &Value::Null
+    };
+    if let Some(text) = system.as_str() {
         add("system".into(), text)?
     }
-    for block in body["system"].as_array().into_iter().flatten() {
+    for block in system.as_array().into_iter().flatten() {
         if block["type"] == "text"
             && let Some(text) = block["text"].as_str()
         {
             add("system".into(), text)?
         }
     }
-    for m in body["messages"].as_array()? {
+    for m in messages {
         let role = match m["role"].as_str() {
             Some("assistant") => "assistant",
             Some("user") => "user",
@@ -96,28 +141,28 @@ pub(super) fn transcript(body: &Value) -> Option<Events> {
     Some(events)
 }
 
-fn cuts(engine: &kaponir_core::Engine, events: &Events) -> anyhow::Result<Vec<Hit>> {
+fn cuts(
+    engine: &kaponir_core::Engine,
+    events: &Events,
+    known: Vec<kaponir_core::Known>,
+) -> anyhow::Result<Vec<Hit>> {
     let mut vault = MemoryVault::new();
-    let mut known = vec![];
+    let mut options = MaskOptions {
+        explain: true,
+        journal: false,
+        known,
+        ..Default::default()
+    };
     let mut cuts = vec![];
     for (i, (_, text)) in events.iter().enumerate() {
-        let output = engine.mask_without_s1(
-            &Input::text(text),
-            &MaskOptions {
-                explain: true,
-                journal: false,
-                known: known.clone(),
-                ..Default::default()
-            },
-            &mut vault,
-        )?;
+        let output = engine.mask_without_s1(&Input::text(text), &options, &mut vault)?;
         anyhow::ensure!(
             cuts.len() + output.replacements.len() <= 20_000,
             "harness_input_limit"
         );
         for k in output.known {
-            if !known.contains(&k) {
-                known.push(k)
+            if !options.known.contains(&k) {
+                options.known.push(k)
             }
         }
         cuts.extend(output.replacements.into_iter().map(|r| Hit {
@@ -130,9 +175,15 @@ fn cuts(engine: &kaponir_core::Engine, events: &Events) -> anyhow::Result<Vec<Hi
     Ok(cuts)
 }
 
-async fn infer(st: &Shared, s: &Settings, body: Value, job: &mut Job) -> anyhow::Result<Value> {
+async fn infer(
+    st: &Shared,
+    s: &Settings,
+    body: Value,
+    job: &mut Job,
+    stats: &mut Diagnostics,
+) -> anyhow::Result<Value> {
     for attempt in 0..=1 {
-        let (raw, delay) = infer_once(st, s, &body, job, attempt == 0).await?;
+        let (raw, delay) = infer_once(st, s, &body, job, stats, attempt == 0).await?;
         if let Some(wait) = delay {
             // Release the inference slot while waiting. The next attempt
             // checks the configuration revision and acquires credentials anew.
@@ -144,20 +195,50 @@ async fn infer(st: &Shared, s: &Settings, body: Value, job: &mut Job) -> anyhow:
     unreachable!()
 }
 
+// A worker can be a separately configured service. Its error field may
+// contain arbitrary text, even a secret that looks like a valid code.
+fn worker_failure(error: anyhow::Error) -> anyhow::Error {
+    match error.to_string().as_str() {
+        "model_queue_timeout"
+        | "model_timeout"
+        | "model_connection_failed"
+        | "local_model_unavailable"
+        | "model_context_budget_exceeded"
+        | "model_context_or_schema_error"
+        | "model_runtime_http_error"
+        | "model_response_truncated"
+        | "model_runtime_start_failed"
+        | "model_input_budget_too_small"
+        | "local_probe_failed"
+        | "invalid_model_json"
+        | "invalid_model_response"
+        | "invalid_inference_settings"
+        | "evaluation_input_too_large"
+        | "configuration_changed" => error,
+        _ => anyhow::anyhow!("local_model_unavailable"),
+    }
+}
+
 async fn infer_once(
     st: &Shared,
     s: &Settings,
     body: &Value,
     job: &mut Job,
+    diagnostics: &mut Diagnostics,
     allow_retry: bool,
 ) -> anyhow::Result<(Value, Option<std::time::Duration>)> {
     let analysis = &s.analysis;
     if analysis.provider == "local" {
-        let raw=local_request(st,json!({
-            "operation":"session","model":analysis.model,"parallelism":analysis.parallelism,
-            "inference":analysis.inference,"telemetry":true,"schema":{"type":"object"},
-            "prompt":body["messages"][0]["content"],"input":{"source":body["messages"][1]["content"]}
-        }),analysis.timeout_seconds).await?;
+        diagnostics.sending(false);
+        let raw = local_request(
+            st,
+            json!({
+                "operation":"session","model":analysis.model,"parallelism":analysis.parallelism,
+                "inference":analysis.inference,"telemetry":true,"schema":{"type":"object"},
+                "prompt":body["messages"][0]["content"],"input":{"source":body["messages"][1]["content"]}
+            }),
+            analysis.timeout_seconds,
+        ).await.map_err(worker_failure)?;
         let reply: InferenceReply = if raw.get("result").is_none() && raw.get("error").is_none() {
             InferenceReply {
                 value: Some(raw),
@@ -167,8 +248,15 @@ async fn infer_once(
         } else {
             serde_json::from_value(raw).map_err(|_| anyhow::anyhow!("invalid_model_response"))?
         };
-        job.inference.push(safe_inference_trace(&reply.telemetry));
-        let content = reply.into_result()?.to_string();
+        let trace = safe_inference_trace(&reply.telemetry);
+        diagnostics.input_tokens = trace["prompt_tokens"].as_u64();
+        diagnostics.response_format = trace["structured_output"].as_str().map(str::to_owned);
+        diagnostics.provider_http_status = trace["http_status"]
+            .as_u64()
+            .filter(|s| (100..=599).contains(s))
+            .map(|s| s as u16);
+        job.inference.push(trace);
+        let content = reply.into_result().map_err(worker_failure)?.to_string();
         return Ok((
             json!({"choices":[{"finish_reason":"stop","message":{"content":content}}]}),
             None,
@@ -200,8 +288,10 @@ async fn infer_once(
     if let Some(k) = token {
         req = req.bearer_auth(k)
     }
+    diagnostics.sending(true);
     let response = req.send().await?;
     let status = response.status();
+    diagnostics.provider_http_status = Some(status.as_u16());
     let after = response
         .headers()
         .get("retry-after")
@@ -216,6 +306,7 @@ async fn infer_once(
     stats["reasoning_tokens"] =
         raw["usage"]["completion_tokens_details"]["reasoning_tokens"].clone();
     let trace = safe_inference_trace(&stats);
+    diagnostics.input_tokens = trace["prompt_tokens"].as_u64();
     if let Some(m) = meter {
         m.finish(&trace)
     }
@@ -230,6 +321,24 @@ async fn infer_once(
 }
 
 pub(super) async fn process(st: &Shared, job: &mut Job, s: &Settings) -> anyhow::Result<usize> {
+    let started = std::time::Instant::now();
+    let mut diagnostics = Diagnostics::default();
+    let result = run(st, job, s, &mut diagnostics).await;
+    diagnostics.elapsed_ms = started.elapsed().as_millis() as u64;
+    if let Err(error) = &result {
+        diagnostics.error_stage = Some(diagnostics.stage);
+        diagnostics.error_kind = Some(safe_error(error));
+    }
+    job.diagnostics = Some(diagnostics);
+    result
+}
+
+async fn run(
+    st: &Shared,
+    job: &mut Job,
+    s: &Settings,
+    stats: &mut Diagnostics,
+) -> anyhow::Result<usize> {
     let mode = if s.analysis.provider == "local" {
         Mode::Full
     } else {
@@ -243,21 +352,46 @@ pub(super) async fn process(st: &Shared, job: &mut Job, s: &Settings) -> anyhow:
         // reliable original message coordinates. Never expand their aliases.
         vec![("user".into(), job.source.clone())]
     };
+    stats.input_events = events.len();
+    stats.context_events = job
+        .question
+        .as_ref()
+        .map_or(0, question::Question::context_len);
+    anyhow::ensure!(
+        stats.context_events < events.len(),
+        "invalid_session_snapshot"
+    );
+    for (_, text) in &events {
+        stats.input_bytes += text.len();
+        stats.input_lines += 1 + text.matches('\n').count();
+    }
     let events = Arc::new(events);
-    let engine = st.engine();
-    let text = events.clone();
     let model = s.analysis.model.clone();
     report_progress(st, job, LearningProgress::Preparing)?;
-    let (mut harness, mut step) = tokio::task::spawn_blocking(move || {
-        let intervals = if mode == Mode::Protected {
-            cuts(&engine, &text)?
-        } else {
-            vec![]
-        };
-        Harness::start(&model, mode, &text, &intervals)
-    })
-    .await??;
-    let out = loop {
+    let intervals = if mode == Mode::Protected {
+        stats.stage = Stage::Protection;
+        // Old messages are not evidence for this turn. Locally remembered
+        // masks still protect their later copies, including after a restart.
+        let memory = job.question.as_ref().and_then(|q| q.memory.clone());
+        let state = st.clone();
+        let text = events.clone();
+        tokio::task::spawn_blocking(move || {
+            let known = match memory {
+                Some(key) => state.with_vault(|_, v| Ok(v.load_session_ref(&key)?))?,
+                None => vec![],
+            };
+            cuts(&state.engine(), &text, known)
+        })
+        .await??
+    } else {
+        vec![]
+    };
+    stats.stage = Stage::HarnessStart;
+    let text = events.clone();
+    let (mut harness, mut step) =
+        tokio::task::spawn_blocking(move || Harness::start(&model, mode, &text, &intervals))
+            .await??;
+    let mut out = loop {
         match step {
             Step::Request(body) => {
                 report_progress(
@@ -273,7 +407,9 @@ pub(super) async fn process(st: &Shared, job: &mut Job, s: &Settings) -> anyhow:
                         LearningProgress::Reviewing
                     },
                 )?;
-                let response = infer(st, s, body, job).await?;
+                stats.stage = Stage::ModelRequest;
+                let response = infer(st, s, body, job, stats).await?;
+                stats.stage = Stage::HarnessReply;
                 let text = events.clone();
                 (harness, step) = tokio::task::spawn_blocking(move || {
                     let step = harness.reply(&response, &text)?;
@@ -284,6 +420,11 @@ pub(super) async fn process(st: &Shared, job: &mut Job, s: &Settings) -> anyhow:
             Step::Result(out) => break out.normalized(&events, st.engine().codec())?,
         }
     };
+    // Historical context can guide the reviewer, but it does not belong to
+    // this question and must never create a finding or detector recommendation.
+    out.masks.retain(|hit| hit.e > stats.context_events);
+    out.review.retain(|hit| hit.e > stats.context_events);
+    stats.stage = Stage::Saving;
     report_progress(
         st,
         job,
@@ -362,8 +503,14 @@ fn save(
                 None,
                 &job.model,
             );
+            // Legacy and manual snapshots keep their historical keys on retry.
+            let (origin, position) = job
+                .question
+                .as_ref()
+                .and_then(|q| q.turn_position(hit.e))
+                .map_or((&job.name, hit.e), |pos| (&job.id, pos));
             let occurrence = digest(&serde_json::to_string(&(
-                &job.name, hit.e, role, hit.a, hit.b, text,
+                origin, position, role, hit.a, hit.b, text,
             ))?);
             e.id = format!("learning:entry:v126:{occurrence}");
             if !known.insert(e.id.clone()) || v.app_record(&e.id)?.is_some() {
@@ -412,4 +559,86 @@ fn save(
     )?;
     anyhow::ensure!(!out.incomplete || !ids.is_empty(), "analysis_partial");
     Ok(ids.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn protected_window_uses_only_its_own_remembered_values() -> anyhow::Result<()> {
+        let v = SqliteVault::open_in_memory(&[1; 32])?;
+        let session = "s:private-client-header";
+        let tag = crate::server::session_tag(session);
+        let value = "bellanor";
+        let known = kaponir_core::Known {
+            text: value.into(),
+            canonical: value.into(),
+            kind: "PROJ".into(),
+            scope: Scope::Personal,
+            strategy: kaponir_core::Strategy::Variable,
+            form: kaponir_core::TokenForm::Snake,
+        };
+        v.save_session(session, &[known])?;
+        let body = json!({"messages":[
+            {"role":"user","content":"read"},
+            {"role":"tool","content":"old result with bellanor"},
+            {"role":"assistant","content":"ok"},
+            {"role":"user","content":"Use bellanor"}
+        ]});
+        let turn = crate::conversation::Turn::from_payload(&tag, &body).unwrap();
+        let event: Event = serde_json::from_value(
+            json!({"id":1,"time_ms":100,"provider":"openai",
+            "status":200,"outcome":"ok","duration_ms":1,"sent":true,"usage":crate::traffic::Usage::default(),
+            "session_id":tag}),
+        )?;
+        let mut capture = question::for_analysis(&body, true);
+        capture.bind_session(session);
+        capture.answer.append([0, 0], "done");
+        question::collect(
+            &v,
+            &Settings::default(),
+            &event,
+            &turn,
+            &capture.into_input(),
+            100,
+        )?;
+        let id = format!("learning:job:question:{}", turn.id);
+        let mut job = record::<Job>(&v, &id)?.unwrap();
+        question::claim(&mut job);
+        assert!(!serde_json::to_string(&job)?.contains(session));
+        assert!(!job.source.contains("old result"));
+        let key = job.question.as_ref().unwrap().memory.as_ref().unwrap();
+        let events: Events = serde_json::from_str(&job.source)?;
+        let engine = kaponir_core::Engine::builder([3; 32]).build()?;
+        assert!(cuts(&engine, &events, v.load_session("s:another")?)?.is_empty());
+        let masks = cuts(&engine, &events, v.load_session_ref(key)?)?;
+        assert_eq!(masks.len(), 1);
+        assert_eq!(masks[0].text(&events)?, value);
+        let (_, Step::Request(body)) = Harness::start("fixture", Mode::Protected, &events, &masks)?
+        else {
+            panic!()
+        };
+        assert!(!body.to_string().contains(value));
+        v.forget_session_values(|k| k.text == value)?;
+        assert!(v.load_session_ref(key)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn only_known_worker_codes_reach_session_errors() {
+        for (error, expected) in [
+            ("model_timeout", "model_timeout"),
+            (
+                "model_context_budget_exceeded",
+                "model_context_budget_exceeded",
+            ),
+            ("secret_that_looks_like_a_code", "local_model_unavailable"),
+            ("harness_timeout", "local_model_unavailable"),
+        ] {
+            assert_eq!(
+                safe_error(&worker_failure(anyhow::anyhow!(error))),
+                expected
+            );
+        }
+    }
 }
