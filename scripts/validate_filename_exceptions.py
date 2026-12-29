@@ -42,12 +42,15 @@ def run(binary):
             assert masked(path) != path
             card.locator("summary").press("Enter")
             expect(card.get_by_role("group", name="Форматы файлов")).to_be_visible()
+            total = card.get_by_role("checkbox").count()
+            expect(card.locator(".pack-count")).to_have_text(f"{total} из {total}")
             for name in (".js", ".php", ".css", ".md", ".sh"):
                 expect(card.get_by_role("checkbox", name=name, exact=True)).to_be_checked()
             js = card.get_by_role("checkbox", name=".js", exact=True)
             flip(switch, True)
             assert masked(path) == path
             flip(js, False)
+            expect(card.locator(".pack-count")).to_have_text(f"{total - 1} из {total}")
             assert masked(path) != path
             expect(card.locator("details")).to_have_attribute("open", "")
             assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
@@ -56,6 +59,7 @@ def run(binary):
             app.start()
             page.reload()
             expect(switch).to_have_attribute("aria-checked", "true")
+            expect(card.locator(".pack-count")).to_have_text(f"{total - 1} из {total}")
             card.locator("summary").press("Enter")
             expect(js).not_to_be_checked()
             assert masked(path) != path
