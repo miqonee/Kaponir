@@ -114,6 +114,7 @@ def main():
     args=parser.parse_args();binary=args.binary.resolve();args.output.mkdir(parents=True,exist_ok=True)
     enabled=True; allow=threading.Event();started=threading.Event();lock=threading.Lock()
     model_calls=[];review_calls=[];upstream=[];active=0;peak=0
+    review_started=threading.Event()
     classify_allowed=threading.Event()
     session_calls=[]
     class Fixture(BaseHTTPRequestHandler):
@@ -140,6 +141,7 @@ def main():
                         started.set()
                         allow.wait(timeout=15)
                     else:
+                        review_started.set()
                         classify_allowed.wait(timeout=15)
                     self.reply({'choices':[{'finish_reason':'stop','message':{'content':json.dumps(decisions)}}]})
                     return
@@ -271,7 +273,9 @@ def main():
             assert api(route)['jobs'][0]['session_id']==running['session_id']
             allow.set()
             wait_for(lambda:api(route)['jobs'][0]['progress']['stage']=='reviewing')
-            assert [stage for stage, _ in session_calls] == ['scan','review']
+            # The worker publishes progress before the HTTP fixture receives the request.
+            assert review_started.wait(timeout=5), 'review did not reach the fixture'
+            assert [stage for stage, _ in session_calls] == ['scan','review'], session_calls
             classify_allowed.set()
             result=wait_for(completed)
             # Each turn checks its own retained snapshot. A session verdict does not
