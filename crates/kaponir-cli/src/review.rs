@@ -23,6 +23,10 @@ pub(super) fn review(home: &Home, action: Option<ReviewCmd>, list: ReviewList) -
         }
         ReviewCmd::Template { template, scope } => {
             let report = journal.apply_template(scope, &template, "kaponir review template")?;
+            if list.json {
+                println!("{}", serde_json::to_string(&report)?);
+                return Ok(ExitCode::SUCCESS);
+            }
             let closed = report.closed;
             for skip in &report.skipped {
                 eprintln!("#{}: skipped ({})", skip.id, skip.reason);

@@ -1028,7 +1028,6 @@ pub(crate) fn start(st: &Shared) {
     });
     automatic::start(st);
 }
-/// Reviews also handle identifiers already present in findings and labelled datasets.
 
 pub(crate) fn redacted_context(st: &Shared, context: &str, value: &str) -> String {
     let mut ranges: Vec<_> = st

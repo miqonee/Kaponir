@@ -7,6 +7,7 @@ use serde::Serialize;
 #[derive(Debug, Serialize)]
 pub struct TemplateOutcome {
     pub closed: usize,
+    pub closed_ids: Vec<i64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<SkippedTemplateRow>,
     #[serde(skip)]
@@ -97,6 +98,7 @@ impl Journal<'_> {
         }
         Ok(TemplateOutcome {
             closed: rows.len(),
+            closed_ids: rows.iter().map(|row| row.id).collect(),
             added,
             skipped,
         })

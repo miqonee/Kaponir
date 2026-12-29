@@ -270,6 +270,7 @@ async fn template_checks_priority_slots_and_effective_output_after_restart() {
                     )
                     .await;
                     assert_eq!(report["closed"], 1);
+                    assert_eq!(report["closed_ids"], json!([masked_id]));
                     assert_eq!(
                         report["skipped"],
                         json!([{"id":kept,"reason":"rule_action_conflict"}])
@@ -300,6 +301,18 @@ async fn template_checks_priority_slots_and_effective_output_after_restart() {
             )
             .await;
             assert_eq!(retry["closed"], 0);
+            assert_eq!(retry["closed_ids"], json!([]));
+            let retry_cli = std::process::Command::new(env!("CARGO_BIN_EXE_kaponir"))
+                .arg("--home")
+                .arg(&home.dir)
+                .args(["review", "--json", "template", template, "--scope", "team"])
+                .output()
+                .unwrap();
+            assert!(retry_cli.status.success());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&retry_cli.stdout).unwrap(),
+                retry
+            );
             assert_eq!(home.scope_file(Scope::Team).unwrap().rules.len(), 1);
             server.abort();
             let _ = server.await;

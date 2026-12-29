@@ -37,6 +37,7 @@ pub(crate) fn active_rules(
     )
 }
 
+/// Include identifiers already present in findings and labelled datasets.
 pub(crate) fn supported_kinds() -> impl Iterator<Item = &'static str> {
     kaponir_core::kinds::STANDARD.iter().copied().chain(["ID"])
 }
