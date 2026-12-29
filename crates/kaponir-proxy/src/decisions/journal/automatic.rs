@@ -105,6 +105,36 @@ pub struct Report<'a> {
     pub auto_saved: usize,
 }
 
+impl<'a> Report<'a> {
+    /// A preview has no handle to the vault or the rule editor.
+    pub(crate) fn preview(
+        rows: &'a [JournalRow],
+        results: &'a [RuleClassification],
+        policy: Policy,
+    ) -> EditResult<Self> {
+        if rows.len() != results.len() {
+            return Err(invalid("invalid_classification_response"));
+        }
+        let mut items = Vec::with_capacity(rows.len());
+        for (row, cls) in rows.iter().zip(results) {
+            items.push(Item {
+                id: row.id,
+                value: &row.value,
+                action: cls.action,
+                kind: &cls.kind,
+                scope: cls.scope,
+                confidence: cls.confidence,
+                auto_saved: false,
+                sensitive: matches!(policy, Policy::Api).then_some(cls.action == RuleAction::Mask),
+            });
+        }
+        Ok(Self {
+            items,
+            auto_saved: 0,
+        })
+    }
+}
+
 impl Journal<'_> {
     pub fn candidates(&self, ids: &[i64]) -> EditResult<Vec<JournalRow>> {
         if ids.is_empty() {
@@ -125,30 +155,19 @@ impl Journal<'_> {
         save: bool,
         threshold: f32,
     ) -> EditResult<Report<'a>> {
-        if rows.len() != results.len() {
-            return Err(invalid("invalid_classification_response"));
+        let mut report = Report::preview(rows, results, policy)?;
+        if !save || self.control().is_err() {
+            return Ok(report);
         }
         let threshold = threshold.clamp(0.5, 0.99);
         let mut grouped: HashMap<_, (usize, _)> = HashMap::new();
         let mut batches: Vec<(Decision<'_>, Vec<usize>)> = Vec::new();
-        let mut items = Vec::with_capacity(rows.len());
-        let writable = save && self.control().is_ok();
         for (index, (row, cls)) in rows.iter().zip(results).enumerate() {
             let action = match cls.action {
                 RuleAction::Mask => Action::Mask,
                 RuleAction::Keep => Action::Keep,
             };
-            items.push(Item {
-                id: row.id,
-                value: &row.value,
-                action: cls.action,
-                kind: &cls.kind,
-                scope: cls.scope,
-                confidence: cls.confidence,
-                auto_saved: false,
-                sensitive: matches!(policy, Policy::Api).then_some(action == Action::Mask),
-            });
-            if !writable || !policy.accepts(cls, threshold) {
+            if !policy.accepts(cls, threshold) {
                 continue;
             }
 
@@ -174,7 +193,6 @@ impl Journal<'_> {
             batches.push((decision, vec![index]));
         }
 
-        let mut auto_saved = 0;
         for (decision, indices) in batches {
             let count_domain =
                 matches!(policy, Policy::Api) && decision.is_domain(&rows[indices[0]]);
@@ -183,13 +201,13 @@ impl Journal<'_> {
                 .apply(selection, decision, count_domain, CoveragePolicy::Explicit)
                 .is_ok()
             {
-                auto_saved += indices.len();
+                report.auto_saved += indices.len();
                 for index in indices {
-                    items[index].auto_saved = true;
+                    report.items[index].auto_saved = true;
                 }
             }
         }
-        Ok(Report { items, auto_saved })
+        Ok(report)
     }
 }
 

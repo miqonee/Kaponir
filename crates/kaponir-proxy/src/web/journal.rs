@@ -1,6 +1,9 @@
 //! Journal queries, decisions, automatic categorization and templates.
 use super::*;
-use crate::decisions::journal::{Action, Decision, Journal, automatic::Policy};
+use crate::decisions::journal::{
+    Action, Decision, Journal,
+    automatic::{Policy, Report},
+};
 
 pub(super) fn routes() -> Router<Shared> {
     Router::new()
@@ -107,46 +110,82 @@ fn default_auto_save_threshold() -> f32 {
     0.85
 }
 
+// External edits may not have replaced the running engine yet. Check every
+// scope, because a rule in another scope can change the effective decision.
+fn revisions(st: &Shared) -> anyhow::Result<Vec<(Scope, String)>> {
+    let Some(ctl) = st.control.as_deref() else {
+        return Ok(Vec::new());
+    };
+    ctl.rules()?
+        .iter()
+        .map(|set| Ok((set.scope, set.revision()?)))
+        .collect()
+}
+
 async fn auto_review(
     State(st): State<Shared>,
     headers: HeaderMap,
     Json(req): Json<AutoReviewReq>,
 ) -> ApiResult {
     authorized(&st, &headers, true)?;
-    let _rules = st.rule_changes.lock().await;
-    st.recover_decisions().map_err(internal)?;
-    let rows = Journal::locked(&st)
-        .candidates(&req.ids)
-        .map_err(rule_edit_error)?;
+    let (rows, engine, before) = {
+        let _rules = st.rule_changes.lock().await;
+        if req.auto_save {
+            st.recover_decisions().map_err(internal)?;
+        }
+        let rows = Journal::locked(&st)
+            .candidates(&req.ids)
+            .map_err(rule_edit_error)?;
+        let before = req
+            .auto_save
+            .then(|| revisions(&st))
+            .transpose()
+            .map_err(internal)?;
+        (rows, st.engine(), before)
+    };
+    let mut seen: std::collections::HashSet<_> = rows.iter().map(|r| r.id).collect();
+    let skipped: Vec<_> = req.ids.into_iter().filter(|id| seen.insert(*id)).collect();
     if rows.is_empty() {
-        return Ok(Json(json!({"items": [], "auto_saved": 0, "total": 0})).into_response());
+        let mut response = json!({"items": [], "auto_saved": 0, "total": 0});
+        if !skipped.is_empty() {
+            response["skipped_ids"] = json!(skipped);
+        }
+        return Ok(Json(response).into_response());
     }
-    let engine = st.engine();
-    let (rows, results) = tokio::task::spawn_blocking(move || {
+    // Never hold rule_changes across provider I/O.
+    let (engine, rows, results) = tokio::task::spawn_blocking(move || {
         Policy::Api
             .classify(&engine, &rows)
-            .map(|results| (rows, results))
+            .map(|results| (engine, rows, results))
     })
     .await
     .map_err(|e| internal(e.into()))?
     .map_err(bad)?;
-    let report = Journal::locked(&st)
-        .classified(
-            &rows,
-            &results,
-            Policy::Api,
-            req.auto_save,
-            req.auto_save_threshold,
-        )
-        .map_err(rule_edit_error)?;
-    if report.auto_saved > 0 {
-        st.train_after_rules();
+    let report = if let Some(before) = before {
+        let _rules = st.rule_changes.lock().await;
+        st.recover_decisions().map_err(internal)?;
+        if !std::sync::Arc::ptr_eq(&engine, &st.engine())
+            || before != revisions(&st).map_err(internal)?
+        {
+            return Err(error(StatusCode::CONFLICT, "rule_list_changed"));
+        }
+        // Effect::current also verifies each affected row inside its write transaction.
+        let report = Journal::locked(&st)
+            .classified(&rows, &results, Policy::Api, true, req.auto_save_threshold)
+            .map_err(rule_edit_error)?;
+        if report.auto_saved > 0 {
+            st.train_after_rules();
+        }
+        report
+    } else {
+        Report::preview(&rows, &results, Policy::Api).map_err(rule_edit_error)?
+    };
+    let mut response = json!({"items":report.items,"auto_saved":report.auto_saved,
+        "total":rows.len(),"reviewed":rows.len()});
+    if !skipped.is_empty() {
+        response["skipped_ids"] = json!(skipped);
     }
-    Ok(
-        Json(json!({"items":report.items,"auto_saved":report.auto_saved,
-        "total":rows.len(),"reviewed":rows.len()}))
-        .into_response(),
-    )
+    Ok(Json(response).into_response())
 }
 
 #[derive(Deserialize)]

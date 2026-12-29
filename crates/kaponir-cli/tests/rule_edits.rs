@@ -361,3 +361,6 @@ mod recovery;
 
 #[path = "rule_edits/interfaces.rs"]
 mod interfaces;
+
+#[path = "rule_edits/concurrency.rs"]
+mod concurrency;
