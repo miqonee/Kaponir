@@ -222,13 +222,16 @@ impl Home {
         {
             s1.http.token = Some(String::from_utf8(bytes).context("S1 token is not UTF-8")?);
         }
-        build_engine(
+        let revision =
+            kaponir_proxy::RuleSet::combined_revision(rules.iter().map(|s| (s.scope, &s.file)))?;
+        let engine = build_engine(
             cfg,
             load_packs(cfg)?,
             rules,
             self.token_key(&master)?,
             kaponir_s1::build(&s1, &self.s1_dir(), rules)?,
-        )
+        )?;
+        Ok(engine.with_rule_revision(revision))
     }
 
     pub fn rules_path(&self, scope: Scope) -> PathBuf {
@@ -623,6 +626,35 @@ impl kaponir_proxy::DecisionStore for HomeControl {
 }
 
 impl kaponir_proxy::RuleEditor for HomeControl {
+    fn rule_files_stamp(&self) -> Result<Option<u64>> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut stamp = DefaultHasher::new();
+        for scope in [Scope::Global, Scope::Team, Scope::Personal] {
+            let m = match std::fs::metadata(self.home.rules_path(scope)) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    false.hash(&mut stamp);
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            true.hash(&mut stamp);
+            m.len().hash(&mut stamp);
+            m.modified()?.hash(&mut stamp);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()).hash(&mut stamp);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                m.creation_time().hash(&mut stamp);
+            }
+        }
+        Ok(Some(stamp.finish()))
+    }
+
     fn add_rule(&self, scope: Scope, rule: Rule) -> Result<()> {
         self.edit_rules(scope, None, kaponir_proxy::RuleChange::add(rule))?;
         Ok(())

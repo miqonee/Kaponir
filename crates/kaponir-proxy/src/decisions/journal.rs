@@ -2,6 +2,7 @@
 //! the same journal rows here. HTTP authorization, presentation and learning
 //! proposals stay with their callers.
 pub mod automatic;
+mod linked;
 mod rules;
 pub(crate) use rules::CoverageError;
 
@@ -9,8 +10,8 @@ pub(crate) use rules::CoverageError;
 #[error("use_domain_rules")]
 pub struct MissingDomain(pub i64);
 
-use super::{Effect, Update, commit, has_template, only_open, scope_file};
-use crate::{DecisionStore, RuleChange, RuleEditError, RuleSet, State, review::domains};
+use super::{Effect, SavedDecision, Update, commit, has_template, only_open, scope_file};
+use crate::{DecisionStore, RuleChange, RuleEditError, RuleSet, State, rule_policy::domains};
 use anyhow::{Result, anyhow};
 use kaponir_core::{
     Scope,
@@ -18,7 +19,7 @@ use kaponir_core::{
 };
 use kaponir_vault::{JournalRow, SqliteVault};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -74,8 +75,24 @@ pub struct Journal<'a>(Backend<'a>);
 
 type EditResult<T> = Result<T, RuleEditError>;
 
-fn invalid(code: &'static str) -> RuleEditError {
-    RuleEditError::Edit(anyhow!(code))
+#[derive(Debug, thiserror::Error, Clone, Copy)]
+pub(super) enum DecisionError {
+    #[error("review_stale")]
+    Stale,
+    #[error("rule_was_edited")]
+    Edited,
+    #[error("type_format_conflict")]
+    InvalidKind,
+    #[error("invalid_action")]
+    InvalidAction,
+    #[error("entry_not_active")]
+    Inactive,
+    #[error("invalid_classification_response")]
+    InvalidResponse,
+}
+
+fn invalid(code: DecisionError) -> RuleEditError {
+    RuleEditError::Edit(code.into())
 }
 
 impl<'a> Journal<'a> {
@@ -123,7 +140,7 @@ impl<'a> Journal<'a> {
         }
     }
 
-    fn saved(&self, id: i64) -> EditResult<Option<Value>> {
+    fn saved(&self, id: i64) -> EditResult<Option<SavedDecision>> {
         self.vault(|v| {
             v.app_record(&format!("review-decision:detector:{id}"))?
                 .map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into))
@@ -197,8 +214,11 @@ impl<'a> Journal<'a> {
     }
 
     pub(crate) fn reopen(&self, row: &JournalRow) -> EditResult<()> {
+        if row.status == "open" && self.saved(row.id)?.is_some_and(|d| d.rule_id.is_none()) {
+            return Ok(());
+        }
         if row.status != "dismissed" {
-            return Err(invalid("invalid_action"));
+            return Err(invalid(DecisionError::InvalidAction));
         }
         self.vault(|v| Effect::journal(std::slice::from_ref(row), "open")?.save(v))
     }
@@ -206,21 +226,21 @@ impl<'a> Journal<'a> {
     /// Undo only the exact rule owned by this row. A repeated rollback must
     /// not touch a rule subsequently enabled by hand.
     pub(crate) fn rollback(&self, row: &JournalRow) -> EditResult<()> {
-        let edited = || invalid("rule_was_edited");
+        let edited = || invalid(DecisionError::Edited);
         let saved = self.saved(row.id)?.ok_or_else(edited)?;
+        let id = saved.rule_id.as_deref().ok_or_else(edited)?;
         if row.status == "open" {
             return Ok(());
         }
         if !matches!(row.status.as_str(), "masked" | "kept") {
-            return Err(invalid("entry_not_active"));
+            return Err(invalid(DecisionError::Inactive));
         }
-        let scope = serde_json::from_value(saved["scope"].clone()).map_err(|_| edited())?;
-        let id = saved["rule_id"].as_str().ok_or_else(edited)?;
+        let scope = saved.scope;
         let mut file = scope_file(self.control()?, scope).map_err(RuleEditError::Internal)?;
         let revision = RuleSet::file_revision(&file).map_err(RuleEditError::Internal)?;
         let effect =
             Effect::journal(std::slice::from_ref(row), "open").map_err(RuleEditError::Internal)?;
-        if let Some(domain) = saved["domain"].as_str() {
+        if let Some(domain) = saved.domain.as_deref() {
             if !domains::remove(&mut file.corp, domain, id).map_err(RuleEditError::Edit)? {
                 return self.vault(|v| effect.save(v));
             }
@@ -237,7 +257,7 @@ impl<'a> Journal<'a> {
                 .enumerate()
                 .find(|(_, r)| r.id == id)
                 .ok_or_else(edited)?;
-            if json!(rule) != saved["rule"] {
+            if Some(json!(rule)) != saved.rule.as_ref().map(|r| json!(r)) {
                 return Err(edited());
             }
             self.publish(

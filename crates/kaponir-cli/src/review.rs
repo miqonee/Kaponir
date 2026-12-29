@@ -10,6 +10,7 @@ pub(super) fn review(home: &Home, action: Option<ReviewCmd>, list: ReviewList) -
         home: Home::new(home.dir.clone()),
     };
     let journal = Journal::local(&control, &vault);
+    journal.reconcile_coverage()?;
     if list.auto || list.auto_save {
         return review_auto(home, &journal, list.auto_save, 0.85, list.json);
     }
@@ -123,7 +124,13 @@ fn review_auto(
                 item.kind,
                 item.scope.as_str(),
                 item.confidence * 100.0,
-                if item.auto_saved { " [SAVED]" } else { "" },
+                if item.auto_saved {
+                    " [SAVED]".to_owned()
+                } else if let Some(reason) = item.save_reason {
+                    format!(" [SKIPPED {reason:?}]")
+                } else {
+                    String::new()
+                },
                 ellipsize(item.value, 50)
             );
         }

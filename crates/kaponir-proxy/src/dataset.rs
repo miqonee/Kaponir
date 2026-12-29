@@ -1045,7 +1045,7 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!(
             "kaponir-consent-{}",
-            crate::review::random_id().unwrap()
+            crate::rule_policy::random_id().unwrap()
         ));
         let path = dir.join("synthetic.db");
         let admin = SqliteVault::open(&path, &[7; 32]).unwrap();

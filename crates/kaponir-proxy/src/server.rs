@@ -71,6 +71,7 @@ pub fn router(state: Shared) -> Router {
         .merge(crate::document_settings::routes())
         .merge(crate::image_protection::routes())
         .layer(DefaultBodyLimit::max(64 << 20))
+        .layer(middleware::from_fn_with_state(state.clone(), refresh_rules))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             local_panel_auth,
@@ -120,6 +121,29 @@ pub(crate) struct ListeningAddr(pub SocketAddr);
 /// The panel has its own route namespace. A direct local browser may use it
 /// without a login prompt only after the owner opts in at startup. Public API
 /// and provider proxy routes never get an internal credential.
+// Never forward a new request using a stale rule set. Keep repair, health
+// and restoration endpoints accessible when an external edit is invalid.
+async fn refresh_rules(State(st): State<Shared>, req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let proxy = path.starts_with("/v1/") || path.starts_with("/p/");
+    let uses_rules = proxy && req.method() == Method::POST
+        || path == "/api/v1/anonymize"
+        || path == "/api/v1/ui/mask"
+        || path.starts_with("/api/v1/ui/analysis/")
+        || path.starts_with("/api/v1/ui/discover")
+        || path.starts_with("/api/v1/ui/review")
+        || path.starts_with("/api/v1/journal")
+        || path.starts_with("/api/v1/ui/journal")
+        || path == "/api/v1/rules" && req.method() == Method::GET;
+    if uses_rules
+        && authorized(&st, req.headers(), !proxy).is_ok()
+        && st.ensure_current_rules().await.is_err()
+    {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "rule_refresh_failed").into_response();
+    }
+    next.run(req).await
+}
+
 async fn local_panel_auth(State(st): State<Shared>, mut req: Request, next: Next) -> Response {
     let h = req.headers();
     if !st.cfg.ui_token_required

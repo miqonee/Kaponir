@@ -1,5 +1,6 @@
 //! Classification is separate from saving so the server can call the provider
 //! off the async executor. Neither path may save a heuristic or expose a credential.
+use super::rules::PlanRow;
 use super::*;
 use kaponir_core::{
     Category, Engine,
@@ -87,6 +88,51 @@ impl Policy {
     }
 }
 
+/// Public, bounded reason codes. Never serialize a path or a raw storage error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SaveReason {
+    BelowThreshold,
+    Heuristic,
+    InvalidConfidence,
+    ConflictingRecommendation,
+    ReadOnly,
+    ReviewStale,
+    RuleConflict,
+    RuleListChanged,
+    InvalidRule,
+    StorageError,
+    InternalError,
+}
+
+impl SaveReason {
+    fn failure(error: &RuleEditError) -> Self {
+        match error {
+            RuleEditError::ReadOnly => Self::ReadOnly,
+            RuleEditError::Internal(e)
+                if e.is::<std::io::Error>() || e.is::<kaponir_core::vault::VaultError>() =>
+            {
+                Self::StorageError
+            }
+            RuleEditError::Internal(_) => Self::InternalError,
+            RuleEditError::Edit(e) | RuleEditError::Conflict(e) => {
+                match e.downcast_ref::<DecisionError>() {
+                    Some(DecisionError::Stale) => Self::ReviewStale,
+                    Some(DecisionError::Edited) => Self::RuleConflict,
+                    _ if e.is::<CoverageError>() => Self::RuleConflict,
+                    _ if matches!(error, RuleEditError::Conflict(_)) => Self::RuleListChanged,
+                    _ => Self::InvalidRule,
+                }
+            }
+        }
+    }
+}
+
+struct Group<'a> {
+    decision: Decision<'a>,
+    indices: Vec<usize>,
+}
+
 #[derive(serde::Serialize)]
 pub struct Item<'a> {
     pub id: i64,
@@ -96,6 +142,8 @@ pub struct Item<'a> {
     pub scope: Scope,
     pub confidence: f32,
     pub auto_saved: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_reason: Option<SaveReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sensitive: Option<bool>,
 }
@@ -113,7 +161,7 @@ impl<'a> Report<'a> {
         policy: Policy,
     ) -> EditResult<Self> {
         if rows.len() != results.len() {
-            return Err(invalid("invalid_classification_response"));
+            return Err(invalid(DecisionError::InvalidResponse));
         }
         let mut items = Vec::with_capacity(rows.len());
         for (row, cls) in rows.iter().zip(results) {
@@ -125,6 +173,7 @@ impl<'a> Report<'a> {
                 scope: cls.scope,
                 confidence: cls.confidence,
                 auto_saved: false,
+                save_reason: None,
                 sensitive: matches!(policy, Policy::Api).then_some(cls.action == RuleAction::Mask),
             });
         }
@@ -156,58 +205,120 @@ impl Journal<'_> {
         threshold: f32,
     ) -> EditResult<Report<'a>> {
         let mut report = Report::preview(rows, results, policy)?;
-        if !save || self.control().is_err() {
+        if !save {
             return Ok(report);
         }
         let threshold = threshold.clamp(0.5, 0.99);
-        let mut grouped: HashMap<_, (usize, _)> = HashMap::new();
-        let mut batches: Vec<(Decision<'_>, Vec<usize>)> = Vec::new();
+        let mut literals: HashMap<_, (usize, _)> = HashMap::new();
+        let mut groups: Vec<Group<'_>> = Vec::new();
+        let mut scopes = HashMap::new();
+        let mut ordered = false;
+        let mut has_domain = false;
         for (index, (row, cls)) in rows.iter().zip(results).enumerate() {
+            if !policy.accepts(cls, threshold) {
+                report.items[index].save_reason = Some(if cls.source == "heuristic" {
+                    SaveReason::Heuristic
+                } else if !cls.confidence.is_finite() {
+                    SaveReason::InvalidConfidence
+                } else {
+                    SaveReason::BelowThreshold
+                });
+                continue;
+            }
             let action = match cls.action {
                 RuleAction::Mask => Action::Mask,
                 RuleAction::Keep => Action::Keep,
             };
-            if !policy.accepts(cls, threshold) {
-                continue;
-            }
-
             let decision = Decision {
                 action,
                 scope: cls.scope,
                 kind: (action == Action::Mask).then_some(cls.kind.as_str()),
             };
-            // Different occurrences of a label can denote different full domains.
-            // Literals, however, must validate every linked row in one transaction.
-            if !decision.is_domain(row) {
-                let key = (cls.scope, row.value.as_str());
+            scopes.entry(cls.scope).or_insert(index);
+            // Equal literals form indivisible groups. A domain label may
+            // refer to different hosts depending on its surrounding text.
+            if decision.is_domain(row) {
+                has_domain = true;
+            } else {
+                let key = (cls.scope, row.value.to_lowercase());
                 let target = (cls.action, decision.kind.map(str::to_ascii_uppercase));
-                if let Some((batch, previous)) = grouped.get(&key) {
+                if let Some((group, previous)) = literals.get(&key) {
                     if *previous == target {
-                        let (_, indices) = &mut batches[*batch];
-                        indices.push(index);
+                        groups[*group].indices.push(index);
+                    } else {
+                        report.items[index].save_reason =
+                            Some(SaveReason::ConflictingRecommendation);
                     }
                     continue;
                 }
-                grouped.insert(key, (batches.len(), target));
+                // A later MASK must not jump ahead of an earlier KEEP for
+                // the same value just because its scope was seen first.
+                ordered |= scopes.keys().any(|scope| {
+                    *scope != cls.scope && literals.contains_key(&(*scope, key.1.clone()))
+                });
+                literals.insert(key, (groups.len(), target));
             }
-            batches.push((decision, vec![index]));
+            groups.push(Group {
+                decision,
+                indices: vec![index],
+            });
         }
-
-        for (decision, indices) in batches {
-            let count_domain =
-                matches!(policy, Policy::Api) && decision.is_domain(&rows[indices[0]]);
-            let selection = indices.iter().map(|&i| rows[i].clone()).collect();
-            if self
-                .apply(selection, decision, count_domain, CoveragePolicy::Explicit)
-                .is_ok()
-            {
-                report.auto_saved += indices.len();
-                for index in indices {
-                    report.items[index].auto_saved = true;
-                }
-            }
+        // Only independent scopes can be reordered. A domain can overlap
+        // a literal or its parent in another scope, so retain input order.
+        if !ordered && !has_domain {
+            groups.sort_by_key(|g| scopes[&g.decision.scope]);
+        }
+        for batch in groups.chunk_by(|a, b| {
+            a.decision.scope == b.decision.scope
+                && (!has_domain || a.decision.action == b.decision.action)
+        }) {
+            self.save_groups(batch, rows, policy, &mut report);
         }
         Ok(report)
+    }
+
+    fn save_groups(
+        &self,
+        groups: &[Group<'_>],
+        rows: &[JournalRow],
+        policy: Policy,
+        report: &mut Report<'_>,
+    ) {
+        let selection: Vec<_> = groups
+            .iter()
+            .flat_map(|g| {
+                g.indices.iter().map(move |&i| PlanRow {
+                    row: &rows[i],
+                    decision: g.decision,
+                    automatic: matches!(policy, Policy::Api) && g.decision.is_domain(&rows[i]),
+                })
+            })
+            .collect();
+        let failure = self
+            .save_classified(&selection)
+            .err()
+            .as_ref()
+            .map(SaveReason::failure);
+        // Only a row-local validation failure can be isolated. Never retry
+        // publication, a failed store or a changed file as a smaller batch.
+        if groups.len() > 1
+            && matches!(
+                failure,
+                Some(SaveReason::ReviewStale | SaveReason::RuleConflict | SaveReason::InvalidRule)
+            )
+        {
+            let (left, right) = groups.split_at(groups.len() / 2);
+            self.save_groups(left, rows, policy, report);
+            self.save_groups(right, rows, policy, report);
+            return;
+        }
+        for &i in groups.iter().flat_map(|g| &g.indices) {
+            report.items[i].save_reason = failure;
+            if failure.is_none() {
+                report.items[i].auto_saved = true;
+                report.auto_saved += 1;
+            }
+        }
     }
 }
 

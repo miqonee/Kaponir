@@ -85,6 +85,74 @@ fn check_rule_revision(
 }
 
 impl State {
+    fn pending_rule_refresh(&self) -> anyhow::Result<bool> {
+        let Some(ctl) = self.control.as_deref() else {
+            return Ok(false);
+        };
+        let Some(stamp) = ctl.rule_files_stamp()? else {
+            return Ok(false);
+        };
+        let Some(revision) = self.engine().rule_revision() else {
+            return Ok(false);
+        };
+        Ok(*self
+            .verified_rules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            != Some((stamp, revision)))
+    }
+
+    /// The common case only stats the three scoped files. File reads and engine
+    /// compilation happen off the executor, serialized with other publishers.
+    pub(crate) async fn ensure_current_rules(self: &std::sync::Arc<Self>) -> anyhow::Result<()> {
+        if !self.pending_rule_refresh()? {
+            return Ok(());
+        }
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = state.rule_changes.blocking_lock();
+            if !state.pending_rule_refresh()? {
+                return Ok(());
+            }
+            let ctl = state
+                .control
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("read_only"))?;
+            state.recover_decisions()?;
+            for _ in 0..3 {
+                let Some(before) = ctl.rule_files_stamp()? else {
+                    return Ok(());
+                };
+                let sets = ctl.rules()?;
+                let revision = RuleSet::combined_revision(sets.iter().map(|s| (s.scope, &s.file)))?;
+                let replacement = (state.engine().rule_revision() != Some(revision))
+                    .then(|| ctl.build_engine())
+                    .transpose()?;
+                if ctl.rule_files_stamp()? != Some(before)
+                    || replacement
+                        .as_ref()
+                        .is_some_and(|e| e.rule_revision() != Some(revision))
+                {
+                    continue;
+                }
+                if let Some(engine) = replacement {
+                    state.replace_engine(engine);
+                }
+                crate::decisions::journal::Journal::locked(&state).reconcile_coverage()?;
+                if ctl.rule_files_stamp()? != Some(before) {
+                    continue;
+                }
+                *state
+                    .verified_rules
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((before, revision));
+                return Ok(());
+            }
+            anyhow::bail!("rule_list_changed")
+        })
+        .await?
+    }
+
     pub(crate) fn reload_rules(&self, ctl: &dyn RuleEditor) -> anyhow::Result<()> {
         self.replace_engine(ctl.build_engine()?);
         Ok(())

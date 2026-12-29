@@ -34,6 +34,7 @@ mod opencode;
 pub mod providers;
 mod responses;
 mod review;
+mod rule_policy;
 mod server;
 pub mod sse;
 mod state;
@@ -88,6 +89,22 @@ pub struct RuleSet {
 }
 
 impl RuleSet {
+    /// Readers include missing files as empty scopes. Builders can omit them.
+    pub fn combined_revision<'a>(
+        sets: impl Iterator<Item = (Scope, &'a RuleFile)> + Clone,
+    ) -> anyhow::Result<[u8; 32]> {
+        let empty = RuleFile::default();
+        let mut hash = blake3::Hasher::new();
+        for scope in [Scope::Global, Scope::Team, Scope::Personal] {
+            let file = sets
+                .clone()
+                .find(|(s, _)| *s == scope)
+                .map_or(&empty, |(_, f)| f);
+            hash.update(Self::file_revision(file)?.as_bytes());
+        }
+        Ok(*hash.finalize().as_bytes())
+    }
+
     pub(crate) fn revision(&self) -> anyhow::Result<String> {
         Self::file_revision(&self.file)
     }

@@ -39,6 +39,26 @@ fn matches_learning_rule(e: &Entry, rule: &Rule) -> anyhow::Result<bool> {
     Ok(serde_json::to_vec(rule)? == serde_json::to_vec(&expected)?)
 }
 
+// Callers hold State::rule_changes. A duplicate never acquires ownership of an existing domain.
+fn change_domain(
+    st: &State,
+    scope: Scope,
+    domain: &str,
+    id: &str,
+    add: bool,
+) -> anyhow::Result<bool> {
+    let ctl = st
+        .control
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("read_only"))?;
+    let Some((revision, corp)) = crate::rule_policy::domains::plan(ctl, scope, domain, id, add)?
+    else {
+        return Ok(false);
+    };
+    st.replace_engine(ctl.set_managed_domains(scope, &corp, &revision)?);
+    Ok(true)
+}
+
 pub(super) fn apply_entry(st: &State, e: &mut Entry, automatic: bool) -> anyhow::Result<()> {
     let ctl = st
         .control
@@ -55,7 +75,7 @@ pub(super) fn apply_entry(st: &State, e: &mut Entry, automatic: bool) -> anyhow:
             }
         }
     }
-    let rules = crate::review::coverage::ActiveRules::with_codec(sets, st.engine().codec())?;
+    let rules = crate::rule_policy::coverage::ActiveRules::with_codec(sets, st.engine().codec())?;
     if !own && e.state == "pending" {
         let mut item = crate::review::learning_item(serde_json::to_value(&*e)?);
         rules.project(&mut item);
@@ -101,7 +121,7 @@ pub(super) fn apply_entry(st: &State, e: &mut Entry, automatic: bool) -> anyhow:
         e.domain = Some(domain.to_ascii_lowercase());
     }
     if !own && id_taken {
-        e.rule_id = format!("learn-{}", crate::review::random_id()?);
+        e.rule_id = format!("learn-{}", crate::rule_policy::random_id()?);
     }
     let newly_applied = !own || e.state == "applying";
     e.automatic = automatic;
@@ -109,7 +129,7 @@ pub(super) fn apply_entry(st: &State, e: &mut Entry, automatic: bool) -> anyhow:
     e.updated = now_ms();
     st.with_vault(|_, v| store_entry(v, e))?;
     if let Some(domain) = &e.domain {
-        if !crate::review::domains::change(st, e.scope, domain, &e.rule_id, true)? {
+        if !change_domain(st, e.scope, domain, &e.rule_id, true)? {
             e.state = "pending".into();
             e.domain = None;
             st.with_vault(|_, v| store_entry(v, e))?;
@@ -140,7 +160,7 @@ pub(super) fn disable_owned(st: &State, e: &Entry) -> anyhow::Result<()> {
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("read_only"))?;
     if let Some(domain) = &e.domain {
-        crate::review::domains::change(st, e.scope, domain, &e.rule_id, false)?;
+        change_domain(st, e.scope, domain, &e.rule_id, false)?;
         return Ok(());
     }
     for set in ctl.rules()? {

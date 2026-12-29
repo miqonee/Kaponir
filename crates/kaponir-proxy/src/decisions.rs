@@ -6,12 +6,12 @@
 //! only the exact published revision authorizes replay. Recovery never writes TOML.
 pub mod journal;
 
-use crate::{RuleChange, RuleEditError, RuleReader, RuleSet, State, discovery, learning};
-use anyhow::{Result, anyhow, ensure};
+use crate::{RuleChange, RuleEditError, RuleSet, State, discovery, learning};
+use anyhow::{Result, ensure};
+use kaponir_core::rules::RuleAction;
 use kaponir_core::{Engine, Scope, discover::Profile, rules::Rule};
 use kaponir_vault::{JournalRow, SqliteVault};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 const PENDING: &str = "rule-decision:pending:v1";
@@ -42,8 +42,42 @@ pub struct Update {
     id: i64,
     before: String,
     status: String,
-    decision: Option<Value>,
+    decision: Option<SavedDecision>,
+    #[serde(default)]
+    linked: bool,
     automatic: bool,
+}
+
+/// The on-disk JSON remains compatible with decisions and pending intents
+/// written before these fields were typed. A null rule_id never grants undo.
+#[derive(Serialize, Deserialize)]
+struct SavedDecision {
+    action: RuleAction,
+    kind: String,
+    scope: Scope,
+    rule_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_snapshot"
+    )]
+    rule: Option<Rule>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    domain: Option<String>,
+    created: u64,
+}
+
+// Do not silently drop unknown fields or fill absent ones when proving ownership.
+fn read_snapshot<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Rule>, D::Error> {
+    use serde::de::Error;
+    let raw = serde_json::Value::deserialize(d)?;
+    let rule: Rule = serde_json::from_value(raw.clone()).map_err(D::Error::custom)?;
+    if serde_json::to_value(&rule).map_err(D::Error::custom)? != raw {
+        return Err(D::Error::custom("rule_was_edited"));
+    }
+    Ok(Some(rule))
 }
 
 fn digest(value: &impl Serialize) -> Result<String> {
@@ -85,23 +119,15 @@ impl LiteralOwner {
         Ok(())
     }
 
-    fn from_decision(decision: &Value) -> Result<Option<(Scope, Self)>> {
-        let Some(id) = decision["rule_id"]
-            .as_str()
-            .filter(|_| decision["rule"].is_object())
+    fn from_decision(decision: &SavedDecision) -> Result<Option<(Scope, Self)>> {
+        let (Some(id), Some(mut disabled)) = (decision.rule_id.as_deref(), decision.rule.clone())
         else {
             return Ok(None);
         };
-        // Serialize the same typed fields on both sides. A JSON map can
-        // preserve insertion order and place a newly set flag last.
-        let mut disabled: Rule = serde_json::from_value(decision["rule"].clone())?;
-        ensure!(
-            disabled.id == id && serde_json::to_value(&disabled)? == decision["rule"],
-            "rule_was_edited"
-        );
+        ensure!(disabled.id == id, "rule_was_edited");
         disabled.disabled = true;
         Ok(Some((
-            serde_json::from_value(decision["scope"].clone())?,
+            decision.scope,
             Self {
                 rule_id: id.into(),
                 disabled_digest: digest(&disabled)?,
@@ -117,11 +143,12 @@ impl Update {
             before: digest(row)?,
             status: status.into(),
             decision: None,
+            linked: false,
             automatic: false,
         })
     }
 
-    pub(crate) fn reviewed(mut self, decision: Value, automatic: bool) -> Self {
+    fn reviewed(mut self, decision: SavedDecision, automatic: bool) -> Self {
         self.decision = Some(decision);
         self.automatic = automatic;
         self
@@ -138,17 +165,31 @@ impl Update {
                 owner.archive(v, self.id, scope)?;
             }
             v.put_app_record(&current, "review-decision", &serde_json::to_vec(decision)?)?;
-            if self.automatic && decision["rule_id"].is_string() {
+            if self.automatic && decision.rule_id.is_some() {
                 learning::count_applied_rule(v)?;
             }
         }
-        set_status(v, self.id, &self.status)
+        set_status(v, self.id, &self.status)?;
+        if self.linked || self.decision.as_ref().is_some_and(|d| d.rule_id.is_none()) {
+            let domain = self
+                .decision
+                .as_ref()
+                .and_then(|d| d.domain.as_deref())
+                .unwrap_or_default();
+            v.put_app_record(
+                &format!("review-covered:{key}"),
+                "review-covered",
+                domain.as_bytes(),
+            )?;
+        }
+        Ok(())
     }
 }
 
 /// Also used inside an existing grouped review transaction.
 pub(crate) fn set_status(v: &SqliteVault, id: i64, status: &str) -> Result<()> {
     ensure!(v.set_journal_status(id, status)?, "review_stale");
+    v.delete_app_record(&format!("review-covered:detector:{id}"))?;
     v.delete_app_record(&format!("review-deferred:detector:{id}"))?;
     Ok(())
 }
@@ -212,7 +253,7 @@ impl Effect {
 }
 
 fn stale() -> RuleEditError {
-    RuleEditError::Conflict(anyhow!("review_stale"))
+    RuleEditError::Conflict(journal::DecisionError::Stale.into())
 }
 
 const LAST_SKIPPED: &str = "rule-decision:last-skipped:v1";
@@ -316,7 +357,7 @@ pub fn commit(
     published: &mut Option<Engine>,
 ) -> Result<()> {
     let intent = Intent {
-        id: crate::review::random_id()?,
+        id: crate::rule_policy::random_id()?,
         scope,
         revision: prepared.revision.unwrap_or_default(),
         effect,
@@ -384,14 +425,7 @@ pub fn has_template(
     })
 }
 
-pub fn scope_file(ctl: &dyn RuleReader, scope: Scope) -> Result<kaponir_core::rules::RuleFile> {
-    Ok(ctl
-        .rules()?
-        .into_iter()
-        .find(|set| set.scope == scope)
-        .map(|set| set.file)
-        .unwrap_or_default())
-}
+pub use crate::rule_policy::scope_file;
 
 impl State {
     pub(crate) fn recover_decisions(&self) -> Result<()> {

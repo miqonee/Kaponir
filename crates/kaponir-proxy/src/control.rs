@@ -22,6 +22,12 @@ pub trait DecisionStore: RuleReader {
 
 /// Interactive edits and engine publication for the rule management API.
 pub trait RuleEditor: DecisionStore {
+    /// A cheap change hint for file-backed hosts. The server verifies the
+    /// normalized content against the engine before acknowledging a new hint.
+    fn rule_files_stamp(&self) -> anyhow::Result<Option<u64>> {
+        Ok(None)
+    }
+
     /// Проверяет (правило компилируется) и добавляет правило в конец контура.
     fn add_rule(&self, scope: Scope, rule: Rule) -> anyhow::Result<()>;
     fn append_email_rules(&self, _scope: Scope, _rules: Vec<Rule>) -> anyhow::Result<()> {

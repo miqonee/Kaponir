@@ -1,4 +1,4 @@
-pub(super) fn directories(path: &str) -> Vec<&str> {
+pub(crate) fn directories(path: &str) -> Vec<&str> {
     if path.len() > 4096 || path.chars().any(char::is_control) {
         return vec![];
     }

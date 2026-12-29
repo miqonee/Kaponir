@@ -2,13 +2,11 @@
 mod actions;
 mod automatic;
 mod compact;
-pub(crate) mod coverage;
-pub(crate) mod domains;
+use crate::rule_policy::{coverage, random_id};
 mod index;
 mod inference;
 mod jobs;
 mod listing;
-mod path_prefixes;
 pub(crate) mod paths;
 mod read_page;
 pub(crate) mod remember;
@@ -1004,12 +1002,6 @@ pub(crate) fn start(st: &Shared) {
     });
     automatic::start(st);
 }
-pub(crate) fn random_id() -> anyhow::Result<String> {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!(e))?;
-    Ok(blake3::hash(&bytes).to_hex().to_string())
-}
-
 /// Reviews also handle identifiers already present in findings and labelled datasets.
 pub(crate) fn supported_kinds() -> impl Iterator<Item = &'static str> {
     kaponir_core::kinds::STANDARD.iter().copied().chain(["ID"])

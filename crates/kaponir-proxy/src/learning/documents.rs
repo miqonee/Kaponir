@@ -56,7 +56,7 @@ pub(super) async fn queue_documents(
                     let mut id = alias.unwrap_or_else(|| key.clone());
                     if let Some(old) = record::<Job>(v, &id)? {
                         if old.request_key.as_ref().unwrap_or(&old.id) != &key {
-                            id = format!("{key}:{}", crate::review::random_id()?);
+                            id = format!("{key}:{}", crate::rule_policy::random_id()?);
                         } else if !can_resubmit(&old) {
                             existing.push(id);
                             continue;

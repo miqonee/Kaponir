@@ -91,7 +91,7 @@ fn matching_text<'a>(
 }
 
 /// A journal row aggregates by kind and value and keeps only its latest excerpt.
-pub(super) fn detector_context(
+pub(crate) fn detector_context(
     count: Option<i64>,
     text: &str,
     span: Option<[usize; 2]>,
@@ -297,7 +297,7 @@ impl ActiveRules {
     }
 
     // An existing rule is a conflict only if the proposed directory matched before precedence.
-    pub(super) fn directory_conflict(
+    pub(crate) fn directory_conflict(
         &self,
         item: &Value,
         directory_id: &str,
@@ -351,7 +351,7 @@ impl ActiveRules {
 
     // The draft excerpt can be truncated. Require the complete filename, a
     // following delimiter, and a verified UTF-8 range pointing to its stem.
-    pub(super) fn published_detector_type(
+    pub(crate) fn published_detector_type(
         &self,
         kind: &str,
         value: &str,
@@ -703,7 +703,7 @@ mod tests {
             let rows = vault.journal(Some("open"), 10).unwrap();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].count, 2);
-            let mut item = super::super::detector_item(&rows[0]).unwrap();
+            let mut item = crate::review::detector_item(&rows[0]).unwrap();
             rules.project(&mut item);
             assert_eq!(item["state"], "open");
             assert!(item["public_pack"].is_null());

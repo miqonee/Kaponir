@@ -33,6 +33,7 @@ pub enum EngineError {
 }
 
 pub struct Engine {
+    rule_revision: Option<[u8; 32]>,
     metrics: Arc<Metrics>,
     recognizers: Vec<Box<dyn Recognizer>>,
     packs: Vec<Arc<dyn Pack>>,
@@ -116,6 +117,7 @@ impl EngineBuilder {
         lexicon.merge(&self.lexicon);
         let codec = TokenCodec::new(&self.prefix).map_err(EngineError::Config)?;
         Ok(Engine {
+            rule_revision: None,
             metrics: Arc::new(Metrics::default()),
             recognizers: self.recognizers,
             packs: self.packs,
@@ -398,6 +400,16 @@ impl Engine {
             Some(config) if config.shadow => "shadow",
             Some(_) => "active",
         }
+    }
+
+    /// Opaque version of the rule inputs actually used by the host to build this engine.
+    pub fn with_rule_revision(mut self, revision: [u8; 32]) -> Self {
+        self.rule_revision = Some(revision);
+        self
+    }
+
+    pub fn rule_revision(&self) -> Option<[u8; 32]> {
+        self.rule_revision
     }
 
     pub fn metrics(&self) -> &Arc<Metrics> {

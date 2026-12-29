@@ -79,7 +79,7 @@ pub(super) struct Call {
 impl Call {
     pub fn start(phase: &str) -> Option<Self> {
         let calls = CURRENT.try_with(Clone::clone).ok()?;
-        let tag = crate::review::random_id().ok()?;
+        let tag = crate::rule_policy::random_id().ok()?;
         calls
             .lock()
             .unwrap()

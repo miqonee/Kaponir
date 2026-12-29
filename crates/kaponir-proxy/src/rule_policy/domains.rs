@@ -1,37 +1,17 @@
 //! Domain targets discovered in text use the same scoped list as the domain editor.
-use crate::State;
 use kaponir_core::{
     Scope,
     rules::{CorpSection, Rule},
 };
 
-// Callers hold State::rule_changes. A duplicate never acquires ownership of an existing domain.
-pub(crate) fn change(
-    st: &State,
-    scope: Scope,
-    domain: &str,
-    id: &str,
-    add: bool,
-) -> anyhow::Result<bool> {
-    let ctl = st
-        .control
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("read_only"))?;
-    let Some((revision, corp)) = plan(ctl, scope, domain, id, add)? else {
-        return Ok(false);
-    };
-    st.replace_engine(ctl.set_managed_domains(scope, &corp, &revision)?);
-    Ok(true)
-}
-
-pub(super) fn plan(
+pub(crate) fn plan(
     ctl: &dyn crate::RuleReader,
     scope: Scope,
     domain: &str,
     id: &str,
     add: bool,
 ) -> anyhow::Result<Option<(String, kaponir_core::rules::CorpSection)>> {
-    let mut file = crate::decisions::scope_file(ctl, scope)?;
+    let mut file = super::scope_file(ctl, scope)?;
     let revision = crate::RuleSet::file_revision(&file)?;
     if add {
         if !insert(&mut file.corp, &file.rules, domain, id) {

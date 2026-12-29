@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     decisions::{LiteralOwner, digest, stale},
-    review::{
+    rule_policy::{
         self,
         coverage::{ActiveRules, Coverage, RuleMatch},
     },
@@ -33,7 +33,7 @@ fn check_coverage(
 ) -> EditResult<bool> {
     let error = match active.detector(row) {
         Coverage::None | Coverage::Published(_) => return Ok(false),
-        Coverage::Structural => return Err(invalid("review_stale")),
+        Coverage::Structural => return Err(invalid(DecisionError::Stale)),
         Coverage::Unmatched(rule) => CoverageError::Unmatched {
             rule: Box::new(rule.clone()),
             occurrence: Box::new(row.clone()),
@@ -127,7 +127,7 @@ impl Decision<'_> {
                     .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
                 || kaponir_core::kinds::type_conflict(&kind, &row.value))
         {
-            return Err(invalid("type_format_conflict"));
+            return Err(invalid(DecisionError::InvalidKind));
         }
         Ok(kind)
     }
@@ -149,6 +149,13 @@ impl Decision<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct PlanRow<'a> {
+    pub row: &'a JournalRow,
+    pub decision: Decision<'a>,
+    pub automatic: bool,
+}
+
 impl Journal<'_> {
     /// An old disabled rule can be superseded after a verified rollback.
     /// The saved owner may itself have a suffix after an earlier rollback.
@@ -158,7 +165,7 @@ impl Journal<'_> {
         scope: Scope,
         existing: &HashMap<&str, &Rule>,
     ) -> EditResult<String> {
-        let edited = || RuleEditError::Conflict(anyhow!("rule_was_edited"));
+        let edited = || RuleEditError::Conflict(DecisionError::Edited.into());
         let current = self
             .saved(row.id)?
             .as_ref()
@@ -195,12 +202,16 @@ impl Journal<'_> {
         ))
     }
 
-    fn coverage(&self, sets: &[RuleSet], rows: &[JournalRow]) -> EditResult<Option<ActiveRules>> {
+    pub(super) fn coverage(
+        &self,
+        sets: &[RuleSet],
+        has_context: bool,
+    ) -> EditResult<Option<ActiveRules>> {
         // With no rules or anchored excerpts there is nothing to match.
         if sets
             .iter()
             .all(|s| s.file.rules.is_empty() && s.file.corp.domains.is_empty())
-            && rows.iter().all(|r| r.context_span.is_none())
+            && !has_context
         {
             return Ok(None);
         }
@@ -212,6 +223,22 @@ impl Journal<'_> {
         .map_err(RuleEditError::Internal)
     }
 
+    // A CLI writer can publish between HTTP admission and selection. In
+    // particular, never acknowledge a retry against a file newer than the
+    // running engine. The next request will reload the changed snapshot.
+    fn active_sets(&self) -> EditResult<Vec<RuleSet>> {
+        let sets = self.control()?.rules().map_err(RuleEditError::Internal)?;
+        if let Backend::Proxy(st) = self.0
+            && let Some(bound) = st.engine().rule_revision()
+            && RuleSet::combined_revision(sets.iter().map(|s| (s.scope, &s.file)))
+                .map_err(RuleEditError::Internal)?
+                != bound
+        {
+            return Err(RuleEditError::Conflict(anyhow!("rule_list_changed")));
+        }
+        Ok(sets)
+    }
+
     pub(super) fn apply_rules(
         &self,
         rows: &mut Vec<JournalRow>,
@@ -220,18 +247,13 @@ impl Journal<'_> {
         policy: CoveragePolicy,
     ) -> EditResult<bool> {
         let scope = decision.scope;
-        let action = if decision.action == Action::Mask {
-            RuleAction::Mask
-        } else {
-            RuleAction::Keep
-        };
         if let Some(row) = rows
             .iter()
             .find(|row| decision.is_domain(row) && row.domain_target().is_none())
         {
             return Err(RuleEditError::Edit(MissingDomain(row.id).into()));
         }
-        let mut sets = self.control()?.rules().map_err(RuleEditError::Internal)?;
+        let sets = self.active_sets()?;
         let index = sets.iter().position(|s| s.scope == scope);
         let empty = kaponir_core::rules::RuleFile::default();
         let current = index.map(|i| &sets[i].file).unwrap_or(&empty);
@@ -240,7 +262,41 @@ impl Journal<'_> {
         if rows.is_empty() {
             return Ok(true);
         }
-        let coverage = self.coverage(&sets, rows)?;
+        let items: Vec<_> = rows
+            .iter()
+            .map(|row| PlanRow {
+                row,
+                decision,
+                automatic,
+            })
+            .collect();
+        self.publish_selection(sets, &items, policy, literals)
+    }
+
+    /// S1 supplies one validated decision per row. Explicit reviews and S1
+    /// share planning, revision checks, ownership and the same atomic commit.
+    pub(super) fn save_classified(&self, items: &[PlanRow<'_>]) -> EditResult<()> {
+        let sets = self.active_sets()?;
+        let literals = sets
+            .iter()
+            .filter(|s| s.scope == items[0].decision.scope)
+            .flat_map(|s| s.file.rules.iter().filter_map(LiteralKey::new))
+            .collect();
+        self.publish_selection(sets, items, CoveragePolicy::Explicit, literals)?;
+        Ok(())
+    }
+
+    fn publish_selection(
+        &self,
+        mut sets: Vec<RuleSet>,
+        items: &[PlanRow<'_>],
+        policy: CoveragePolicy,
+        literals: HashSet<LiteralKey>,
+    ) -> EditResult<bool> {
+        let scope = items[0].decision.scope;
+        let index = sets.iter().position(|s| s.scope == scope);
+        let empty = kaponir_core::rules::RuleFile::default();
+        let coverage = self.coverage(&sets, items.iter().any(|i| i.row.context_span.is_some()))?;
         let mut file = index.map(|i| sets.swap_remove(i).file).unwrap_or(empty);
         let revision = RuleSet::file_revision(&file).map_err(RuleEditError::Internal)?;
         let other_ids: HashSet<_> = sets
@@ -269,10 +325,23 @@ impl Journal<'_> {
             })
             .collect();
         let mut additions = Vec::new();
-        let mut updates = Vec::with_capacity(rows.len());
+        let mut updates = Vec::with_capacity(items.len());
         let mut seen = HashSet::new();
         let mut new_domains = false;
-        for row in rows.iter() {
+        for &PlanRow {
+            row,
+            decision,
+            automatic,
+        } in items
+        {
+            if row.status != "open" || decision.scope != scope {
+                return Err(stale());
+            }
+            let action = if decision.action == Action::Mask {
+                RuleAction::Mask
+            } else {
+                RuleAction::Keep
+            };
             let update = Update::new(row, decision.status()).map_err(RuleEditError::Internal)?;
             let kind = decision.checked_kind(row)?;
             let covered = coverage
@@ -288,26 +357,31 @@ impl Journal<'_> {
                     || !LiteralKey::new(&decision.literal(row, &kind))
                         .is_some_and(|key| literals.contains(&key)))
             {
-                debug_assert_eq!(rows.len(), 1);
+                debug_assert_eq!(items.len(), 1);
                 return Ok(true);
             }
             if decision.is_domain(row) {
                 let domain = row
                     .domain_target()
-                    .ok_or_else(|| invalid("use_domain_rules"))?
+                    .ok_or_else(|| RuleEditError::Edit(MissingDomain(row.id).into()))?
                     .to_ascii_lowercase();
                 let id = format!(
                     "review-{}-{}",
                     row.id,
-                    review::random_id().map_err(RuleEditError::Internal)?
+                    rule_policy::random_id().map_err(RuleEditError::Internal)?
                 );
                 let added = !covered && domains::insert(&mut file.corp, &file.rules, &domain, &id);
                 new_domains |= added;
                 updates.push(update.reviewed(
-                    json!({
-                        "action":action,"kind":kind,"scope":scope,"domain":domain,
-                        "rule_id":added.then_some(id),"created":now_ms()
-                    }),
+                    SavedDecision {
+                        action,
+                        kind,
+                        scope,
+                        domain: Some(domain),
+                        rule_id: added.then_some(id),
+                        rule: None,
+                        created: now_ms(),
+                    },
                     automatic,
                 ));
                 continue;
@@ -315,11 +389,14 @@ impl Journal<'_> {
             // The same surface can legitimately have more than one type.
             // A retry must find the rule for every acknowledged (value, kind).
             let key = (
-                &row.value,
+                row.value.to_lowercase(),
                 (action == RuleAction::Mask).then(|| kind.clone()),
             );
             if !seen.insert(key) {
-                updates.push(update);
+                updates.push(Update {
+                    linked: true,
+                    ..update
+                });
                 continue;
             }
             let mut rule = decision.literal(row, &kind);
@@ -332,14 +409,20 @@ impl Journal<'_> {
                     updates.push(update);
                     continue;
                 }
-                return Err(RuleEditError::Conflict(anyhow!("rule_was_edited")));
+                return Err(RuleEditError::Conflict(DecisionError::Edited.into()));
             }
             if LiteralKey::new(&rule).is_some_and(|key| literals.contains(&key)) {
                 // Acknowledgement replaces any stale rollback pointer.
                 updates.push(update.reviewed(
-                    json!({
-                        "action":action,"kind":kind,"scope":scope,"rule_id":null,"created":now_ms()
-                    }),
+                    SavedDecision {
+                        action,
+                        kind,
+                        scope,
+                        domain: None,
+                        rule_id: None,
+                        rule: None,
+                        created: now_ms(),
+                    },
                     automatic,
                 ));
                 continue;
@@ -348,14 +431,19 @@ impl Journal<'_> {
                 rule.id = format!(
                     "{}-{}",
                     rule.id,
-                    review::random_id().map_err(RuleEditError::Internal)?
+                    rule_policy::random_id().map_err(RuleEditError::Internal)?
                 );
             }
             updates.push(update.reviewed(
-                json!({
-                    "action":action,"kind":kind,"scope":scope,"rule_id":rule.id,
-                    "rule":rule,"created":now_ms()
-                }),
+                SavedDecision {
+                    action,
+                    kind,
+                    scope,
+                    domain: None,
+                    rule_id: Some(rule.id.clone()),
+                    rule: Some(rule.clone()),
+                    created: now_ms(),
+                },
                 automatic,
             ));
             additions.push(rule);

@@ -161,31 +161,37 @@ async fn auto_review(
     .await
     .map_err(|e| internal(e.into()))?
     .map_err(bad)?;
-    let report = if let Some(before) = before {
-        let _rules = st.rule_changes.lock().await;
-        st.recover_decisions().map_err(internal)?;
-        if !std::sync::Arc::ptr_eq(&engine, &st.engine())
-            || before != revisions(&st).map_err(internal)?
-        {
-            return Err(error(StatusCode::CONFLICT, "rule_list_changed"));
-        }
-        // Effect::current also verifies each affected row inside its write transaction.
-        let report = Journal::locked(&st)
-            .classified(&rows, &results, Policy::Api, true, req.auto_save_threshold)
-            .map_err(rule_edit_error)?;
-        if report.auto_saved > 0 {
-            st.train_after_rules();
-        }
-        report
-    } else {
-        Report::preview(&rows, &results, Policy::Api).map_err(rule_edit_error)?
-    };
-    let mut response = json!({"items":report.items,"auto_saved":report.auto_saved,
+    // Planning, compilation and the SQLite commit are synchronous. Keep them
+    // off the async executor, with no writer held during provider I/O.
+    tokio::task::spawn_blocking(move || {
+        let report = if let Some(before) = before {
+            let _rules = st.rule_changes.blocking_lock();
+            st.recover_decisions().map_err(internal)?;
+            if !std::sync::Arc::ptr_eq(&engine, &st.engine())
+                || before != revisions(&st).map_err(internal)?
+            {
+                return Err(error(StatusCode::CONFLICT, "rule_list_changed"));
+            }
+            // Effect::current also verifies each affected row inside its write transaction.
+            let report = Journal::locked(&st)
+                .classified(&rows, &results, Policy::Api, true, req.auto_save_threshold)
+                .map_err(rule_edit_error)?;
+            if report.auto_saved > 0 {
+                st.train_after_rules();
+            }
+            report
+        } else {
+            Report::preview(&rows, &results, Policy::Api).map_err(rule_edit_error)?
+        };
+        let mut response = json!({"items":report.items,"auto_saved":report.auto_saved,
         "total":rows.len(),"reviewed":rows.len()});
-    if !skipped.is_empty() {
-        response["skipped_ids"] = json!(skipped);
-    }
-    Ok(Json(response).into_response())
+        if !skipped.is_empty() {
+            response["skipped_ids"] = json!(skipped);
+        }
+        Ok(Json(response).into_response())
+    })
+    .await
+    .map_err(|e| internal(e.into()))?
 }
 
 #[derive(Deserialize)]

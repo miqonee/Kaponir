@@ -1,6 +1,6 @@
 //! Suggest one directory decision for distinct absolute paths in the same rule scope.
-use super::path_prefixes::directories;
 use super::*;
+use crate::rule_policy::path_prefixes::directories;
 use kaponir_core::rules::Rule;
 
 // A home identifies an account even when only one distinct file has been seen.
