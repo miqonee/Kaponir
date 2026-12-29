@@ -134,10 +134,16 @@ impl Home {
         vault: &kaponir_vault::SqliteVault,
         scope: Scope,
         revision: Option<&str>,
-        change: RuleChange<'_>,
-        effect: Effect,
+        mut change: RuleChange<'_>,
+        mut effect: Effect,
     ) -> Result<PathBuf> {
-        let prepared = self.stage_decision(scope, revision, change)?;
+        let checked = effect.reapply_rolled_back(
+            scope,
+            &mut change,
+            || self.scope_file(scope),
+            |key| Ok(vault.app_record(key)?),
+        )?;
+        let prepared = self.stage_decision(scope, revision.or(checked.as_deref()), change)?;
         decisions::commit(vault, scope, prepared, effect, &mut None)?;
         Ok(self.rules_path(scope))
     }

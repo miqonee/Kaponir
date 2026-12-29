@@ -330,3 +330,80 @@ fn cli_review_resumes_an_interrupted_batch_without_duplicates() {
         assert_eq!(v.app_record_count("rule-decision-pending").unwrap(), 0);
     }
 }
+
+#[tokio::test]
+async fn rolled_back_review_can_be_decided_again_from_the_journal_and_cli() {
+    let fixture = Fixture::new();
+    let home = &fixture.0.home;
+    let id = journal_fixture(home, "BirchFixture");
+    let target = format!("ui/review/detector/{id}");
+    let file = || home.scope_file(Scope::Team).unwrap().rules;
+    let (st, base, server) = fixture.serve().await;
+    post(&base, &format!("{target}/keep"), json!({"scope":"team"})).await;
+    post(&base, &format!("{target}/rollback"), json!({})).await;
+    let original = file();
+    assert!(original[0].disabled);
+
+    for _ in 0..2 {
+        post(
+            &base,
+            "journal/decide",
+            json!({
+                "action":"mask","ids":[id],"kind":"SVC","scope":"team"
+            }),
+        )
+        .await;
+    }
+    let rules = file();
+    assert_eq!(rules.len(), 2);
+    assert_eq!(json!(rules[0]), json!(original[0]));
+    assert_ne!(rules[0].id, rules[1].id);
+    assert!(masked(&st.engine(), "BirchFixture"));
+    post(&base, &format!("{target}/rollback"), json!({})).await;
+    assert!(file().iter().all(|r| r.disabled));
+    assert!(!masked(&st.engine(), "BirchFixture"));
+    server.abort();
+    let _ = server.await;
+
+    for _ in 0..2 {
+        let out = Command::new(env!("CARGO_BIN_EXE_kaponir"))
+            .arg("--home")
+            .arg(&home.dir)
+            .args(["review", "keep", "--scope", "team", &id.to_string()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let rules = file();
+    assert_eq!(rules.len(), 3);
+    assert!(rules[..2].iter().all(|r| r.disabled && r.id != rules[2].id));
+    assert!(!rules[2].disabled);
+    assert_eq!(vault(home).journal_row(id).unwrap().unwrap().status, "kept");
+    let (_, base, server) = fixture.serve().await;
+    post(&base, &format!("{target}/rollback"), json!({})).await;
+    assert!(file().iter().all(|r| r.disabled));
+
+    // Editing the disabled rule manually must still prevent reuse of its identity.
+    let path = home.rules_path(Scope::Team);
+    let text = fs::read_to_string(&path)
+        .unwrap()
+        .replace("BirchFixture", "ManualFixture");
+    fs::write(&path, &text).unwrap();
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("{base}/journal/decide"))
+        .json(&json!({"action":"mask","ids":[id],"scope":"team"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 409);
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    assert_eq!(vault(home).journal_row(id).unwrap().unwrap().status, "open");
+    server.abort();
+}
