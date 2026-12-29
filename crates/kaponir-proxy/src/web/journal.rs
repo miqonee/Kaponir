@@ -110,18 +110,6 @@ fn default_auto_save_threshold() -> f32 {
     0.85
 }
 
-// External edits may not have replaced the running engine yet. Check every
-// scope, because a rule in another scope can change the effective decision.
-fn revisions(st: &Shared) -> anyhow::Result<Vec<(Scope, String)>> {
-    let Some(ctl) = st.control.as_deref() else {
-        return Ok(Vec::new());
-    };
-    ctl.rules()?
-        .iter()
-        .map(|set| Ok((set.scope, set.revision()?)))
-        .collect()
-}
-
 async fn auto_review(
     State(st): State<Shared>,
     headers: HeaderMap,
@@ -133,15 +121,15 @@ async fn auto_review(
         if req.auto_save {
             st.recover_decisions().map_err(internal)?;
         }
-        let rows = Journal::locked(&st)
-            .candidates(&req.ids)
-            .map_err(rule_edit_error)?;
+        let journal = Journal::locked(&st);
+        let engine = st.engine();
+        let rows = journal.candidates(&req.ids).map_err(rule_edit_error)?;
         let before = req
             .auto_save
-            .then(|| revisions(&st))
+            .then(|| journal.classification_snapshot(&engine))
             .transpose()
-            .map_err(internal)?;
-        (rows, st.engine(), before)
+            .map_err(rule_edit_error)?;
+        (rows, engine, before)
     };
     let mut seen: std::collections::HashSet<_> = rows.iter().map(|r| r.id).collect();
     let skipped: Vec<_> = req.ids.into_iter().filter(|id| seen.insert(*id)).collect();
@@ -153,10 +141,10 @@ async fn auto_review(
         return Ok(Json(response).into_response());
     }
     // Never hold rule_changes across provider I/O.
-    let (engine, rows, results) = tokio::task::spawn_blocking(move || {
+    let (rows, results) = tokio::task::spawn_blocking(move || {
         Policy::Api
             .classify(&engine, &rows)
-            .map(|results| (engine, rows, results))
+            .map(|results| (rows, results))
     })
     .await
     .map_err(|e| internal(e.into()))?
@@ -167,14 +155,15 @@ async fn auto_review(
         let report = if let Some(before) = before {
             let _rules = st.rule_changes.blocking_lock();
             st.recover_decisions().map_err(internal)?;
-            if !std::sync::Arc::ptr_eq(&engine, &st.engine())
-                || before != revisions(&st).map_err(internal)?
-            {
-                return Err(error(StatusCode::CONFLICT, "rule_list_changed"));
-            }
             // Effect::current also verifies each affected row inside its write transaction.
             let report = Journal::locked(&st)
-                .classified(&rows, &results, Policy::Api, true, req.auto_save_threshold)
+                .finish_classification(
+                    &rows,
+                    &results,
+                    Policy::Api,
+                    Some(before),
+                    req.auto_save_threshold,
+                )
                 .map_err(rule_edit_error)?;
             if report.auto_saved > 0 {
                 st.train_after_rules();

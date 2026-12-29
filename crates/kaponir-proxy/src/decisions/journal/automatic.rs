@@ -184,7 +184,65 @@ impl<'a> Report<'a> {
     }
 }
 
+/// Consumed at the save boundary. An in-process engine can change even
+/// when its scoped files stay the same (for example after retraining).
+pub struct ClassificationSnapshot {
+    revision: Option<[u8; 32]>,
+    running: Option<std::sync::Arc<Engine>>,
+}
+
 impl Journal<'_> {
+    fn classification_revision(&self) -> EditResult<Option<[u8; 32]>> {
+        if matches!(self.0, Backend::Proxy(st) if st.control.is_none()) {
+            return Ok(None);
+        }
+        let sets = self.control()?.rules().map_err(RuleEditError::Internal)?;
+        RuleSet::combined_revision(sets.iter().map(|s| (s.scope, &s.file)))
+            .map(Some)
+            .map_err(RuleEditError::Internal)
+    }
+
+    /// Take the revision from the engine that will actually classify the rows.
+    /// Hosts with an unbound engine still check their rule store on both sides.
+    pub fn classification_snapshot(&self, engine: &Engine) -> EditResult<ClassificationSnapshot> {
+        let running = match self.0 {
+            Backend::Local(..) => None,
+            Backend::Proxy(st) => Some(st.engine()),
+        };
+        if running
+            .as_ref()
+            .is_some_and(|e| !std::ptr::eq(e.as_ref(), engine))
+        {
+            return Err(RuleEditError::Conflict(anyhow!("rule_list_changed")));
+        }
+        let revision = match engine.rule_revision() {
+            Some(bound) => Some(bound),
+            None => self.classification_revision()?,
+        };
+        Ok(ClassificationSnapshot { revision, running })
+    }
+
+    /// Call after the provider returns and, on the server, under the writer
+    /// lock. No group can be published from a stale classification.
+    pub fn finish_classification<'a>(
+        &self,
+        rows: &'a [JournalRow],
+        results: &'a [RuleClassification],
+        policy: Policy,
+        before: Option<ClassificationSnapshot>,
+        threshold: f32,
+    ) -> EditResult<Report<'a>> {
+        let Some(before) = before else {
+            return Report::preview(rows, results, policy);
+        };
+        if matches!(self.0, Backend::Proxy(st) if before.running.as_ref().is_none_or(|old| !std::sync::Arc::ptr_eq(old,&st.engine())))
+            || before.revision != self.classification_revision()?
+        {
+            return Err(RuleEditError::Conflict(anyhow!("rule_list_changed")));
+        }
+        self.classified(rows, results, policy, true, threshold)
+    }
+
     pub fn candidates(&self, ids: &[i64]) -> EditResult<Vec<JournalRow>> {
         if ids.is_empty() {
             return self.vault(|v| Ok(v.journal(Some("open"), 500)?));
@@ -194,6 +252,8 @@ impl Journal<'_> {
         Ok(rows)
     }
 
+    /// For synchronous, already validated decisions. Call finish_classification
+    /// with the original snapshot when a provider was consulted.
     /// Independent classifications may target different scopes. Count success
     /// only after the row is committed. Never acknowledge a conflicting duplicate.
     pub fn classified<'a>(

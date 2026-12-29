@@ -170,3 +170,44 @@ fn grouping_never_moves_an_opposite_decision_ahead_of_the_first_scope() {
     );
     assert_eq!(vault.journal_row(ids[2]).unwrap().unwrap().status, "open");
 }
+
+#[test]
+fn cli_and_api_require_fresh_classification_after_an_independent_edit() {
+    let fixture = Fixture::new();
+    let home = &fixture.0.home;
+    let id = journal_fixture(home, "BirchFixture");
+    let vault = SqliteVault::open(&home.vault_path(), &home.master_key().unwrap()).unwrap();
+    let journal = Journal::local(&fixture.0, &vault);
+    let engine = fixture.0.build_engine().unwrap();
+    let rows = journal.candidates(&[id]).unwrap();
+    let results = [classification(Scope::Team)];
+    let cli = journal.classification_snapshot(&engine).unwrap();
+    let api = journal.classification_snapshot(&engine).unwrap();
+    home.add_rule(Scope::Global, project("ManualFixture"))
+        .unwrap();
+    for (policy, before) in [(Policy::Cli, cli), (Policy::Api, api)] {
+        let error = journal
+            .finish_classification(&rows, &results, policy, Some(before), 0.85)
+            .err()
+            .unwrap();
+        assert!(matches!(error, RuleEditError::Conflict(_)));
+        assert_eq!(error.to_string(), "rule_list_changed");
+        assert_eq!(vault.journal_row(id).unwrap().unwrap().status, "open");
+        assert!(home.scope_file(Scope::Team).unwrap().rules.is_empty());
+        let preview = journal
+            .finish_classification(&rows, &results, policy, None, 0.85)
+            .unwrap();
+        assert_eq!(preview.auto_saved, 0);
+    }
+    let fresh = fixture.0.build_engine().unwrap();
+    let before = journal.classification_snapshot(&fresh).unwrap();
+    let saved = journal
+        .finish_classification(&rows, &results, Policy::Cli, Some(before), 0.85)
+        .unwrap();
+    assert_eq!(saved.auto_saved, 1);
+    assert_eq!(
+        home.scope_file(Scope::Global).unwrap().rules[0].id,
+        "ManualFixture"
+    );
+    assert_eq!(home.scope_file(Scope::Team).unwrap().rules.len(), 1);
+}

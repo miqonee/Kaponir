@@ -111,8 +111,11 @@ fn review_auto(
     }
     let (_, eng) = engine(home)?;
     let threshold = threshold.clamp(0.5, 0.99);
+    let before = auto_save
+        .then(|| journal.classification_snapshot(&eng))
+        .transpose()?;
     let results = Policy::Cli.classify(&eng, &rows)?;
-    let report = journal.classified(&rows, &results, Policy::Cli, auto_save, threshold)?;
+    let report = journal.finish_classification(&rows, &results, Policy::Cli, before, threshold)?;
     let auto_saved = report.auto_saved;
     let items = report.items;
     if !as_json {
