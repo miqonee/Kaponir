@@ -37,7 +37,22 @@ static INDEX_WITHOUT_DATASET: std::sync::LazyLock<String> = std::sync::LazyLock:
     html.push_str(rest);
     html
 });
-const APP_JS: &str = include_str!("../assets/app.js");
+// Keep the two existing script URLs and their initialization order. Each
+// screen owns its handlers and mutable state. No runtime bundler is required.
+const APP_JS: &str = concat!(
+    include_str!("../assets/app.js"),
+    include_str!("../assets/discovery.js"),
+    include_str!("../assets/rules.js"),
+    include_str!("../assets/app-start.js"),
+);
+const PANEL_JS: &str = concat!(
+    include_str!("../assets/panel.js"),
+    include_str!("../assets/inspector.js"),
+    include_str!("../assets/dashboard.js"),
+    include_str!("../assets/rule-audit.js"),
+    include_str!("../assets/setup.js"),
+    include_str!("../assets/preferences.js"),
+);
 const APP_CSS: &str = include_str!("../assets/app.css");
 
 pub(crate) fn routes() -> Router<Shared> {
@@ -94,7 +109,10 @@ pub(crate) fn routes() -> Router<Shared> {
             "/ui/i18n.js",
             get(|| async {
                 asset(
-                    include_str!("../assets/i18n.js"),
+                    concat!(
+                        "'use strict';\nconst KAPONIR_BUNDLED_UI = true;\n",
+                        include_str!("../assets/i18n.js")
+                    ),
                     "text/javascript; charset=utf-8",
                 )
             }),
@@ -110,12 +128,7 @@ pub(crate) fn routes() -> Router<Shared> {
         )
         .route(
             "/ui/panel.js",
-            get(|| async {
-                asset(
-                    include_str!("../assets/panel.js"),
-                    "text/javascript; charset=utf-8",
-                )
-            }),
+            get(|| async { asset(PANEL_JS, "text/javascript; charset=utf-8") }),
         )
         .route(
             "/ui/s1.js",

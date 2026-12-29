@@ -217,16 +217,16 @@ function domainEffect(item) {
 }
 
 async function openDomainFinding(domain, scope, edit = false) {
-  showRulesView("list", false);
-  showRuleSection("domains");
-  chooseRuleScope(scope);
+  RuleAudit.showRulesView("list", false);
+  RuleCatalog.showRuleSection("domains");
+  RuleCatalog.chooseRuleScope(scope);
   await showTab("rules");
-  if (location.hash !== "#rules" || ruleSection !== "domains" || ruleScope !== scope) return;
+  if (location.hash !== "#rules" || RuleCatalog.section !== "domains" || RuleCatalog.scope !== scope) return;
   const input = document.getElementById("domain-" + scope);
   if (!input) return;
   if (edit) {
     const button = [...input.closest(".domain-editor").querySelectorAll(".domain-name")]
-      .find(button => normalizeDomain(button.textContent) === normalizeDomain(domain));
+      .find(button => RuleCatalog.normalizeDomain(button.textContent) === RuleCatalog.normalizeDomain(domain));
     if (!button) throw new Error(tr("rule_list_changed"));
     button.click();
     return;
@@ -458,7 +458,7 @@ function reviewCard(item, selectedPane) {
   const primary = h("div", {class:"decision-actions"});
   if (pending && !ro && !unmatched && !currentJob && !item.protected && item.kind === "EMAIL" && /^[^@\s]+@[^@\s]+\.[^@\s]+$/u.test(item.value)) {
     const domain = item.value.slice(item.value.indexOf("@"));
-    const apply = value => saveMailRules("personal",[value]);
+    const apply = value => RuleCatalog.saveMailRules("personal",[value]);
     const options = h("div",{class:"decision-actions"},
       workButton("Скрыть адрес",()=>apply(item.value),"secondary"),
       workButton(tr("Скрывать все адреса {{0}}",[domain]),()=>apply(domain),"secondary"));
@@ -843,28 +843,28 @@ async function openFindingRule(item) {
   const id=rule ? (rule.id || "index-"+rule.index) : item.decision?.rule_id || item.rule_id;
   const scope=rule?.scope || item.decision?.scope || item.scope;
   $("#rules-query").value = "";
-  selectRuleState("all");
-  chooseRuleScope(scope);
-  showRuleSection("rules");
-  showRulesView("list", false);
+  RuleCatalog.selectRuleState("all");
+  RuleCatalog.chooseRuleScope(scope);
+  RuleCatalog.showRuleSection("rules");
+  RuleAudit.showRulesView("list", false);
   await showTab("rules");
-  const set = catalogSets.find(s => s.scope === scope);
+  const set = RuleCatalog.setForScope(scope);
   const offset = (set?.file.corp.rule || []).findIndex((r, i) => rule?.index != null
     ? set.domain_indices[i] === rule.index && (!rule.id || rule.id === r.id) : r.id === id);
   if (offset >= 0) {
-    showRuleSection("domains");
+    RuleCatalog.showRuleSection("domains");
     const button = document.querySelector('#rules-domains [data-scope="'+scope+'"] [data-rule-index="'+set.domain_indices[offset]+'"] .domain-name');
     button.focus();
     button.click();
     return;
   }
-  revealRule(scope, id, rule?.index);
+  RuleCatalog.revealRule(scope, id, rule?.index);
   const rowId = "rule-" + scope + "-" + id;
   const row = rule?.index == null ? document.getElementById(rowId) :
     [...$("#rules-list").querySelectorAll("[data-rule-index]")].find(row =>
       row.id === rowId && row.dataset.ruleIndex === String(rule.index));
   if (!row && rule) throw new Error(tr("rule_list_changed"));
-  if (row && location.hash === "#rules" && ruleScope === scope && ruleSection === "rules" && rulesView === "list") {
+  if (row && location.hash === "#rules" && RuleCatalog.scope === scope && RuleCatalog.section === "rules" && RuleAudit.view === "list") {
     const edit = row.querySelector(".rule-edit");
     edit.focus();
     edit.click();
@@ -892,7 +892,7 @@ async function editFindingRule(target, finding) {
     await loadReview(true);
     throw new Error(tr("rule_list_changed"));
   }
-  openRuleEditor(target.scope, {rule, finding, index:target.index, revision:set.revision, onSaved:() => {
+  RuleCatalog.openRuleEditor(target.scope, {rule, finding, index:target.index, revision:set.revision, onSaved:() => {
     const failures = [...$("#review-error-list").children].filter(failure =>
       failure.dataset.ruleAddress === `${target.scope}/${target.index}`);
     failures.forEach(failure => failure.remove());
@@ -1268,7 +1268,7 @@ function renderReview() {
       emptyProposals ? workButton("Нужно решить", () => $("#review-navigation [data-review-view=pending]").click()) :
         hasFilters ? workButton("Сбросить фильтры", resetReviewFilters) :
         scoped || ReviewUI.view==="history" ? workButton("Открыть находки",()=>showReview()) :
-          workButton("Найти значения в документе",()=>{showTab("discover");showDiscoverView("input");})));
+          workButton("Найти значения в документе",()=>{showTab("discover");Discovery.showDiscoverView("input");})));
   }
   else if(ReviewUI.groups) {
     const groups = new Map();

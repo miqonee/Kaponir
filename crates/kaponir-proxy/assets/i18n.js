@@ -26,7 +26,14 @@ window.uiReady = (async () => {
       }};
     I18N.apply();
     const scripts = [];
-    for (const file of ['tables.js','app.js','charts.js','panel.js','kaponir-connect.js','stop-phrases.js','sessions.js','providers.js','s1.js','worker.js','help.js','review.js','dataset.js','workspace.js','ocr.js','updates.js']) {
+    // Static previews load the screen files directly. The proxy embeds the
+    // same files into two scripts, preserving the original request count.
+    const bundled = typeof KAPONIR_BUNDLED_UI !== 'undefined' && KAPONIR_BUNDLED_UI;
+    const app = bundled ? ['app.js'] : ['app.js', 'discovery.js', 'rules.js', 'app-start.js'];
+    const panel = bundled ? ['panel.js'] : [
+      'panel.js', 'inspector.js', 'dashboard.js', 'rule-audit.js', 'setup.js', 'preferences.js'
+    ];
+    for (const file of ['tables.js', ...app, 'charts.js', ...panel, 'kaponir-connect.js','stop-phrases.js','sessions.js','providers.js','s1.js','worker.js','help.js','review.js','dataset.js','workspace.js','ocr.js','updates.js']) {
       if (file === 'dataset.js' && !document.getElementById('tab-dataset')) continue;
       scripts.push(new Promise((resolve, reject) => {
         const script = document.createElement('script');

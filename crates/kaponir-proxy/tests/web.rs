@@ -1582,6 +1582,45 @@ async fn assets_and_host_guard() {
             .starts_with("text/javascript")
     );
 
+    // Every screen must be included exactly once and before its consumers.
+    let app = js.text().await.unwrap();
+    let panel = reqwest::get(format!("{base}/ui/panel.js"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for (script, markers) in [
+        (
+            app,
+            vec![
+                "const Discovery =",
+                "const RuleCatalog =",
+                "async function startApp(",
+            ],
+        ),
+        (
+            panel,
+            vec![
+                "window.openInspector =",
+                "function renderDashboard(",
+                "const RuleAudit =",
+                "const SetupWizard =",
+                "const systemPromptPath =",
+            ],
+        ),
+    ] {
+        let mut start = 0;
+        for marker in markers {
+            assert_eq!(script.matches(marker).count(), 1, "{marker}");
+            let offset = script.find(marker).unwrap();
+            assert!(offset >= start, "{marker}");
+            start = offset + marker.len();
+        }
+    }
+
     // Чужое имя хоста (DNS rebinding) без токена — отказ, даже для статики и прокси.
     let c = reqwest::Client::new();
     for path in ["/ui/", "/api/v1/ui/info", "/v1/chat/completions"] {

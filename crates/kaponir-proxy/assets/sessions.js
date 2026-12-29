@@ -450,9 +450,9 @@ function openSession(event) {
   let selectedRequest;
   const inspect=workButton("Подробности запроса",()=>openInspector(selectedRequest),"text-button");
   const scan = workButton(event.session_id ? "Найти значения в этой сессии" : "Найти значения в этом запросе", () => {
-    if (D.busy) { toast(tr("Дождитесь окончания текущего поиска.")); return; }
+    if (Discovery.busy) { toast(tr("Дождитесь окончания текущего поиска.")); return; }
     dialog.close();
-    return analyzeProxySessions(target);
+    return Discovery.analyzeProxySessions(target);
   }, "primary");
 
   let modelConfig;
@@ -469,7 +469,7 @@ function openSession(event) {
     if(!dialog.open || !modelRun.isConnected)return;
     modelConfig=cfg;modelRun.disabled=scan.disabled;
     if(cfg.analysis_enabled && cfg.analysis) {
-      destination.textContent=methodSummary(cfg.analysis, null, true);
+      destination.textContent=Discovery.methodSummary(cfg.analysis, null, true);
     } else modelRun.textContent=tr("Настроить модель для переписки");
   }).catch(()=>{ modelRun.hidden=true; });
 
