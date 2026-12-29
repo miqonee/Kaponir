@@ -107,6 +107,44 @@ def check_browser(base, api, output, partial_job):
         browser.close()
 
 
+def check_removed_learning(api, completed, restart):
+    """High confidence in a later document cannot undo an operator's edit."""
+    for route, approve, other in [('learning', 'approve', 'review/learning'),
+                                  ('review/learning', 'mask', 'learning')]:
+        value = 'CedarEdited' + ('A' if route == 'learning' else 'B')
+        def submit(label):
+            body = {'documents': [{'name': label + '.txt', 'text': label + ' project ' + value}]}
+            assert api('/api/v1/ui/analysis/documents', body)['queued'] == 1
+            return [e for e in wait_for(completed)['entries'] if e['value'] == value]
+
+        entry, = submit('Original')
+        assert entry['state'] == 'active' and entry['automatic'], entry
+        team = next(s for s in api('/api/v1/rules') if s['scope'] == 'team')
+        index = next(i for i, r in enumerate(team['file']['rule']) if r['id'] == entry['rule_id'])
+        manual = value + 'Manual'
+        api('/api/v1/rules/team/' + str(index), {
+            'revision': team['revision'], 'pattern': {'type': 'value', 'text': manual}}, 'PATCH')
+        restart()
+        first = '/api/v1/ui/' + route + '/' + entry['id'] + '/'
+        try:
+            api(first + 'rollback', {})
+        except urllib.error.HTTPError as error:
+            assert error.code == 400 and json.load(error)['error']['message'] == 'rule_was_edited'
+        else:
+            raise AssertionError('rollback claimed a manually edited rule')
+        entries = submit('Repeated')
+        assert len(entries) == 2 and all(e['state'] == 'pending' for e in entries), entries
+        assert api('/api/v1/ui/mask', {'text': value})['text'] == value
+        assert api('/api/v1/ui/mask', {'text': manual})['text'] != manual
+        assert api(first + approve, {'kind': 'PROJ', 'scope': 'team'})['state'] == 'active'
+        assert api('/api/v1/ui/mask', {'text': value})['text'] != value
+        assert api('/api/v1/ui/' + other + '/' + entry['id'] + '/rollback', {})['state'] == 'rolled_back'
+        third = submit('After rollback')
+        assert len(third) == 3 and any(e['state'] == 'rejected' and
+            e['reason'] == 'previously_rejected' for e in third), third
+        assert api('/api/v1/ui/mask', {'text': manual})['text'] != manual
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary',type=Path)
@@ -342,6 +380,11 @@ def main():
             before_calls=len(model_calls)
             api('/api/v1/ui/analysis/documents',{'documents':[{'name':'known-only','text':'project: CedarLow84'}]})
             result=wait_for(completed);assert len(model_calls)==before_calls and result['summary']['totals']['skipped_known']>0
+            def restart():
+                stop()
+                start()
+            check_removed_learning(api, completed, restart)
+            result = wait_for(completed)
             # Pause stops collection; existing rules continue to mask.
             configure('analysis',enabled=False)
             api('/v1/chat/completions',{'model':'fixture-model','messages':[{'role':'user','content':'CedarPaused'}]})
@@ -515,7 +558,7 @@ def main():
             assert finding('advicezone.example','history')['automatic'] is False
             configure('analysis',auto_review=False,background=True)
             check_question_jobs(base, api, session_calls, completed, args.output)
-            report={'passed':True,'nonblocking_request_seconds':round(elapsed,3),'model_peak_concurrency':peak,'summary':result['summary'],'checks':['SSE completion','no LLM wait','history deduplication','strict 85%','grounding','manual approval','rollback','revocation','parallelism','pause','encrypted queue','restart','source deletion','automatic finding review','agent tool chain in one question job','open the original question from Jobs']}
+            report={'passed':True,'nonblocking_request_seconds':round(elapsed,3),'model_peak_concurrency':peak,'summary':result['summary'],'checks':['SSE completion','no LLM wait','history deduplication','strict 85%','grounding','manual approval','rollback','revocation','high confidence after manual edit through both APIs','parallelism','pause','encrypted queue','restart','source deletion','automatic finding review','agent tool chain in one question job','open the original question from Jobs']}
             (args.output/'result.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n');print(json.dumps(report,ensure_ascii=False))
         finally:
             allow.set();classify_allowed.set();stop();log.close();fixture.shutdown();fixture.server_close()
