@@ -6,7 +6,11 @@ use kaponir_vault::SqliteVault;
 use serde_json::json;
 use std::{fs, sync::Arc};
 
+#[path = "rule_edits/automatic.rs"]
+mod automatic;
 mod common;
+#[path = "rule_edits/lifecycle.rs"]
+mod lifecycle;
 
 struct Fixture(HomeControl);
 

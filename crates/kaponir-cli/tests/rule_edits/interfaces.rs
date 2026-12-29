@@ -3,7 +3,7 @@ use super::*;
 use serde_json::Value;
 use std::process::Command;
 
-fn cli(home: &Home, args: &[&str]) {
+pub(super) fn cli(home: &Home, args: &[&str]) {
     let output = Command::new(env!("CARGO_BIN_EXE_kaponir"))
         .arg("--home")
         .arg(&home.dir)
@@ -18,7 +18,7 @@ fn cli(home: &Home, args: &[&str]) {
     );
 }
 
-async fn post(base: &str, path: &str, body: Value, expected: u16) -> Value {
+pub(super) async fn post(base: &str, path: &str, body: Value, expected: u16) -> Value {
     let res = reqwest::Client::builder()
         .no_proxy()
         .build()
@@ -110,6 +110,8 @@ async fn cli_domain_owns_only_the_domain_it_added() {
         400,
     )
     .await;
+    let v = SqliteVault::open(&home.vault_path(), &home.master_key().unwrap()).unwrap();
+    assert_eq!(v.journal_row(second).unwrap().unwrap().status, "masked");
     post(
         &base,
         &format!("ui/review/detector/{first}/rollback"),
@@ -456,6 +458,10 @@ fn automatic_duplicates_validate_all_occurrences_before_writing() {
     assert_eq!(report.auto_saved, 2);
     assert!(report.items[0].auto_saved && report.items[1].auto_saved);
     assert!(!report.items[2].auto_saved);
+    assert_eq!(
+        json!(report.items)[2]["save_reason"],
+        "conflicting_recommendation"
+    );
     assert_eq!(home.scope_file(Scope::Team).unwrap().rules.len(), 1);
     assert_eq!(
         vault.journal_row(rows[2].id).unwrap().unwrap().status,

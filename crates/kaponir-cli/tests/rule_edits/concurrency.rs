@@ -109,6 +109,11 @@ async fn while_classifying(change: During) {
     } else {
         assert_eq!(response.status(), 200);
         let body: serde_json::Value = response.json().await.unwrap();
+        if matches!(change, During::DismissTarget) {
+            assert_eq!(body["items"][0]["save_reason"], "review_stale");
+        } else {
+            assert!(body["items"][0].get("save_reason").is_none());
+        }
         assert_eq!(
             body["auto_saved"],
             usize::from(matches!(change, During::Save))
