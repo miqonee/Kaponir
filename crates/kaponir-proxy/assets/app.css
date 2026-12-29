@@ -1842,6 +1842,7 @@ body:has(#tab-review:not([hidden]) #review-selection:not([hidden])) .toast {top:
 .job-times { display: flex; flex-wrap: wrap; gap: 10px 30px; margin: 6px 0 0; padding-top: 14px; border-top: 1px solid var(--border); }
 .job-times dt { color: var(--text-secondary); font-size: var(--type-caption); }
 .job-times dd { margin: 3px 0 0; font-variant-numeric: tabular-nums; font-size: var(--type-label); }
+.session-diagnostics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 164px), 1fr)); gap: 12px 20px; overflow-wrap: anywhere; }
 #home-job .job-link { padding: var(--space-2) 0; }
 @media (max-width:620px) {
   .job-preview { width: min(440px,calc(100vw - 16px)); }

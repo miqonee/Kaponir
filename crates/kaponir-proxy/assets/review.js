@@ -65,6 +65,9 @@ function reviewedKind(item) {
   if (rec.state === "succeeded" || rec.state === "needs_review" && rec.reason === "configured_categorizer") return rec.kind;
   return null;
 }
+function sessionRuleHint() {
+  return tr("Harness 126.3 не выдаёт числовую оценку уверенности. Подтвердите правило вручную. Для применения порога требуется доработка Harness.");
+}
 function stageText(item) {
   const stage = categoryStage(item);
   if (["not_run", "disabled", "unknown"].includes(stage)) {
@@ -504,6 +507,10 @@ function reviewCard(item, selectedPane) {
       primary.append(workButton("Разобрать по одному", () => openFindingOccurrences(item), "secondary"));
   } else if (item.document_rule || item.state === "active" || item.state === "masked" || item.state === "kept") {
     primary.append(workButton("Открыть правило", () => openFindingRule(item), "secondary"));
+  }
+  if (pending && !item.proposal_conflict &&
+      (rec?.harness === "126.3" || (!rec && item.classifier === "v126.3"))) {
+    verdict.append(h("p", {class:"hint"}, sessionRuleHint()));
   }
   const comparison = conflictOccurrences(item);
   if (comparison) {

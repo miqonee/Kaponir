@@ -319,6 +319,30 @@ async function openJobResults(id, outcome) {
   $("#review-kind").value = "";
   showTab("review");
 }
+function sessionDiagnostics(job) {
+  const d = job.diagnostics;
+  if (!d) return null;
+  const stage = {
+    snapshot: "Чтение переписки", protection: "Локальные замены",
+    harness_start: "Подготовка запроса в Harness", model_request: "Обращение к модели",
+    harness_reply: "Проверка ответа в Harness", saving: "Сохранение результатов",
+  }[d.error_stage];
+  const rows = [
+    ["Этап сбоя", stage && tr(stage)],
+    ["Код ошибки", d.error_kind],
+    ["Обращений к модели анализа", d.attempt_count],
+    ["Время обработки, мс", d.elapsed_ms],
+    ["Строк на входе", d.input_lines],
+    ["Объём текста, байт", d.input_bytes],
+    ["Фрагментов для контекста", d.context_events || null],
+    ["Последний статус HTTP", d.provider_http_status],
+    ["Токенов на входе последнего запроса", d.input_tokens],
+    ["Формат ответа модели", d.response_format],
+  ];
+  return h("dl", {class:"job-times session-diagnostics"}, rows.filter(([,v])=>v!=null).map(([label,value])=>
+    h("div", {}, h("dt",{},tr(label)), h("dd",{}, typeof value === "number" ? number(value) : value))));
+}
+
 function renderJob(job, family) {
   job = { ...job, family };
   const n = job.total ?? job.targets?.length ?? 0,
@@ -433,6 +457,13 @@ function renderJob(job, family) {
             })
           : workButton("Настройки LLM", () => showTab("settings")));
       if (actions.childElementCount) card.append(actions);
+      if (job.question?.detector_findings && ["failed","succeeded"].includes(job.state)) {
+        card.append(h("p", {class:"hint"}, tr("Находки детекторов · {{0}}. Находки фонового анализа · {{1}}.",
+          [number(job.question.detector_findings), number(job.extracted || 0)])));
+      }
+      if (job.harness && job.extracted > 0) card.append(h("p", {class:"hint"}, sessionRuleHint()));
+      const diagnostics = sessionDiagnostics(job);
+      if (diagnostics) card.append(diagnostics);
       const trace = inferenceDetails(job);
       if (trace) card.append(trace);
     } else {
