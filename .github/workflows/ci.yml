@@ -58,6 +58,11 @@ jobs:
       - run: python3 -B tests/community_compose_activate_test.py -q
       - run: python3 scripts/check_docs.py
       - run: python3 scripts/check_learning_corpus.py
+      - name: Test inspector and review screens
+        run: |
+          node scripts/test_inspector_system_prompt.mjs
+          node scripts/test_review_refresh.mjs
+          node scripts/test_review_selection.mjs
       - name: JavaScript syntax
         run: |
           for script in crates/kaponir-proxy/assets/*.js; do

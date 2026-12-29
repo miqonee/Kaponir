@@ -37,22 +37,9 @@ static INDEX_WITHOUT_DATASET: std::sync::LazyLock<String> = std::sync::LazyLock:
     html.push_str(rest);
     html
 });
-// Keep the two existing script URLs and their initialization order. Each
-// screen owns its handlers and mutable state. No runtime bundler is required.
-const APP_JS: &str = concat!(
-    include_str!("../assets/app.js"),
-    include_str!("../assets/discovery.js"),
-    include_str!("../assets/rules.js"),
-    include_str!("../assets/app-start.js"),
-);
-const PANEL_JS: &str = concat!(
-    include_str!("../assets/panel.js"),
-    include_str!("../assets/inspector.js"),
-    include_str!("../assets/dashboard.js"),
-    include_str!("../assets/rule-audit.js"),
-    include_str!("../assets/setup.js"),
-    include_str!("../assets/preferences.js"),
-);
+// build.rs and the static preview share assets/screens.json.
+const APP_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/app.js"));
+const PANEL_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/panel.js"));
 const APP_CSS: &str = include_str!("../assets/app.css");
 
 pub(crate) fn routes() -> Router<Shared> {

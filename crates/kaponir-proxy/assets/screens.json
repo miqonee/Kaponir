@@ -1,0 +1,4 @@
+{
+  "app": ["app.js", "discovery.js", "rules.js", "app-start.js"],
+  "panel": ["panel.js", "inspector.js", "dashboard.js", "rule-audit.js", "setup.js", "preferences.js"]
+}

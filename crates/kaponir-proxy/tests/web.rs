@@ -1592,6 +1592,19 @@ async fn assets_and_host_guard() {
         .text()
         .await
         .unwrap();
+    let screens: std::collections::BTreeMap<String, Vec<String>> =
+        serde_json::from_str(include_str!("../assets/screens.json")).unwrap();
+    for (name, served) in [("app", &app), ("panel", &panel)] {
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let expected: String = screens[name]
+            .iter()
+            .map(|file| std::fs::read_to_string(assets.join(file)).unwrap())
+            .collect();
+        assert!(
+            served == &expected,
+            "static and embedded {name} screens diverged"
+        );
+    }
     for (script, markers) in [
         (
             app,
