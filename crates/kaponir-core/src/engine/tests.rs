@@ -371,3 +371,25 @@ fn interval_indexes_preserve_legacy_priority_and_keep_semantics() {
         );
     }
 }
+
+#[test]
+fn equally_weighted_context_cues_have_one_stable_explanation() {
+    for words in [["key", "api_key", "token"], ["token", "key", "api_key"]] {
+        let mut lexicon = Lexicon::default();
+        lexicon.context.insert(
+            "PROJ".into(),
+            words.into_iter().map(str::to_owned).collect(),
+        );
+        let engine = Engine::builder([1; 32]).lexicon(&lexicon).build().unwrap();
+        for text in ["API_KEY value token", "token value api_key"] {
+            let at = text.find("value").unwrap();
+            let mut candidate = Candidate::new(at, at + 5, "PROJ", Category::Infra, "fixture", 0.5);
+            let before = candidate.evidence.len();
+            engine.boost_context(text, &mut candidate);
+            assert_eq!(candidate.evidence.len(), before + 1);
+            let hit = &candidate.evidence[before];
+            assert_eq!(hit.source, "context:api_key");
+            assert_eq!(hit.logit, 1.5);
+        }
+    }
+}

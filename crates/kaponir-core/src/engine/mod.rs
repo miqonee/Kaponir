@@ -985,13 +985,18 @@ impl Engine {
             .split(|ch: char| !ch.is_alphanumeric())
             .filter(|w| !w.is_empty())
             .collect();
-        let hit = words.iter().find(|w| {
-            if w.chars().all(char::is_alphanumeric) {
-                tokens.contains(&w.as_str())
-            } else {
-                window.contains(w.as_str())
-            }
-        });
+        // A single contribution, with a reproducible cue even when several
+        // words match and HashSet iteration order differs between processes.
+        let hit = words
+            .iter()
+            .filter(|w| {
+                if w.chars().all(char::is_alphanumeric) {
+                    tokens.contains(&w.as_str())
+                } else {
+                    window.contains(w.as_str())
+                }
+            })
+            .min();
         if let Some(w) = hit {
             c.evidence.push(Evidence {
                 source: format!("context:{w}"),
