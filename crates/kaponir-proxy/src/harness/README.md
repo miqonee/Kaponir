@@ -12,6 +12,26 @@ context receives detector intervals. Full context does not require proposals.
 The first stage can discover values independently. Only the second stage can
 confirm a mask. A missing or invalid response cannot authorize disclosure.
 
+## Execution limits and regular expressions
+
+The Rust host bounds every local QuickJS step to eight seconds independently
+of model latency. Only a recorded engine interrupt is reported as a timeout.
+The bridge returns fixed categories for unsafe rendering, malformed review
+decisions and execution failures. Never persist raw exceptions or provider text.
+
+In this private realm, `regexp.js` installs a RegExp species constructor before
+the frozen bundle loads. QuickJS normally recompiles a pattern when `matchAll`
+passes the existing flags explicitly. The single-argument copy reuses compiled
+bytecode with an independent lastIndex. A change of flags still takes the native
+two-argument path. Parity tests compare both paths, including retries, rendered
+requests and final byte offsets. The generated `runtime.js` stays unchanged.
+
+Run the optional wall-clock check on an idle machine with a release build.
+
+```sh
+cargo test --release --locked --lib multiline_tool_history_fits_step_budget -- --ignored --nocapture
+```
+
 ## Partial results and temporary provider failures
 
 An extractor category outside the supported vocabulary is a tentative CUSTOM
