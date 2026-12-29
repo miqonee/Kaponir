@@ -9,6 +9,8 @@ use std::{fs, sync::Arc};
 #[path = "rule_edits/automatic.rs"]
 mod automatic;
 mod common;
+#[path = "rule_edits/learning.rs"]
+mod learning;
 #[path = "rule_edits/lifecycle.rs"]
 mod lifecycle;
 

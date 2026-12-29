@@ -185,7 +185,7 @@ pub(super) fn new_entry(
         confidence: None,
         model: model.into(),
         classifier: String::new(),
-        state: "pending".into(),
+        state: EntryState::Pending,
         reason: String::new(),
         rule_id: format!("learn-{}", &digest(&id)[..24]),
         domain: None,
@@ -576,9 +576,9 @@ pub(crate) fn reject_document_findings(
 ) -> anyhow::Result<()> {
     for item in document_findings(report) {
         if let Some(mut existing) = record::<Entry>(v, &item.id)?
-            && existing.state == "pending"
+            && existing.state == EntryState::Pending
         {
-            existing.state = "rejected".into();
+            existing.state = EntryState::Rejected;
             existing.updated = now_ms();
             store_entry(v, &existing)?;
         }

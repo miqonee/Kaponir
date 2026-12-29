@@ -173,7 +173,12 @@ pub(super) fn catalog(
             );
         }
         for &state in learning::ENTRY_STATES {
-            if view != View::History && !matches!(state, "pending" | "conflict") {
+            if view != View::History
+                && !matches!(
+                    state,
+                    learning::EntryState::Pending | learning::EntryState::Conflict
+                )
+            {
                 continue;
             }
             versions.extend(

@@ -275,6 +275,10 @@ pub(super) async fn run_packets(
         }
         job["active"] = json!(active);
         job["updated"] = json!(now_ms());
+        if is_automatic {
+            // Rules may have changed while inference was in flight.
+            st.ensure_current_rules().await?;
+        }
         let _guard = st.rule_changes.lock().await;
         anyhow::ensure!(
             job["revision"] == *st.learning.revision_signal.borrow(),

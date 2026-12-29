@@ -209,6 +209,7 @@ pub(super) fn apply_mask(
     }
     let held = st.with_vault(|_, v| {
         Ok(learning::rejected_value(v, value)?
+            || learning::manual_only(v, value)?
             || v.app_record(&format!("review-deferred:{key}"))?.is_some())
     })?;
     if held {

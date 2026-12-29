@@ -397,7 +397,7 @@ fn save(
                 scope: None,
             });
             if rejected_value(v, value)? {
-                e.state = "rejected".into();
+                e.state = EntryState::Rejected;
                 e.reason = "previously_rejected".into();
             }
             put(v, &e.id, &format!("learning-entry-{}", e.state), &e)?;

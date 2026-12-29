@@ -447,6 +447,34 @@ pub(super) fn apply_effect(
     }
     let origin = item["origin"].as_str().unwrap_or_default();
     let id = item["id"].as_str().unwrap_or_default();
+    if origin == "learning" {
+        let mapped = match action {
+            "mask" => learning::EntryAction::Approve,
+            "keep" => learning::EntryAction::Keep,
+            "reject" => learning::EntryAction::Reject,
+            "rollback" => learning::EntryAction::Rollback,
+            _ => return Err(bad("invalid_action")),
+        };
+        return learning::change_entry(
+            st,
+            id,
+            mapped,
+            learning::Action {
+                kind: Some(kind.to_owned()),
+                scope: Some(scope),
+            },
+            automatic,
+        )
+        .map_err(|err| match err.message() {
+            "rule_action_conflict" if !item["document_rule"].is_null() => {
+                err.with_details(action_conflict_details(&item["document_rule"], action))
+            }
+            "rule_misses_occurrence" if !item["unmatched_rule"].is_null() => {
+                unmatched_rule_error(item)
+            }
+            _ => err,
+        });
+    }
     let journal_action = match action {
         "mask" => Some(Action::Mask),
         "keep" => Some(Action::Keep),
@@ -469,43 +497,10 @@ pub(super) fn apply_effect(
                     bad("rule_action_conflict").with_details(action_conflict_details(rule, action))
                 );
             }
-            if origin == "learning" || item["status"] != "open" {
+            if item["status"] != "open" {
                 return Ok(covered());
             }
         }
-    }
-    if origin == "learning"
-        && action == "mask"
-        && kaponir_core::kinds::type_conflict(kind, item["value"].as_str().unwrap_or_default())
-    {
-        return Err(bad("type_format_conflict"));
-    }
-    if origin == "learning" {
-        let mapped = match action {
-            "mask" => "approve",
-            "keep" => "keep",
-            "reject" => "reject",
-            "rollback" => "rollback",
-            _ => return Err(bad("invalid_action")),
-        };
-        if item["state"] == "rejected"
-            && (mapped == "reject" || mapped == "keep" && item["reason"] == "human_keep")
-        {
-            return Ok(Json(json!({"ok":true,"state":"rejected"})));
-        }
-        if matches!(mapped, "reject" | "keep") && item["state"] != "pending" {
-            return Err(bad("entry_not_pending"));
-        }
-        return learning::change_entry(
-            st,
-            id,
-            mapped,
-            learning::Action {
-                kind: Some(kind.to_owned()),
-                scope: Some(scope),
-            },
-            automatic,
-        );
     }
     st.control.as_ref().ok_or_else(|| bad("read_only"))?;
     let row_id = id.parse::<i64>().map_err(|_| bad("entry_not_found"))?;

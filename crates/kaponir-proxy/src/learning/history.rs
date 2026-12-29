@@ -115,7 +115,7 @@ pub(super) fn cleanup(v: &SqliteVault, now: u64) -> anyhow::Result<()> {
     }
     for e in learning_entries(v, 1000, false)? {
         if now.saturating_sub(e.created) > MONTH
-            && !matches!(e.state.as_str(), "applying" | "rolling_back")
+            && !matches!(e.state, EntryState::Applying | EntryState::RollingBack)
         {
             v.delete_app_record(&e.id)?;
         }

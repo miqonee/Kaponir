@@ -737,7 +737,7 @@ async fn categorize_entries(
                     }
                     if c.action == RuleAction::Keep {
                         e.reason = "classifier_keep".into();
-                        e.state = "pending".into();
+                        e.state = EntryState::Pending;
                     }
                 }
             }
@@ -780,6 +780,8 @@ async fn save_entries(
             found: entries.len(),
         },
     )?;
+    // A queued job may run before the first HTTP request after a restart.
+    st.ensure_current_rules().await?;
     for mut e in entries {
         let _guard = st.rule_changes.lock().await;
         anyhow::ensure!(
@@ -794,10 +796,11 @@ async fn save_entries(
         let existing = st.with_vault(|_, v| record::<Entry>(v, &e.id))?;
         let is_new = existing.is_none();
         if let Some(mut existing) = existing {
-            if existing.state == "applying" {
+            if existing.state == EntryState::Applying {
                 reconcile_entry(st, &mut existing)?;
             }
-            if existing.state != "pending" || existing.reason != "interrupted_application" {
+            if existing.state != EntryState::Pending || existing.reason != "interrupted_application"
+            {
                 continue;
             }
         }
@@ -827,9 +830,10 @@ async fn save_entries(
             e.kind = "ID".into();
             e.validation_reason = "git_id_corrected".into();
         }
-        let blocked = st.with_vault(|_, v| rejected_value(v, &e.value))?;
+        let (blocked, manual) =
+            st.with_vault(|_, v| Ok((rejected_value(v, &e.value)?, manual_only(v, &e.value)?)))?;
         if blocked {
-            e.state = "rejected".into();
+            e.state = EntryState::Rejected;
             e.reason = "previously_rejected".into();
         }
         let target = if e.kind == "DOM" {
@@ -845,7 +849,7 @@ async fn save_entries(
         };
         let policy = st.learning.snapshot().analysis;
         anyhow::ensure!(policy.enabled, "analysis_paused");
-        if e.state == "pending"
+        if e.state == EntryState::Pending
             && (!source_complete
                 && (diagnostics::only_diagnostic(&job.source, &e.value, line_quotes)
                     || is_git_object_reference(&job.source, &e.value)
@@ -855,6 +859,7 @@ async fn save_entries(
             e.reason = "analysis_partial".into();
         }
         let eligible = !blocked
+            && !manual
             && e.validation_reason != "email_component"
             && target.is_some()
             && e.reason.is_empty()
@@ -879,7 +884,7 @@ async fn save_entries(
                 && !(policy.review_after_answer() && job.question.is_some())
                 && is_new
                 && !eligible
-                && e.state == "pending"
+                && e.state == EntryState::Pending
                 && e.kind != "SECRET"
             {
                 v.transaction(|| {
@@ -891,7 +896,7 @@ async fn save_entries(
                 store_entry(v, &e)
             }
         })?;
-        if eligible || e.state == "applying" {
+        if eligible || e.state == EntryState::Applying {
             apply_entry(st, &mut e, true)?;
         }
     }

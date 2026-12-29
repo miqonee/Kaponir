@@ -138,6 +138,7 @@ impl State {
                 if let Some(engine) = replacement {
                     state.replace_engine(engine);
                 }
+                crate::learning::reconcile_coverage(&state, &sets)?;
                 crate::decisions::journal::Journal::locked(&state).reconcile_coverage()?;
                 if ctl.rule_files_stamp()? != Some(before) {
                     continue;

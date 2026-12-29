@@ -565,7 +565,7 @@ fn helper_proposals_preserve_occurrences_and_require_grounding() {
     let second = helper_entry(&j, &j.source, 0, make(b, 0.99)).unwrap();
     assert_ne!(first.id, second.id);
     assert_ne!(first.context_span, second.context_span);
-    assert_eq!(first.state, "pending");
+    assert_eq!(first.state, EntryState::Pending);
     assert!(first.confidence.is_none());
     assert_eq!(first.reason, "gliner_manual_review");
     assert!(helper_entry(&j, &j.source, 0, make(b, 0.89)).is_none());
@@ -732,7 +732,7 @@ fn worker_and_panel_detect_the_same_email_component_before_any_rule_is_written()
             .rules
             .is_empty()
     );
-    assert_eq!(entry.state, "pending");
+    assert_eq!(entry.state, EntryState::Pending);
 }
 #[test]
 fn interrupted_application_recovers_once_and_manual_edits_are_preserved() {
@@ -754,7 +754,7 @@ fn interrupted_application_recovers_once_and_manual_edits_are_preserved() {
         "fixture",
     );
     apply_entry(&state, &mut e, true).unwrap();
-    assert_eq!(e.state, "active");
+    assert_eq!(e.state, EntryState::Active);
     assert_eq!(
         state.control.as_ref().unwrap().rules().unwrap()[0]
             .file
@@ -763,7 +763,7 @@ fn interrupted_application_recovers_once_and_manual_edits_are_preserved() {
         RuleAction::Mask
     );
     // Simulate a crash after the rule file was committed, before the journal transaction.
-    e.state = "applying".into();
+    e.state = EntryState::Applying;
     state
         .with_vault(|_, v| {
             store_entry(v, &e)?;
@@ -777,9 +777,9 @@ fn interrupted_application_recovers_once_and_manual_edits_are_preserved() {
     let mut stale = e.clone();
     reconcile_entry(&state, &mut e).unwrap();
     reconcile_entry(&state, &mut stale).unwrap();
-    assert_eq!(stale.state, "active");
+    assert_eq!(stale.state, EntryState::Active);
     reconcile_entry(&state, &mut e).unwrap();
-    assert_eq!(e.state, "active");
+    assert_eq!(e.state, EntryState::Active);
     assert_eq!(
         state.control.as_ref().unwrap().rules().unwrap()[0]
             .file
@@ -799,13 +799,13 @@ fn interrupted_application_recovers_once_and_manual_edits_are_preserved() {
     rule.case_sensitive = true;
     ctl.add_rule(Scope::Team, rule).unwrap();
     assert_eq!(
-        disable_owned(&state, &e).unwrap_err().to_string(),
+        disable_owned(&state, &e, false).unwrap_err().to_string(),
         "rule_was_edited"
     );
-    e.state = "applying".into();
+    e.state = EntryState::Applying;
     state.with_vault(|_, v| store_entry(v, &e)).unwrap();
     reconcile_entry(&state, &mut e).unwrap();
-    assert_eq!(e.state, "conflict");
+    assert_eq!(e.state, EntryState::Conflict);
     assert_eq!(e.reason, "rule_was_edited");
     assert_eq!(
         state
@@ -875,7 +875,7 @@ fn automatic_rules_do_not_override_regex_keep_exceptions() {
         "fixture",
     );
     apply_entry(&st, &mut e, true).unwrap();
-    assert_eq!(e.state, "conflict");
+    assert_eq!(e.state, EntryState::Conflict);
     assert_eq!(e.reason, "existing_rule");
     assert_eq!(
         st.control.as_ref().unwrap().rules().unwrap()[0]
@@ -982,11 +982,11 @@ fn retention_keeps_in_flight_decisions_and_the_exact_cutoff() {
     let v = vault();
     let now = 2 * MONTH;
     for (id, age, state) in [
-        ("fresh", 1, "rejected"),
-        ("boundary", MONTH, "rejected"),
-        ("expired", MONTH + 1, "rejected"),
-        ("applying", MONTH + 1, "applying"),
-        ("rolling_back", MONTH + 1, "rolling_back"),
+        ("fresh", 1, EntryState::Rejected),
+        ("boundary", MONTH, EntryState::Rejected),
+        ("expired", MONTH + 1, EntryState::Rejected),
+        ("applying", MONTH + 1, EntryState::Applying),
+        ("rolling_back", MONTH + 1, EntryState::RollingBack),
     ] {
         let mut entry = new_entry(
             "test-job",
@@ -1000,7 +1000,7 @@ fn retention_keeps_in_flight_decisions_and_the_exact_cutoff() {
         entry.id = format!("learning:entry:{id}");
         entry.created = now - age;
         entry.updated = entry.created;
-        entry.state = state.to_owned();
+        entry.state = state;
         store_entry(&v, &entry).unwrap();
     }
     cleanup(&v, now).unwrap();
@@ -1219,7 +1219,7 @@ fn startup_resolves_interrupted_learning_before_any_worker_tick() {
         Some(0.99),
         "fixture",
     );
-    entry.state = "rolling_back".into();
+    entry.state = EntryState::RollingBack;
     let rule = decisions::learning_rule(&entry);
     store_entry(&vault, &entry).unwrap();
     let mut missing = new_entry(
@@ -1231,7 +1231,7 @@ fn startup_resolves_interrupted_learning_before_any_worker_tick() {
         Some(0.99),
         "fixture",
     );
-    missing.state = "applying".into();
+    missing.state = EntryState::Applying;
     store_entry(&vault, &missing).unwrap();
     let control = TestControl {
         rules: std::sync::Mutex::new(vec![rule]),
@@ -1249,11 +1249,114 @@ fn startup_resolves_interrupted_learning_before_any_worker_tick() {
             .unwrap()
             .unwrap()
     };
-    assert_eq!(saved(&entry.id).state, "rolled_back");
-    assert_eq!(saved(&missing.id).state, "pending");
+    assert_eq!(saved(&entry.id).state, EntryState::RolledBack);
+    assert!(
+        st.with_vault(|_, v| rejected_value(v, &entry.value))
+            .unwrap()
+    );
+    assert_eq!(saved(&missing.id).state, EntryState::Pending);
     assert_eq!(saved(&missing.id).reason, "interrupted_application");
     assert!(st.control.as_ref().unwrap().rules().unwrap()[0].file.rules[0].disabled);
-    let response = change_entry(&st, &entry.id, "rollback", Action::default(), false)
-        .unwrap_or_else(|_| panic!("retry must succeed"));
+    let response = change_entry(
+        &st,
+        &entry.id,
+        EntryAction::Rollback,
+        Action::default(),
+        false,
+    )
+    .unwrap_or_else(|_| panic!("retry must succeed"));
     assert_eq!(response["updated"], 0);
+}
+
+#[test]
+fn rollback_recovery_only_blocks_a_confirmed_disable() {
+    for (disabled, edited, blocked) in [
+        (true, false, false),
+        (false, true, false),
+        (false, true, true),
+    ] {
+        let v = vault();
+        let mut entry = new_entry(
+            "job",
+            "src",
+            ("project BirchFixture", None),
+            "BirchFixture",
+            "PROJ",
+            None,
+            "fixture",
+        );
+        entry.state = EntryState::RollingBack;
+        let mut rule = decisions::learning_rule(&entry);
+        rule.disabled = disabled;
+        rule.case_sensitive = edited;
+        let key = block_id(&entry.value);
+        if blocked {
+            put(&v, &key, "learning-block", &json!({"created":42})).unwrap();
+        }
+        let before = v.app_record(&key).unwrap();
+        store_entry(&v, &entry).unwrap();
+        let st = State::new(
+            kaponir_core::Engine::builder([11; 32]).build().unwrap(),
+            v,
+            "test",
+            Default::default(),
+        )
+        .unwrap()
+        .with_control(Box::new(TestControl {
+            rules: std::sync::Mutex::new(vec![rule]),
+        }));
+        // Replaying the pre-crash snapshot must not alter a newer disposition.
+        reconcile_entry(&st, &mut entry).unwrap();
+        st.with_vault(|_, v| {
+            assert_eq!(manual_only(v, &entry.value)?, edited);
+            assert_eq!(rejected_value(v, &entry.value)?, disabled || blocked);
+            if edited {
+                assert_eq!(entry.state, EntryState::Pending);
+                assert_eq!(v.app_record(&key)?, before);
+            } else {
+                assert_eq!(entry.state, EntryState::RolledBack);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            st.control.as_ref().unwrap().rules().unwrap()[0].file.rules[0].disabled,
+            disabled
+        );
+    }
+}
+
+#[test]
+fn a_superseded_rollback_never_touches_the_rule_file() {
+    let v = vault();
+    let mut entry = new_entry(
+        "job",
+        "src",
+        ("project BirchFixture", None),
+        "BirchFixture",
+        "PROJ",
+        None,
+        "fixture",
+    );
+    entry.state = EntryState::Active;
+    store_entry(&v, &entry).unwrap();
+    let rule = decisions::learning_rule(&entry);
+    let st = State::new(
+        kaponir_core::Engine::builder([11; 32]).build().unwrap(),
+        v,
+        "test",
+        Default::default(),
+    )
+    .unwrap()
+    .with_control(Box::new(TestControl {
+        rules: std::sync::Mutex::new(vec![rule]),
+    }));
+    entry.state = EntryState::RollingBack;
+    reconcile_entry(&st, &mut entry).unwrap();
+    assert_eq!(entry.state, EntryState::Active);
+    assert!(!st.control.as_ref().unwrap().rules().unwrap()[0].file.rules[0].disabled);
+    assert!(
+        !st.with_vault(|_, v| rejected_value(v, &entry.value))
+            .unwrap()
+    );
 }

@@ -70,7 +70,11 @@ impl ActiveRules {
         match coverage {
             Coverage::Matched(rule) => {
                 item["document_rule"] = json!(rule);
-                if previous_conflict || pending {
+                let substitute = item["state"] == "active"
+                    && (rule.action != kaponir_core::rules::RuleAction::Mask
+                        || item["scope"] != json!(rule.scope)
+                        || item["rule_id"] != json!(rule.id));
+                if previous_conflict || pending || substitute {
                     item["state"] = json!("covered");
                 }
             }

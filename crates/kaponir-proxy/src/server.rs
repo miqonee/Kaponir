@@ -132,6 +132,7 @@ async fn refresh_rules(State(st): State<Shared>, req: Request, next: Next) -> Re
         || path.starts_with("/api/v1/ui/analysis/")
         || path.starts_with("/api/v1/ui/discover")
         || path.starts_with("/api/v1/ui/review")
+        || path.starts_with("/api/v1/ui/learning")
         || path.starts_with("/api/v1/journal")
         || path.starts_with("/api/v1/ui/journal")
         || path == "/api/v1/rules" && req.method() == Method::GET;

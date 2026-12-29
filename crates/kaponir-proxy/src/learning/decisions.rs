@@ -1,5 +1,9 @@
 //! Apply and revoke learning rules and recover decisions interrupted by a restart.
-use super::*;
+use super::{
+    ownership::{Owner, Owners},
+    transitions::Plan,
+    *,
+};
 use crate::rule_policy::coverage::{ActiveRules, Coverage, Occurrence, SourceKind};
 
 impl Entry {
@@ -13,7 +17,7 @@ impl Entry {
                 protected: self.kind == "SECRET",
                 source: SourceKind::Learning,
             },
-            self.state == "pending",
+            self.state == EntryState::Pending,
             self.review_evidence.is_some(),
         )
     }
@@ -48,7 +52,7 @@ pub(super) fn learning_rule(e: &Entry) -> Rule {
 
 // Recovery and rollback must agree about ownership, including manual edits to
 // the action or pattern. Older email decisions were stored as literal rules.
-fn matches_learning_rule(e: &Entry, rule: &Rule) -> anyhow::Result<bool> {
+pub(super) fn matches_learning_rule(e: &Entry, rule: &Rule) -> anyhow::Result<bool> {
     let mut expected = learning_rule(e);
     if e.kind == "EMAIL" && rule.match_type == kaponir_core::rules::MatchType::Literal {
         expected.match_type = rule.match_type;
@@ -83,16 +87,10 @@ pub(super) fn apply_entry(st: &State, e: &mut Entry, automatic: bool) -> anyhow:
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("read_only"))?;
     let sets = ctl.rules()?;
-    let mut own = false;
-    let mut id_taken = false;
-    for set in &sets {
-        for rule in set.file.rules.iter().filter(|r| r.id == e.rule_id) {
-            id_taken = true;
-            if set.scope == e.scope && !rule.disabled && matches_learning_rule(e, rule)? {
-                own = true;
-            }
-        }
-    }
+    let own = Owners::from_sets(&sets).owns(e)?;
+    let id_taken = sets
+        .iter()
+        .any(|set| set.file.rules.iter().any(|r| r.id == e.rule_id));
     if !own {
         let rules = ActiveRules::with_codec(sets, st.engine().codec())?;
         match e.coverage(&rules) {
@@ -100,10 +98,10 @@ pub(super) fn apply_entry(st: &State, e: &mut Entry, automatic: bool) -> anyhow:
             Coverage::Matched(rule) => {
                 // The other rule owns the decision. Never grant permission to undo it.
                 if rule.action == RuleAction::Mask {
-                    e.state = "pending".into();
+                    e.state = EntryState::Pending;
                     e.reason.clear();
                 } else {
-                    e.state = "conflict".into();
+                    e.state = EntryState::Conflict;
                     e.reason = "existing_rule".into();
                 }
                 st.with_vault(|_, v| store_entry(v, e))?;
@@ -125,17 +123,19 @@ pub(super) fn apply_entry(st: &State, e: &mut Entry, automatic: bool) -> anyhow:
             .ok_or_else(|| anyhow::anyhow!("use_domain_rules"))?;
         e.domain = Some(domain.to_ascii_lowercase());
     }
-    if !own && id_taken {
+    if !own && (id_taken || e.detached()) {
         e.rule_id = format!("learn-{}", crate::rule_policy::random_id()?);
     }
-    let newly_applied = !own || e.state == "applying";
+    let newly_applied = !own || e.state == EntryState::Applying;
     e.automatic = automatic;
-    e.state = "applying".into();
+    e.state = EntryState::Applying;
     e.updated = now_ms();
     st.with_vault(|_, v| store_entry(v, e))?;
-    if let Some(domain) = &e.domain {
+    if let Some(domain) = &e.domain
+        && !own
+    {
         if !change_domain(st, e.scope, domain, &e.rule_id, true)? {
-            e.state = "pending".into();
+            e.state = EntryState::Pending;
             e.domain = None;
             st.with_vault(|_, v| store_entry(v, e))?;
             return Ok(());
@@ -146,12 +146,13 @@ pub(super) fn apply_entry(st: &State, e: &mut Entry, automatic: bool) -> anyhow:
         // Recovery may have found a rule committed before an interruption.
         st.reload_rules(ctl.as_ref())?;
     }
-    e.state = "active".into();
+    e.state = EntryState::Active;
     e.reason.clear();
     e.updated = now_ms();
     st.with_vault(|_, v| {
         v.transaction(|| {
             store_entry(v, e)?;
+            ownership::confirm(v, e)?;
             if newly_applied {
                 count_applied_rule(v)?;
             }
@@ -159,32 +160,31 @@ pub(super) fn apply_entry(st: &State, e: &mut Entry, automatic: bool) -> anyhow:
         })
     })
 }
-pub(super) fn disable_owned(st: &State, e: &Entry) -> anyhow::Result<()> {
+pub(super) fn disable_owned(st: &State, e: &Entry, recovering: bool) -> anyhow::Result<()> {
     let ctl = st
         .control
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("read_only"))?;
-    if let Some(domain) = &e.domain {
-        change_domain(st, e.scope, domain, &e.rule_id, false)?;
-        return Ok(());
-    }
-    for set in ctl.rules()? {
-        if let Some(index) = set
-            .file
-            .rules
-            .iter()
-            .position(|r| r.id == e.rule_id && !r.disabled)
-        {
-            let rule = &set.file.rules[index];
+    let sets = ctl.rules()?;
+    match Owners::from_sets(&sets).owner(e)? {
+        Owner::Domain => {
             anyhow::ensure!(
-                set.scope == e.scope && matches_learning_rule(e, rule)?,
+                change_domain(st, e.scope, e.domain.as_deref().unwrap(), &e.rule_id, false)?,
                 "rule_was_edited"
             );
-            return st.set_rule_disabled_locked(set.scope, index, &set.revision()?, true);
+            Ok(())
         }
+        Owner::Enabled(index) => {
+            let set = sets.iter().find(|set| set.scope == e.scope).unwrap();
+            st.set_rule_disabled_locked(set.scope, index, &set.revision()?, true)
+        }
+        // Only a previously persisted intent can complete an interrupted write.
+        Owner::Disabled if recovering => st.reload_rules(ctl.as_ref()),
+        Owner::Missing if recovering && e.domain.is_some() => st.reload_rules(ctl.as_ref()),
+        _ => anyhow::bail!("rule_was_edited"),
     }
-    st.reload_rules(ctl.as_ref())
 }
+
 /// Run before serving requests and during maintenance under rule_changes.
 /// A failure on one saved entry must not block recovery of the rest.
 pub(crate) fn recover_interrupted(st: &State) -> anyhow::Result<()> {
@@ -206,82 +206,94 @@ pub(crate) fn recover_interrupted(st: &State) -> anyhow::Result<()> {
 }
 
 pub(super) fn reconcile_entry(st: &State, e: &mut Entry) -> anyhow::Result<()> {
-    if !matches!(e.state.as_str(), "applying" | "rolling_back") {
+    if !matches!(e.state, EntryState::Applying | EntryState::RollingBack) {
         return Ok(());
     }
-    let previous = e.state.clone();
-    let updated = e.updated;
-    let was_applying = e.state == "applying";
-    if e.state == "rolling_back" {
-        match disable_owned(st, e) {
-            Ok(()) => e.state = "rolled_back".into(),
-            Err(err) => {
-                e.state = "conflict".into();
-                e.reason = safe_error(&err);
-            }
-        }
-    } else if e.state == "applying" {
-        let ctl = st
-            .control
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("read_only"))?;
-        let rules = ctl.rules()?;
-        if let Some(domain) = &e.domain {
-            let set = rules.iter().find(|s| s.scope == e.scope);
-            if set.is_some_and(|s| s.file.corp.domains.contains(domain)) {
-                e.state = if set.and_then(|s| s.file.corp.domain_rule_ids.get(domain))
-                    == Some(&e.rule_id)
-                {
-                    "active"
-                } else {
-                    "pending"
-                }
-                .into();
-            } else {
-                e.state = "pending".into();
-                e.reason = "interrupted_application".into();
-            }
-        } else if let Some(rule) = rules
-            .iter()
-            .filter(|s| s.scope == e.scope)
-            .flat_map(|s| s.file.rules.iter())
-            .find(|r| r.id == e.rule_id)
-        {
-            if !matches_learning_rule(e, rule)? {
-                e.state = "conflict".into();
-                e.reason = "rule_was_edited".into();
-            } else {
-                e.state = if rule.disabled {
-                    "rolled_back"
-                } else {
-                    "active"
-                }
-                .into();
-            }
-        } else {
-            e.state = "pending".into();
-            e.reason = "interrupted_application".into();
-        }
-        if e.state == "active" {
+    let saved = st
+        .with_vault(|_, v| record::<Entry>(v, &e.id))?
+        .ok_or_else(|| anyhow::anyhow!("entry_not_found"))?;
+    if !same_version(&saved, e) {
+        *e = saved;
+        return Ok(());
+    }
+    if e.state == EntryState::RollingBack {
+        return finish_rollback(st, e, true);
+    }
+    let ctl = st
+        .control
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("read_only"))?;
+    match Owners::from_sets(&ctl.rules()?).owner(e)? {
+        Owner::Enabled(_) | Owner::Domain => {
             st.reload_rules(ctl)?;
+            e.state = EntryState::Active;
+            e.reason.clear();
+        }
+        Owner::Disabled => e.state = EntryState::RolledBack,
+        Owner::Edited if e.domain.is_none() => {
+            e.state = EntryState::Conflict;
+            e.reason = "rule_was_edited".into();
+        }
+        Owner::Edited | Owner::Missing => {
+            e.state = EntryState::Pending;
+            e.reason = "interrupted_application".into();
         }
     }
     e.updated = now_ms();
     st.with_vault(|_, v| {
         v.transaction(|| {
-            let saved =
+            let current =
                 record::<Entry>(v, &e.id)?.ok_or_else(|| anyhow::anyhow!("entry_not_found"))?;
-            if saved.state != previous || saved.updated != updated || saved.rule_id != e.rule_id {
-                *e = saved;
+            if !same_version(&current, &saved) {
+                *e = current;
                 return Ok(());
             }
             store_entry(v, e)?;
-            if was_applying && e.state == "active" {
+            if e.state == EntryState::Active {
+                ownership::confirm(v, e)?;
                 counter(v, |c| c.applied += 1)?;
             }
             Ok(())
         })
     })
+}
+
+fn same_version(a: &Entry, b: &Entry) -> bool {
+    a.state == b.state && a.updated == b.updated && a.rule_id == b.rule_id
+}
+
+fn block(v: &SqliteVault, e: &Entry) -> anyhow::Result<()> {
+    put(
+        v,
+        &block_id(&e.value),
+        "learning-block",
+        &json!({"created":now_ms()}),
+    )
+}
+
+fn finish_rollback(st: &State, e: &mut Entry, recovering: bool) -> anyhow::Result<()> {
+    let result = disable_owned(st, e, recovering);
+    st.with_vault(|_, v| {
+        v.transaction(|| {
+            let current =
+                record::<Entry>(v, &e.id)?.ok_or_else(|| anyhow::anyhow!("entry_not_found"))?;
+            anyhow::ensure!(same_version(&current, e), "review_stale");
+            if let Err(err) = &result {
+                if safe_error(err) == "rule_was_edited" {
+                    return ownership::detach(v, e);
+                }
+                e.state = EntryState::Conflict;
+                e.reason = safe_error(err);
+            } else {
+                e.state = EntryState::RolledBack;
+                e.reason.clear();
+                block(v, e)?;
+            }
+            e.updated = now_ms();
+            store_entry(v, e)
+        })
+    })?;
+    result
 }
 
 #[derive(Default, Deserialize)]
@@ -298,41 +310,11 @@ async fn action(
 ) -> Result<Json<Value>, ApiError> {
     authorized(&st, &h, true)?;
     let _guard = st.rule_changes.lock().await;
-    change_entry(&st, &id, &action, req, false)
-}
-
-// Rule and entry mutations share the caller's rule_changes guard.
-/// Reject one explicitly selected pending occurrence inside the caller's transaction.
-pub(crate) fn reject_pending(v: &SqliteVault, id: &str) -> anyhow::Result<()> {
-    let mut entry = record::<Entry>(v, id)?.ok_or_else(|| anyhow::anyhow!("entry_not_found"))?;
-    // A previous rule conflict can be pending in the current policy projection.
-    anyhow::ensure!(
-        entry.state == "pending" || entry.state == "conflict" && entry.reason == "existing_rule",
-        "entry_not_pending"
-    );
-    entry.state = "rejected".into();
-    entry.updated = now_ms();
-    put(
-        v,
-        &block_id(&entry.value),
-        "learning-block",
-        &json!({"created":now_ms()}),
-    )?;
-    store_entry(v, &entry)
-}
-
-pub(crate) fn change_entry(
-    st: &State,
-    id: &str,
-    action: &str,
-    req: Action,
-    automatic: bool,
-) -> Result<Json<Value>, ApiError> {
     if action == "retry" {
         st.with_vault(|_, v| {
             v.transaction(|| {
                 let mut job =
-                    record::<Job>(v, id)?.ok_or_else(|| anyhow::anyhow!("job_not_found"))?;
+                    record::<Job>(v, &id)?.ok_or_else(|| anyhow::anyhow!("job_not_found"))?;
                 anyhow::ensure!(
                     job.state != "running" && job.has_claimed_input(),
                     "job_not_retryable"
@@ -349,122 +331,174 @@ pub(crate) fn change_entry(
         .map_err(bad)?;
         return Ok(Json(json!({"ok":true})));
     }
-    let entries = if action == "rollback-job" {
-        st.with_vault(|_, v| {
-            Ok(record::<Vec<String>>(v, &format!("learning:index:{id}"))?
-                .unwrap_or_default()
-                .into_iter()
-                .map(|key| record::<Entry>(v, &key))
-                .collect::<anyhow::Result<Vec<_>>>()?
-                .into_iter()
-                .flatten()
-                .filter(|e| e.job_id == id && matches!(e.state.as_str(), "active" | "applying"))
-                .collect::<Vec<_>>())
+    if action == "rollback-job" {
+        return rollback_job(&st, &id);
+    }
+    let intent =
+        EntryAction::parse(&action).ok_or_else(|| bad(anyhow::anyhow!("invalid_action")))?;
+    change_entry(&st, &id, intent, req, false)
+}
+
+// A job can span scopes. Each row has its own durable intent and outcome.
+fn rollback_job(st: &State, id: &str) -> Result<Json<Value>, ApiError> {
+    let ids = st
+        .with_vault(|_, v| {
+            Ok(record::<Vec<String>>(v, &format!("learning:index:{id}"))?.unwrap_or_default())
         })
-        .map_err(internal)?
-    } else {
-        vec![
-            st.with_vault(|_, v| record::<Entry>(v, id))
-                .map_err(internal)?
-                .ok_or_else(|| bad(anyhow::anyhow!("entry_not_found")))?,
-        ]
-    };
-    if action == "rollback" && entries.first().is_some_and(|e| e.state == "rolled_back") {
-        return Ok(Json(json!({"ok":true,"updated":0,"state":"rolled_back"})));
-    }
-    let count = entries.len();
-    let mut state = None;
-    for mut entry in entries {
-        if !automatic
-            && matches!(action, "reject" | "keep")
-            && let Some(evidence) = &entry.review_evidence
-            && evidence.requires_inspection(st, &entry).map_err(internal)?
+        .map_err(internal)?;
+    let mut results = Vec::new();
+    let mut updated = 0;
+    let mut failed = 0;
+    for key in ids {
+        let Some(entry) = st
+            .with_vault(|_, v| record::<Entry>(v, &key))
+            .map_err(internal)?
+        else {
+            continue;
+        };
+        if entry.job_id != id {
+            continue;
+        }
+        if !matches!(
+            entry.state,
+            EntryState::Active | EntryState::RollingBack | EntryState::Applying
+        ) && !entry.detached()
         {
-            return Err(error(StatusCode::BAD_REQUEST, "review_repeat_inspect"));
+            results.push(json!({"id":key,"state":entry.state,"updated":0}));
+            continue;
         }
-        match action {
-            "approve" => {
-                let rules = crate::rule_policy::active_rules(st).map_err(internal)?;
-                let coverage = entry.coverage(&rules);
-                if matches!(coverage, Coverage::Structural(_)) {
-                    return Err(bad(anyhow::anyhow!("review_stale")));
-                }
-                if let Coverage::Matched(rule) = coverage {
-                    if rule.action != RuleAction::Mask {
-                        return Err(bad(anyhow::anyhow!("rule_action_conflict")));
-                    }
-                    return Ok(Json(
-                        json!({"ok":true,"updated":0,"state":"covered","already_covered":true,"rule":rule}),
-                    ));
-                }
-                if entry.state != "pending"
-                    && !(entry.state == "conflict" && entry.reason == "existing_rule")
-                {
-                    return Err(bad(anyhow::anyhow!("entry_not_pending")));
-                }
-                if let Some(k) = &req.kind {
-                    if !crate::rule_policy::supported_kinds().any(|known| known == k) {
-                        return Err(bad(anyhow::anyhow!("invalid_kind")));
-                    }
-                    entry.kind = k.clone();
-                }
-                if let Some(scope) = req.scope {
-                    entry.scope = scope;
-                }
-                apply_entry(st, &mut entry, automatic).map_err(bad)?;
+        match change_entry(st, &key, EntryAction::Rollback, Action::default(), false) {
+            Ok(Json(mut row)) => {
+                updated += row["updated"].as_u64().unwrap_or_default();
+                row["id"] = json!(key);
+                results.push(row);
             }
-            "reject" | "keep" | "rollback" | "rollback-job" => {
-                if action == "keep" {
-                    if entry.state != "pending" {
-                        return Err(bad(anyhow::anyhow!("entry_not_pending")));
-                    }
-                    if let Some(kind) = &req.kind {
-                        if !crate::rule_policy::supported_kinds().any(|known| known == kind) {
-                            return Err(bad(anyhow::anyhow!("invalid_kind")));
-                        }
-                        entry.kind.clone_from(kind);
-                    }
-                    if let Some(scope) = req.scope {
-                        entry.scope = scope;
-                    }
-                    entry.reason = "human_keep".into();
-                }
-                let active = matches!(entry.state.as_str(), "active" | "applying" | "rolling_back");
-                if !matches!(action, "reject" | "keep") && !active {
-                    return Err(bad(anyhow::anyhow!("entry_not_active")));
-                }
-                entry.state = if active { "rolling_back" } else { "rejected" }.into();
-                entry.updated = now_ms();
-                st.with_vault(|_, v| {
-                    v.transaction(|| {
-                        put(
-                            v,
-                            &block_id(&entry.value),
-                            "learning-block",
-                            &json!({"created":now_ms()}),
-                        )?;
-                        store_entry(v, &entry)
-                    })
-                })
-                .map_err(internal)?;
-                if active {
-                    if let Err(error) = disable_owned(st, &entry) {
-                        entry.state = "conflict".into();
-                        entry.reason = safe_error(&error);
-                        st.with_vault(|_, v| store_entry(v, &entry))
-                            .map_err(internal)?;
-                        return Err(bad(error));
-                    }
-                    entry.state = "rolled_back".into();
-                    st.with_vault(|_, v| store_entry(v, &entry))
-                        .map_err(internal)?;
-                }
+            Err(err) => {
+                failed += 1;
+                results.push(json!({"id":key,"updated":0,"error":err.message()}));
             }
-            _ => return Err(bad(anyhow::anyhow!("invalid_action"))),
-        }
-        if count == 1 {
-            state = Some(entry.state);
         }
     }
-    Ok(Json(json!({"ok":true,"updated":count,"state":state})))
+    let state = if results.len() == 1 {
+        results[0]["state"].clone()
+    } else {
+        Value::Null
+    };
+    Ok(Json(
+        json!({"ok":failed==0,"updated":updated,"failed":failed,"state":state,"results":results}),
+    ))
+}
+
+fn reject(v: &SqliteVault, entry: &mut Entry) -> anyhow::Result<()> {
+    entry.state = EntryState::Rejected;
+    entry.updated = now_ms();
+    block(v, entry)?;
+    store_entry(v, entry)
+}
+
+/// A grouped decision has already checked each occurrence against the same
+/// policy snapshot. Recheck its stored state inside the caller's transaction.
+pub(crate) fn reject_pending(v: &SqliteVault, id: &str) -> anyhow::Result<()> {
+    let mut entry = record::<Entry>(v, id)?.ok_or_else(|| anyhow::anyhow!("entry_not_found"))?;
+    anyhow::ensure!(
+        matches!(
+            entry.plan(EntryAction::Reject, Coverage::None, false),
+            Ok(Plan::Reject { .. })
+        ),
+        "entry_not_pending"
+    );
+    reject(v, &mut entry)
+}
+
+impl Action {
+    fn configure(self, entry: &mut Entry) -> Result<(), ApiError> {
+        if let Some(kind) = self.kind {
+            if !crate::rule_policy::supported_kinds().any(|known| known == kind) {
+                return Err(bad(anyhow::anyhow!("invalid_kind")));
+            }
+            entry.kind = kind;
+        }
+        if let Some(scope) = self.scope {
+            entry.scope = scope;
+        }
+        Ok(())
+    }
+}
+
+/// Both endpoints enter with rule_changes held. Read the encrypted entry again
+/// instead of trusting an earlier projection in the browser or a queued job.
+pub(crate) fn change_entry(
+    st: &State,
+    id: &str,
+    action: EntryAction,
+    req: Action,
+    automatic: bool,
+) -> Result<Json<Value>, ApiError> {
+    let mut entry = st
+        .with_vault(|_, v| record::<Entry>(v, id))
+        .map_err(internal)?
+        .ok_or_else(|| bad(anyhow::anyhow!("entry_not_found")))?;
+    if action == EntryAction::Rollback {
+        reconcile_entry(st, &mut entry).map_err(bad)?;
+    }
+    // A repeat may need inspection even when an existing rule matches the
+    // value. Preserve the more specific diagnostic before resolving coverage.
+    if matches!(action, EntryAction::Reject | EntryAction::Keep)
+        && let Some(evidence) = &entry.review_evidence
+        && evidence.requires_inspection(st, &entry).map_err(internal)?
+    {
+        return Err(error(StatusCode::BAD_REQUEST, "review_repeat_inspect"));
+    }
+    let owned = if action == EntryAction::Rollback && entry.state == EntryState::Active {
+        let ctl = st
+            .control
+            .as_deref()
+            .ok_or_else(|| bad(anyhow::anyhow!("read_only")))?;
+        Owners::from_sets(&ctl.rules().map_err(internal)?)
+            .owns(&entry)
+            .map_err(internal)?
+    } else {
+        false
+    };
+    let rules;
+    let coverage = if action == EntryAction::Rollback {
+        Coverage::None
+    } else {
+        rules = crate::rule_policy::active_rules(st).map_err(internal)?;
+        entry.coverage(&rules)
+    };
+    let plan = entry
+        .plan(action, coverage, owned)
+        .map_err(|code| error(StatusCode::BAD_REQUEST, code))?;
+    match plan {
+        Plan::Unchanged => return Ok(Json(json!({"ok":true,"updated":0,"state":entry.state}))),
+        Plan::Covered(rule) => {
+            return Ok(Json(
+                json!({"ok":true,"updated":0,"state":"covered","already_covered":true,"rule":rule}),
+            ));
+        }
+        Plan::Apply => {
+            req.configure(&mut entry)?;
+            if kaponir_core::kinds::type_conflict(&entry.kind, &entry.value) {
+                return Err(error(StatusCode::BAD_REQUEST, "type_format_conflict"));
+            }
+            apply_entry(st, &mut entry, automatic).map_err(bad)?;
+        }
+        Plan::Reject { keep } => {
+            if keep {
+                req.configure(&mut entry)?;
+                entry.reason = "human_keep".into();
+            }
+            st.with_vault(|_, v| v.transaction(|| reject(v, &mut entry)))
+                .map_err(internal)?;
+        }
+        Plan::Rollback => {
+            entry.state = EntryState::RollingBack;
+            entry.updated = now_ms();
+            st.with_vault(|_, v| store_entry(v, &entry))
+                .map_err(internal)?;
+            finish_rollback(st, &mut entry, false).map_err(bad)?;
+        }
+    }
+    Ok(Json(json!({"ok":true,"updated":1,"state":entry.state})))
 }

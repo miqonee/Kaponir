@@ -5,6 +5,7 @@ mod diagnostics;
 mod documents;
 mod history;
 mod inference;
+mod ownership;
 mod path_review;
 mod pipeline;
 pub(crate) mod question;
@@ -12,6 +13,7 @@ mod scenario;
 mod session;
 mod settings_api;
 mod telemetry;
+mod transitions;
 mod worker;
 
 pub use crate::harness::Mode as SessionContext;
@@ -21,6 +23,8 @@ pub(crate) use documents::{
     verified_mask_candidate,
 };
 pub(crate) use inference::{AnalysisTurn, review_infer};
+pub(crate) use ownership::{manual_only, reconcile_coverage};
+pub(crate) use transitions::{ENTRY_STATES, EntryAction, EntryState};
 pub(crate) use worker::start;
 
 use crate::{
@@ -513,7 +517,7 @@ pub(crate) struct Entry {
     confidence: Option<f64>,
     model: String,
     classifier: String,
-    state: String,
+    state: EntryState,
     reason: String,
     rule_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -670,15 +674,6 @@ fn bind_document(v: &SqliteVault, job: &mut Job, key: String) -> anyhow::Result<
     }
     Ok(())
 }
-pub(crate) const ENTRY_STATES: &[&str] = &[
-    "pending",
-    "active",
-    "rejected",
-    "rolled_back",
-    "conflict",
-    "applying",
-    "rolling_back",
-];
 fn learning_entries(v: &SqliteVault, limit: usize, recent: bool) -> anyhow::Result<Vec<Entry>> {
     let mut result = Vec::new();
     for state in ENTRY_STATES {
