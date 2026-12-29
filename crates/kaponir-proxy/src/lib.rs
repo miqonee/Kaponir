@@ -195,6 +195,18 @@ pub trait Control: Send + Sync {
                         .map_err(RuleEditError::from_edit)?;
                 }
             }
+            RuleChange::WithManagedDomains { rules, corp } => {
+                // Compatibility path for in-memory controls. File-backed controls
+                // override prepare_decision and publish the two changes together.
+                let revision = revision
+                    .ok_or_else(|| RuleEditError::Conflict(anyhow::anyhow!("rule_list_changed")))?;
+                self.set_managed_domains(scope, corp, revision)
+                    .map_err(RuleEditError::from_edit)?;
+                for rule in rules {
+                    self.add_rule(scope, rule)
+                        .map_err(RuleEditError::from_edit)?;
+                }
+            }
             RuleChange::ManagedDomains(corp) => {
                 let revision = revision
                     .ok_or_else(|| RuleEditError::Conflict(anyhow::anyhow!("rule_list_changed")))?;

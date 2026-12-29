@@ -1,9 +1,6 @@
 //! Apply explicit and automatic decisions, including ownership checks for rollback.
 use super::*;
-use crate::{
-    RuleChange,
-    decisions::{Effect, Update},
-};
+use crate::decisions::journal::{Action, CoverageError, Decision, Journal};
 
 pub(super) fn routes() -> Router<Shared> {
     Router::new()
@@ -286,11 +283,7 @@ fn close_group(st: &Shared, item: &Value, keys: &[String]) -> ResultJson {
                 for row in &closed {
                     let id = row["id"].as_str().unwrap();
                     if origin == "detector" {
-                        v.set_journal_status(id.parse()?, "dismissed")?;
-                        v.delete_app_record(&format!(
-                            "review-deferred:{}",
-                            row["key"].as_str().unwrap()
-                        ))?;
+                        crate::decisions::set_status(v, id.parse()?, "dismissed")?;
                     } else {
                         learning::reject_pending(v, id)?;
                     }
@@ -416,33 +409,18 @@ async fn skip_selected(
     Ok(Json(result))
 }
 
-pub(crate) fn apply_journal_domain(
-    st: &Shared,
-    row_id: i64,
-    scope: Scope,
-    automatic: bool,
-) -> ResultJson {
-    let item = action_item(st, "detector", &row_id.to_string())
-        .map_err(internal)?
-        .ok_or_else(|| bad("entry_not_found"))?;
-    if !item["unmatched_rule"].is_null() {
-        return Err(unmatched_rule_error(&item));
-    }
-    let result = apply_effect(st, &item, "mask", "DOM", scope, false, automatic)?;
-    if result["state"] == "covered" {
-        // A pre-existing rule has no new owner. The legacy journal still needs
-        // to acknowledge the explicit decision on this particular occurrence.
-        st.with_vault(|_, v| {
-            if let Some(row) = v.journal_row(row_id)?
-                && row.status == "open"
-            {
-                Effect::journal(&[row], "masked")?.save(v)?;
+pub(crate) fn journal_error(err: crate::RuleEditError) -> ApiError {
+    if let crate::RuleEditError::Edit(source) = &err
+        && let Some(coverage) = source.downcast_ref::<CoverageError>()
+    {
+        return match coverage {
+            CoverageError::Unmatched(item) => unmatched_rule_error(item),
+            CoverageError::Conflict { rule, requested } => {
+                bad("rule_action_conflict").with_details(action_conflict_details(rule, requested))
             }
-            Ok(())
-        })
-        .map_err(internal)?;
+        };
     }
-    Ok(result)
+    crate::server::rule_edit_error(err)
 }
 
 pub(super) fn apply_effect(
@@ -467,19 +445,21 @@ pub(super) fn apply_effect(
     }
     let origin = item["origin"].as_str().unwrap_or_default();
     let id = item["id"].as_str().unwrap_or_default();
-    let key = item["key"].as_str().unwrap_or_default();
-    let active = &item["document_rule"];
-    if matches!(action, "mask" | "keep") && !active.is_null() {
-        if active["action"] != action {
-            return Err(
-                bad("rule_action_conflict").with_details(action_conflict_details(active, action))
-            );
-        }
+    let journal_action = match action {
+        "mask" => Some(Action::Mask),
+        "keep" => Some(Action::Keep),
+        "dismiss" => Some(Action::Dismiss),
+        _ => None,
+    };
+    if let Some(action) = journal_action
+        && action.check_coverage(item).map_err(journal_error)?
+    {
         return Ok(Json(
-            json!({"ok":true,"state":"covered","already_covered":true,"rule":active}),
+            json!({"ok":true,"state":"covered","already_covered":true,"rule":item["document_rule"]}),
         ));
     }
-    if (action == "mask" || action == "keep" && origin == "detector")
+    if origin == "learning"
+        && action == "mask"
         && kaponir_core::kinds::type_conflict(kind, item["value"].as_str().unwrap_or_default())
     {
         return Err(bad("type_format_conflict"));
@@ -511,7 +491,7 @@ pub(super) fn apply_effect(
             automatic,
         );
     }
-    let ctl = st.control.as_ref().ok_or_else(|| bad("read_only"))?;
+    st.control.as_ref().ok_or_else(|| bad("read_only"))?;
     let row_id = id.parse::<i64>().map_err(|_| bad("entry_not_found"))?;
     let row = st
         .with_vault(|_, v| Ok(v.journal_row(row_id)?))
@@ -526,145 +506,40 @@ pub(super) fn apply_effect(
     {
         return Err(bad("review_stale"));
     }
-    let corp;
-    let indices;
-    let mut edit = None;
-    let mut decision = None;
-    let mut already_covered = false;
-    let status = match action {
-        "dismiss" if row.status == "open" => "dismissed",
-        "reopen" if row.status == "dismissed" => "open",
-        "mask" | "keep" => {
+    let journal = Journal::locked(st);
+    let (status, already_covered) = match action {
+        "reopen" => {
+            journal.reopen(&row).map_err(journal_error)?;
+            ("open", false)
+        }
+        "rollback" => {
+            journal.rollback(&row).map_err(journal_error)?;
+            ("open", false)
+        }
+        _ => {
+            let action = journal_action
+                .filter(|action| *action != Action::Dismiss || row.status == "open")
+                .ok_or_else(|| bad("invalid_action"))?;
             if row.status != "open" {
                 return Err(bad("entry_not_pending"));
             }
-            if kind.is_empty()
-                || kind.len() > 32
-                || !kind
-                    .bytes()
-                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
-            {
+            if action != Action::Dismiss && kind.bytes().any(|c| c.is_ascii_lowercase()) {
                 return Err(bad("type_format_conflict"));
             }
-            if action == "mask" && kind == "DOM" {
-                let domain = row
-                    .domain_target()
-                    .ok_or_else(|| bad("use_domain_rules"))?
-                    .to_ascii_lowercase();
-                let id = format!("review-{row_id}-{}", random_id().map_err(internal)?);
-                let planned =
-                    domains::plan(ctl.as_ref(), scope, &domain, &id, true).map_err(internal)?;
-                let added = planned.is_some();
-                if let Some((revision, next)) = planned {
-                    corp = next;
-                    edit = Some((scope, Some(revision), RuleChange::ManagedDomains(&corp)));
-                }
-                already_covered = !added;
-                decision = Some(
-                    json!({"action":action, "kind":kind, "scope":scope, "domain":domain,
-                    "rule_id":added.then_some(id), "created":now_ms()}),
-                );
-            } else {
-                let mut rule = if action == "mask" {
-                    row.mask_rule(Some(kind))
-                } else {
-                    row.keep_rule()
-                };
-                if action == "mask"
-                    && kind == "EMAIL"
-                    && !row.value.starts_with('@')
-                    && kaponir_core::mail::selector(&row.value).is_some()
-                {
-                    rule.match_type = kaponir_core::rules::MatchType::Email;
-                    rule.case_sensitive = false;
-                }
-                let sets = ctl.rules().map_err(internal)?;
-                if sets
-                    .iter()
-                    .any(|s| s.file.rules.iter().any(|r| r.id == rule.id))
-                {
-                    rule.id = format!("review-{row_id}-{}", random_id().map_err(internal)?);
-                }
-                let revision = sets
-                    .iter()
-                    .find(|set| set.scope == scope)
-                    .map(crate::RuleSet::revision)
-                    .transpose()
-                    .map_err(internal)?;
-                edit = Some((scope, revision, RuleChange::add(rule.clone())));
-                decision = Some(
-                    json!({"action":action,"kind":kind,"scope":scope,"rule_id":rule.id,"rule":rule,"created":now_ms()}),
-                );
-            }
-            if action == "mask" { "masked" } else { "kept" }
-        }
-        "rollback" => {
-            let saved = read(st, &format!("review-decision:{key}"))
-                .map_err(internal)?
-                .ok_or_else(|| bad("rule_was_edited"))?;
-            // A retry must not undo a rule that was re-enabled manually after rollback.
-            if row.status == "open" {
-                return Ok(Json(
-                    json!({"ok":true, "state":"open","already_covered":false}),
-                ));
-            }
-            if !matches!(row.status.as_str(), "masked" | "kept") {
-                return Err(bad("entry_not_active"));
-            }
-            if let Some(domain) = saved["domain"].as_str() {
-                let id = saved["rule_id"]
-                    .as_str()
-                    .ok_or_else(|| bad("rule_was_edited"))?;
-                let scope = serde_json::from_value(saved["scope"].clone())
-                    .map_err(|e| internal(e.into()))?;
-                if let Some((revision, next)) =
-                    domains::plan(ctl.as_ref(), scope, domain, id, false)
-                        .map_err(|e| bad(&e.to_string()))?
-                {
-                    corp = next;
-                    edit = Some((scope, Some(revision), RuleChange::ManagedDomains(&corp)));
-                }
-            } else {
-                let sets = ctl.rules().map_err(internal)?;
-                let set = sets
-                    .iter()
-                    .find(|set| json!(set.scope) == saved["scope"])
-                    .ok_or_else(|| bad("rule_was_edited"))?;
-                let (index, rule) = set
-                    .file
-                    .rules
-                    .iter()
-                    .enumerate()
-                    .find(|(_, rule)| rule.id == saved["rule_id"])
-                    .ok_or_else(|| bad("rule_was_edited"))?;
-                if json!(rule) != saved["rule"] {
-                    return Err(bad("rule_was_edited"));
-                }
-                indices = [index];
-                edit = Some((
-                    set.scope,
-                    Some(set.revision().map_err(internal)?),
-                    RuleChange::Disabled {
-                        indices: &indices,
-                        disabled: true,
+            let result = journal
+                .apply(
+                    vec![row],
+                    Decision {
+                        action,
+                        kind: Some(kind),
+                        scope,
                     },
-                ));
-            }
-            "open"
+                    automatic,
+                )
+                .map_err(journal_error)?;
+            (result.status, result.already_covered)
         }
-        _ => return Err(bad("invalid_action")),
     };
-    let mut update = Update::new(&row, status).map_err(internal)?;
-    if let Some(decision) = decision {
-        update = update.reviewed(decision, automatic);
-    }
-    let effect = Effect::Journal(vec![update]);
-    if let Some((scope, revision, change)) = edit {
-        st.decide_locked(scope, revision.as_deref(), change, effect)
-            .map_err(crate::server::rule_edit_error)?;
-    } else {
-        st.with_vault(|_, v| effect.save(v)).map_err(internal)?;
-    }
     Ok(Json(
         json!({"ok":true,"state":status,"already_covered":already_covered}),
     ))

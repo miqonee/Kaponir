@@ -13,7 +13,7 @@ pub(crate) mod paths;
 mod read_page;
 pub(crate) mod remember;
 
-pub(crate) use actions::apply_journal_domain;
+pub(crate) use actions::journal_error;
 pub(crate) use automatic::review_question;
 pub(crate) use index::Cache;
 pub(crate) use listing::{Filters, Selection};
@@ -203,7 +203,7 @@ pub(crate) fn learning_pending(
     Ok(index::catalog(st, rules, index::View::LearningCount)?.pending)
 }
 
-fn detector_item(row: &kaponir_vault::JournalRow) -> anyhow::Result<Value> {
+pub(crate) fn detector_item(row: &kaponir_vault::JournalRow) -> anyhow::Result<Value> {
     let mut item = serde_json::to_value(row)?;
     item["key"] = json!(format!("detector:{}", row.id));
     item["origin"] = json!("detector");

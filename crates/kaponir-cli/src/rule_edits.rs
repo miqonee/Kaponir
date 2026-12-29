@@ -77,7 +77,9 @@ impl Home {
         if revision.is_none()
             && matches!(
                 change,
-                RuleChange::Disabled { .. } | RuleChange::ManagedDomains(_)
+                RuleChange::Disabled { .. }
+                    | RuleChange::ManagedDomains(_)
+                    | RuleChange::WithManagedDomains { .. }
             )
         {
             return Err(RuleEditError::Conflict(anyhow!("rule_list_changed")));
@@ -134,16 +136,10 @@ impl Home {
         vault: &kaponir_vault::SqliteVault,
         scope: Scope,
         revision: Option<&str>,
-        mut change: RuleChange<'_>,
-        mut effect: Effect,
+        change: RuleChange<'_>,
+        effect: Effect,
     ) -> Result<PathBuf> {
-        let checked = effect.reapply_rolled_back(
-            scope,
-            &mut change,
-            || self.scope_file(scope),
-            |key| Ok(vault.app_record(key)?),
-        )?;
-        let prepared = self.stage_decision(scope, revision.or(checked.as_deref()), change)?;
+        let prepared = self.stage_decision(scope, revision, change)?;
         decisions::commit(vault, scope, prepared, effect, &mut None)?;
         Ok(self.rules_path(scope))
     }
@@ -198,6 +194,9 @@ pub(super) fn render(scope: Scope, original: &str, change: RuleChange<'_>) -> Re
             }
         }
         RuleChange::ManagedDomains(corp) => write_corp_section(original, corp),
+        RuleChange::WithManagedDomains { rules, corp } => {
+            write_corp_section(&append(scope, original, rules)?, corp)
+        }
         RuleChange::Emails(rules) => {
             use kaponir_core::{mail::selector, rules::MatchType};
             let file = RuleFile::parse(original).map_err(|e| anyhow!("{e}"))?;

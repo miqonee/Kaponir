@@ -14,6 +14,11 @@ pub enum RuleChange<'a> {
         domains: &'a [String],
     },
     ManagedDomains(&'a kaponir_core::rules::CorpSection),
+    /// Journal approval of both literals and owned domains in one file revision.
+    WithManagedDomains {
+        rules: Vec<Rule>,
+        corp: &'a kaponir_core::rules::CorpSection,
+    },
     Emails(Vec<Rule>),
     Domains(&'a [String]),
     Packs(&'a [PublicPack]),

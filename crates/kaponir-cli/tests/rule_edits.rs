@@ -293,11 +293,15 @@ fn edits_keep_symlinks_comments_and_permissions_and_reject_hard_links() {
 }
 
 fn journal_fixture(home: &Home, value: &str) -> i64 {
+    journal_fixture_kind(home, value, "PROJ")
+}
+
+fn journal_fixture_kind(home: &Home, value: &str, kind: &str) -> i64 {
     use kaponir_core::{Category, Vault, journal::JournalEntry, score::Verdict};
     let mut vault = SqliteVault::open(&home.vault_path(), &home.master_key().unwrap()).unwrap();
     vault
         .record(&JournalEntry {
-            kind: "PROJ".into(),
+            kind: kind.into(),
             category: Category::Infra,
             recognizer: "fixture".into(),
             shape: "x".into(),
@@ -309,7 +313,7 @@ fn journal_fixture(home: &Home, value: &str) -> i64 {
             evidence: vec![],
         })
         .unwrap();
-    vault.journal_id("PROJ", value).unwrap().unwrap()
+    vault.journal_id(kind, value).unwrap().unwrap()
 }
 
 #[tokio::test]
@@ -354,3 +358,6 @@ async fn retrying_a_journal_decision_does_not_duplicate_rules() {
 
 #[path = "rule_edits/recovery.rs"]
 mod recovery;
+
+#[path = "rule_edits/interfaces.rs"]
+mod interfaces;

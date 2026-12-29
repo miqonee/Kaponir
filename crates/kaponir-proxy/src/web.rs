@@ -16,7 +16,6 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, post, put};
 use kaponir_core::rules::{Rule, RuleAction};
 use kaponir_core::{Escape, Format, Input, Known, MaskOptions, Scope, Strategy, TokenForm};
-use kaponir_vault::JournalRow;
 use serde::Deserialize;
 use serde_json::{Value, json};
 

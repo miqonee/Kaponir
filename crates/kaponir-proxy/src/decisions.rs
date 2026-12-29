@@ -4,6 +4,8 @@
 //! nobody recovered or replaced it, stage the SQLite changes, then publish the
 //! file. The SQLite commit consumes the intent. If the process stops in between,
 //! only the exact published revision authorizes replay. Recovery never writes TOML.
+pub mod journal;
+
 use crate::{Control, RuleChange, RuleEditError, RuleSet, State, discovery, learning};
 use anyhow::{Result, anyhow, ensure};
 use kaponir_core::{
@@ -13,7 +15,7 @@ use kaponir_core::{
 };
 use kaponir_vault::{JournalRow, SqliteVault};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 const PENDING: &str = "rule-decision:pending:v1";
@@ -72,7 +74,6 @@ impl Update {
     }
 
     fn apply(&self, v: &SqliteVault) -> Result<()> {
-        ensure!(v.set_journal_status(self.id, &self.status)?, "review_stale");
         let key = format!("detector:{}", self.id);
         if let Some(decision) = &self.decision {
             v.put_app_record(
@@ -84,9 +85,15 @@ impl Update {
                 learning::count_applied_rule(v)?;
             }
         }
-        v.delete_app_record(&format!("review-deferred:{key}"))?;
-        Ok(())
+        set_status(v, self.id, &self.status)
     }
+}
+
+/// Also used inside an existing grouped review transaction.
+pub(crate) fn set_status(v: &SqliteVault, id: i64, status: &str) -> Result<()> {
+    ensure!(v.set_journal_status(id, status)?, "review_stale");
+    v.delete_app_record(&format!("review-deferred:detector:{id}"))?;
+    Ok(())
 }
 
 impl Effect {
@@ -103,77 +110,6 @@ impl Effect {
             before: digest(before)?,
             after: Box::new(after),
         })
-    }
-
-    /// Unified review leaves the old rule disabled on rollback. A subsequent
-    /// journal/CLI decision must keep it intact and own a distinct rule. Only
-    /// the saved snapshot with exactly that one change authorizes this path.
-    pub fn reapply_rolled_back(
-        &mut self,
-        scope: Scope,
-        change: &mut RuleChange<'_>,
-        file: impl FnOnce() -> Result<RuleFile>,
-        record: impl Fn(&str) -> Result<Option<Vec<u8>>>,
-    ) -> Result<Option<String>, RuleEditError> {
-        let (Self::Journal(rows), RuleChange::Extend { rules, .. }) = (self, change) else {
-            return Ok(None);
-        };
-        if rules.is_empty() || rows.iter().all(|row| row.decision.is_some()) {
-            return Ok(None);
-        }
-        let file = file().map_err(RuleEditError::Internal)?;
-        let disabled: HashMap<_, _> = file
-            .rules
-            .iter()
-            .filter(|r| r.disabled)
-            .map(|r| (r.id.as_str(), r))
-            .collect();
-        if disabled.is_empty() {
-            return Ok(None);
-        }
-        let mut updates: HashMap<_, _> = rows
-            .iter_mut()
-            .filter(|r| r.decision.is_none())
-            .map(|r| (format!("review-{}", r.id), r))
-            .collect();
-        let mut revision = None;
-        for rule in rules {
-            if !disabled.contains_key(rule.id.as_str()) {
-                continue;
-            }
-            let Some(row) = updates.remove(&rule.id) else {
-                continue;
-            };
-            let edited = || RuleEditError::Conflict(anyhow!("rule_was_edited"));
-            let bytes = record(&format!("review-decision:detector:{}", row.id))
-                .map_err(RuleEditError::Internal)?
-                .ok_or_else(edited)?;
-            let saved: Value = serde_json::from_slice(&bytes).map_err(|_| edited())?;
-            let id = saved["rule_id"].as_str().ok_or_else(edited)?;
-            let previous = disabled.get(id).ok_or_else(edited)?;
-            let mut expected = saved["rule"].clone();
-            if saved["scope"] != json!(scope)
-                || !expected.is_object()
-                || previous.value != rule.value
-            {
-                return Err(edited());
-            }
-            expected["disabled"] = json!(true);
-            if json!(previous) != expected {
-                return Err(edited());
-            }
-            if revision.is_none() {
-                revision = Some(RuleSet::file_revision(&file).map_err(RuleEditError::Internal)?);
-            }
-            // A retry against the same prior decision gets the same replacement ID.
-            let suffix = digest(&saved).map_err(RuleEditError::Internal)?;
-            rule.id = format!("{}-{}", rule.id, &suffix[..32]);
-            row.decision = Some(json!({
-                "action":rule.action, "kind":rule.kind, "scope":scope, "rule_id":rule.id,
-                "rule":rule, "created":crate::traffic::now_ms()
-            }));
-        }
-        Ok(revision)
     }
 
     // Validate the entire selection before updating any row. Journal IDs can be
@@ -290,11 +226,11 @@ pub fn commit(
 
 /// A matching journal status alone cannot confirm a retry. The requested
 /// scope must still contain the active rule for this value and kind.
-pub fn pending_rules(
+pub fn pending_rules<F: std::borrow::Borrow<RuleFile>>(
     rows: &mut Vec<JournalRow>,
     action: RuleAction,
     kind: Option<&str>,
-    file: impl FnOnce() -> Result<RuleFile>,
+    file: impl FnOnce() -> Result<F>,
 ) -> Result<(), RuleEditError> {
     let status = match action {
         RuleAction::Mask => "masked",
@@ -302,6 +238,7 @@ pub fn pending_rules(
     };
     if rows.iter().any(|row| row.status == status) {
         let file = file().map_err(RuleEditError::Internal)?;
+        let file = file.borrow();
         // A grouped decision can share a single rule across several IDs.
         let active: HashSet<_> = file
             .rules
@@ -388,18 +325,12 @@ impl State {
         &self,
         scope: Scope,
         revision: Option<&str>,
-        mut change: RuleChange<'_>,
-        mut effect: Effect,
+        change: RuleChange<'_>,
+        effect: Effect,
     ) -> Result<(), RuleEditError> {
         let ctl = self.control.as_deref().ok_or(RuleEditError::ReadOnly)?;
         self.recover_decisions().map_err(RuleEditError::Internal)?;
-        let checked = effect.reapply_rolled_back(
-            scope,
-            &mut change,
-            || scope_file(ctl, scope),
-            |key| self.with_vault(|_, v| Ok(v.app_record(key)?)),
-        )?;
-        let prepared = ctl.prepare_decision(scope, revision.or(checked.as_deref()), change)?;
+        let prepared = ctl.prepare_decision(scope, revision, change)?;
         let mut published = None;
         let result = self.with_vault(|_, v| commit(v, scope, prepared, effect, &mut published));
         if let Some(engine) = published {
