@@ -615,7 +615,7 @@ pub(super) async fn resolve(
                 }) {
                     return Ok(());
                 }
-                crate::learning::transaction(v, || {
+                v.transaction(|| -> anyhow::Result<_> {
                     if let Some(ingress) = &ingress {
                         update_index(v, &ingress.source, &id, true)?;
                     }
@@ -709,7 +709,7 @@ pub(super) async fn forget(
             if mark.version != req.version {
                 return Ok(false);
             }
-            crate::learning::transaction(v, || {
+            v.transaction(|| -> anyhow::Result<_> {
                 if let Some(ingress) = &mark.ingress {
                     update_index(v, &ingress.source, &id, false)?;
                 }

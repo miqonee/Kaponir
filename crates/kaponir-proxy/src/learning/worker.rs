@@ -146,7 +146,7 @@ async fn run_job(st: Shared, mut job: Job, settings: Settings) {
     job.updated = now_ms();
     if st
         .with_vault(|_, v| {
-            transaction(v, || {
+            v.transaction(|| {
                 let previous = record::<Job>(v, &job.id)?;
                 if !previous.as_ref().is_some_and(|j| {
                     j.state == "running" && j.revision == job.revision && j.attempts == job.attempts

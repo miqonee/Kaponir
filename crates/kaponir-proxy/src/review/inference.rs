@@ -303,7 +303,7 @@ pub(super) async fn run_packets(
             }
         }
         st.with_vault(|_, v| {
-            learning::transaction(v, || {
+            v.transaction(|| {
                 anyhow::ensure!(
                     job["revision"] == *st.learning.revision_signal.borrow(),
                     "configuration_changed"

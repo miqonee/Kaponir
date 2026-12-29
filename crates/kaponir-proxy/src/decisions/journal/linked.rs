@@ -1,7 +1,7 @@
 //! Coverage and permission to undo are independent. If the last effective
 //! rule disappears, only reopen the finding. Never recreate the rule here.
 use super::*;
-use crate::{learning, rule_policy::coverage::Coverage};
+use crate::rule_policy::coverage::Coverage;
 use kaponir_core::rules::RuleAction;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -59,7 +59,7 @@ impl Link {
 
 fn linked_ids(v: &SqliteVault) -> Result<HashMap<i64, Link>> {
     if v.private_setting(INDEXED)?.is_none() {
-        learning::transaction(v, || {
+        v.transaction(|| -> Result<()> {
             // v1 only indexed borrowed rules. Old templates had no saved
             // decision at all. Read status metadata without opening excerpts.
             for (id, status, _) in v.journal_finding_versions()? {
@@ -122,7 +122,7 @@ impl Journal<'_> {
         }
         let effect = Effect::journal(&rows, "open").map_err(RuleEditError::Internal)?;
         self.vault(|v| {
-            learning::transaction(v, || {
+            v.transaction(|| {
                 if !effect.current(v)? {
                     return Err(super::super::stale().into());
                 }

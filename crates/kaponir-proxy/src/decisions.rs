@@ -246,7 +246,7 @@ impl Effect {
     }
 
     pub fn save(&self, v: &SqliteVault) -> Result<()> {
-        learning::transaction(v, || {
+        v.transaction(|| {
             ensure!(self.current(v)?, stale());
             self.apply(v)
         })
@@ -312,7 +312,7 @@ pub fn recover(v: &SqliteVault, revision: impl FnOnce(Scope) -> Result<String>) 
     if v.app_record(PENDING)?.is_none() {
         return Ok(());
     }
-    let notice = learning::transaction(v, || {
+    let notice = v.transaction(|| -> anyhow::Result<_> {
         let Some(bytes) = v.app_record(PENDING)? else {
             return Ok(None);
         };
@@ -367,14 +367,14 @@ pub fn commit(
         None
     } else {
         let bytes = serde_json::to_vec(&intent)?;
-        learning::transaction(v, || {
+        v.transaction(|| {
             ensure!(v.app_record(PENDING)?.is_none(), stale());
             v.put_app_record(PENDING, "rule-decision-pending", &bytes)?;
             Ok(())
         })?;
         Some(bytes)
     };
-    let result = learning::transaction(v, || {
+    let result = v.transaction(|| {
         if let Some(bytes) = &bytes {
             ensure!(v.app_record(PENDING)?.as_ref() == Some(bytes), stale());
             v.delete_app_record(PENDING)?;
@@ -389,7 +389,7 @@ pub fn commit(
         && let Some(bytes) = bytes
     {
         // A failed publish cannot be completed by replay. Only remove our own intent.
-        let _ = learning::transaction(v, || {
+        let _ = v.transaction(|| -> anyhow::Result<_> {
             if v.app_record(PENDING)?.as_ref() == Some(&bytes) {
                 v.delete_app_record(PENDING)?;
             }

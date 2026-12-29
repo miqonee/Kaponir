@@ -293,7 +293,7 @@ pub(super) async fn process(st: &Shared, job: &mut Job, s: &Settings) -> anyhow:
     )?;
     let _guard = st.rule_changes.lock().await;
     st.with_vault(|_, v| {
-        transaction(v, || {
+        v.transaction(|| {
             anyhow::ensure!(
                 *st.learning.revision_signal.borrow() == s.revision
                     && st.learning.snapshot().analysis.enabled,

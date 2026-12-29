@@ -882,7 +882,7 @@ async fn save_entries(
                 && e.state == "pending"
                 && e.kind != "SECRET"
             {
-                transaction(v, || {
+                v.transaction(|| {
                     store_entry(v, &e)?;
                     v.queue_finding_review(&format!("learning:{}", e.id))?;
                     Ok(())

@@ -970,7 +970,7 @@ fn cleanup(st: &Shared) {
 }
 pub(crate) fn start(st: &Shared) {
     let _ = st.with_vault(|_, v| {
-        learning::transaction(v, || {
+        v.transaction(|| {
             if v.private_setting("workspace:discovery-migrated")?.is_none() {
                 learning::retain_findings(v, &crate::discovery::load(v)?.report(), false)?;
                 v.set_private_setting("workspace:discovery-migrated", b"1")?;

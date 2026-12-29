@@ -121,7 +121,7 @@ async fn next_job(st: &Shared) -> anyhow::Result<Option<(Value, Vec<Target>)>> {
     let _rules = st.rule_changes.lock().await;
     let targets = targets(st, &keys, false)?;
     st.with_vault(|_, v| {
-        learning::transaction(v, || {
+        v.transaction(|| {
             let job = if targets.is_empty() {
                 None
             } else {

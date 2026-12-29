@@ -1317,7 +1317,7 @@ pub(crate) async fn protect(
         let id = span.id;
         let output = tokio::task::spawn_blocking(move || {
             st.with_vault(|_, v| {
-                crate::learning::transaction(v, || {
+                v.transaction(|| {
                     let mut output = processed;
                     for item in output.iter_mut().flat_map(|item| &mut item.pages) {
                         use kaponir_core::Vault as _;

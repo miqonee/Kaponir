@@ -591,6 +591,22 @@ impl SqliteVault {
         .transpose()
     }
 
+    /// One immediate write transaction. The guard rolls back on early return,
+    /// commit failure or unwind. Preserve the caller's typed application errors.
+    pub fn transaction<T, E: From<VaultError>>(
+        &self,
+        write: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(db)?;
+        let result = write()?;
+        tx.commit().map_err(db)?;
+        Ok(result)
+    }
+
     pub fn begin(&self) -> Result<(), VaultError> {
         self.conn.execute_batch("BEGIN IMMEDIATE").map_err(db)
     }
@@ -1471,6 +1487,27 @@ mod tests {
         assert_eq!(visible["a"], "Новое название");
         vault.purge_sessions(0).unwrap();
         assert!(vault.session_titles(&["a", "b"]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn immediate_transaction_commits_or_rolls_back_every_record() {
+        let v = SqliteVault::open_in_memory(&[5; 32]).unwrap();
+        let change = |value: &[u8], fail: bool| -> Result<(), VaultError> {
+            v.transaction(|| {
+                v.put_app_record("test", "txn", value)?;
+                v.set_private_setting("txn", value)?;
+                if fail {
+                    return Err(VaultError::Other("stop".into()));
+                }
+                Ok(())
+            })
+        };
+        change(b"before", false).unwrap();
+        assert!(change(b"discard", true).is_err());
+        assert_eq!(v.private_setting("txn").unwrap().unwrap(), b"before");
+        assert_eq!(v.app_record("test").unwrap().unwrap(), b"before");
+        change(b"after", false).unwrap();
+        assert_eq!(v.app_record("test").unwrap().unwrap(), b"after");
     }
 
     #[test]

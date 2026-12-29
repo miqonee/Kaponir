@@ -706,25 +706,6 @@ fn store_entry(v: &SqliteVault, e: &Entry) -> anyhow::Result<()> {
     }
     Ok(())
 }
-pub(crate) fn transaction<T>(
-    v: &SqliteVault,
-    f: impl FnOnce() -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
-    v.begin()?;
-    match f() {
-        Ok(value) => {
-            if let Err(error) = v.commit() {
-                let _ = v.rollback();
-                return Err(error.into());
-            }
-            Ok(value)
-        }
-        Err(error) => {
-            let _ = v.rollback();
-            Err(error)
-        }
-    }
-}
 fn job_entry_count(v: &SqliteVault, id: &str) -> anyhow::Result<usize> {
     Ok(job_entries(v, id)?.len())
 }

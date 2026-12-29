@@ -151,7 +151,7 @@ async fn submit(
         "total":targets.len(),"skipped":skipped,"processed":0,"completed":0,"failed":0,"manual":0,"active":0,"signature":signature,"error":""});
     let started = st
         .with_vault(|_, v| {
-            learning::transaction(v, || {
+            v.transaction(|| {
                 if v.app_record(&record_id)?.is_some() {
                     return Ok(false);
                 }

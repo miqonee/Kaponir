@@ -1,7 +1,6 @@
 //! Local examples and reversible collection receipts. Raw excerpts stay in the encrypted vault.
 use crate::{
     Shared,
-    learning::transaction,
     review::Selection,
     server::{ApiError, authorized, error, internal},
     traffic::now_ms,
@@ -396,7 +395,7 @@ pub fn initialize(
     deployment: Option<bool>,
     startup: bool,
 ) -> anyhow::Result<()> {
-    transaction(v, || {
+    v.transaction(|| {
         let previous = v
             .private_setting(MODULE)?
             .map(|b| serde_json::from_slice::<Module>(&b))
@@ -444,7 +443,7 @@ pub fn status(v: &SqliteVault) -> anyhow::Result<Status> {
 }
 
 pub fn set_enabled(v: &SqliteVault, enabled: bool) -> anyhow::Result<Status> {
-    transaction(v, || {
+    v.transaction(|| {
         let mut module = module(v)?;
         anyhow::ensure!(
             module.deployment.is_none_or(|forced| forced == enabled),
@@ -471,7 +470,7 @@ fn while_enabled<T>(
     v: &SqliteVault,
     action: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    transaction(v, || {
+    v.transaction(|| {
         anyhow::ensure!(enabled(v)?, "dataset_disabled");
         action()
     })
@@ -483,7 +482,7 @@ pub(crate) fn record_review(
     collect: impl FnOnce(&SqliteVault) -> anyhow::Result<Value>,
 ) {
     let captured = st.with_vault(|_, v| {
-        transaction(v, || {
+        v.transaction(|| {
             if enabled(v)? {
                 Ok(Some(collect(v)?))
             } else {

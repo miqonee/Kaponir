@@ -145,7 +145,7 @@ pub(super) fn apply_entry(st: &State, e: &mut Entry, automatic: bool) -> anyhow:
     e.reason.clear();
     e.updated = now_ms();
     st.with_vault(|_, v| {
-        transaction(v, || {
+        v.transaction(|| {
             store_entry(v, e)?;
             if newly_applied {
                 count_applied_rule(v)?;
@@ -263,7 +263,7 @@ pub(super) fn reconcile_entry(st: &State, e: &mut Entry) -> anyhow::Result<()> {
     }
     e.updated = now_ms();
     st.with_vault(|_, v| {
-        transaction(v, || {
+        v.transaction(|| {
             let saved =
                 record::<Entry>(v, &e.id)?.ok_or_else(|| anyhow::anyhow!("entry_not_found"))?;
             if saved.state != previous || saved.updated != updated || saved.rule_id != e.rule_id {
@@ -325,7 +325,7 @@ pub(crate) fn change_entry(
 ) -> Result<Json<Value>, ApiError> {
     if action == "retry" {
         st.with_vault(|_, v| {
-            transaction(v, || {
+            v.transaction(|| {
                 let mut job =
                     record::<Job>(v, id)?.ok_or_else(|| anyhow::anyhow!("job_not_found"))?;
                 anyhow::ensure!(
@@ -437,7 +437,7 @@ pub(crate) fn change_entry(
                 entry.state = if active { "rolling_back" } else { "rejected" }.into();
                 entry.updated = now_ms();
                 st.with_vault(|_, v| {
-                    transaction(v, || {
+                    v.transaction(|| {
                         put(
                             v,
                             &block_id(&entry.value),

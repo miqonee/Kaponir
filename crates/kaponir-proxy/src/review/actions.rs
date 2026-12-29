@@ -60,7 +60,7 @@ async fn apply(
         let created =
             serde_json::to_vec(&json!({"created":now_ms()})).map_err(|e| internal(e.into()))?;
         st.with_vault(|_, v| {
-            learning::transaction(v, || {
+            v.transaction(|| {
                 let defer = |row: &Value| -> anyhow::Result<()> {
                     if needs_decision(row) {
                         v.put_app_record(
@@ -253,7 +253,7 @@ fn close_group(st: &Shared, item: &Value, keys: &[String]) -> ResultJson {
     let revision = st.learning.snapshot().revision;
     let closed = st
         .with_vault(|_, v| {
-            learning::transaction(v, || {
+            v.transaction(|| {
                 let mut current = raw_finding(v, origin, id)?
                     .ok_or_else(|| anyhow::anyhow!("entry_not_found"))?;
                 project_for_listing(v, &mut current, &rules, revision)?;

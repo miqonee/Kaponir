@@ -851,7 +851,7 @@ fn failed_completion_transaction_keeps_source_and_counters() {
     let v = vault();
     let original = job(1, "turn");
     store_job(&v, &original).unwrap();
-    let result: anyhow::Result<()> = transaction(&v, || {
+    let result: anyhow::Result<()> = v.transaction(|| {
         let mut done = original.clone();
         done.source.clear();
         done.state = "succeeded".into();

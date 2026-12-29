@@ -296,7 +296,7 @@ impl State {
             }
             if !legacy.is_empty() {
                 state.with_vault(|_, v| {
-                    crate::learning::transaction(v, || {
+                    v.transaction(|| -> anyhow::Result<_> {
                         for (id, created, bytes) in legacy {
                             v.save_traffic_event(id, created, &bytes, 0)?;
                         }
@@ -384,7 +384,7 @@ impl State {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let v = &inner.vault;
-        crate::learning::transaction(v, || {
+        v.transaction(|| -> anyhow::Result<_> {
             v.forget_session_values(|k| ids.contains(&memory_id(&k.kind, &k.text)))?;
             let mut ignored: Vec<(String, String)> = v
                 .private_setting(MEMORY_AUDIT_SETTING)?
