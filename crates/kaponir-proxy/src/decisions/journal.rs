@@ -50,6 +50,12 @@ impl Decision<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CoveragePolicy {
+    Explicit,
+    Occurrence,
+}
+
 pub struct Outcome {
     /// Includes acknowledged retries, as required by the journal API.
     pub closed: usize,
@@ -132,26 +138,41 @@ impl<'a> Journal<'a> {
         shape: Option<&str>,
         of_kind: Option<&str>,
     ) -> EditResult<Vec<JournalRow>> {
-        let ids: HashSet<_> = ids.iter().copied().collect();
-        let mut rows = self.vault(|v| Ok(v.journal(None, usize::MAX >> 1)?))?;
-        rows.retain(|row| {
-            ids.contains(&row.id)
-                || (row.status == "open"
-                    && shape == Some(&row.shape)
-                    && of_kind.is_none_or(|k| k == row.kind))
-        });
-        Ok(rows)
+        let mut seen = HashSet::new();
+        let unique: Vec<_> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+        self.vault(|v| {
+            let mut rows = v.journal_rows_by_id(&unique)?;
+            if let Some(shape) = shape {
+                rows.extend(
+                    v.open_journal_by_shape(shape, of_kind)?
+                        .into_iter()
+                        .filter(|r| !seen.contains(&r.id)),
+                );
+            }
+            rows.sort_by_key(|r| std::cmp::Reverse((r.count, r.last_seen)));
+            Ok(rows)
+        })
     }
 
     pub fn decide(&self, rows: Vec<JournalRow>, decision: Decision<'_>) -> EditResult<Outcome> {
-        self.apply(rows, decision, false)
+        self.apply(rows, decision, false, CoveragePolicy::Explicit)
     }
 
-    pub(crate) fn apply(
+    pub(crate) fn review(
+        &self,
+        row: JournalRow,
+        decision: Decision<'_>,
+        automatic: bool,
+    ) -> EditResult<Outcome> {
+        self.apply(vec![row], decision, automatic, CoveragePolicy::Occurrence)
+    }
+
+    fn apply(
         &self,
         mut rows: Vec<JournalRow>,
         decision: Decision<'_>,
         automatic: bool,
+        policy: CoveragePolicy,
     ) -> EditResult<Outcome> {
         let closed = rows.len();
         let status = decision.status();
@@ -163,7 +184,9 @@ impl<'a> Journal<'a> {
                 }
                 false
             }
-            Action::Mask | Action::Keep => self.apply_rules(&mut rows, decision, automatic)?,
+            Action::Mask | Action::Keep => {
+                self.apply_rules(&mut rows, decision, automatic, policy)?
+            }
         };
         Ok(Outcome {
             closed,

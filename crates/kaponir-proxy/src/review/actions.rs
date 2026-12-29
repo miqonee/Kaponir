@@ -414,9 +414,11 @@ pub(crate) fn journal_error(err: crate::RuleEditError) -> ApiError {
         && let Some(coverage) = source.downcast_ref::<CoverageError>()
     {
         return match coverage {
-            CoverageError::Unmatched(item) => unmatched_rule_error(item),
+            CoverageError::Unmatched {rule, occurrence} => bad("rule_misses_occurrence").with_details(json!({
+                "rule":rule, "finding":{"value":occurrence.value, "context":occurrence.context, "context_span":occurrence.context_span}
+            })),
             CoverageError::Conflict { rule, requested } => {
-                bad("rule_action_conflict").with_details(action_conflict_details(rule, requested))
+                bad("rule_action_conflict").with_details(action_conflict_details(&json!(rule), match requested { kaponir_core::rules::RuleAction::Mask=>"mask", kaponir_core::rules::RuleAction::Keep=>"keep" }))
             }
         };
     }
@@ -451,12 +453,26 @@ pub(super) fn apply_effect(
         "dismiss" => Some(Action::Dismiss),
         _ => None,
     };
-    if let Some(action) = journal_action
-        && action.check_coverage(item).map_err(journal_error)?
-    {
-        return Ok(Json(
+    let covered = || {
+        Json(
             json!({"ok":true,"state":"covered","already_covered":true,"rule":item["document_rule"]}),
-        ));
+        )
+    };
+    if matches!(action, "mask" | "keep") {
+        if !item["unmatched_rule"].is_null() {
+            return Err(unmatched_rule_error(item));
+        }
+        let rule = &item["document_rule"];
+        if !rule.is_null() {
+            if rule["action"] != action {
+                return Err(
+                    bad("rule_action_conflict").with_details(action_conflict_details(rule, action))
+                );
+            }
+            if origin == "learning" || item["status"] != "open" {
+                return Ok(covered());
+            }
+        }
     }
     if origin == "learning"
         && action == "mask"
@@ -527,8 +543,8 @@ pub(super) fn apply_effect(
                 return Err(bad("type_format_conflict"));
             }
             let result = journal
-                .apply(
-                    vec![row],
+                .review(
+                    row,
                     Decision {
                         action,
                         kind: Some(kind),
@@ -537,6 +553,9 @@ pub(super) fn apply_effect(
                     automatic,
                 )
                 .map_err(journal_error)?;
+            if result.already_covered && !item["document_rule"].is_null() {
+                return Ok(covered());
+            }
             (result.status, result.already_covered)
         }
     };

@@ -76,6 +76,19 @@ fn valid_kind(kind: &str) -> bool {
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
 }
 impl RuleRef {
+    fn matched(rule: &super::coverage::RuleMatch) -> Option<Self> {
+        let id = rule.id.as_ref()?;
+        (!id.is_empty() && id.len() <= 128 && valid_kind(&rule.kind)).then(|| Self {
+            id: id.clone(),
+            kind: rule.kind.clone(),
+            scope: rule.scope,
+            action: match rule.action {
+                kaponir_core::rules::RuleAction::Mask => Action::Mask,
+                kaponir_core::rules::RuleAction::Keep => Action::Keep,
+            },
+        })
+    }
+
     fn read(rule: &Value) -> Option<Self> {
         let saved: Self = serde_json::from_value(rule.clone()).ok()?;
         (!saved.id.is_empty() && saved.id.len() <= 128 && valid_kind(&saved.kind)).then_some(saved)
@@ -127,7 +140,11 @@ impl<'a> Excerpt<'a> {
         ])
     }
 
-    fn covering<'r>(&self, rules: &'r ActiveRules, protected: bool) -> Option<&'r Value> {
+    fn covering<'r>(
+        &self,
+        rules: &'r ActiveRules,
+        protected: bool,
+    ) -> Option<&'r super::coverage::RuleMatch> {
         rules.covering_finding(self.value, self.text, Some(self.span), protected, self.kind)
     }
 }
@@ -496,7 +513,7 @@ pub(super) async fn resolve(
     let active = ActiveRules::new(sets.clone()).map_err(internal)?;
     if piece
         .covering(&active, protectable(&item))
-        .and_then(RuleRef::read)
+        .and_then(RuleRef::matched)
         != Some(winner.clone())
     {
         return Err(error(StatusCode::CONFLICT, "review_stale"));
@@ -540,7 +557,7 @@ pub(super) async fn resolve(
             .map_err(internal)?;
         let planned = piece
             .covering(&proposed, protectable(&item))
-            .and_then(RuleRef::read);
+            .and_then(RuleRef::matched);
         if planned.is_none_or(|r| {
             r.id != rule_id || r.scope != req.attempt.scope || r.action != Action::Mask
         }) {
@@ -556,7 +573,7 @@ pub(super) async fn resolve(
                 super::active_rules(&st).map_err(internal)?.as_ref(),
                 protectable(&item),
             )
-            .and_then(RuleRef::read)
+            .and_then(RuleRef::matched)
             .filter(|r| r.id == rule_id && r.scope == req.attempt.scope && r.action == Action::Mask)
             .ok_or_else(|| error(StatusCode::INTERNAL_SERVER_ERROR, "review_mask_unconfirmed"))?;
         created_rule = true;

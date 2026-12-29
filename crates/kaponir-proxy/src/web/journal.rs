@@ -63,8 +63,12 @@ async fn decide(
     let rows = journal
         .select(&req.ids, req.shape.as_deref(), req.of_kind.as_deref())
         .map_err(rule_edit_error)?;
+    // Keep partial success for the API, but account for every explicit ID.
+    let mut seen: std::collections::HashSet<_> = rows.iter().map(|r| r.id).collect();
+    let missing: Vec<_> = req.ids.into_iter().filter(|id| seen.insert(*id)).collect();
     if rows.is_empty() {
-        return Err(error(StatusCode::NOT_FOUND, "no matching journal entries"));
+        return Err(error(StatusCode::NOT_FOUND, "no matching journal entries")
+            .with_details(json!({"missing_ids":missing})));
     }
     let result = journal
         .decide(
@@ -79,7 +83,14 @@ async fn decide(
     if req.action != Action::Dismiss && !result.changed.is_empty() {
         st.train_after_rules();
     }
-    Ok(Json(json!({"closed":result.closed,"status":result.status})).into_response())
+    let mut response = json!({"closed":result.closed,"status":result.status});
+    if !missing.is_empty() {
+        response["missing_ids"] = json!(missing);
+    }
+    if result.already_covered {
+        response["already_covered"] = json!(true);
+    }
+    Ok(Json(response).into_response())
 }
 
 #[derive(Deserialize, Default)]

@@ -2,8 +2,11 @@
 //! gets an ownership record. Reusing an existing rule cannot grant rollback.
 use super::*;
 use crate::{
-    decisions::{digest, pending_rules},
-    review::{self, coverage::ActiveRules},
+    decisions::{LiteralOwner, digest, stale},
+    review::{
+        self,
+        coverage::{ActiveRules, Coverage, RuleMatch},
+    },
     traffic::now_ms,
 };
 use kaponir_core::rules::MatchType;
@@ -12,49 +15,108 @@ use std::collections::HashMap;
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CoverageError {
     #[error("rule_misses_occurrence")]
-    Unmatched(Value),
+    Unmatched {
+        rule: Box<RuleMatch>,
+        occurrence: Box<JournalRow>,
+    },
     #[error("rule_action_conflict")]
     Conflict {
-        rule: Value,
-        requested: &'static str,
+        rule: Box<RuleMatch>,
+        requested: RuleAction,
     },
 }
 
-impl Action {
-    /// UI rows are already projected. Standalone and journal requests project
-    /// the stored occurrence against the same rule matcher before writing.
-    pub(crate) fn check_coverage(self, item: &Value) -> EditResult<bool> {
-        let requested = match self {
-            Self::Dismiss => return Ok(false),
-            Self::Keep => "keep",
-            Self::Mask => "mask",
-        };
-        if !item["unmatched_rule"].is_null() {
-            return Err(RuleEditError::Edit(
-                CoverageError::Unmatched(item.clone()).into(),
-            ));
+fn check_coverage(
+    active: &ActiveRules,
+    row: &JournalRow,
+    requested: RuleAction,
+) -> EditResult<bool> {
+    let error = match active.detector(row) {
+        Coverage::None | Coverage::Published(_) => return Ok(false),
+        Coverage::Structural => return Err(invalid("review_stale")),
+        Coverage::Unmatched(rule) => CoverageError::Unmatched {
+            rule: Box::new(rule.clone()),
+            occurrence: Box::new(row.clone()),
+        },
+        Coverage::Matched(rule) if rule.action == requested => return Ok(true),
+        Coverage::Matched(rule) => CoverageError::Conflict {
+            rule: Box::new(rule.clone()),
+            requested,
+        },
+    };
+    Err(RuleEditError::Edit(error.into()))
+}
+
+/// Only defaults that a journal decision itself can emit are interchangeable.
+/// The index is built from the requested scope only. IDs and notes are audit data.
+#[derive(PartialEq, Eq, Hash)]
+struct LiteralKey {
+    value: String,
+    kind: String,
+    email: bool,
+    keep: bool,
+}
+
+impl LiteralKey {
+    fn new(rule: &Rule) -> Option<Self> {
+        if rule.disabled
+            || rule.case_sensitive
+            || rule.enforced
+            || rule.strategy.is_some()
+            || rule.form.is_some()
+            || rule.regex.is_some()
+            || rule.template.is_some()
+            || rule
+                .category
+                .is_some_and(|c| c != kaponir_core::kinds::category(&rule.kind))
+        {
+            return None;
         }
-        if !item["structure"].is_null() {
-            return Err(invalid("review_stale"));
-        }
-        let rule = &item["document_rule"];
-        if rule.is_null() {
-            return Ok(false);
-        }
-        if rule["action"] != requested {
-            return Err(RuleEditError::Edit(
-                CoverageError::Conflict {
-                    rule: rule.clone(),
-                    requested,
-                }
-                .into(),
-            ));
-        }
-        Ok(true)
+        Some(Self {
+            value: rule.value.as_deref()?.to_lowercase(),
+            kind: rule.kind.to_ascii_uppercase(),
+            email: rule.match_type == MatchType::Email,
+            keep: rule.action == RuleAction::Keep,
+        })
     }
 }
 
 impl Decision<'_> {
+    /// Repeating a closed decision still requires the corresponding active
+    /// rule in this scope. Check closed members before writing any open ones.
+    fn pending(
+        self,
+        rows: &mut Vec<JournalRow>,
+        file: &kaponir_core::rules::RuleFile,
+        literals: &HashSet<LiteralKey>,
+    ) -> EditResult<()> {
+        let status = self.status();
+        if rows.iter().any(|r| r.status == status) {
+            let domains: HashSet<_> = file
+                .corp
+                .domains
+                .iter()
+                .map(String::as_str)
+                .chain(file.rules.iter().filter_map(|r| r.domain_host()))
+                .map(|host| host.trim_matches('.').to_ascii_lowercase())
+                .collect();
+            for row in rows.iter().filter(|r| r.status == status) {
+                let found = if self.is_domain(row) {
+                    row.domain_target()
+                        .is_some_and(|host| domains.contains(&host.to_ascii_lowercase()))
+                } else {
+                    let kind = self.kind.unwrap_or(&row.kind).to_ascii_uppercase();
+                    LiteralKey::new(&self.literal(row, &kind))
+                        .is_some_and(|key| literals.contains(&key))
+                };
+                if !found {
+                    return Err(stale());
+                }
+            }
+        }
+        only_open(rows, status)
+    }
+
     fn checked_kind(self, row: &JournalRow) -> EditResult<String> {
         let kind = self.kind.unwrap_or(&row.kind).to_ascii_uppercase();
         if (self.action == Action::Mask || self.kind.is_some())
@@ -97,23 +159,38 @@ impl Journal<'_> {
         existing: &HashMap<&str, &Rule>,
     ) -> EditResult<String> {
         let edited = || RuleEditError::Conflict(anyhow!("rule_was_edited"));
-        let saved = self.saved(row.id)?.ok_or_else(edited)?;
-        let id = saved["rule_id"].as_str().ok_or_else(edited)?;
-        let previous = existing.get(id).ok_or_else(edited)?;
-        let mut expected = saved["rule"].clone();
-        if saved["scope"] != json!(scope)
-            || !expected.is_object()
-            || !previous.disabled
+        let current = self
+            .saved(row.id)?
+            .as_ref()
+            .map(LiteralOwner::from_decision)
+            .transpose()
+            .map_err(RuleEditError::Internal)?
+            .flatten()
+            .filter(|(s, _)| *s == scope);
+        let owner = match current {
+            Some((_, owner)) => owner,
+            None => self
+                .vault(|v| {
+                    v.app_record(&LiteralOwner::key(row.id, scope))?
+                        .map(|bytes| {
+                            serde_json::from_slice::<LiteralOwner>(&bytes).map_err(Into::into)
+                        })
+                        .transpose()
+                })?
+                .ok_or_else(edited)?,
+        };
+        let previous = existing.get(owner.rule_id.as_str()).ok_or_else(edited)?;
+        if !previous.disabled
             || previous.value.as_deref() != Some(&row.value)
+            || digest(previous).map_err(RuleEditError::Internal)? != owner.disabled_digest
         {
             return Err(edited());
         }
-        expected["disabled"] = json!(true);
-        if json!(previous) != expected {
-            return Err(edited());
-        }
-        let suffix = digest(&saved).map_err(RuleEditError::Internal)?;
-        Ok(format!("review-{}-{}", row.id, &suffix[..32]))
+        Ok(format!(
+            "review-{}-{}",
+            row.id,
+            &owner.disabled_digest[..32]
+        ))
     }
 
     fn coverage(&self, sets: &[RuleSet], rows: &[JournalRow]) -> EditResult<Option<ActiveRules>> {
@@ -138,6 +215,7 @@ impl Journal<'_> {
         rows: &mut Vec<JournalRow>,
         decision: Decision<'_>,
         automatic: bool,
+        policy: CoveragePolicy,
     ) -> EditResult<bool> {
         let scope = decision.scope;
         let action = if decision.action == Action::Mask {
@@ -154,9 +232,9 @@ impl Journal<'_> {
         let mut sets = self.control()?.rules().map_err(RuleEditError::Internal)?;
         let index = sets.iter().position(|s| s.scope == scope);
         let empty = kaponir_core::rules::RuleFile::default();
-        pending_rules(rows, action, decision.kind, || {
-            Ok(index.map(|i| &sets[i].file).unwrap_or(&empty))
-        })?;
+        let current = index.map(|i| &sets[i].file).unwrap_or(&empty);
+        let literals: HashSet<_> = current.rules.iter().filter_map(LiteralKey::new).collect();
+        decision.pending(rows, current, &literals)?;
         if rows.is_empty() {
             return Ok(true);
         }
@@ -174,6 +252,20 @@ impl Journal<'_> {
             .filter(|r| !r.id.is_empty())
             .map(|r| (r.id.as_str(), r))
             .collect();
+        // If another scope already owned the base ID, even the first rule
+        // here has a suffix. Verify those disabled rules on return as well.
+        let rolled_back: HashSet<i64> = file
+            .rules
+            .iter()
+            .filter(|r| r.disabled)
+            .filter_map(|r| {
+                r.id.strip_prefix("review-")?
+                    .split('-')
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .collect();
         let mut additions = Vec::new();
         let mut updates = Vec::with_capacity(rows.len());
         let mut seen = HashSet::new();
@@ -181,13 +273,22 @@ impl Journal<'_> {
         for row in rows.iter() {
             let update = Update::new(row, decision.status()).map_err(RuleEditError::Internal)?;
             let kind = decision.checked_kind(row)?;
-            let covered = if let Some(active) = &coverage {
-                let mut item = review::detector_item(row).map_err(RuleEditError::Internal)?;
-                active.project(&mut item);
-                decision.action.check_coverage(&item)?
-            } else {
-                false
-            };
+            let covered = coverage
+                .as_ref()
+                .map(|active| check_coverage(active, row, action))
+                .transpose()?
+                .unwrap_or(false);
+            // A review confirms one occurrence. A broader existing rule can
+            // cover it without being equivalent to an explicit scoped edit.
+            if covered
+                && matches!(policy, CoveragePolicy::Occurrence)
+                && (decision.is_domain(row)
+                    || !LiteralKey::new(&decision.literal(row, &kind))
+                        .is_some_and(|key| literals.contains(&key)))
+            {
+                debug_assert_eq!(rows.len(), 1);
+                return Ok(true);
+            }
             if decision.is_domain(row) {
                 let domain = row
                     .domain_target()
@@ -220,7 +321,7 @@ impl Journal<'_> {
                 continue;
             }
             let mut rule = decision.literal(row, &kind);
-            if existing.get(rule.id.as_str()).is_some_and(|r| r.disabled) {
+            if rolled_back.contains(&row.id) {
                 rule.id = self.replacement_id(row, scope, &existing)?;
             }
             if let Some(old) = existing.get(rule.id.as_str()) {
@@ -230,6 +331,16 @@ impl Journal<'_> {
                     continue;
                 }
                 return Err(RuleEditError::Conflict(anyhow!("rule_was_edited")));
+            }
+            if LiteralKey::new(&rule).is_some_and(|key| literals.contains(&key)) {
+                // Acknowledgement replaces any stale rollback pointer.
+                updates.push(update.reviewed(
+                    json!({
+                        "action":action,"kind":kind,"scope":scope,"rule_id":null,"created":now_ms()
+                    }),
+                    automatic,
+                ));
+                continue;
             }
             if other_ids.contains(rule.id.as_str()) {
                 rule.id = format!(
@@ -265,5 +376,81 @@ impl Journal<'_> {
         };
         self.publish(scope, &revision, change, effect)?;
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaponir_core::{Category, TokenForm, score::Strategy};
+
+    #[test]
+    fn only_rules_with_equivalent_matching_and_effect_are_reusable() {
+        let rule = Rule {
+            value: Some("BirchFixture".into()),
+            kind: "PROJ".into(),
+            ..Rule::default()
+        };
+        let original = LiteralKey::new(&rule).unwrap();
+        let same = Rule {
+            id: "manual".into(),
+            note: "confirmed".into(),
+            category: Some(Category::Infra),
+            value: Some("birchfixture".into()),
+            ..rule.clone()
+        };
+        assert!(LiteralKey::new(&same) == Some(original));
+        for other in [
+            Rule {
+                action: RuleAction::Keep,
+                ..rule.clone()
+            },
+            Rule {
+                kind: "SVC".into(),
+                ..rule.clone()
+            },
+            Rule {
+                value: Some("PineFixture".into()),
+                ..rule.clone()
+            },
+            Rule {
+                category: Some(Category::Credential),
+                ..rule.clone()
+            },
+            Rule {
+                match_type: MatchType::Email,
+                ..rule.clone()
+            },
+            Rule {
+                enforced: true,
+                ..rule.clone()
+            },
+            Rule {
+                case_sensitive: true,
+                ..rule.clone()
+            },
+            Rule {
+                disabled: true,
+                ..rule.clone()
+            },
+            Rule {
+                strategy: Some(Strategy::Variable),
+                ..rule.clone()
+            },
+            Rule {
+                form: Some(TokenForm::Dns),
+                ..rule.clone()
+            },
+            Rule {
+                value: None,
+                regex: Some("Birch.*".into()),
+                ..rule.clone()
+            },
+        ] {
+            assert!(
+                LiteralKey::new(&other) != LiteralKey::new(&rule),
+                "{other:?}"
+            );
+        }
     }
 }

@@ -73,7 +73,7 @@ pub(super) fn apply_entry(st: &State, e: &mut Entry, automatic: bool) -> anyhow:
         )
     {
         // The other rule owns the decision. Never give this occurrence permission to undo it.
-        if rule["action"] == "mask" {
+        if rule.action == RuleAction::Mask {
             e.state = "pending".into();
             e.reason.clear();
         } else {
@@ -371,7 +371,7 @@ pub(crate) fn change_entry(
                     entry.kind == "SECRET",
                     &entry.kind,
                 ) {
-                    if rule["action"] != "mask" {
+                    if rule.action != RuleAction::Mask {
                         return Err(bad(anyhow::anyhow!("rule_action_conflict")));
                     }
                     return Ok(Json(

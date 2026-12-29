@@ -1,19 +1,73 @@
 //! Resolve a saved finding against the same literal, template and regex matcher as the proxy.
 use crate::RuleSet;
-use kaponir_core::rules::PublicPack;
 use kaponir_core::{
     AnalyzeCtx, Candidate, Engine, Input, Lexicon, Origin, Polarity, Recognizer, rules::ScopedRules,
 };
+use kaponir_core::{
+    Scope,
+    rules::{MatchType, PublicPack, RuleAction},
+};
 use kaponir_recognizers::RulesRecognizer;
+use kaponir_vault::JournalRow;
+use serde::Serialize;
 use serde_json::{Value, json};
+
+/// An effective rule and its address. Serialize the existing descriptor only at
+/// the presentation boundary. Decisions depend on the typed action and scope.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct RuleMatch {
+    pub id: Option<String>,
+    pub scope: Scope,
+    pub action: RuleAction,
+    pub kind: String,
+    value: Option<String>,
+    #[serde(flatten)]
+    source: Source,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+enum Source {
+    Domain {
+        domain: String,
+    },
+    Pattern {
+        index: usize,
+        match_type: MatchType,
+        literal: bool,
+        path_prefix: Option<String>,
+    },
+}
+
+impl RuleMatch {
+    fn path_prefix(&self) -> Option<&str> {
+        match &self.source {
+            Source::Pattern { path_prefix, .. } => path_prefix.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) enum Coverage<'a> {
+    None,
+    Matched(&'a RuleMatch),
+    Unmatched(&'a RuleMatch),
+    Published(PublicPack),
+    Structural,
+}
+
+enum Structure {
+    Tokenized,
+    Component(std::ops::Range<usize>),
+}
 
 pub(crate) struct ActiveRules {
     codec: kaponir_core::TokenCodec,
     effect_dist_paths: bool,
     public_files: std::collections::HashMap<&'static str, PublicPack>,
-    domains: std::collections::HashMap<String, Value>,
+    domains: std::collections::HashMap<String, RuleMatch>,
     matcher: RulesRecognizer,
-    rules: Vec<Value>,
+    rules: Vec<RuleMatch>,
 }
 
 fn matching_text<'a>(
@@ -71,10 +125,16 @@ impl ActiveRules {
         for set in sets {
             for name in &set.file.corp.domains {
                 let domain = name.trim_matches('.').to_ascii_lowercase();
-                domains.entry(domain.clone()).or_insert_with(|| json!({
-                    "domain":name, "value":name, "kind":"DOM", "action":"mask", "scope":set.scope,
-                    "id":set.file.corp.domain_rule_ids.get(&domain)
-                }));
+                domains.entry(domain.clone()).or_insert_with(|| RuleMatch {
+                    id: set.file.corp.domain_rule_ids.get(&domain).cloned(),
+                    value: Some(name.clone()),
+                    kind: "DOM".into(),
+                    action: RuleAction::Mask,
+                    scope: set.scope,
+                    source: Source::Domain {
+                        domain: name.clone(),
+                    },
+                });
             }
             for (index, rule) in set
                 .file
@@ -83,12 +143,19 @@ impl ActiveRules {
                 .enumerate()
                 .filter(|(_, r)| !r.disabled)
             {
-                let descriptor = json!({
-                    "id": rule.id, "scope": set.scope, "index": index,
-                    "action": rule.action, "kind": rule.kind, "match_type": rule.match_type,
-                    "literal": rule.value.is_some() && rule.match_type==kaponir_core::rules::MatchType::Literal,
-                    "path_prefix": rule.directory_prefix(set.scope), "value": rule.value
-                });
+                let descriptor = RuleMatch {
+                    id: Some(rule.id.clone()),
+                    scope: set.scope,
+                    action: rule.action,
+                    kind: rule.kind.clone(),
+                    value: rule.value.clone(),
+                    source: Source::Pattern {
+                        index,
+                        match_type: rule.match_type,
+                        literal: rule.value.is_some() && rule.match_type == MatchType::Literal,
+                        path_prefix: rule.directory_prefix(set.scope).map(str::to_owned),
+                    },
+                };
                 if let Some(host) = rule.domain_host() {
                     domains
                         .entry(host.to_ascii_lowercase())
@@ -117,11 +184,11 @@ impl ActiveRules {
         context: &str,
         span: Option<[usize; 2]>,
         protected: bool,
-    ) -> Option<&Value> {
+    ) -> Option<&RuleMatch> {
         self.covering_finding(value, context, span, protected, "")
     }
 
-    fn rule_for(&self, candidate: &Candidate) -> Option<&Value> {
+    fn rule_for(&self, candidate: &Candidate) -> Option<&RuleMatch> {
         match &candidate.origin {
             Origin::Rule { id, .. } => self.rules.get(id.parse::<usize>().ok()?),
             _ => None,
@@ -147,7 +214,8 @@ impl ActiveRules {
         candidates.retain(|c| {
             (has_excerpt
                 || self.rule_for(c).is_some_and(|r| {
-                    r["literal"] == true || (kind == "PATH" && r["path_prefix"].is_string())
+                    matches!(r.source, Source::Pattern { literal: true, .. })
+                        || (kind == "PATH" && r.path_prefix().is_some())
                 }))
                 && (c.polarity != Polarity::Keep || !protected || c.origin.is_enforced())
         });
@@ -161,7 +229,7 @@ impl ActiveRules {
         span: Option<[usize; 2]>,
         protected: bool,
         kind: &str,
-    ) -> Option<&Value> {
+    ) -> Option<&RuleMatch> {
         self.covering_pattern(value, context, span, protected, kind)
             .or_else(|| {
                 if kind != "DOM" || protected || self.domains.is_empty() {
@@ -186,7 +254,7 @@ impl ActiveRules {
         span: Option<[usize; 2]>,
         protected: bool,
         kind: &str,
-    ) -> Option<&Value> {
+    ) -> Option<&RuleMatch> {
         if self.rules.is_empty() || value.is_empty() {
             return None;
         }
@@ -203,7 +271,7 @@ impl ActiveRules {
                     let rule = self.rule_for(mask)?;
                     let directory = kind == "PATH"
                         && mask.start == start
-                        && rule["path_prefix"].as_str().is_some_and(|p| {
+                        && rule.path_prefix().is_some_and(|p| {
                             super::path_prefixes::directories(value).contains(&p)
                                 && mask.end == start + p.len() - 1
                                 && mask.end < end
@@ -251,9 +319,9 @@ impl ActiveRules {
             let proposed = candidates.iter().find(|c| {
                 c.start == start
                     && c.end == end
-                    && self
-                        .rule_for(c)
-                        .is_some_and(|r| r["id"] == directory_id && r["path_prefix"] == prefix)
+                    && self.rule_for(c).is_some_and(|r| {
+                        r.id.as_deref() == Some(directory_id) && r.path_prefix() == Some(prefix)
+                    })
             })?;
             if effective
                 .iter()
@@ -357,15 +425,82 @@ impl ActiveRules {
         self.codec.prefix()
     }
 
-    // A projectable row still has its original identity and immutable source.
-    // Aggregated journal excerpts and ambiguous legacy anchors cannot prove
-    // that every occurrence was part of the same address.
-    fn structural_target(&self, item: &mut Value) {
+    fn structure(
+        &self,
+        value: &str,
+        text: &str,
+        span: Option<[usize; 2]>,
+        kind: &str,
+        window: usize,
+    ) -> Option<Structure> {
         use kaponir_core::mail::{Field, Target};
+        let [a, b] = span?;
+        if text.get(a..b) != Some(value) {
+            return None;
+        }
+        match Field::new(text, &self.codec).target(a, b, kind) {
+            Target::Tokenized => Some(Structure::Tokenized),
+            Target::Email(range) if range.start != a || range.end != b || kind != "EMAIL" => {
+                // A clipped preview must not broaden a disposition to a different address.
+                if (range.start == 0 && a >= window)
+                    || (range.end == text.len() && text.len() - b >= window.saturating_sub(3))
+                {
+                    return None;
+                }
+                Some(Structure::Component(range))
+            }
+            _ => None,
+        }
+    }
+
+    fn assess(
+        &self,
+        value: &str,
+        text: &str,
+        span: Option<[usize; 2]>,
+        protected: bool,
+        kind: &str,
+        detector: bool,
+    ) -> Coverage<'_> {
+        if let Some(rule) = self.covering_finding(value, text, span, protected, kind) {
+            Coverage::Matched(rule)
+        } else if detector
+            && let Some(pack) = self.published_detector_type(kind, value, text, span, protected)
+        {
+            Coverage::Published(pack)
+        } else if let Some(rule) = self.covering(value, "", None, protected) {
+            Coverage::Unmatched(rule)
+        } else {
+            Coverage::None
+        }
+    }
+
+    pub(crate) fn detector(&self, row: &JournalRow) -> Coverage<'_> {
+        let (text, span) = detector_context(Some(row.count), &row.context, row.context_span);
+        let protected = row.category == "credential";
+        if !protected
+            && self
+                .structure(&row.value, text, span, &row.kind, 60)
+                .is_some()
+        {
+            return Coverage::Structural;
+        }
+        self.assess(
+            &row.value,
+            text,
+            span,
+            protected || row.kind == "SECRET",
+            &row.kind,
+            true,
+        )
+    }
+
+    fn structural_target(&self, item: &mut Value) {
+        let detector = item["origin"] == "detector";
         if !matches!(item["state"].as_str(), Some("open" | "pending"))
             || item["protected"] == true
             || !item["review_evidence"].is_null()
-            || item["origin"] == "detector" && item["count"] != 1
+            || detector && item["count"] != 1
         {
             return;
         }
@@ -375,25 +510,13 @@ impl ActiveRules {
             .unwrap_or_default();
         let kind = item["kind"].as_str().unwrap_or_default();
         let value = item["value"].as_str().unwrap_or_default();
-        let Ok([a, b]) = serde_json::from_value::<[usize; 2]>(item["context_span"].clone()) else {
-            return;
-        };
-        if text.get(a..b) != Some(value) {
-            return;
-        }
-        match Field::new(text, &self.codec).target(a, b, kind) {
-            Target::Tokenized => {
+        let span = serde_json::from_value(item["context_span"].clone()).ok();
+        match self.structure(value, text, span, kind, if detector { 60 } else { 96 }) {
+            Some(Structure::Tokenized) => {
                 item["state"] = json!("covered");
                 item["structure"] = json!("tokenized");
             }
-            Target::Email(range) if range.start != a || range.end != b || kind != "EMAIL" => {
-                // A clipped preview must not broaden a disposition to a different address.
-                let window = if item["origin"] == "detector" { 60 } else { 96 };
-                if (range.start == 0 && a >= window)
-                    || (range.end == text.len() && text.len() - b >= window.saturating_sub(3))
-                {
-                    return;
-                }
+            Some(Structure::Component(range)) => {
                 let address = text[range.clone()].to_owned();
                 item["original_component"] = json!({"value":item["value"],"kind":item["kind"],"context_span":item["context_span"]});
                 item["structure"] = json!("email_component");
@@ -402,7 +525,7 @@ impl ActiveRules {
                 item["scope"] = json!(kaponir_core::s1::default_scope_for_kind("EMAIL"));
                 item["context_span"] = json!([range.start, range.end]);
             }
-            _ => {}
+            None => {}
         }
     }
 
@@ -423,32 +546,35 @@ impl ActiveRules {
         if item["origin"] == "detector" {
             (text, span) = detector_context(item["count"].as_i64(), text, span);
         }
-        let rule = self.covering_finding(value, text, span, protected, kind);
-        if let Some(rule) = rule {
-            item["document_rule"] = rule.clone();
-            if previous_conflict || matches!(item["state"].as_str(), Some("open" | "pending")) {
+        let pending = matches!(item["state"].as_str(), Some("open" | "pending"));
+        match self.assess(
+            value,
+            text,
+            span,
+            protected,
+            kind,
+            pending && item["origin"] == "detector",
+        ) {
+            Coverage::Matched(rule) => {
+                item["document_rule"] = json!(rule);
+                if previous_conflict || pending {
+                    item["state"] = json!("covered");
+                }
+            }
+            Coverage::Published(pack) => {
+                item["public_pack"] = json!(pack);
                 item["state"] = json!("covered");
             }
-        } else if matches!(item["state"].as_str(), Some("open" | "pending"))
-            && item["origin"] == "detector"
-            && let Some(pack) = self.published_detector_type(kind, value, text, span, protected)
-        {
-            item["public_pack"] = json!(pack);
-            item["state"] = json!("covered");
-        } else {
-            if previous_conflict {
-                item["state"] = json!("pending");
-                item["reason"] = json!("");
-            }
-            if matches!(item["state"].as_str(), Some("open" | "pending"))
-                && let Some(literal) = self.covering(
-                    item["value"].as_str().unwrap_or_default(),
-                    "",
-                    None,
-                    protected,
-                )
-            {
-                item["unmatched_rule"] = literal.clone();
+            other => {
+                if previous_conflict {
+                    item["state"] = json!("pending");
+                    item["reason"] = json!("");
+                }
+                if (previous_conflict || pending)
+                    && let Coverage::Unmatched(literal) = other
+                {
+                    item["unmatched_rule"] = json!(literal);
+                }
             }
         }
     }
@@ -623,8 +749,9 @@ mod tests {
         assert_eq!(
             rules
                 .covering("m.fixture", "user m.fixture.", None, true)
-                .unwrap()["action"],
-            "mask"
+                .unwrap()
+                .action,
+            RuleAction::Mask
         );
         let rules = ActiveRules::new(vec![set(
             Scope::Team,
@@ -730,7 +857,7 @@ mod tests {
                 "PATH",
             )
             .unwrap();
-        assert_eq!(rule["path_prefix"], prefix);
+        assert_eq!(rule.path_prefix(), Some(prefix));
     }
 
     #[test]

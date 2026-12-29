@@ -8,11 +8,7 @@ pub mod journal;
 
 use crate::{Control, RuleChange, RuleEditError, RuleSet, State, discovery, learning};
 use anyhow::{Result, anyhow, ensure};
-use kaponir_core::{
-    Engine, Scope,
-    discover::Profile,
-    rules::{RuleAction, RuleFile},
-};
+use kaponir_core::{Engine, Scope, discover::Profile, rules::Rule};
 use kaponir_vault::{JournalRow, SqliteVault};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -56,6 +52,45 @@ fn digest(value: &impl Serialize) -> Result<String> {
         .to_string())
 }
 
+/// Only one current decision can be rolled back. When replacing it, retain
+/// a proof of the last literal in its scope, including any generated suffix.
+/// Old vaults already contain the current snapshot and need no migration.
+#[derive(Serialize, Deserialize)]
+struct LiteralOwner {
+    rule_id: String,
+    disabled_digest: String,
+}
+
+impl LiteralOwner {
+    fn key(id: i64, scope: Scope) -> String {
+        format!("review-owner:detector:{id}:{}", scope.as_str())
+    }
+
+    fn from_decision(decision: &Value) -> Result<Option<(Scope, Self)>> {
+        let Some(id) = decision["rule_id"]
+            .as_str()
+            .filter(|_| decision["rule"].is_object())
+        else {
+            return Ok(None);
+        };
+        // Serialize the same typed fields on both sides. A JSON map can
+        // preserve insertion order and place a newly set flag last.
+        let mut disabled: Rule = serde_json::from_value(decision["rule"].clone())?;
+        ensure!(
+            disabled.id == id && serde_json::to_value(&disabled)? == decision["rule"],
+            "rule_was_edited"
+        );
+        disabled.disabled = true;
+        Ok(Some((
+            serde_json::from_value(decision["scope"].clone())?,
+            Self {
+                rule_id: id.into(),
+                disabled_digest: digest(&disabled)?,
+            },
+        )))
+    }
+}
+
 impl Update {
     pub fn new(row: &JournalRow, status: &str) -> Result<Self> {
         Ok(Self {
@@ -76,11 +111,18 @@ impl Update {
     fn apply(&self, v: &SqliteVault) -> Result<()> {
         let key = format!("detector:{}", self.id);
         if let Some(decision) = &self.decision {
-            v.put_app_record(
-                &format!("review-decision:{key}"),
-                "review-decision",
-                &serde_json::to_vec(decision)?,
-            )?;
+            let current = format!("review-decision:{key}");
+            if let Some(previous) = v.app_record(&current)?
+                && let Some((scope, owner)) =
+                    LiteralOwner::from_decision(&serde_json::from_slice(&previous)?)?
+            {
+                v.put_app_record(
+                    &LiteralOwner::key(self.id, scope),
+                    "review-owner",
+                    &serde_json::to_vec(&owner)?,
+                )?;
+            }
+            v.put_app_record(&current, "review-decision", &serde_json::to_vec(decision)?)?;
             if self.automatic && decision["rule_id"].is_string() {
                 learning::count_applied_rule(v)?;
             }
@@ -222,57 +264,6 @@ pub fn commit(
         });
     }
     result
-}
-
-/// A matching journal status alone cannot confirm a retry. The requested
-/// scope must still contain the active rule for this value and kind.
-pub fn pending_rules<F: std::borrow::Borrow<RuleFile>>(
-    rows: &mut Vec<JournalRow>,
-    action: RuleAction,
-    kind: Option<&str>,
-    file: impl FnOnce() -> Result<F>,
-) -> Result<(), RuleEditError> {
-    let status = match action {
-        RuleAction::Mask => "masked",
-        RuleAction::Keep => "kept",
-    };
-    if rows.iter().any(|row| row.status == status) {
-        let file = file().map_err(RuleEditError::Internal)?;
-        let file = file.borrow();
-        // A grouped decision can share a single rule across several IDs.
-        let active: HashSet<_> = file
-            .rules
-            .iter()
-            .filter(|rule| {
-                !rule.disabled && rule.action == action && rule.id.starts_with("review-")
-            })
-            .filter_map(|rule| Some((rule.value.as_deref()?, rule.kind.as_str())))
-            .collect();
-        let domains: HashSet<_> = file
-            .corp
-            .domains
-            .iter()
-            .map(String::as_str)
-            .chain(file.rules.iter().filter_map(|rule| rule.domain_host()))
-            .map(|host| host.trim_matches('.').to_ascii_lowercase())
-            .collect();
-        for row in rows.iter().filter(|row| row.status == status) {
-            let kind = match action {
-                RuleAction::Mask => kind.unwrap_or(&row.kind).to_ascii_uppercase(),
-                RuleAction::Keep => "KEEP".into(),
-            };
-            let matches = if kind == "DOM" {
-                row.domain_target()
-                    .is_some_and(|host| domains.contains(&host.to_ascii_lowercase()))
-            } else {
-                active.contains(&(row.value.as_str(), kind.as_str()))
-            };
-            if !matches {
-                return Err(stale());
-            }
-        }
-    }
-    only_open(rows, status)
 }
 
 /// Explicit IDs also select closed rows. A contradictory action must go

@@ -463,3 +463,234 @@ fn automatic_duplicates_validate_all_occurrences_before_writing() {
     );
     assert_eq!(vault.app_record_count("review-decision").unwrap(), 1);
 }
+
+#[tokio::test]
+async fn cross_scope_rollback_remembers_the_owner_after_restart() {
+    let fixture = Fixture::new();
+    let home = &fixture.0.home;
+    let id = journal_fixture(home, "BirchFixture");
+    let path = format!("ui/review/detector/{id}");
+    for (i, scope) in [
+        Scope::Team,
+        Scope::Personal,
+        Scope::Team,
+        Scope::Personal,
+        Scope::Team,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i == 4 {
+            cli(home, &["mask", &id.to_string(), "--scope", "team"]);
+        }
+        let (st, base, server) = fixture.serve().await;
+        if i == 2 {
+            post(
+                &base,
+                "journal/decide",
+                json!({"ids":[id],"action":"mask","scope":scope}),
+                200,
+            )
+            .await;
+        } else if i != 4 {
+            post(
+                &base,
+                &format!("{path}/mask"),
+                json!({"kind":"PROJ","scope":scope}),
+                200,
+            )
+            .await;
+        }
+        for current in [Scope::Team, Scope::Personal] {
+            assert_eq!(
+                home.scope_file(current)
+                    .unwrap()
+                    .rules
+                    .iter()
+                    .filter(|r| !r.disabled)
+                    .count(),
+                usize::from(current == scope)
+            );
+        }
+        assert!(masked(&st.engine(), "BirchFixture"));
+        post(&base, &format!("{path}/rollback"), json!({}), 200).await;
+        assert!(!masked(&st.engine(), "BirchFixture"));
+        server.abort();
+        let _ = server.await;
+    }
+    let file = home.rules_path(Scope::Team);
+    let edited = fs::read_to_string(&file)
+        .unwrap()
+        .replace("BirchFixture", "ManualFixture");
+    fs::write(&file, &edited).unwrap();
+    let (_, base, server) = fixture.serve().await;
+    post(
+        &base,
+        "journal/decide",
+        json!({"ids":[id],"scope":"team","action":"mask"}),
+        409,
+    )
+    .await;
+    assert_eq!(fs::read_to_string(file).unwrap(), edited);
+    server.abort();
+}
+
+#[tokio::test]
+async fn equivalent_manual_rule_closes_the_finding_without_granting_rollback() {
+    let fixture = Fixture::new();
+    let home = &fixture.0.home;
+    let ids = ["BirchFixture", "MapleFixture", "PineFixture"].map(|value| {
+        let id = journal_fixture(home, value);
+        home.add_rule(Scope::Team, project(value)).unwrap();
+        id
+    });
+    let path = home.rules_path(Scope::Team);
+    let before = fs::read(&path).unwrap();
+    for _ in 0..2 {
+        cli(home, &["mask", &ids[0].to_string(), "--scope", "team"]);
+    }
+    assert_eq!(home.scope_file(Scope::Team).unwrap().rules.len(), 3);
+    let (_, base, server) = fixture.serve().await;
+    for _ in 0..2 {
+        let result = post(
+            &base,
+            "journal/decide",
+            json!({"action":"mask","ids":[ids[1]],"scope":"team"}),
+            200,
+        )
+        .await;
+        assert_eq!(result["already_covered"], true);
+        let ui = post(
+            &base,
+            &format!("ui/review/detector/{}/mask", ids[2]),
+            json!({"scope":"team","kind":"PROJ"}),
+            200,
+        )
+        .await;
+        assert_eq!(ui["already_covered"], true);
+    }
+    let vault = SqliteVault::open(&home.vault_path(), &home.master_key().unwrap()).unwrap();
+    for id in ids {
+        assert_eq!(vault.journal_row(id).unwrap().unwrap().status, "masked");
+        post(
+            &base,
+            &format!("ui/review/detector/{id}/rollback"),
+            json!({}),
+            400,
+        )
+        .await;
+    }
+    assert_eq!(fs::read(path).unwrap(), before);
+    server.abort();
+}
+
+#[test]
+fn explicit_ids_beyond_the_first_500_and_mixed_shape_selection() {
+    use kaponir_core::{Category, Vault, journal::JournalEntry, score::Verdict};
+    use kaponir_proxy::decisions::journal::Journal;
+    let fixture = Fixture::new();
+    let home = &fixture.0.home;
+    let mut vault = SqliteVault::open(&home.vault_path(), &home.master_key().unwrap()).unwrap();
+    for i in 0..528 {
+        vault
+            .record(&JournalEntry {
+                kind: if i == 0 { "SVC" } else { "PROJ" }.into(),
+                category: Category::Infra,
+                recognizer: "fixture".into(),
+                shape: if i < 4 { "x" } else { "y" }.into(),
+                value: format!("Fixture{i}"),
+                context: String::new(),
+                context_span: None,
+                probability: 0.5,
+                applied: Verdict::Uncertain,
+                evidence: vec![],
+            })
+            .unwrap();
+    }
+    let j = Journal::local(&fixture.0, &vault);
+    let all: Vec<_> = vault
+        .journal(Some("open"), 1000)
+        .unwrap()
+        .iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(j.candidates(&[]).unwrap().len(), 500);
+    let last = all[527];
+    assert_eq!(j.candidates(&[last, last]).unwrap().len(), 1);
+    assert_eq!(j.candidates(&all).unwrap().len(), 528);
+    let closed = vault.journal_id("PROJ", "Fixture1").unwrap().unwrap();
+    let shared = vault.journal_id("PROJ", "Fixture2").unwrap().unwrap();
+    vault.set_journal_status(closed, "dismissed").unwrap();
+    assert!(j.candidates(&[closed]).unwrap().is_empty());
+    let selected = j
+        .select(&[closed, shared, shared], Some("x"), Some("PROJ"))
+        .unwrap();
+    assert_eq!(selected.len(), 3);
+    assert!(selected.iter().all(|r| r.shape == "x" && r.kind == "PROJ"));
+    assert_eq!(selected.iter().filter(|r| r.id == closed).count(), 1);
+}
+
+#[tokio::test]
+async fn mixed_missing_ids_are_reported_and_cli_stays_atomic() {
+    let fixture = Fixture::new();
+    let home = &fixture.0.home;
+    let id = journal_fixture(home, "BirchFixture");
+    let missing = id + 100;
+    let out = Command::new(env!("CARGO_BIN_EXE_kaponir"))
+        .arg("--home")
+        .arg(&home.dir)
+        .args(["review", "dismiss", &id.to_string(), &missing.to_string()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let vault = SqliteVault::open(&home.vault_path(), &home.master_key().unwrap()).unwrap();
+    assert_eq!(vault.journal_row(id).unwrap().unwrap().status, "open");
+    let (_, base, server) = fixture.serve().await;
+    let result = post(
+        &base,
+        "journal/decide",
+        json!({"action":"dismiss","ids":[id,id,missing,missing]}),
+        200,
+    )
+    .await;
+    assert_eq!(result["closed"], 1);
+    assert_eq!(result["missing_ids"], json!([missing]));
+    assert_eq!(vault.journal_row(id).unwrap().unwrap().status, "dismissed");
+    post(
+        &base,
+        "journal/decide",
+        json!({"action":"dismiss","ids":[missing]}),
+        404,
+    )
+    .await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn manual_keep_is_reused_and_cannot_be_undone_from_review() {
+    use kaponir_core::rules::RuleAction;
+    let fixture = Fixture::new();
+    let home = &fixture.0.home;
+    let id = journal_fixture(home, "BirchFixture");
+    let mut rule = project("BirchFixture");
+    rule.action = RuleAction::Keep;
+    rule.kind = "KEEP".into();
+    home.add_rule(Scope::Team, rule).unwrap();
+    let (_, base, server) = fixture.serve().await;
+    let target = format!("ui/review/detector/{id}");
+    let result = post(
+        &base,
+        &format!("{target}/keep"),
+        json!({"scope":"team"}),
+        200,
+    )
+    .await;
+    assert_eq!(result["already_covered"], true);
+    post(&base, &format!("{target}/rollback"), json!({}), 400).await;
+    let vault = SqliteVault::open(&home.vault_path(), &home.master_key().unwrap()).unwrap();
+    assert_eq!(vault.journal_row(id).unwrap().unwrap().status, "kept");
+    let rules = home.scope_file(Scope::Team).unwrap().rules;
+    assert_eq!(rules.len(), 1);
+    assert!(!rules[0].disabled);
+    server.abort();
+}

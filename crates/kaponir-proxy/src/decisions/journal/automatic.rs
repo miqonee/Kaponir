@@ -42,6 +42,19 @@ impl Policy {
     }
 
     pub fn classify(self, engine: &Engine, rows: &[JournalRow]) -> Result<Vec<RuleClassification>> {
+        // Preserve the provider's batch limit for large explicit selections.
+        let mut results = Vec::with_capacity(rows.len());
+        for batch in rows.chunks(500) {
+            results.extend(self.classify_batch(engine, batch)?);
+        }
+        Ok(results)
+    }
+
+    fn classify_batch(
+        self,
+        engine: &Engine,
+        rows: &[JournalRow],
+    ) -> Result<Vec<RuleClassification>> {
         let config = engine.s1_config();
         let disclosure = config.map_or(Disclosure::L0, |s| s.provider.max_disclosure());
         let views: Vec<_> = rows
@@ -94,11 +107,11 @@ pub struct Report<'a> {
 
 impl Journal<'_> {
     pub fn candidates(&self, ids: &[i64]) -> EditResult<Vec<JournalRow>> {
-        let mut rows = self.vault(|v| Ok(v.journal(Some("open"), 500)?))?;
-        if !ids.is_empty() {
-            let ids: HashSet<_> = ids.iter().copied().collect();
-            rows.retain(|row| ids.contains(&row.id));
+        if ids.is_empty() {
+            return self.vault(|v| Ok(v.journal(Some("open"), 500)?));
         }
+        let mut rows = self.select(ids, None, None)?;
+        rows.retain(|row| row.status == "open");
         Ok(rows)
     }
 
@@ -166,7 +179,10 @@ impl Journal<'_> {
             let count_domain =
                 matches!(policy, Policy::Api) && decision.is_domain(&rows[indices[0]]);
             let selection = indices.iter().map(|&i| rows[i].clone()).collect();
-            if self.apply(selection, decision, count_domain).is_ok() {
+            if self
+                .apply(selection, decision, count_domain, CoveragePolicy::Explicit)
+                .is_ok()
+            {
                 auto_saved += indices.len();
                 for index in indices {
                     items[index].auto_saved = true;

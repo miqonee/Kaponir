@@ -692,6 +692,18 @@ impl SqliteVault {
         Ok(rows)
     }
 
+    /// Filter on public metadata before decrypting excerpts.
+    pub fn open_journal_by_shape(
+        &self,
+        shape: &str,
+        kind: Option<&str>,
+    ) -> Result<Vec<JournalRow>, VaultError> {
+        self.journal_rows(
+            "WHERE status = 'open' AND shape = ?1 AND (?2 IS NULL OR kind = ?2)",
+            params![shape, kind],
+        )
+    }
+
     /// Fetch one finding for review without decrypting the entire journal.
     pub fn journal_row(&self, id: i64) -> Result<Option<JournalRow>, VaultError> {
         Ok(self.journal_rows("WHERE id = ?1", [id])?.pop())
