@@ -1,7 +1,7 @@
 //! Serializing rule writers is separate from the short engine swap. Never publish
 //! a candidate until the control has committed its matching file.
 use super::State;
-use crate::{Control, RuleEditFields, RulePattern, RuleSet};
+use crate::{RuleEditFields, RuleEditor, RulePattern, RuleReader, RuleSet};
 use kaponir_core::{
     Scope,
     rules::{PublicPack, Rule},
@@ -62,7 +62,7 @@ impl RuleEditError {
 }
 
 fn check_rule_revision(
-    ctl: &dyn Control,
+    ctl: &dyn RuleReader,
     scope: Scope,
     expected: Option<&str>,
 ) -> Result<(), RuleEditError> {
@@ -85,7 +85,7 @@ fn check_rule_revision(
 }
 
 impl State {
-    pub(crate) fn reload_rules(&self, ctl: &dyn Control) -> anyhow::Result<()> {
+    pub(crate) fn reload_rules(&self, ctl: &dyn RuleEditor) -> anyhow::Result<()> {
         self.replace_engine(ctl.build_engine()?);
         Ok(())
     }

@@ -6,7 +6,7 @@
 //! only the exact published revision authorizes replay. Recovery never writes TOML.
 pub mod journal;
 
-use crate::{Control, RuleChange, RuleEditError, RuleSet, State, discovery, learning};
+use crate::{RuleChange, RuleEditError, RuleReader, RuleSet, State, discovery, learning};
 use anyhow::{Result, anyhow, ensure};
 use kaponir_core::{Engine, Scope, discover::Profile, rules::Rule};
 use kaponir_vault::{JournalRow, SqliteVault};
@@ -293,7 +293,7 @@ pub fn has_template(
     })
 }
 
-pub fn scope_file(ctl: &dyn Control, scope: Scope) -> Result<kaponir_core::rules::RuleFile> {
+pub fn scope_file(ctl: &dyn RuleReader, scope: Scope) -> Result<kaponir_core::rules::RuleFile> {
     Ok(ctl
         .rules()?
         .into_iter()

@@ -25,7 +25,7 @@ pub(crate) fn change(
 }
 
 pub(super) fn plan(
-    ctl: &dyn crate::Control,
+    ctl: &dyn crate::RuleReader,
     scope: Scope,
     domain: &str,
     id: &str,

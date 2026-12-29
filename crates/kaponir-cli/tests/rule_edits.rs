@@ -1,7 +1,7 @@
 //! Exercise the real file-backed control through the same HTTP paths as the panel.
 use kaponir_cli::{Home, HomeControl};
 use kaponir_core::{Engine, Input, MaskOptions, MemoryVault, Scope};
-use kaponir_proxy::{Control, State};
+use kaponir_proxy::{Control, PackManager, RuleEditor, State};
 use kaponir_vault::SqliteVault;
 use serde_json::json;
 use std::{fs, sync::Arc};

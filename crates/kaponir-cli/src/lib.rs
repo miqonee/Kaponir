@@ -591,20 +591,7 @@ pub struct HomeControl {
     pub home: Home,
 }
 
-impl kaponir_proxy::Control for HomeControl {
-    fn data_packs(&self) -> Result<Option<Vec<kaponir_proxy::DataPackSetting>>> {
-        self.home.data_pack_settings().map(Some)
-    }
-    fn toggle_pack(&self, key: &str, enabled: bool) -> Result<Engine> {
-        self.home.toggle_pack(key, enabled)
-    }
-    fn export_settings(&self, include_secrets: bool) -> Result<serde_json::Value> {
-        self.home.export_settings(include_secrets)
-    }
-
-    fn import_settings(&self, bundle: serde_json::Value) -> Result<()> {
-        self.home.import_settings(bundle)
-    }
+impl kaponir_proxy::RuleReader for HomeControl {
     fn rules(&self) -> Result<Vec<kaponir_proxy::RuleSet>> {
         let mut out = Vec::new();
         for scope in [Scope::Global, Scope::Team, Scope::Personal] {
@@ -622,11 +609,137 @@ impl kaponir_proxy::Control for HomeControl {
         }
         Ok(out)
     }
+}
 
+impl kaponir_proxy::DecisionStore for HomeControl {
+    fn prepare_decision<'a>(
+        &'a self,
+        scope: Scope,
+        revision: Option<&'a str>,
+        change: kaponir_proxy::RuleChange<'a>,
+    ) -> Result<kaponir_proxy::decisions::Prepared<'a>, kaponir_proxy::RuleEditError> {
+        self.home.stage_decision(scope, revision, change)
+    }
+}
+
+impl kaponir_proxy::RuleEditor for HomeControl {
+    fn add_rule(&self, scope: Scope, rule: Rule) -> Result<()> {
+        self.edit_rules(scope, None, kaponir_proxy::RuleChange::add(rule))?;
+        Ok(())
+    }
+    fn append_email_rules(&self, scope: Scope, rules: Vec<Rule>) -> Result<()> {
+        self.edit_rules(scope, None, kaponir_proxy::RuleChange::Emails(rules))?;
+        Ok(())
+    }
+    fn edit_rules(
+        &self,
+        scope: Scope,
+        revision: Option<&str>,
+        change: kaponir_proxy::RuleChange<'_>,
+    ) -> Result<Engine, kaponir_proxy::RuleEditError> {
+        let prepared = self.home.stage_rules(scope, revision, change, false)?;
+        (prepared.publish)()
+    }
+    fn remove_rule(&self, scope: Scope, index: usize) -> Result<Rule> {
+        Ok(self.remove_rule_and_build(scope, index, None)?.0)
+    }
+    fn remove_rule_and_build(
+        &self,
+        scope: Scope,
+        index: usize,
+        revision: Option<&str>,
+    ) -> Result<(Rule, Engine), kaponir_proxy::RuleEditError> {
+        self.home.commit_rules(scope, revision, |original| {
+            remove_rule_block(original, index)
+        })
+    }
+    fn update_rule_pattern(
+        &self,
+        scope: Scope,
+        index: usize,
+        revision: &str,
+        pattern: kaponir_proxy::RulePattern,
+        fields: Option<kaponir_proxy::RuleEditFields>,
+    ) -> Result<Engine> {
+        let (_, engine) = self.home.commit_rules(scope, Some(revision), |original| {
+            Ok((rule_edits::pattern(original, index, pattern, fields)?, ()))
+        })?;
+        Ok(engine)
+    }
+    fn set_rule_disabled(
+        &self,
+        scope: Scope,
+        index: usize,
+        revision: &str,
+        disabled: bool,
+    ) -> Result<()> {
+        self.set_rules_disabled(scope, &[index], revision, disabled)
+    }
+    fn set_rules_disabled(
+        &self,
+        scope: Scope,
+        indices: &[usize],
+        revision: &str,
+        disabled: bool,
+    ) -> Result<()> {
+        self.edit_rules(
+            scope,
+            Some(revision),
+            kaponir_proxy::RuleChange::Disabled { indices, disabled },
+        )?;
+        Ok(())
+    }
+    fn set_corp_domains(&self, scope: Scope, domains: &[String]) -> Result<()> {
+        self.edit_rules(scope, None, kaponir_proxy::RuleChange::Domains(domains))?;
+        Ok(())
+    }
+    fn set_managed_domains(
+        &self,
+        scope: Scope,
+        corp: &kaponir_core::rules::CorpSection,
+        revision: &str,
+    ) -> Result<Engine> {
+        let (_, engine) = self.home.commit_rules(scope, Some(revision), |original| {
+            Ok((write_corp_section(original, corp)?, ()))
+        })?;
+        Ok(engine)
+    }
+    fn set_public_packs(
+        &self,
+        scope: Scope,
+        packs: &[kaponir_core::rules::PublicPack],
+    ) -> Result<()> {
+        self.edit_rules(scope, None, kaponir_proxy::RuleChange::Packs(packs))?;
+        Ok(())
+    }
+    fn build_engine(&self) -> Result<Engine> {
+        let cfg = self.home.load_config()?;
+        self.home.build_engine(&cfg)
+    }
+}
+
+impl kaponir_proxy::PackManager for HomeControl {
+    fn data_packs(&self) -> Result<Option<Vec<kaponir_proxy::DataPackSetting>>> {
+        self.home.data_pack_settings().map(Some)
+    }
+    fn toggle_pack(&self, key: &str, enabled: bool) -> Result<Engine> {
+        self.home.toggle_pack(key, enabled)
+    }
+}
+
+impl kaponir_proxy::SettingsTransfer for HomeControl {
+    fn export_settings(&self, include_secrets: bool) -> Result<serde_json::Value> {
+        self.home.export_settings(include_secrets)
+    }
+    fn import_settings(&self, bundle: serde_json::Value) -> Result<()> {
+        self.home.import_settings(bundle)
+    }
+}
+
+impl kaponir_proxy::S1Settings for HomeControl {
     fn s1_settings(&self) -> Result<kaponir_s1::Settings> {
         Ok(self.home.load_config()?.s1)
     }
-
     fn s1_local_model_available(&self) -> Result<bool> {
         Ok(self
             .home
@@ -634,7 +747,6 @@ impl kaponir_proxy::Control for HomeControl {
             .join(kaponir_s1::ngram::MODEL_FILE)
             .is_file())
     }
-
     fn set_s1(&self, settings: &kaponir_s1::Settings, key: Option<&str>) -> Result<()> {
         let mut checked = settings.clone();
         checked.http.token = key.map(str::to_owned);
@@ -657,121 +769,6 @@ impl kaponir_proxy::Control for HomeControl {
         std::fs::rename(&tmp, &path).with_context(|| format!("{}", path.display()))?;
         Ok(())
     }
-
-    fn prepare_decision<'a>(
-        &'a self,
-        scope: Scope,
-        revision: Option<&'a str>,
-        change: kaponir_proxy::RuleChange<'a>,
-    ) -> Result<kaponir_proxy::decisions::Prepared<'a>, kaponir_proxy::RuleEditError> {
-        self.home.stage_decision(scope, revision, change)
-    }
-
-    fn edit_rules(
-        &self,
-        scope: Scope,
-        revision: Option<&str>,
-        change: kaponir_proxy::RuleChange<'_>,
-    ) -> Result<Engine, kaponir_proxy::RuleEditError> {
-        let prepared = self.home.stage_rules(scope, revision, change, false)?;
-        (prepared.publish)()
-    }
-
-    fn add_rule(&self, scope: Scope, rule: Rule) -> Result<()> {
-        self.edit_rules(scope, None, kaponir_proxy::RuleChange::add(rule))?;
-        Ok(())
-    }
-
-    fn append_email_rules(&self, scope: Scope, rules: Vec<Rule>) -> Result<()> {
-        self.edit_rules(scope, None, kaponir_proxy::RuleChange::Emails(rules))?;
-        Ok(())
-    }
-
-    fn remove_rule(&self, scope: Scope, index: usize) -> Result<Rule> {
-        Ok(self.remove_rule_and_build(scope, index, None)?.0)
-    }
-
-    fn remove_rule_and_build(
-        &self,
-        scope: Scope,
-        index: usize,
-        revision: Option<&str>,
-    ) -> Result<(Rule, Engine), kaponir_proxy::RuleEditError> {
-        self.home.commit_rules(scope, revision, |original| {
-            remove_rule_block(original, index)
-        })
-    }
-
-    fn update_rule_pattern(
-        &self,
-        scope: Scope,
-        index: usize,
-        revision: &str,
-        pattern: kaponir_proxy::RulePattern,
-        fields: Option<kaponir_proxy::RuleEditFields>,
-    ) -> Result<Engine> {
-        let (_, engine) = self.home.commit_rules(scope, Some(revision), |original| {
-            Ok((rule_edits::pattern(original, index, pattern, fields)?, ()))
-        })?;
-        Ok(engine)
-    }
-
-    fn set_rule_disabled(
-        &self,
-        scope: Scope,
-        index: usize,
-        revision: &str,
-        disabled: bool,
-    ) -> Result<()> {
-        self.set_rules_disabled(scope, &[index], revision, disabled)
-    }
-
-    fn set_rules_disabled(
-        &self,
-        scope: Scope,
-        indices: &[usize],
-        revision: &str,
-        disabled: bool,
-    ) -> Result<()> {
-        self.edit_rules(
-            scope,
-            Some(revision),
-            kaponir_proxy::RuleChange::Disabled { indices, disabled },
-        )?;
-        Ok(())
-    }
-
-    fn set_public_packs(
-        &self,
-        scope: Scope,
-        packs: &[kaponir_core::rules::PublicPack],
-    ) -> Result<()> {
-        self.edit_rules(scope, None, kaponir_proxy::RuleChange::Packs(packs))?;
-        Ok(())
-    }
-
-    fn set_managed_domains(
-        &self,
-        scope: Scope,
-        corp: &kaponir_core::rules::CorpSection,
-        revision: &str,
-    ) -> Result<Engine> {
-        let (_, engine) = self.home.commit_rules(scope, Some(revision), |original| {
-            Ok((write_corp_section(original, corp)?, ()))
-        })?;
-        Ok(engine)
-    }
-
-    fn set_corp_domains(&self, scope: Scope, domains: &[String]) -> Result<()> {
-        self.edit_rules(scope, None, kaponir_proxy::RuleChange::Domains(domains))?;
-        Ok(())
-    }
-
-    fn build_engine(&self) -> Result<Engine> {
-        let cfg = self.home.load_config()?;
-        self.home.build_engine(&cfg)
-    }
-
     fn auto_train_s1(&self) -> Result<bool> {
         crate::s1::auto_train(&self.home)
     }

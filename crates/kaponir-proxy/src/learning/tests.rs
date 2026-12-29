@@ -620,7 +620,7 @@ fn job(id: usize, kind: &str) -> Job {
 struct TestControl {
     rules: std::sync::Mutex<Vec<Rule>>,
 }
-impl crate::Control for TestControl {
+impl crate::RuleReader for TestControl {
     fn rules(&self) -> anyhow::Result<Vec<crate::RuleSet>> {
         Ok(vec![crate::RuleSet {
             scope: Scope::Team,
@@ -631,24 +631,28 @@ impl crate::Control for TestControl {
             },
         }])
     }
-    fn s1_settings(&self) -> anyhow::Result<kaponir_s1::Settings> {
-        Ok(Default::default())
+}
+
+impl crate::DecisionStore for TestControl {
+    fn prepare_decision<'a>(
+        &'a self,
+        scope: kaponir_core::Scope,
+        revision: Option<&'a str>,
+        change: crate::RuleChange<'a>,
+    ) -> Result<crate::decisions::Prepared<'a>, crate::RuleEditError> {
+        Ok(crate::decisions::Prepared::in_memory(
+            self, scope, revision, change,
+        ))
     }
-    fn s1_local_model_available(&self) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-    fn set_s1(&self, _: &kaponir_s1::Settings, _: Option<&str>) -> anyhow::Result<()> {
-        Ok(())
-    }
+}
+
+impl crate::RuleEditor for TestControl {
     fn add_rule(&self, _: Scope, rule: Rule) -> anyhow::Result<()> {
         self.rules.lock().unwrap().push(rule);
         Ok(())
     }
     fn remove_rule(&self, _: Scope, index: usize) -> anyhow::Result<Rule> {
         Ok(self.rules.lock().unwrap().remove(index))
-    }
-    fn set_corp_domains(&self, _: Scope, _: &[String]) -> anyhow::Result<()> {
-        Ok(())
     }
     fn set_rule_disabled(
         &self,
@@ -660,8 +664,11 @@ impl crate::Control for TestControl {
         self.rules.lock().unwrap()[index].disabled = disabled;
         Ok(())
     }
+    fn set_corp_domains(&self, _: Scope, _: &[String]) -> anyhow::Result<()> {
+        Ok(())
+    }
     fn build_engine(&self) -> anyhow::Result<kaponir_core::Engine> {
-        let rules = self.rules()?;
+        let rules = crate::RuleReader::rules(self)?;
         Ok(kaponir_core::Engine::builder([11; 32])
             .recognizer(Box::new(kaponir_recognizers::RulesRecognizer::new(&[
                 kaponir_core::rules::ScopedRules {
@@ -670,6 +677,22 @@ impl crate::Control for TestControl {
                 },
             ])?))
             .build()?)
+    }
+}
+
+impl crate::PackManager for TestControl {}
+
+impl crate::SettingsTransfer for TestControl {}
+
+impl crate::S1Settings for TestControl {
+    fn s1_settings(&self) -> anyhow::Result<kaponir_s1::Settings> {
+        Ok(Default::default())
+    }
+    fn s1_local_model_available(&self) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    fn set_s1(&self, _: &kaponir_s1::Settings, _: Option<&str>) -> anyhow::Result<()> {
+        Ok(())
     }
 }
 #[test]
@@ -799,7 +822,7 @@ fn automatic_rules_do_not_override_regex_keep_exceptions() {
         regex: Some("Cedar.*".into()),
         ..Default::default()
     });
-    let engine = crate::Control::build_engine(&ctl).unwrap();
+    let engine = crate::RuleEditor::build_engine(&ctl).unwrap();
     let st = State::new(engine, vault(), "test", Default::default())
         .unwrap()
         .with_control(Box::new(ctl));

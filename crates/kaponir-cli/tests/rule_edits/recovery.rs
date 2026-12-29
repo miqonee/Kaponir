@@ -13,7 +13,13 @@ struct StopAtPublish {
     before: bool,
 }
 
-impl Control for StopAtPublish {
+impl kaponir_proxy::RuleReader for StopAtPublish {
+    fn rules(&self) -> anyhow::Result<Vec<RuleSet>> {
+        self.inner.rules()
+    }
+}
+
+impl kaponir_proxy::DecisionStore for StopAtPublish {
     fn prepare_decision<'a>(
         &'a self,
         scope: Scope,
@@ -30,18 +36,9 @@ impl Control for StopAtPublish {
         });
         Ok(prepared)
     }
-    fn rules(&self) -> anyhow::Result<Vec<RuleSet>> {
-        self.inner.rules()
-    }
-    fn s1_settings(&self) -> anyhow::Result<kaponir_s1::Settings> {
-        self.inner.s1_settings()
-    }
-    fn s1_local_model_available(&self) -> anyhow::Result<bool> {
-        self.inner.s1_local_model_available()
-    }
-    fn set_s1(&self, s: &kaponir_s1::Settings, k: Option<&str>) -> anyhow::Result<()> {
-        self.inner.set_s1(s, k)
-    }
+}
+
+impl kaponir_proxy::RuleEditor for StopAtPublish {
     fn add_rule(&self, s: Scope, r: Rule) -> anyhow::Result<()> {
         self.inner.add_rule(s, r)
     }
@@ -55,6 +52,12 @@ impl Control for StopAtPublish {
         self.inner.build_engine()
     }
 }
+
+impl kaponir_proxy::PackManager for StopAtPublish {}
+
+impl kaponir_proxy::SettingsTransfer for StopAtPublish {}
+
+impl kaponir_proxy::S1Settings for StopAtPublish {}
 
 fn vault(home: &Home) -> SqliteVault {
     SqliteVault::open(&home.vault_path(), &home.master_key().unwrap()).unwrap()

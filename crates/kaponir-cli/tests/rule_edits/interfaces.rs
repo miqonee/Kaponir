@@ -694,3 +694,51 @@ async fn manual_keep_is_reused_and_cannot_be_undone_from_review() {
     assert!(!rules[0].disabled);
     server.abort();
 }
+
+#[test]
+fn a_journal_decision_needs_only_read_and_prepare() {
+    use kaponir_proxy::{
+        DecisionStore, RuleChange, RuleEditError, RuleReader, RuleSet,
+        decisions::{
+            Prepared,
+            journal::{Action, Decision, Journal},
+        },
+    };
+    struct RulesOnly;
+    impl RuleReader for RulesOnly {
+        fn rules(&self) -> anyhow::Result<Vec<RuleSet>> {
+            Ok(vec![])
+        }
+    }
+    impl DecisionStore for RulesOnly {
+        fn prepare_decision<'a>(
+            &'a self,
+            scope: Scope,
+            revision: Option<&'a str>,
+            change: RuleChange<'a>,
+        ) -> Result<Prepared<'a>, RuleEditError> {
+            assert_eq!(scope, Scope::Team);
+            assert!(revision.is_some());
+            assert!(
+                matches!(change,RuleChange::Extend{rules,..} if rules.len()==1 && rules[0].kind=="PROJ")
+            );
+            Err(RuleEditError::ReadOnly)
+        }
+    }
+    let fixture = Fixture::new();
+    let home = &fixture.0.home;
+    let id = journal_fixture(home, "BirchFixture");
+    let vault = SqliteVault::open(&home.vault_path(), &home.master_key().unwrap()).unwrap();
+    let journal = Journal::local(&RulesOnly, &vault);
+    let rows = journal.select(&[id], None, None).unwrap();
+    let result = journal.decide(
+        rows,
+        Decision {
+            action: Action::Mask,
+            scope: Scope::Team,
+            kind: None,
+        },
+    );
+    assert!(matches!(result, Err(RuleEditError::ReadOnly)));
+    assert_eq!(vault.journal_row(id).unwrap().unwrap().status, "open");
+}

@@ -10,7 +10,7 @@ pub(crate) use rules::CoverageError;
 pub struct MissingDomain(pub i64);
 
 use super::{Effect, Update, commit, has_template, only_open, scope_file};
-use crate::{Control, RuleChange, RuleEditError, RuleSet, State, review::domains};
+use crate::{DecisionStore, RuleChange, RuleEditError, RuleSet, State, review::domains};
 use anyhow::{Result, anyhow};
 use kaponir_core::{
     Scope,
@@ -66,7 +66,7 @@ pub struct Outcome {
 }
 
 enum Backend<'a> {
-    Local(&'a dyn Control, &'a SqliteVault),
+    Local(&'a dyn DecisionStore, &'a SqliteVault),
     Proxy(&'a State),
 }
 
@@ -80,7 +80,7 @@ fn invalid(code: &'static str) -> RuleEditError {
 
 impl<'a> Journal<'a> {
     /// The caller opens the vault and recovers pending decisions first.
-    pub fn local(control: &'a dyn Control, vault: &'a SqliteVault) -> Self {
+    pub fn local(control: &'a dyn DecisionStore, vault: &'a SqliteVault) -> Self {
         Self(Backend::Local(control, vault))
     }
 
@@ -89,10 +89,10 @@ impl<'a> Journal<'a> {
         Self(Backend::Proxy(state))
     }
 
-    fn control(&self) -> EditResult<&dyn Control> {
+    fn control(&self) -> EditResult<&dyn DecisionStore> {
         match self.0 {
             Backend::Local(ctl, _) => Ok(ctl),
-            Backend::Proxy(st) => st.control.as_deref().ok_or(RuleEditError::ReadOnly),
+            Backend::Proxy(st) => Ok(st.control.as_deref().ok_or(RuleEditError::ReadOnly)?),
         }
     }
 

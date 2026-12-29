@@ -1197,7 +1197,7 @@ mod tests {
 
     #[tokio::test]
     async fn fresh_repeat_findings_use_actual_event_and_current_risk_in_the_normal_queue() {
-        use crate::{Control, ProxyConfig, State, traffic::Span};
+        use crate::{ProxyConfig, State, traffic::Span};
         use kaponir_core::rules::RuleFile;
 
         fn rules() -> Vec<RuleSet> {
@@ -1218,19 +1218,26 @@ mod tests {
             }]
         }
         struct FixtureRules;
-        impl Control for FixtureRules {
+        impl crate::RuleReader for FixtureRules {
             fn rules(&self) -> anyhow::Result<Vec<RuleSet>> {
                 Ok(rules())
             }
-            fn s1_settings(&self) -> anyhow::Result<kaponir_s1::Settings> {
-                anyhow::bail!("read-only fixture")
+        }
+
+        impl crate::DecisionStore for FixtureRules {
+            fn prepare_decision<'a>(
+                &'a self,
+                scope: kaponir_core::Scope,
+                revision: Option<&'a str>,
+                change: crate::RuleChange<'a>,
+            ) -> Result<crate::decisions::Prepared<'a>, crate::RuleEditError> {
+                Ok(crate::decisions::Prepared::in_memory(
+                    self, scope, revision, change,
+                ))
             }
-            fn s1_local_model_available(&self) -> anyhow::Result<bool> {
-                Ok(false)
-            }
-            fn set_s1(&self, _: &kaponir_s1::Settings, _: Option<&str>) -> anyhow::Result<()> {
-                anyhow::bail!("read-only fixture")
-            }
+        }
+
+        impl crate::RuleEditor for FixtureRules {
             fn add_rule(&self, _: Scope, _: Rule) -> anyhow::Result<()> {
                 anyhow::bail!("read-only fixture")
             }
@@ -1244,6 +1251,12 @@ mod tests {
                 Ok(Engine::builder([53; 32]).build()?)
             }
         }
+
+        impl crate::PackManager for FixtureRules {}
+
+        impl crate::SettingsTransfer for FixtureRules {}
+
+        impl crate::S1Settings for FixtureRules {}
         let v = SqliteVault::open_in_memory(&[53; 32]).unwrap();
         let st = Arc::new(
             State::new(
