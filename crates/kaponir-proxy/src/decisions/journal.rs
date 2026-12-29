@@ -3,8 +3,11 @@
 //! proposals stay with their callers.
 pub mod automatic;
 mod linked;
+pub(super) use linked::Link;
 mod rules;
+mod templates;
 pub(crate) use rules::CoverageError;
+pub use templates::{SkippedTemplateRow, TemplateOutcome};
 
 #[derive(Debug, thiserror::Error)]
 #[error("use_domain_rules")]
@@ -54,6 +57,7 @@ impl Decision<'_> {
 #[derive(Clone, Copy)]
 enum CoveragePolicy {
     Explicit,
+    Classified,
     Occurrence,
 }
 
@@ -214,7 +218,10 @@ impl<'a> Journal<'a> {
     }
 
     pub(crate) fn reopen(&self, row: &JournalRow) -> EditResult<()> {
-        if row.status == "open" && self.saved(row.id)?.is_some_and(|d| d.rule_id.is_none()) {
+        if row.status == "open"
+            && (self.retired(std::iter::once(row.id))?.contains_key(&row.id)
+                || self.saved(row.id)?.is_some_and(|d| d.rule_id.is_none()))
+        {
             return Ok(());
         }
         if row.status != "dismissed" {
@@ -230,6 +237,9 @@ impl<'a> Journal<'a> {
         let saved = self.saved(row.id)?.ok_or_else(edited)?;
         let id = saved.rule_id.as_deref().ok_or_else(edited)?;
         if row.status == "open" {
+            if self.retired(std::iter::once(row.id))?.contains_key(&row.id) {
+                return Err(edited());
+            }
             return Ok(());
         }
         if !matches!(row.status.as_str(), "masked" | "kept") {
@@ -270,32 +280,5 @@ impl<'a> Journal<'a> {
                 effect,
             )
         }
-    }
-
-    /// Return the number of matching open rows and whether a rule was added.
-    pub fn template(&self, scope: Scope, template: &str, note: &str) -> EditResult<(usize, bool)> {
-        let (re, _) = kaponir_recognizers::rules::compile_template(template)
-            .map_err(|e| RuleEditError::Edit(anyhow!("template: {e}")))?;
-        let re = regex::RegexBuilder::new(&format!("^(?:{re})$"))
-            .case_insensitive(true)
-            .build()
-            .map_err(|e| RuleEditError::Edit(e.into()))?;
-        let rule = Rule {
-            template: Some(template.into()),
-            note: note.into(),
-            ..Rule::default()
-        };
-        let mut rows = self.vault(|v| Ok(v.journal(Some("open"), usize::MAX >> 1)?))?;
-        rows.retain(|row| row.covered_by(|word| re.is_match(word)));
-        let effect = Effect::journal(&rows, "masked").map_err(RuleEditError::Internal)?;
-        let file = scope_file(self.control()?, scope).map_err(RuleEditError::Internal)?;
-        let add = !has_template(&file, &rule);
-        if add {
-            let revision = RuleSet::file_revision(&file).map_err(RuleEditError::Internal)?;
-            self.publish(scope, &revision, RuleChange::add(rule), effect)?;
-        } else {
-            self.vault(|v| effect.save(v))?;
-        }
-        Ok((rows.len(), add))
     }
 }

@@ -209,8 +209,8 @@ async fn template(
     authorized(&st, &headers, true)?;
     let _rules = st.rule_changes.lock().await;
     st.recover_decisions().map_err(internal)?;
-    let (closed, _) = Journal::locked(&st)
-        .template(req.scope, &req.template, "kaponir ui template")
+    let report = Journal::locked(&st)
+        .apply_template(req.scope, &req.template, "kaponir ui template")
         .map_err(rule_edit_error)?;
-    Ok(Json(json!({"closed": closed})).into_response())
+    Ok(Json(report).into_response())
 }

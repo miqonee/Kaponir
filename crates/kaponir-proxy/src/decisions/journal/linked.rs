@@ -1,62 +1,103 @@
-//! A finding acknowledged through someone else's rule keeps no rollback right.
-//! Recheck only those links when the scoped files change. Never modify a rule here.
+//! Coverage and permission to undo are independent. If the last effective
+//! rule disappears, only reopen the finding. Never recreate the rule here.
 use super::*;
 use crate::{learning, rule_policy::coverage::Coverage};
 use kaponir_core::rules::RuleAction;
+use serde::Serialize;
 use std::collections::HashMap;
 
-const INDEXED: &str = "journal:covered-index:v1";
+const INDEXED: &str = "journal:covered-index:v2";
 const PREFIX: &str = "review-covered:detector:";
 
-fn linked_ids(v: &SqliteVault) -> Result<HashMap<i64, String>> {
+#[derive(Serialize, Deserialize)]
+pub(in crate::decisions) struct Link {
+    domain: Option<String>,
+    retired: bool,
+    // Distinguish a stale retry from a new observation after a manual edit.
+    pub(super) owned_at: Option<i64>,
+}
+
+impl Link {
+    pub(in crate::decisions) fn record(
+        v: &SqliteVault,
+        id: i64,
+        decision: Option<&SavedDecision>,
+        count: i64,
+    ) -> Result<()> {
+        let link = Self {
+            retired: false,
+            domain: decision.and_then(|d| d.domain.clone()),
+            owned_at: decision.filter(|d| d.rule_id.is_some()).map(|_| count),
+        };
+        v.put_app_record(
+            &format!("{PREFIX}{id}"),
+            "review-covered",
+            &serde_json::to_vec(&link)?,
+        )?;
+        Ok(())
+    }
+
+    fn decode(records: Vec<(String, Vec<u8>)>, retired: bool) -> Result<HashMap<i64, Self>> {
+        let mut links = HashMap::new();
+        for (key, bytes) in records {
+            let id = key
+                .strip_prefix(PREFIX)
+                .ok_or_else(|| anyhow!("invalid coverage key"))?
+                .parse()?;
+            let link: Self = serde_json::from_slice(&bytes)?;
+            if link.retired == retired {
+                links.insert(id, link);
+            }
+        }
+        Ok(links)
+    }
+
+    fn key(id: i64) -> String {
+        format!("{PREFIX}{id}")
+    }
+}
+
+fn linked_ids(v: &SqliteVault) -> Result<HashMap<i64, Link>> {
     if v.private_setting(INDEXED)?.is_none() {
         learning::transaction(v, || {
-            // Previous releases recorded a null owner, but did not index these links.
-            let prefix = "review-decision:detector:";
-            for key in v.app_record_ids("review-decision")? {
-                let Some(id) = key.strip_prefix(prefix).and_then(|n| n.parse::<i64>().ok()) else {
+            // v1 only indexed borrowed rules. Old templates had no saved
+            // decision at all. Read status metadata without opening excerpts.
+            for (id, status, _) in v.journal_finding_versions()? {
+                if !matches!(status.as_str(), "masked" | "kept") {
                     continue;
-                };
-                let Some(bytes) = v.app_record(&key)? else {
-                    continue;
-                };
-                if let Ok(saved) = serde_json::from_slice::<SavedDecision>(&bytes)
-                    && saved.rule_id.is_none()
-                    && v.journal_row(id)?
-                        .is_some_and(|r| matches!(r.status.as_str(), "masked" | "kept"))
-                {
-                    v.put_app_record(
-                        &format!("{PREFIX}{id}"),
-                        "review-covered",
-                        saved.domain.unwrap_or_default().as_bytes(),
-                    )?;
                 }
+                let saved = v
+                    .app_record(&format!("review-decision:detector:{id}"))?
+                    .map(|data| serde_json::from_slice::<SavedDecision>(&data))
+                    .transpose()?;
+                Link::record(v, id, saved.as_ref(), 0)?;
             }
             v.set_private_setting(INDEXED, b"1")?;
             Ok(())
         })?;
     }
-    v.app_records("review-covered", i64::MAX as usize)?
-        .into_iter()
-        .map(|(key, bytes)| {
-            let id = key
-                .strip_prefix(PREFIX)
-                .ok_or_else(|| anyhow!("invalid coverage key"))?
-                .parse()?;
-            Ok((id, String::from_utf8(bytes)?))
-        })
-        .collect()
+    Link::decode(v.app_records("review-covered", i64::MAX as usize)?, false)
 }
 
 impl Journal<'_> {
+    /// Only open rows can have a retired link. Read the selected keys in
+    /// batches, never scan closed history for an explicit edit.
+    pub(super) fn retired(&self, ids: impl Iterator<Item = i64>) -> EditResult<HashMap<i64, Link>> {
+        let keys: Vec<_> = ids.map(Link::key).collect();
+        self.vault(|v| {
+            let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+            Link::decode(v.app_records_by_id(&keys)?, true)
+        })
+    }
+
     /// Called once per CLI review or a changed rule snapshot on the server.
     pub fn reconcile_coverage(&self) -> EditResult<()> {
-        let links = self.vault(linked_ids)?;
-        let ids: Vec<_> = links.keys().copied().collect();
-        if ids.is_empty() {
+        let mut links = self.vault(linked_ids)?;
+        if links.is_empty() {
             return Ok(());
         }
         let sets = self.control()?.rules().map_err(RuleEditError::Internal)?;
+        let ids: Vec<_> = links.keys().copied().collect();
         let mut rows = self.vault(|v| Ok(v.journal_rows_by_id(&ids)?))?;
         let active = self.coverage(&sets, rows.iter().any(|r| r.context_span.is_some()))?;
         rows.retain(|row| {
@@ -69,11 +110,10 @@ impl Journal<'_> {
                 return true;
             };
             // An explicit DOM override can differ from the detector kind.
-            let domain = &links[&row.id];
-            if !domain.is_empty() {
+            if let Some(domain) = &links[&row.id].domain {
                 return !active
                     .covering_finding(domain, "", None, false, "DOM")
-                    .is_some_and(|rule| rule.action == expected);
+                    .is_some_and(|r| r.action == expected);
             }
             !matches!(active.detector(row),Coverage::Matched(rule) if rule.action==expected)
         });
@@ -83,16 +123,30 @@ impl Journal<'_> {
         let effect = Effect::journal(&rows, "open").map_err(RuleEditError::Internal)?;
         self.vault(|v| {
             learning::transaction(v, || {
-                // A concurrent owner can replace a link without changing the status.
                 if !effect.current(v)? {
                     return Err(super::super::stale().into());
                 }
+                // A concurrent decision can replace a link without changing the status.
                 for row in &rows {
-                    if v.app_record(&format!("{PREFIX}{}", row.id))?.is_none() {
+                    if v.app_record(&Link::key(row.id))?
+                        != Some(serde_json::to_vec(&links[&row.id])?)
+                    {
                         return Err(super::super::stale().into());
                     }
                 }
-                effect.apply(v)
+                effect.apply(v)?;
+                for row in &rows {
+                    // Reuse the same key so purge, dismissal and a fresh decision
+                    // clear the marker. It grants no right to roll back anything.
+                    let mut link = links.remove(&row.id).ok_or_else(super::super::stale)?;
+                    link.retired = true;
+                    v.put_app_record(
+                        &Link::key(row.id),
+                        "review-retired",
+                        &serde_json::to_vec(&link)?,
+                    )?;
+                }
+                Ok(())
             })
         })
     }

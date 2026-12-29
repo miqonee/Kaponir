@@ -215,18 +215,21 @@ impl Journal<'_> {
         {
             return Ok(None);
         }
+        self.matcher(sets.to_vec()).map(Some)
+    }
+
+    pub(super) fn matcher(&self, sets: Vec<RuleSet>) -> EditResult<ActiveRules> {
         match self.0 {
-            Backend::Proxy(st) => ActiveRules::with_codec(sets.to_vec(), st.engine().codec()),
-            Backend::Local(..) => ActiveRules::new(sets.to_vec()),
+            Backend::Proxy(st) => ActiveRules::with_codec(sets, st.engine().codec()),
+            Backend::Local(..) => ActiveRules::new(sets),
         }
-        .map(Some)
         .map_err(RuleEditError::Internal)
     }
 
     // A CLI writer can publish between HTTP admission and selection. In
     // particular, never acknowledge a retry against a file newer than the
     // running engine. The next request will reload the changed snapshot.
-    fn active_sets(&self) -> EditResult<Vec<RuleSet>> {
+    pub(super) fn active_sets(&self) -> EditResult<Vec<RuleSet>> {
         let sets = self.control()?.rules().map_err(RuleEditError::Internal)?;
         if let Backend::Proxy(st) = self.0
             && let Some(bound) = st.engine().rule_revision()
@@ -282,7 +285,7 @@ impl Journal<'_> {
             .filter(|s| s.scope == items[0].decision.scope)
             .flat_map(|s| s.file.rules.iter().filter_map(LiteralKey::new))
             .collect();
-        self.publish_selection(sets, items, CoveragePolicy::Explicit, literals)?;
+        self.publish_selection(sets, items, CoveragePolicy::Classified, literals)?;
         Ok(())
     }
 
@@ -324,6 +327,7 @@ impl Journal<'_> {
                     .ok()
             })
             .collect();
+        let retired = self.retired(items.iter().map(|item| item.row.id))?;
         let mut additions = Vec::new();
         let mut updates = Vec::with_capacity(items.len());
         let mut seen = HashSet::new();
@@ -335,6 +339,15 @@ impl Journal<'_> {
         } in items
         {
             if row.status != "open" || decision.scope != scope {
+                return Err(stale());
+            }
+            let prior = retired.get(&row.id);
+            if let Some(link) = prior
+                && (automatic
+                    || matches!(policy, CoveragePolicy::Classified)
+                    || matches!(policy, CoveragePolicy::Explicit)
+                        && link.owned_at == Some(row.count))
+            {
                 return Err(stale());
             }
             let action = if decision.action == Action::Mask {
@@ -393,14 +406,18 @@ impl Journal<'_> {
                 (action == RuleAction::Mask).then(|| kind.clone()),
             );
             if !seen.insert(key) {
-                updates.push(Update {
-                    linked: true,
-                    ..update
-                });
+                updates.push(update);
                 continue;
             }
             let mut rule = decision.literal(row, &kind);
-            if rolled_back.contains(&row.id) {
+            if prior.is_some_and(|link| link.owned_at.is_some()) {
+                // The old rule may have been repurposed by its editor.
+                rule.id = format!(
+                    "{}-{}",
+                    rule.id,
+                    rule_policy::random_id().map_err(RuleEditError::Internal)?
+                );
+            } else if rolled_back.contains(&row.id) {
                 rule.id = self.replacement_id(row, scope, &existing)?;
             }
             if let Some(old) = existing.get(rule.id.as_str()) {

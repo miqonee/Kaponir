@@ -501,8 +501,8 @@ pub(crate) fn items(st: &Shared) -> anyhow::Result<Vec<Value>> {
 }
 
 /// Don't prune by projected status or LIMIT: open rows may become covered (and return if a rule is edited).
-/// Raw terminal detector decisions cannot return automatically. Only learning conflicts for an existing
-/// rule and raw pending entries can enter the queue; read every candidate needed for exact grouping.
+/// Lost rule coverage is reconciled before selection. Include reopened detector rows and
+/// learning conflicts with existing rules so grouping reflects the current rules.
 fn projection(st: &Shared, candidates_only: bool) -> anyhow::Result<Vec<Value>> {
     let rules = active_rules(st)?;
     if candidates_only {

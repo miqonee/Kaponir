@@ -22,8 +22,12 @@ pub(super) fn review(home: &Home, action: Option<ReviewCmd>, list: ReviewList) -
             return review_auto(home, &journal, save, threshold, list.json);
         }
         ReviewCmd::Template { template, scope } => {
-            let (closed, added) = journal.template(scope, &template, "kaponir review template")?;
-            if added {
+            let report = journal.apply_template(scope, &template, "kaponir review template")?;
+            let closed = report.closed;
+            for skip in &report.skipped {
+                eprintln!("#{}: skipped ({})", skip.id, skip.reason);
+            }
+            if report.added {
                 eprintln!(
                     "template `{template}` → {}",
                     home.rules_path(scope).display()

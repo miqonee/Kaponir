@@ -231,3 +231,198 @@ fn cli_reopens_a_legacy_acknowledgement_without_claiming_the_manual_rule() {
     assert_eq!(file.rules[0].id, format!("review-{id}"));
     assert_eq!(v.journal_row(id).unwrap().unwrap().status, "masked");
 }
+
+#[tokio::test]
+async fn template_checks_priority_slots_and_effective_output_after_restart() {
+    for via_cli in [false, true] {
+        let fixture = Fixture::new();
+        let home = &fixture.0.home;
+        let kept = journal_fixture(home, "BirchFixture");
+        let masked_id = journal_fixture(home, "PineFixture");
+        let mut exception = project("BirchFixture");
+        exception.action = RuleAction::Keep;
+        exception.kind = "KEEP".into();
+        home.add_rule(Scope::Global, exception).unwrap();
+        let template = "{PROJ:BirchFixture|PineFixture}";
+        for restart in [false, true] {
+            let (_, base, server) = fixture.serve().await;
+            if !restart {
+                if via_cli {
+                    let result = std::process::Command::new(env!("CARGO_BIN_EXE_kaponir"))
+                        .arg("--home")
+                        .arg(&home.dir)
+                        .args(["review", "template", template, "--scope", "team"])
+                        .output()
+                        .unwrap();
+                    let msg = String::from_utf8_lossy(&result.stderr);
+                    assert!(
+                        result.status.success()
+                            && msg.contains("closed 1 journal entry")
+                            && msg.contains("rule_action_conflict"),
+                        "{msg}"
+                    );
+                } else {
+                    let report = post(
+                        &base,
+                        "journal/template",
+                        json!({"template":template,"scope":"team"}),
+                        200,
+                    )
+                    .await;
+                    assert_eq!(report["closed"], 1);
+                    assert_eq!(
+                        report["skipped"],
+                        json!([{"id":kept,"reason":"rule_action_conflict"}])
+                    );
+                }
+            }
+            let m = post(
+                &base,
+                "ui/mask",
+                json!({"text":"notify BirchFixture and PineFixture tonight","commit":true}),
+                200,
+            )
+            .await;
+            assert_eq!(m["text"], "notify BirchFixture and ANON_PROJ_1 tonight");
+            let all = rows(&base).await;
+            let status = |id| {
+                all.iter().find(|r| r["id"] == id).unwrap()["status"]
+                    .as_str()
+                    .unwrap()
+            };
+            assert_eq!(status(kept), "open");
+            assert_eq!(status(masked_id), "masked");
+            let retry = post(
+                &base,
+                "journal/template",
+                json!({"template":template,"scope":"team"}),
+                200,
+            )
+            .await;
+            assert_eq!(retry["closed"], 0);
+            assert_eq!(home.scope_file(Scope::Team).unwrap().rules.len(), 1);
+            server.abort();
+            let _ = server.await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_template_must_cover_the_sensitive_slot_of_the_actual_occurrence() {
+    let fixture = Fixture::new();
+    let home = &fixture.0.home;
+    let id = journal_fixture(home, "BirchFixture");
+    let (st, base, server) = fixture.serve().await;
+    let result = post(
+        &base,
+        "journal/template",
+        json!({"template":"Birch{PROJ:Fixture}","scope":"team"}),
+        200,
+    )
+    .await;
+    assert_eq!(result["closed"], 0);
+    assert_eq!(
+        result["skipped"],
+        json!([{"id":id,"reason":"rule_misses_occurrence"}])
+    );
+    assert_eq!(rows(&base).await[0]["status"], "open");
+    assert!(masked(&st.engine(), "BirchFixture"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn deleted_owned_rules_and_templates_are_actionable_after_rediscovery() {
+    for source in ["mask", "keep", "template"] {
+        let fixture = Fixture::new();
+        let home = &fixture.0.home;
+        let id = journal_fixture(home, "BirchFixture");
+        let action = if source == "keep" { "keep" } else { "mask" };
+        let decision = json!({"ids":[id],"action":action,"kind":"PROJ","scope":"team"});
+        let target = format!("ui/review/detector/{id}");
+        let (st, base, server) = fixture.serve().await;
+        if source == "template" {
+            let r = post(
+                &base,
+                "journal/template",
+                json!({"template":"{PROJ:BirchFixture}","scope":"team"}),
+                200,
+            )
+            .await;
+            assert_eq!(r["closed"], 1);
+        } else {
+            post(&base, "journal/decide", decision.clone(), 200).await;
+        }
+        assert_eq!(
+            rows(&base).await[0]["status"],
+            if action == "keep" { "kept" } else { "masked" }
+        );
+        assert_eq!(masked(&st.engine(), "BirchFixture"), action == "mask");
+        let rev = RuleSet::file_revision(&home.scope_file(Scope::Team).unwrap()).unwrap();
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .delete(format!("{base}/rules/team/0?revision={rev}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(journal_fixture(home, "BirchFixture"), id);
+        assert_eq!(rows(&base).await[0]["status"], "open", "{source}");
+        assert!(!masked(&st.engine(), "BirchFixture"));
+        server.abort();
+        let _ = server.await;
+        let (st, base, server) = fixture.serve().await;
+        assert_eq!(rows(&base).await[0]["status"], "open");
+        post(&base, &format!("{target}/rollback"), json!({}), 400).await;
+        post(&base, &format!("{target}/reopen"), json!({}), 200).await;
+        assert!(home.scope_file(Scope::Team).unwrap().rules.is_empty());
+        post(&base, &format!("{target}/{action}"), decision.clone(), 200).await;
+        post(&base, "journal/decide", decision, 200).await;
+        assert_eq!(masked(&st.engine(), "BirchFixture"), action == "mask");
+        assert_eq!(home.scope_file(Scope::Team).unwrap().rules.len(), 1);
+        post(&base, &format!("{target}/rollback"), json!({}), 200).await;
+        assert_eq!(rows(&base).await[0]["status"], "open");
+        assert!(home.scope_file(Scope::Team).unwrap().rules[0].disabled);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn editing_or_disabling_an_owned_rule_never_grants_undo_on_manual_content() {
+    for disabled in [false, true] {
+        let fixture = Fixture::new();
+        let home = &fixture.0.home;
+        let id = journal_fixture(home, "BirchFixture");
+        cli(home, &["mask", &id.to_string(), "--scope", "team"]);
+        let path = home.rules_path(Scope::Team);
+        let before = fs::read_to_string(&path).unwrap();
+        if disabled {
+            let rev = RuleSet::file_revision(&home.scope_file(Scope::Team).unwrap()).unwrap();
+            fixture
+                .0
+                .set_rule_disabled(Scope::Team, 0, &rev, true)
+                .unwrap();
+        } else {
+            fs::write(&path, before.replace("BirchFixture", "ManualFixture")).unwrap();
+        }
+        let retained = json!(home.scope_file(Scope::Team).unwrap().rules[0]);
+        let (st, base, server) = fixture.serve().await;
+        let target = format!("ui/review/detector/{id}");
+        assert_eq!(rows(&base).await[0]["status"], "open");
+        let decision = json!({"ids":[id],"action":"mask","scope":"team"});
+        post(&base, "journal/decide", decision.clone(), 409).await;
+        assert!(!masked(&st.engine(), "BirchFixture"));
+        post(&base, &format!("{target}/rollback"), json!({}), 400).await;
+        assert_eq!(journal_fixture(home, "BirchFixture"), id);
+        post(&base, "journal/decide", decision, 200).await;
+        assert!(masked(&st.engine(), "BirchFixture"));
+        post(&base, &format!("{target}/rollback"), json!({}), 200).await;
+        assert!(!masked(&st.engine(), "BirchFixture"));
+        let rules = home.scope_file(Scope::Team).unwrap().rules;
+        assert_eq!(json!(rules[0]), retained);
+        assert_ne!(rules[0].id, rules[1].id);
+        server.abort();
+    }
+}

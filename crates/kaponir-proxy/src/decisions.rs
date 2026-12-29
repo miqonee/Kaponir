@@ -44,7 +44,7 @@ pub struct Update {
     status: String,
     decision: Option<SavedDecision>,
     #[serde(default)]
-    linked: bool,
+    observations: i64,
     automatic: bool,
 }
 
@@ -143,7 +143,7 @@ impl Update {
             before: digest(row)?,
             status: status.into(),
             decision: None,
-            linked: false,
+            observations: row.count,
             automatic: false,
         })
     }
@@ -156,31 +156,32 @@ impl Update {
 
     fn apply(&self, v: &SqliteVault) -> Result<()> {
         let key = format!("detector:{}", self.id);
-        if let Some(decision) = &self.decision {
-            let current = format!("review-decision:{key}");
-            if let Some(previous) = v.app_record(&current)?
+        let current = format!("review-decision:{key}");
+        let covered = matches!(self.status.as_str(), "masked" | "kept");
+        if covered {
+            // An external edit is not a verified rollback. Its previous
+            // snapshot must never become proof for a retained generation.
+            if v.app_record(&format!("review-covered:{key}"))?.is_none()
+                && let Some(previous) = v.app_record(&current)?
                 && let Some((scope, owner)) =
                     LiteralOwner::from_decision(&serde_json::from_slice(&previous)?)?
             {
                 owner.archive(v, self.id, scope)?;
             }
+            if self.decision.is_none() {
+                // A shared template or duplicate has no individual undo action.
+                v.delete_app_record(&current)?;
+            }
+        }
+        if let Some(decision) = &self.decision {
             v.put_app_record(&current, "review-decision", &serde_json::to_vec(decision)?)?;
             if self.automatic && decision.rule_id.is_some() {
                 learning::count_applied_rule(v)?;
             }
         }
         set_status(v, self.id, &self.status)?;
-        if self.linked || self.decision.as_ref().is_some_and(|d| d.rule_id.is_none()) {
-            let domain = self
-                .decision
-                .as_ref()
-                .and_then(|d| d.domain.as_deref())
-                .unwrap_or_default();
-            v.put_app_record(
-                &format!("review-covered:{key}"),
-                "review-covered",
-                domain.as_bytes(),
-            )?;
+        if covered {
+            journal::Link::record(v, self.id, self.decision.as_ref(), self.observations)?;
         }
         Ok(())
     }
@@ -210,8 +211,8 @@ impl Effect {
         })
     }
 
-    // Validate the entire selection before updating any row. Journal IDs can be
-    // reused after expiration, and a newer manual decision always takes priority.
+    // IDs survive expiration without reuse. A newer observation or manual
+    // decision still invalidates the snapshot of the entire selection.
     fn current(&self, v: &SqliteVault) -> Result<bool> {
         match self {
             Self::Journal(rows) => {
