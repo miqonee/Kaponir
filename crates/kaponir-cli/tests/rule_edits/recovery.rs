@@ -263,7 +263,84 @@ fn recovery_never_overwrites_a_newer_file_or_a_newer_journal_decision() {
                 .is_none()
         );
         assert_eq!(v.app_record_count("rule-decision-pending").unwrap(), 0);
+        let notice = json!(
+            kaponir_proxy::decisions::last_skipped_recovery(&v)
+                .unwrap()
+                .unwrap()
+        );
+        assert_eq!(
+            notice["reason"],
+            if change_file {
+                "revision_changed"
+            } else {
+                "source_changed"
+            }
+        );
+        assert_eq!(notice["operation"], "journal");
+        assert_eq!(notice["scope"], "team");
+        assert!(notice["at_ms"].as_u64().unwrap() > 0);
+        assert_eq!(notice.as_object().unwrap().len(), 4);
     }
+}
+
+#[tokio::test]
+async fn unrelated_edit_in_same_scope_keeps_rules_and_leaves_one_private_notice() {
+    let fixture = Fixture::new();
+    let home = &fixture.0.home;
+    let id = journal_fixture(home, "BirchFixture");
+    assert!(
+        kaponir_proxy::decisions::last_skipped_recovery(&vault(home))
+            .unwrap()
+            .is_none()
+    );
+    interrupt(home, "mask");
+    home.add_rule(Scope::Team, project("ManualFixture"))
+        .unwrap();
+    let file = home.rules_path(Scope::Team);
+    let bytes = fs::read(&file).unwrap();
+    let (_, base, server) = fixture.serve().await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let info = client
+        .get(format!("{base}/ui/info"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let notice = &info["last_skipped_recovery"];
+    assert_eq!(notice["reason"], "revision_changed");
+    assert_eq!(notice.as_object().unwrap().len(), 4);
+    server.abort();
+    let _ = server.await;
+    let out = Command::new(env!("CARGO_BIN_EXE_kaponir"))
+        .arg("--home")
+        .arg(&home.dir)
+        .arg("stats")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("journal recovery skipped in team"));
+    for token in ["BirchFixture", "ManualFixture"] {
+        assert!(!stdout.contains(token));
+        assert!(!notice.to_string().contains(token));
+    }
+    let v = vault(home);
+    assert_eq!(v.app_record_count("rule-decision-skipped").unwrap(), 1);
+    assert_eq!(
+        notice,
+        &json!(
+            kaponir_proxy::decisions::last_skipped_recovery(&v)
+                .unwrap()
+                .unwrap()
+        )
+    );
+    assert_eq!(v.journal_row(id).unwrap().unwrap().status, "open");
+    assert_eq!(home.scope_file(Scope::Team).unwrap().rules.len(), 2);
+    assert_eq!(fs::read(file).unwrap(), bytes);
 }
 
 #[tokio::test]

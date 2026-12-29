@@ -433,7 +433,9 @@ fn info_sync(st: Shared) -> ApiResult {
                     .events
                     .iter()
                     .any(|e| e.sent && e.status < 400 && e.status >= 200)));
-    let stats = st.with_vault(|_, v| Ok(v.stats()?)).map_err(internal)?;
+    let (stats, last_skipped) = st
+        .with_vault(|_, v| Ok((v.stats()?, crate::decisions::last_skipped_recovery(v)?)))
+        .map_err(internal)?;
     let sets = st
         .control
         .as_ref()
@@ -491,6 +493,7 @@ fn info_sync(st: Shared) -> ApiResult {
         "corp_domains_count": corp_domains_count,
         "unique_entities": stats.entries,
         "review_pending": review_pending,
+        "last_skipped_recovery": last_skipped,
         "api_token_required": st.cfg.api_token.is_some(),
         "ui_token_required": st.cfg.ui_token_required && st.cfg.api_token.is_some(),
         "upstreams": {

@@ -1372,6 +1372,9 @@ fn stats(home: &Home) -> Result<ExitCode> {
     let vault = open_vault(home)?;
     let s = vault.stats()?;
     println!("home:      {}", home.dir.display());
+    if let Some(notice) = kaponir_proxy::decisions::last_skipped_recovery(&vault)? {
+        println!("last skipped recovery: {notice}");
+    }
     println!("owner:     {}", cfg.owner);
     println!(
         "vault:     {} entr(ies), {} reserved literal(s)",

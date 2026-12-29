@@ -200,21 +200,97 @@ fn stale() -> RuleEditError {
     RuleEditError::Conflict(anyhow!("review_stale"))
 }
 
+const LAST_SKIPPED: &str = "rule-decision:last-skipped:v1";
+
+/// Keep one encrypted notice. Its schema deliberately excludes finding IDs,
+/// values, rule paths, error strings, revisions and the original intent.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RecoveryNotice {
+    scope: Scope,
+    operation: Operation,
+    reason: SkipReason,
+    at_ms: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Operation {
+    Journal,
+    Discovery,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SkipReason {
+    RevisionChanged,
+    SourceChanged,
+}
+
+impl std::fmt::Display for RecoveryNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let operation = match self.operation {
+            Operation::Journal => "journal",
+            Operation::Discovery => "discovery",
+        };
+        let reason = match self.reason {
+            SkipReason::RevisionChanged => "rule revision changed",
+            SkipReason::SourceChanged => "source changed",
+        };
+        write!(
+            f,
+            "{operation} recovery skipped in {} at {} ms ({reason})",
+            self.scope.as_str(),
+            self.at_ms
+        )
+    }
+}
+
+pub fn last_skipped_recovery(v: &SqliteVault) -> Result<Option<RecoveryNotice>> {
+    v.app_record(LAST_SKIPPED)?
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into))
+        .transpose()
+}
+
 pub fn recover(v: &SqliteVault, revision: impl FnOnce(Scope) -> Result<String>) -> Result<()> {
     if v.app_record(PENDING)?.is_none() {
         return Ok(());
     }
-    learning::transaction(v, || {
+    let notice = learning::transaction(v, || {
         let Some(bytes) = v.app_record(PENDING)? else {
-            return Ok(());
+            return Ok(None);
         };
         let pending: Intent = serde_json::from_slice(&bytes)?;
-        if revision(pending.scope)? == pending.revision && pending.effect.current(v)? {
+        let reason = if revision(pending.scope)? != pending.revision {
+            Some(SkipReason::RevisionChanged)
+        } else if !pending.effect.current(v)? {
+            Some(SkipReason::SourceChanged)
+        } else {
             pending.effect.apply(v)?;
+            None
+        };
+        let notice = reason.map(|reason| RecoveryNotice {
+            scope: pending.scope,
+            operation: match pending.effect {
+                Effect::Journal(_) => Operation::Journal,
+                Effect::Discovery { .. } => Operation::Discovery,
+            },
+            reason,
+            at_ms: crate::traffic::now_ms(),
+        });
+        if let Some(notice) = &notice {
+            v.put_app_record(
+                LAST_SKIPPED,
+                "rule-decision-skipped",
+                &serde_json::to_vec(notice)?,
+            )?;
         }
         v.delete_app_record(PENDING)?;
-        Ok(())
-    })
+        Ok(notice)
+    })?;
+    if let Some(notice) = notice {
+        eprintln!("Kaponir: {notice}");
+    }
+    Ok(())
 }
 
 pub fn commit(
