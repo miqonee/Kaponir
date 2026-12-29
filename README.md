@@ -409,6 +409,9 @@ Scopes organize rule priority and distribution. Exact values, regex, Composite D
 MASK/KEEP, types, categories, and strategies are supported. In **Rules**, open the Team, Personal,
 or Global group to manage rules and domains. Audit and export cover all groups. Saving rule
 changes rebuilds the engine and clears affected masking caches without a restart.
+When a CLI command changes the rules while `serve` is running, the proxy refreshes
+them before the next masking or review request. If the refresh fails, the proxy
+returns HTTP 503 `rule_refresh_failed`. Correct the file and retry the request.
 
 ```bash
 kaponir rule add --value 'Example Client' --kind CLIENT
