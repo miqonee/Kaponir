@@ -696,6 +696,45 @@ impl crate::S1Settings for TestControl {
     }
 }
 #[test]
+fn worker_and_panel_detect_the_same_email_component_before_any_rule_is_written() {
+    let state = State::new(
+        kaponir_core::Engine::builder([11; 32]).build().unwrap(),
+        vault(),
+        "test",
+        Default::default(),
+    )
+    .unwrap()
+    .with_control(Box::<TestControl>::default());
+    let mut entry = new_entry(
+        "fixture-job",
+        "fixture",
+        ("say Birch@example.net now", Some(4)),
+        "Birch",
+        "PROJ",
+        Some(0.99),
+        "fixture",
+    );
+    let mut panel = crate::review::learning_item(serde_json::to_value(&entry).unwrap());
+    crate::rule_policy::active_rules(&state)
+        .unwrap()
+        .project(&mut panel);
+    assert_eq!(panel["structure"], "email_component");
+    assert_eq!(panel["value"], "Birch@example.net");
+    assert_eq!(
+        apply_entry(&state, &mut entry, true)
+            .unwrap_err()
+            .to_string(),
+        "review_stale"
+    );
+    assert!(
+        state.control.as_ref().unwrap().rules().unwrap()[0]
+            .file
+            .rules
+            .is_empty()
+    );
+    assert_eq!(entry.state, "pending");
+}
+#[test]
 fn interrupted_application_recovers_once_and_manual_edits_are_preserved() {
     let state = State::new(
         kaponir_core::Engine::builder([11; 32]).build().unwrap(),

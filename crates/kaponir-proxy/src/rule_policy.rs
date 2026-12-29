@@ -23,3 +23,20 @@ pub fn scope_file(
         .map(|set| set.file)
         .unwrap_or_default())
 }
+
+pub(crate) fn active_rules(
+    st: &crate::State,
+) -> anyhow::Result<std::sync::Arc<coverage::ActiveRules>> {
+    st.review_cache.rules(
+        st.control
+            .as_ref()
+            .map(|ctl| ctl.rules())
+            .transpose()?
+            .unwrap_or_default(),
+        st.engine().codec(),
+    )
+}
+
+pub(crate) fn supported_kinds() -> impl Iterator<Item = &'static str> {
+    kaponir_core::kinds::STANDARD.iter().copied().chain(["ID"])
+}

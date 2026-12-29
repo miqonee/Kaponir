@@ -33,7 +33,7 @@ fn check_coverage(
 ) -> EditResult<bool> {
     let error = match active.detector(row) {
         Coverage::None | Coverage::Published(_) => return Ok(false),
-        Coverage::Structural => return Err(invalid(DecisionError::Stale)),
+        Coverage::Structural(_) => return Err(invalid(DecisionError::Stale)),
         Coverage::Unmatched(rule) => CoverageError::Unmatched {
             rule: Box::new(rule.clone()),
             occurrence: Box::new(row.clone()),

@@ -2,12 +2,13 @@
 mod actions;
 mod automatic;
 mod compact;
-use crate::rule_policy::{coverage, random_id};
+use crate::rule_policy::{active_rules, coverage, random_id, supported_kinds};
 mod index;
 mod inference;
 mod jobs;
 mod listing;
 pub(crate) mod paths;
+mod projection;
 mod read_page;
 pub(crate) mod remember;
 
@@ -84,12 +85,16 @@ fn write(st: &Shared, id: &str, kind: &str, value: &Value) -> anyhow::Result<()>
     })
 }
 fn fingerprint(item: &Value) -> String {
+    fingerprint_fields(item, &item["context"], &item["protected"])
+}
+
+fn fingerprint_fields(fields: &Value, context: &Value, protected: &Value) -> String {
     blake3::hash(
         serde_json::to_string(&json!([
-            item["value"],
-            item["kind"],
-            item["context"],
-            item["protected"]
+            fields["value"],
+            fields["kind"],
+            context,
+            protected
         ]))
         .unwrap()
         .as_bytes(),
@@ -137,54 +142,104 @@ pub(crate) fn retain_completed(
     Ok(())
 }
 
-// A detected value or a type prediction alone does not imply a masking decision.
-fn model_proposal(item: &Value) -> Option<Value> {
-    if item["validation_reason"] == "git_id_corrected" {
-        return None;
+// The persisted record and its recommendation determine the risk of a repeat.
+// Neither the current display state nor retrospective coverage is evidence of delivery.
+struct ProposalSource<'a> {
+    fields: &'a Value,
+    learning: bool,
+    key: &'a Value,
+    fingerprint: String,
+    prefix: Option<&'a str>,
+}
+
+impl<'a> ProposalSource<'a> {
+    fn from_item(item: &'a Value) -> Self {
+        Self {
+            fields: item,
+            learning: item["origin"] == "learning",
+            key: &item["key"],
+            fingerprint: fingerprint(item),
+            prefix: paths::account_directory(item),
+        }
     }
-    let rec = &item["recommendation"];
-    let mut proposal = if !rec.is_null() {
-        if rec["state"] != "succeeded" {
+
+    // A detected value or a type prediction alone does not imply a masking decision.
+    fn proposal(&self, rec: &Value) -> Option<Value> {
+        let item = self.fields;
+        if item["validation_reason"] == "git_id_corrected" {
             return None;
         }
-        json!({"source":"review","job":rec["job_id"],"action":rec["action"],"kind":rec["kind"],"scope":rec["scope"],
+        let mut proposal = if !rec.is_null() {
+            if rec["state"] != "succeeded" {
+                return None;
+            }
+            json!({"source":"review","job":rec["job_id"],"action":rec["action"],"kind":rec["kind"],"scope":rec["scope"],
                "model":rec["model"],"reason":rec["reason"],"confidence":rec["confidence"],"verdict_only":rec["verdict_only"]})
-    } else {
-        let scenario = &item["scenario_result"];
-        if item["origin"] != "learning" || item["categorization_state"] == "failed" {
-            return None;
-        }
-        let action = if !scenario.is_null() {
-            scenario["verdict"].as_str()?
-        } else if item["categorization_state"] == "succeeded" {
-            item["classification_action"].as_str()?
         } else {
-            return None;
-        };
-        json!({"source":"categorization","job":item["job_id"],"action":action,"kind":item["kind"],"scope":item["scope"],
+            let scenario = &item["scenario_result"];
+            if !self.learning || item["categorization_state"] == "failed" {
+                return None;
+            }
+            let action = if !scenario.is_null() {
+                scenario["verdict"].as_str()?
+            } else if item["categorization_state"] == "succeeded" {
+                item["classification_action"].as_str()?
+            } else {
+                return None;
+            };
+            json!({"source":"categorization","job":item["job_id"],"action":action,"kind":item["kind"],"scope":item["scope"],
                "model":item["classifier"],"reason":scenario["reason"],"confidence":item["classification_confidence"],
                "verdict_only":!scenario.is_null() && scenario["kind"].is_null()})
-    };
-    if !matches!(proposal["action"].as_str(), Some("mask" | "keep")) {
-        return None;
+        };
+        if !matches!(proposal["action"].as_str(), Some("mask" | "keep")) {
+            return None;
+        }
+        let signature = json!([self.key, self.fingerprint, proposal]);
+        proposal["id"] = json!(
+            blake3::hash(signature.to_string().as_bytes())
+                .to_hex()
+                .to_string()
+        );
+        Some(proposal)
     }
-    let signature = json!([item["key"], fingerprint(item), proposal]);
-    proposal["id"] = json!(
-        blake3::hash(signature.to_string().as_bytes())
-            .to_hex()
-            .to_string()
-    );
-    Some(proposal)
+
+    fn resolve(
+        &self,
+        revision: u64,
+        mut rec: Option<Value>,
+        declined: Option<Value>,
+    ) -> (Option<Value>, Option<Value>) {
+        if let Some(record) = rec.as_mut()
+            && (recommendation_revision(record) != Some(revision)
+                || record["fingerprint"] != self.fingerprint)
+        {
+            record["state"] = json!("stale");
+        }
+        let mut proposal = self.proposal(rec.as_ref().unwrap_or(&Value::Null));
+        if let Some(proposal) = proposal.as_mut() {
+            let previously_declined = declined.as_ref() == Some(&proposal["id"]);
+            if proposal["action"] == "mask"
+                && proposal["kind"] == "PATH"
+                && let Some(prefix) = self.prefix
+            {
+                // A tab showing the old whole-path action must refresh before it can accept.
+                let target = json!([proposal["id"], prefix]);
+                proposal["id"] = json!(
+                    blake3::hash(target.to_string().as_bytes())
+                        .to_hex()
+                        .to_string()
+                );
+            }
+            proposal["declined"] =
+                json!(previously_declined || declined.as_ref() == Some(&proposal["id"]));
+        }
+        (rec, proposal)
+    }
 }
-pub(crate) fn active_rules(st: &crate::State) -> anyhow::Result<std::sync::Arc<ActiveRules>> {
-    st.review_cache.rules(
-        st.control
-            .as_ref()
-            .map(|ctl| ctl.rules())
-            .transpose()?
-            .unwrap_or_default(),
-        st.engine().codec(),
-    )
+
+#[cfg(test)]
+fn model_proposal(item: &Value) -> Option<Value> {
+    ProposalSource::from_item(item).proposal(&item["recommendation"])
 }
 
 pub(crate) fn pending_count(
@@ -213,12 +268,7 @@ pub(crate) fn detector_item(row: &kaponir_vault::JournalRow) -> anyhow::Result<V
     Ok(item)
 }
 
-pub(crate) fn learning_item(mut entry: Value) -> Value {
-    entry["key"] = json!(format!(
-        "learning:{}",
-        entry["id"].as_str().unwrap_or_default()
-    ));
-    entry["origin"] = json!("learning");
+fn learning_source(entry: &Value) -> (bool, Option<u64>) {
     let job_id = entry["job_id"].as_str().unwrap_or_default();
     let session = job_id.starts_with("learning:job:question:")
         || job_id.starts_with("learning:job:turn:")
@@ -228,10 +278,20 @@ pub(crate) fn learning_item(mut entry: Value) -> Value {
                 .as_str()
                 .unwrap_or_default()
                 .starts_with("session-"));
-    if let Some(event) = job_id
+    let event = job_id
         .strip_prefix("learning:job:turn:")
-        .and_then(|s| s.parse::<u64>().ok())
-    {
+        .and_then(|s| s.parse::<u64>().ok());
+    (session, event.or_else(|| entry["event_id"].as_u64()))
+}
+
+pub(crate) fn learning_item(mut entry: Value) -> Value {
+    entry["key"] = json!(format!(
+        "learning:{}",
+        entry["id"].as_str().unwrap_or_default()
+    ));
+    entry["origin"] = json!("learning");
+    let (session, event) = learning_source(&entry);
+    if let Some(event) = event {
         entry["event_id"] = json!(event);
     }
     entry["source_type"] = json!(if session { "session" } else { "document" });
@@ -252,30 +312,12 @@ fn attach_proposal(
     if let Some(domain) = finding_domain(item) {
         item["domain_target"] = json!(domain.to_ascii_lowercase());
     }
-    if let Some(mut rec) = recommendation {
-        if recommendation_revision(&rec) != Some(revision)
-            || rec["fingerprint"] != fingerprint(item)
-        {
-            rec["state"] = json!("stale");
-        }
+    let (rec, proposal) =
+        ProposalSource::from_item(item).resolve(revision, recommendation, declined);
+    if let Some(rec) = rec {
         item["recommendation"] = rec;
     }
-    if let Some(mut proposal) = model_proposal(item) {
-        let previously_declined = declined.as_ref() == Some(&proposal["id"]);
-        if proposal["action"] == "mask"
-            && proposal["kind"] == "PATH"
-            && let Some(prefix) = paths::account_directory(item)
-        {
-            // A tab that still shows the old whole-path action must refresh before it can accept.
-            let target = json!([proposal["id"], prefix]);
-            proposal["id"] = json!(
-                blake3::hash(target.to_string().as_bytes())
-                    .to_hex()
-                    .to_string()
-            );
-        }
-        proposal["declined"] =
-            json!(previously_declined || declined.as_ref() == Some(&proposal["id"]));
+    if let Some(proposal) = proposal {
         item["proposal"] = proposal;
     }
     if needs_decision(item)
@@ -441,22 +483,6 @@ pub(crate) fn project_listing_batch(
         }
     }
     Ok(())
-}
-
-/// Protect the legacy per-entry endpoint as well as the main Findings actions.
-pub(crate) fn learning_repeat_needs_inspection(
-    st: &crate::State,
-    entry: Value,
-) -> anyhow::Result<bool> {
-    let mut item = learning_item(entry);
-    if !remember::observes_finding(&item) {
-        return Ok(false);
-    }
-    let rules = active_rules(st)?;
-    st.with_vault(|_, v| {
-        project_for_listing(v, &mut item, &rules, st.learning.snapshot().revision)?;
-        Ok(item["repeat_review"] == "requires_review")
-    })
 }
 
 // Automatic policies keep the pre-existing classification. Only manual
@@ -1003,9 +1029,6 @@ pub(crate) fn start(st: &Shared) {
     automatic::start(st);
 }
 /// Reviews also handle identifiers already present in findings and labelled datasets.
-pub(crate) fn supported_kinds() -> impl Iterator<Item = &'static str> {
-    kaponir_core::kinds::STANDARD.iter().copied().chain(["ID"])
-}
 
 pub(crate) fn redacted_context(st: &Shared, context: &str, value: &str) -> String {
     let mut ranges: Vec<_> = st

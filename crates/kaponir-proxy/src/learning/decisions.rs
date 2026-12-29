@@ -1,5 +1,23 @@
 //! Apply and revoke learning rules and recover decisions interrupted by a restart.
 use super::*;
+use crate::rule_policy::coverage::{ActiveRules, Coverage, Occurrence, SourceKind};
+
+impl Entry {
+    fn coverage<'a>(&self, rules: &'a ActiveRules) -> Coverage<'a> {
+        rules.assess(
+            Occurrence {
+                value: &self.value,
+                kind: &self.kind,
+                text: &self.quote,
+                span: self.context_span,
+                protected: self.kind == "SECRET",
+                source: SourceKind::Learning,
+            },
+            self.state == "pending",
+            self.review_evidence.is_some(),
+        )
+    }
+}
 
 pub(super) fn routes() -> Router<Shared> {
     Router::new().route("/api/v1/ui/learning/{id}/{action}", post(action))
@@ -75,45 +93,32 @@ pub(super) fn apply_entry(st: &State, e: &mut Entry, automatic: bool) -> anyhow:
             }
         }
     }
-    let rules = crate::rule_policy::coverage::ActiveRules::with_codec(sets, st.engine().codec())?;
-    if !own && e.state == "pending" {
-        let mut item = crate::review::learning_item(serde_json::to_value(&*e)?);
-        rules.project(&mut item);
-        if !item["structure"].is_null() {
-            anyhow::bail!("review_stale");
+    if !own {
+        let rules = ActiveRules::with_codec(sets, st.engine().codec())?;
+        match e.coverage(&rules) {
+            Coverage::Structural(_) => anyhow::bail!("review_stale"),
+            Coverage::Matched(rule) => {
+                // The other rule owns the decision. Never grant permission to undo it.
+                if rule.action == RuleAction::Mask {
+                    e.state = "pending".into();
+                    e.reason.clear();
+                } else {
+                    e.state = "conflict".into();
+                    e.reason = "existing_rule".into();
+                }
+                st.with_vault(|_, v| store_entry(v, e))?;
+                return Ok(());
+            }
+            Coverage::Unmatched(_) => {
+                if !automatic {
+                    anyhow::bail!("rule_misses_occurrence");
+                }
+                e.reason = "rule_misses_occurrence".into();
+                st.with_vault(|_, v| store_entry(v, e))?;
+                return Ok(());
+            }
+            Coverage::None | Coverage::Published(_) => {}
         }
-    }
-    if !own
-        && let Some(rule) = rules.covering_finding(
-            &e.value,
-            &e.quote,
-            e.context_span,
-            e.kind == "SECRET",
-            &e.kind,
-        )
-    {
-        // The other rule owns the decision. Never give this occurrence permission to undo it.
-        if rule.action == RuleAction::Mask {
-            e.state = "pending".into();
-            e.reason.clear();
-        } else {
-            e.state = "conflict".into();
-            e.reason = "existing_rule".into();
-        }
-        st.with_vault(|_, v| store_entry(v, e))?;
-        return Ok(());
-    }
-    if !own
-        && rules
-            .covering(&e.value, "", None, e.kind == "SECRET")
-            .is_some()
-    {
-        if !automatic {
-            anyhow::bail!("rule_misses_occurrence");
-        }
-        e.reason = "rule_misses_occurrence".into();
-        st.with_vault(|_, v| store_entry(v, e))?;
-        return Ok(());
     }
     if !own && e.kind == "DOM" {
         let domain = kaponir_core::rules::domain_target(&e.value, &e.quote, e.context_span)
@@ -372,25 +377,19 @@ pub(crate) fn change_entry(
     for mut entry in entries {
         if !automatic
             && matches!(action, "reject" | "keep")
-            && entry.review_evidence.is_some()
-            && crate::review::learning_repeat_needs_inspection(
-                st,
-                serde_json::to_value(&entry).map_err(|e| internal(e.into()))?,
-            )
-            .map_err(internal)?
+            && let Some(evidence) = &entry.review_evidence
+            && evidence.requires_inspection(st, &entry).map_err(internal)?
         {
             return Err(error(StatusCode::BAD_REQUEST, "review_repeat_inspect"));
         }
         match action {
             "approve" => {
-                let rules = crate::review::active_rules(st).map_err(internal)?;
-                if let Some(rule) = rules.covering_finding(
-                    &entry.value,
-                    &entry.quote,
-                    entry.context_span,
-                    entry.kind == "SECRET",
-                    &entry.kind,
-                ) {
+                let rules = crate::rule_policy::active_rules(st).map_err(internal)?;
+                let coverage = entry.coverage(&rules);
+                if matches!(coverage, Coverage::Structural(_)) {
+                    return Err(bad(anyhow::anyhow!("review_stale")));
+                }
+                if let Coverage::Matched(rule) = coverage {
                     if rule.action != RuleAction::Mask {
                         return Err(bad(anyhow::anyhow!("rule_action_conflict")));
                     }
@@ -404,7 +403,7 @@ pub(crate) fn change_entry(
                     return Err(bad(anyhow::anyhow!("entry_not_pending")));
                 }
                 if let Some(k) = &req.kind {
-                    if !crate::review::supported_kinds().any(|known| known == k) {
+                    if !crate::rule_policy::supported_kinds().any(|known| known == k) {
                         return Err(bad(anyhow::anyhow!("invalid_kind")));
                     }
                     entry.kind = k.clone();
@@ -420,7 +419,7 @@ pub(crate) fn change_entry(
                         return Err(bad(anyhow::anyhow!("entry_not_pending")));
                     }
                     if let Some(kind) = &req.kind {
-                        if !crate::review::supported_kinds().any(|known| known == kind) {
+                        if !crate::rule_policy::supported_kinds().any(|known| known == kind) {
                             return Err(bad(anyhow::anyhow!("invalid_kind")));
                         }
                         entry.kind.clone_from(kind);

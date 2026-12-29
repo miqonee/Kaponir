@@ -23,7 +23,7 @@ async fn history(
 }
 
 fn history_sync(st: Shared, summary_only: bool) -> Result<Json<Value>, ApiError> {
-    let rules = crate::review::active_rules(&st).map_err(internal)?;
+    let rules = crate::rule_policy::active_rules(&st).map_err(internal)?;
     let pending = crate::review::learning_pending(&st, &rules).map_err(internal)?;
     let (mut value, jobs, mut entries) = st
         .with_vault(|_, v| {
