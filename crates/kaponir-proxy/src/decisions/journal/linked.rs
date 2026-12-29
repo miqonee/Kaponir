@@ -7,6 +7,9 @@ use serde::Serialize;
 use std::collections::HashMap;
 
 const INDEXED: &str = "journal:covered-index:v2";
+// Bump when local matching semantics change. The proxy uses its own codec
+// and verifies its engine snapshot independently.
+const VERIFIED: &str = "journal:verified-coverage:cli:v1";
 const ACTIVE: &str = "review-coverage-v2";
 const PREFIX: &str = "review-covered:detector:";
 
@@ -66,7 +69,7 @@ impl Link {
     }
 }
 
-fn linked_ids(v: &SqliteVault) -> Result<HashMap<i64, Link>> {
+fn ensure_index(v: &SqliteVault) -> Result<()> {
     if v.private_setting(INDEXED)?.is_none() {
         v.transaction(|| -> Result<()> {
             // v1 only indexed borrowed rules. Old templates had no saved
@@ -97,11 +100,12 @@ fn linked_ids(v: &SqliteVault) -> Result<HashMap<i64, Link>> {
                 }
                 .store(v, id)?;
             }
+            v.delete_private_setting(VERIFIED)?;
             v.set_private_setting(INDEXED, b"1")?;
             Ok(())
         })?;
     }
-    Link::decode(v.app_records(ACTIVE, i64::MAX as usize)?, false)
+    Ok(())
 }
 
 impl Journal<'_> {
@@ -117,11 +121,37 @@ impl Journal<'_> {
 
     /// Called once per CLI review or a changed rule snapshot on the server.
     pub fn reconcile_coverage(&self) -> EditResult<()> {
-        let mut links = self.vault(linked_ids)?;
-        if links.is_empty() {
+        self.vault(ensure_index)?;
+        let local = matches!(self.0, Backend::Local(..));
+        let version = if local {
+            let Some(revision) = self.vault(|v| Ok(v.journal_link_revision(ACTIVE, PREFIX)?))?
+            else {
+                return Ok(());
+            };
+            Some(revision)
+        } else {
+            None
+        };
+        if !local && self.vault(|v| Ok(v.app_record_count(ACTIVE)?))? == 0 {
             return Ok(());
         }
         let sets = self.control()?.rules().map_err(RuleEditError::Internal)?;
+        let stamp = if let Some(version) = version {
+            let rules = RuleSet::combined_revision(sets.iter().map(|s| (s.scope, &s.file)))
+                .map_err(RuleEditError::Internal)?;
+            let stamp = [rules, version].concat();
+            if self.vault(|v| Ok(v.private_setting(VERIFIED)?))?.as_ref() == Some(&stamp) {
+                return Ok(());
+            }
+            Some(stamp)
+        } else {
+            None
+        };
+        let mut links =
+            self.vault(|v| Link::decode(v.app_records(ACTIVE, i64::MAX as usize)?, false))?;
+        if links.is_empty() {
+            return Ok(());
+        }
         let ids: Vec<_> = links.keys().copied().collect();
         let mut rows = self.vault(|v| Ok(v.journal_rows_by_id(&ids)?))?;
         let active = self.coverage(&sets, rows.iter().any(|r| r.context_span.is_some()))?;
@@ -143,6 +173,18 @@ impl Journal<'_> {
             !matches!(active.detector(row),Coverage::Matched(rule) if rule.action==expected)
         });
         if rows.is_empty() {
+            // Publish only a fully checked, unchanged snapshot. A concurrent
+            // observation or link replacement must force the next full pass.
+            if let Some(stamp) = stamp {
+                self.vault(|v| {
+                    v.transaction(|| {
+                        if v.journal_link_revision(ACTIVE, PREFIX)? == version {
+                            v.set_private_setting(VERIFIED, &stamp)?;
+                        }
+                        Ok(())
+                    })
+                })?;
+            }
             return Ok(());
         }
         let effect = Effect::journal(&rows, "open").map_err(RuleEditError::Internal)?;

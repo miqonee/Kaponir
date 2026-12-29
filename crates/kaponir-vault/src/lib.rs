@@ -686,6 +686,47 @@ impl SqliteVault {
             .map_err(db)
     }
 
+    /// Version a group of encrypted links and their journal rows in one
+    /// SQLite snapshot. Each link key is prefix + decimal row ID. Both record
+    /// writers rotate the nonce even for a repeat in the same clock tick.
+    /// Stream metadata only, without collecting or decrypting excerpts.
+    pub fn journal_link_revision(
+        &self,
+        kind: &str,
+        prefix: &str,
+    ) -> Result<Option<[u8; 32]>, VaultError> {
+        let mut query = self
+            .conn
+            .prepare_cached(
+                "SELECT a.id,a.nonce,j.id,j.status,j.count,j.nonce FROM app_records AS a
+             LEFT JOIN journal AS j ON j.id=CAST(substr(a.id,length(?2)+1) AS INTEGER)
+             WHERE a.kind=?1 ORDER BY a.rowid",
+            )
+            .map_err(db)?;
+        let mut rows = query.query(params![kind, prefix]).map_err(db)?;
+        let mut hash = blake3::Hasher::new();
+        let mut any = false;
+        while let Some(row) = rows.next().map_err(db)? {
+            any = true;
+            let key = row.get::<_, String>(0).map_err(db)?;
+            hash.update(&(key.len() as u64).to_le_bytes());
+            hash.update(key.as_bytes());
+            hash.update(&row.get::<_, [u8; 12]>(1).map_err(db)?);
+            if let Some(id) = row.get::<_, Option<i64>>(2).map_err(db)? {
+                hash.update(&[1]);
+                hash.update(&id.to_le_bytes());
+                let status = row.get::<_, String>(3).map_err(db)?;
+                hash.update(&(status.len() as u64).to_le_bytes());
+                hash.update(status.as_bytes());
+                hash.update(&row.get::<_, i64>(4).map_err(db)?.to_le_bytes());
+                hash.update(&row.get::<_, [u8; 12]>(5).map_err(db)?);
+            } else {
+                hash.update(&[0]);
+            }
+        }
+        Ok(any.then(|| *hash.finalize().as_bytes()))
+    }
+
     /// Only read the journal metadata needed to invalidate compact history rows.
     pub fn journal_finding_versions(&self) -> Result<Vec<(i64, String, [u8; 12])>, VaultError> {
         self.conn

@@ -532,3 +532,93 @@ async fn backup_rule_preserves_coverage_but_never_inherits_rollback() {
         server.abort();
     }
 }
+
+fn one_masked(home: &Home) -> Vec<Value> {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_kaponir"))
+        .arg("--home")
+        .arg(&home.dir)
+        .args(["review", "--json", "--status", "masked", "--limit", "1"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn cli_coverage_stamp_tracks_observations_links_and_external_rules() {
+    const VERIFIED: &str = "journal:verified-coverage:cli:v1";
+    let fixture = Fixture::new();
+    let home = &fixture.0.home;
+    let id = journal_fixture(home, "BirchFixture");
+    cli(home, &["mask", &id.to_string(), "--scope", "team"]);
+    let v = vault(home);
+    let stamp = || v.private_setting(VERIFIED).unwrap().unwrap();
+    assert_eq!(one_masked(home)[0]["id"], id);
+    let before = stamp();
+    // Same ID and status, but the latest encrypted excerpt changed.
+    assert_eq!(journal_fixture(home, "BirchFixture"), id);
+    assert_eq!(one_masked(home)[0]["count"], 2);
+    assert_ne!(before, stamp());
+    let before = stamp();
+    let key = format!("review-covered:detector:{id}");
+    let link = v.app_record(&key).unwrap().unwrap();
+    v.put_app_record(&key, "review-coverage-v2", &link).unwrap();
+    assert_eq!(one_masked(home)[0]["id"], id);
+    assert_ne!(before, stamp());
+    let before = stamp();
+    v.delete_private_setting(VERIFIED).unwrap();
+    std::thread::scope(|s| {
+        let readers: Vec<_> = (0..3).map(|_| s.spawn(|| one_masked(home))).collect();
+        for r in readers {
+            assert_eq!(r.join().unwrap()[0]["id"], id);
+        }
+    });
+    assert_eq!(before, stamp());
+    let path = home.rules_path(Scope::Team);
+    fs::write(
+        &path,
+        fs::read_to_string(&path)
+            .unwrap()
+            .replace("BirchFixture", "ManualFixture"),
+    )
+    .unwrap();
+    assert!(one_masked(home).is_empty());
+    assert_eq!(v.journal_row(id).unwrap().unwrap().status, "open");
+    assert_eq!(v.app_record_count("review-retired").unwrap(), 1);
+}
+
+#[test]
+fn new_context_with_the_same_id_invalidates_cli_coverage() {
+    use kaponir_core::{Category, Vault, journal::JournalEntry, score::Verdict};
+    let fixture = Fixture::new();
+    let home = &fixture.0.home;
+    let mut v = vault(home);
+    let mut observation = JournalEntry {
+        kind: "PROJ".into(),
+        category: Category::Infra,
+        recognizer: "fixture".into(),
+        shape: "x".into(),
+        value: "BirchFixture".into(),
+        context: "Project-BirchFixture".into(),
+        context_span: Some([8, 20]),
+        probability: 0.5,
+        applied: Verdict::Uncertain,
+        evidence: vec![],
+    };
+    v.record(&observation).unwrap();
+    let id = v.journal_id("PROJ", "BirchFixture").unwrap().unwrap();
+    cli(home, &["template", "Project-{PROJ}", "--scope", "team"]);
+    let first = one_masked(home);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["id"], id);
+    observation.context = "Report-BirchFixture".into();
+    observation.context_span = Some([7, 19]);
+    v.record(&observation).unwrap();
+    assert_eq!(v.journal_row(id).unwrap().unwrap().count, 2);
+    assert!(one_masked(home).is_empty());
+    assert_eq!(v.journal_row(id).unwrap().unwrap().status, "open");
+}
