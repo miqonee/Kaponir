@@ -788,12 +788,12 @@ const RuleCatalog = (() => {
   }
 
   const PUBLIC_PACKS = {
-    'effect-dist-paths-v2': ['Файлы Effect', 'Одно исключение для всех путей к файлам внутри node_modules/effect/dist/. Каталоги выше node_modules и секреты проверяются как раньше.'],
-    'effect-types-v1': ['Файлы типов Effect (старый список)', 'Пропускает опубликованные файлы типов в node_modules/effect/dist/. Домашний каталог и путь проекта проверяются отдельно.'],
-    'effect-nested-types-v1': ['Вложенные модули Effect (старый список)', 'Распознаёт файлы типов во вложенных каталогах Effect по точному пути. Можно включить независимо от основного пакета.'],
-    'developer-docs-v1': ['Домены документации разработчика', 'Распознаёт домены из списка как публичные. Корпоративное правило домена имеет приоритет. Путь и параметры URL проверяются отдельно.'],
-    'filename-extensions-v1': ['Расширения файлов', 'Пропускает только эвристическое совпадение по имени файла выбранного формата. Содержимое, другие части пути и явные правила проверяются как обычно.'],
-    'linux-commands-v1': ['Стандартные команды Linux', 'Фоновый анализ пропускает соседние строки списка известных команд /usr/bin. Отдельная команда или путь в аргументе остаются на проверке.'],
+    'effect-dist-paths-v2': ['Файлы Effect', 'Одно исключение для всех путей к файлам внутри node_modules/effect/dist/. Каталоги выше node_modules и секреты проверяются как раньше.', 'folder'],
+    'effect-types-v1': ['Файлы типов Effect (старый список)', 'Пропускает опубликованные файлы типов в node_modules/effect/dist/. Домашний каталог и путь проекта проверяются отдельно.', 'folder'],
+    'effect-nested-types-v1': ['Вложенные модули Effect (старый список)', 'Распознаёт файлы типов во вложенных каталогах Effect по точному пути. Можно включить независимо от основного пакета.', 'folder'],
+    'developer-docs-v1': ['Домены документации разработчика', 'Распознаёт домены из списка как публичные. Корпоративное правило домена имеет приоритет. Путь и параметры URL проверяются отдельно.', 'globe'],
+    'filename-extensions-v1': ['Расширения файлов', 'Пропускает только эвристическое совпадение по имени файла выбранного формата. Содержимое, другие части пути и явные правила проверяются как обычно.', 'file-code'],
+    'linux-commands-v1': ['Стандартные команды Linux', 'Фоновый анализ пропускает соседние строки списка известных команд /usr/bin. Отдельная команда или путь в аргументе остаются на проверке.', 'terminal'],
   };
   const DATA_PACK_NAMES = {
     'secrets':'Секреты', 'lang-en':'Английский язык', 'lang-ru':'Русский язык', 'domain-tech':'Техническая лексика',
@@ -804,33 +804,36 @@ const RuleCatalog = (() => {
 
   function packCard(pack, isPublic, expanded, editable) {
     const key = isPublic ? 'public/' + pack.id : pack.key;
-    const title = isPublic ? PUBLIC_PACKS[pack.id]?.[0] : DATA_PACK_NAMES[pack.key];
-    const description = isPublic ? PUBLIC_PACKS[pack.id]?.[1] : pack.description;
+    const [title, description, symbol] = isPublic ? PUBLIC_PACKS[pack.id] || [] : [DATA_PACK_NAMES[pack.key], pack.description];
     const name = tr(title || pack.id);
     const button = h('button', {type:'button', class:'pack-switch', role:'switch',
       'aria-checked':String(pack.enabled), 'aria-label':name, disabled:!editable || packSaving,
       onclick:() => savePack(key, !pack.enabled)},
-      h('span', {class:'pack-switch-track', 'aria-hidden':'true'}),
-      h('span', {class:'pack-switch-state'}, tr(pack.enabled ? 'Включён' : 'Выключен')));
-    const card = h('article', {class:'pack-card', dataset:{key}},
-      h('div', {class:'pack-card-heading'}, h('h3', {}, name), button),
+      h('span', {class:'pack-switch-state'}, tr(pack.enabled ? 'Включён' : 'Выключен')),
+      h('span', {class:'pack-switch-track', 'aria-hidden':'true'}));
+    const card = h('article', {class:'panel pack-card', dataset:{key}},
+      h('header', {class:'pack-card-heading'}, h('h3', {}, symbol && icon(symbol), name), button),
       h('p', {}, tr(description || 'Пользовательский словарь из каталога пакета.')));
     if (isPublic) {
-      const details = h('details', {}, h('summary', {}, tr('Состав пакета · {{0}}', [pack.entries.length])));
+      const selected = Array.isArray(pack.selected) ? pack.entries.filter(ext => pack.selected.includes(ext)) : null;
+      const count = selected ? tr('{{0}} из {{1}}', [selected.length, pack.entries.length]) : pack.entries.length;
+      const details = h('details', {}, h('summary', {}, tr('Состав пакета'),
+        h('span', {class:'pack-count'}, count), h('span', {class:'sr-only'}, name), icon('chevron')));
       const render = () => {
         if (!details.open || details.children.length > 1) return;
-        if (Array.isArray(pack.selected)) {
-          const options = h('fieldset', {class:'pack-extensions'}, h('legend', {}, tr('Форматы файлов')));
+        if (selected) {
+          const options = h('fieldset', {class:'pack-extensions'}, h('legend', {class:'sr-only'}, tr('Форматы файлов')));
           for (const ext of pack.entries) {
-            const input = h('input', {type:'checkbox', checked:pack.selected.includes(ext),
+            const input = h('input', {type:'checkbox', checked:selected.includes(ext),
               disabled:!editable || packSaving, 'data-pack-extension':ext,
               onchange:ev => savePack(key, ev.target.checked, ext)});
-            options.append(h('label', {}, input, h('code', {}, '.' + ext)));
+            options.append(h('label', {class:'check'}, input, h('code', {}, '.' + ext)));
           }
           details.append(options);
         } else {
           const prefix = pack.legacy ? 'node_modules/' : '';
-          details.append(h('ul', {class:'pack-entries'}, pack.entries.map(entry => h('li', {}, h('code', {}, prefix + entry)))));
+          details.append(h('ul', {class:'pack-entries', tabindex:pack.legacy ? 0 : null},
+            pack.entries.map(entry => h('li', {}, h('code', {}, prefix + entry)))));
         }
       };
       details.addEventListener('toggle', render);
@@ -850,6 +853,8 @@ const RuleCatalog = (() => {
     try {
       const data = await panelRead('/api/v1/ui/rule-packs');
       if (request !== packsRequest) return;
+      // Keep the long legacy lists together, below the current exceptions.
+      data.public.sort((a, b) => Number(a.legacy) - Number(b.legacy));
       for (const [list, packs, section, isPublic] of [
         [$('#public-pack-list'), data.public, $('#public-pack-section'), true],
         [$('#data-pack-list'), data.data, $('#data-pack-section'), false],

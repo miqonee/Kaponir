@@ -298,7 +298,21 @@ def check(page, api, output):
     expect(region).to_be_checked()
     assert 'region-ru' in {p['id'] for p in api('/api/v1/ui/info')['packs']}
     page.screenshot(path=output/'rule-packs.png', animations='disabled')
+    public = page.locator('#public-pack-list')
+    summaries = public.locator('summary')
+    for summary in summaries.all():
+        summary.press('Enter')
+    expect(public.get_by_role('group', name='Форматы файлов')).to_be_visible()
+    formats = public.locator('.pack-extensions label')
+    for width in (1852, 1280):
+        page.set_viewport_size({'width':width, 'height':960})
+        tops = summaries.evaluate_all('items => items.map(el => el.getBoundingClientRect().top)')
+        assert tops[0] == tops[1] < tops[2] == tops[3], (width, tops)
+        assert formats.evaluate_all('items => items.at(-1).offsetTop === items.at(-2).offsetTop')
+    page.screenshot(path=output/'rule-packs-expanded.png', animations='disabled')
     page.set_viewport_size({'width':390,'height':844})
+    assert summaries.evaluate_all('items => new Set(items.map(el => el.getBoundingClientRect().left)).size === 1')
+    assert formats.locator('code').evaluate_all('items => items.every(el => el.offsetHeight <= parseFloat(getComputedStyle(el).lineHeight) + 1)')
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     page.screenshot(path=output/'rule-packs-mobile.png', animations='disabled')
     page.set_viewport_size({'width':1440,'height':960})
