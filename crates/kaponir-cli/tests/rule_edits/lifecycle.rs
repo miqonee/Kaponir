@@ -736,3 +736,43 @@ fn coverage_scale_migrates_reuses_and_reopens_across_pages() -> anyhow::Result<(
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn pattern_errors_are_scoped_and_preserve_the_live_rule() -> anyhow::Result<()> {
+    let fixture = Fixture::new();
+    let home = &fixture.0.home;
+    let path = home.add_rule(Scope::Team, project("alderfixture"))?;
+    let revision = RuleSet::file_revision(&home.scope_file(Scope::Team)?)?;
+    let saved = fs::read(&path)?;
+    let (st, base, server) = fixture.serve().await;
+    let engine = st.engine();
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let patch = |text: &str| {
+        client
+            .patch(format!("{base}/rules/team/0"))
+            .json(&json!({"revision":revision,"pattern":{"type":"regex","text":text}}))
+            .send()
+    };
+    let invalid = patch("(").await?;
+    assert_eq!(invalid.status(), 400);
+    let response: Value = invalid.json().await?;
+    let message = response["error"]["message"].as_str().unwrap();
+    assert!(message.contains("regex parse error"));
+    assert_eq!(fs::read(&path)?, saved);
+    assert!(Arc::ptr_eq(&engine, &st.engine()));
+    assert!(masked(&st.engine(), "alderfixture"));
+    assert!(masked(&fixture.0.build_engine()?, "alderfixture"));
+
+    fs::write(
+        home.rules_path(Scope::Global),
+        "[[rule]]\nkind = 'PROJ'\nregex = 'private-other-scope('\n",
+    )?;
+    let unrelated = patch("validpattern").await?;
+    assert_eq!(unrelated.status(), 500);
+    let response: Value = unrelated.json().await?;
+    assert_eq!(response["error"]["message"], "rule_edit_failed");
+    assert_eq!(fs::read(&path)?, saved);
+    assert!(Arc::ptr_eq(&engine, &st.engine()));
+    server.abort();
+    Ok(())
+}
