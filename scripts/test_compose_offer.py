@@ -33,6 +33,7 @@ class OfferTest(unittest.TestCase):
         for state in (
             dict(self.failure, error="signature mismatch after timeout"),
             dict(self.failure, error="checksum mismatch"),
+            dict(self.ready, reason="check_failed", error="signature mismatch"),
             dict(self.ready, operation={"phase": "installing"}),
             dict(self.ready, operation={"phase": "failed"}),
             dict(self.ready, enabled=False),

@@ -46,6 +46,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - name: Check journal coverage at 1k, 10k and 100k observations
+        run: KAPONIR_TEST_LARGE_JOURNAL=1 cargo test --locked -p kaponir-cli --test rule_edits coverage_scale -- --nocapture
       - uses: actions/setup-node@v4
         with:
           node-version: 22

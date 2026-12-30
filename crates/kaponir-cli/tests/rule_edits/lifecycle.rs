@@ -672,3 +672,67 @@ fn concurrent_init_publishes_one_complete_template_and_preserves_edits() {
     assert!(!home.initialize_rules(Scope::Team).unwrap());
     assert_eq!(fs::read_to_string(&path).unwrap(), "# operator change");
 }
+
+#[test]
+fn coverage_scale_migrates_reuses_and_reopens_across_pages() -> anyhow::Result<()> {
+    use kaponir_core::rules::{MatchType, Rule};
+    use kaponir_core::{Category, Vault, journal::JournalEntry, score::Verdict};
+    use kaponir_proxy::decisions::journal::Journal;
+    use std::time::Instant;
+
+    let full = std::env::var_os("KAPONIR_TEST_LARGE_JOURNAL").is_some();
+    for size in [1_000, 10_000, 100_000] {
+        let fixture = Fixture::new();
+        let home = &fixture.0.home;
+        let path = home.add_rule(
+            Scope::Team,
+            Rule {
+                kind: "EMAIL".into(),
+                value: Some("@example.net".into()),
+                match_type: MatchType::Email,
+                action: RuleAction::Mask,
+                ..Default::default()
+            },
+        )?;
+        let mut v = SqliteVault::open_in_memory(&[17; 32])?;
+        v.begin()?;
+        for index in 0..size {
+            let value = format!("fixture{index}@example.net");
+            v.record(&JournalEntry {
+                kind: "EMAIL".into(),
+                category: Category::Infra,
+                recognizer: "fixture".into(),
+                shape: "x".into(),
+                value: value.clone(),
+                context: value.clone(),
+                context_span: Some([0, value.len()]),
+                probability: 0.5,
+                applied: Verdict::Uncertain,
+                evidence: vec![],
+            })?;
+            let id = v.journal_id("EMAIL", &value)?.unwrap();
+            assert!(v.set_journal_status(id, "masked")?);
+        }
+        v.commit()?;
+        let journal = Journal::local(&fixture.0, &v);
+        let check = || -> anyhow::Result<_> {
+            let started = Instant::now();
+            journal.reconcile_coverage()?;
+            Ok(started.elapsed())
+        };
+        let cold = check()?;
+        assert_eq!(v.app_record_count("review-coverage-v2")?, size);
+        let warm = check()?;
+        assert_eq!(v.stats()?.journal_open, 0);
+        fs::write(&path, "# rule removed by operator")?;
+        let changed = check()?;
+        assert_eq!(v.stats()?.journal_open, size as i64);
+        assert_eq!(v.app_record_count("review-retired")?, size);
+        assert_eq!(v.app_record_count("review-coverage-v2")?, 0);
+        eprintln!("journal rows={size} cold={cold:?} warm={warm:?} changed={changed:?}");
+        if !full {
+            break;
+        }
+    }
+    Ok(())
+}

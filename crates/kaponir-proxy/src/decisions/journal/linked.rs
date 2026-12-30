@@ -70,46 +70,58 @@ impl Link {
     }
 }
 
-fn ensure_index(v: &SqliteVault) -> Result<()> {
-    if v.private_setting(INDEXED)?.is_none() {
-        v.transaction(|| -> Result<()> {
-            // v1 only indexed borrowed rules. Old templates had no saved
-            // decision at all. Read status metadata without opening excerpts.
-            // Indexing is not proof of ownership. A snapshot from a different
-            // schema must not prevent startup or grant permission to undo.
-            #[derive(Deserialize, Default)]
-            struct Legacy {
-                domain: Option<String>,
-                rule_id: Option<String>,
+fn index_page(v: &SqliteVault, after: i64) -> Result<Option<i64>> {
+    if v.private_setting(INDEXED)?.is_some() {
+        return Ok(None);
+    }
+    v.transaction(|| {
+        // v1 only indexed borrowed rules. Old templates had no saved
+        // decision at all. Read status metadata without opening excerpts.
+        // Indexing is not proof of ownership. A snapshot from a different
+        // schema must not prevent startup or grant permission to undo.
+        #[derive(Deserialize, Default)]
+        struct Legacy {
+            domain: Option<String>,
+            rule_id: Option<String>,
+        }
+        let page = v.covered_journal_page(after, PAGE_SIZE)?;
+        let next = page.last().map(|(id, _)| *id);
+        for (id, count) in page {
+            if let Some(data) = v.app_record(&Link::key(id))?
+                && serde_json::from_slice::<Link>(&data).is_ok()
+            {
+                // A recovered intent may already have written a v2 link.
+                continue;
             }
-            for (id, count) in v.covered_journal_counts()? {
-                if let Some(data) = v.app_record(&Link::key(id))?
-                    && serde_json::from_slice::<Link>(&data).is_ok()
-                {
-                    // A recovered intent may already have written a v2 link.
-                    continue;
-                }
-                let saved = v
-                    .app_record(&format!("review-decision:detector:{id}"))?
-                    .map(|data| serde_json::from_slice::<Legacy>(&data))
-                    .transpose()?
-                    .unwrap_or_default();
-                Link {
-                    domain: saved.domain,
-                    retired: false,
-                    owned_at: saved.rule_id.map(|_| count),
-                }
-                .store(v, id)?;
+            let saved = v
+                .app_record(&format!("review-decision:detector:{id}"))?
+                .map(|data| serde_json::from_slice::<Legacy>(&data))
+                .transpose()?
+                .unwrap_or_default();
+            Link {
+                domain: saved.domain,
+                retired: false,
+                owned_at: saved.rule_id.map(|_| count),
             }
+            .store(v, id)?;
+        }
+        if next.is_none() {
             v.delete_private_setting(VERIFIED)?;
             v.set_private_setting(INDEXED, b"1")?;
-            Ok(())
-        })?;
-    }
-    Ok(())
+        }
+        Ok(next)
+    })
 }
 
 impl Journal<'_> {
+    fn ensure_index(&self) -> EditResult<()> {
+        let mut cursor = 0;
+        while let Some(next) = self.vault(|v| index_page(v, cursor))? {
+            cursor = next;
+        }
+        Ok(())
+    }
+
     /// Only open rows can have a retired link. Read the selected keys in
     /// batches, never scan closed history for an explicit edit.
     pub(super) fn retired(&self, ids: impl Iterator<Item = i64>) -> EditResult<HashMap<i64, Link>> {
@@ -122,7 +134,7 @@ impl Journal<'_> {
 
     /// Called once per CLI review or a changed rule snapshot on the server.
     pub fn reconcile_coverage(&self) -> EditResult<()> {
-        self.vault(ensure_index)?;
+        self.ensure_index()?;
         let local = matches!(self.0, Backend::Local(..));
         let version = if local {
             let Some(revision) = self.vault(|v| Ok(v.journal_link_revision(ACTIVE, PREFIX)?))?
@@ -176,21 +188,19 @@ impl Journal<'_> {
 
     /// The dirty set is shared with other writers. An interrupted or failed
     /// pass leaves unacknowledged observations for the next request.
-    pub(crate) fn reconcile_observations(&self) -> EditResult<()> {
+    pub(crate) fn reconcile_observations(&self, active: &ActiveRules) -> EditResult<()> {
         let mut page = self.vault(|v| Ok(v.journal_rechecks(0, PAGE_SIZE)?))?;
         if page.is_empty() {
             return Ok(());
         }
-        self.vault(ensure_index)?;
-        let sets = self.control()?.rules().map_err(RuleEditError::Internal)?;
-        let active = self.matcher(sets)?;
+        self.ensure_index()?;
         while let Some(&(cursor, _)) = page.last() {
             let keys: Vec<_> = page.iter().map(|(id, _)| Link::key(*id)).collect();
             let links = self.vault(|v| {
                 let keys: Vec<_> = keys.iter().map(String::as_str).collect();
                 Link::decode(v.app_records_by_id(&keys)?, false)
             })?;
-            self.check_links(&active, links)?;
+            self.check_links(active, links)?;
             self.vault(|v| Ok(v.finish_journal_rechecks(&page)?))?;
             page = self.vault(|v| Ok(v.journal_rechecks(cursor, PAGE_SIZE)?))?;
         }

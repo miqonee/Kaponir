@@ -42,7 +42,12 @@ impl Claim {
                     job.error = "learning_interrupted".into();
                     job.progress = None;
                     job.updated = now_ms();
-                    job.extracted = job_entry_count(v, &job.id)?;
+                    job.extracted = job_entry_count(v, &job.id).unwrap_or(job.extracted);
+                    // A broken statistics record can itself be the reason
+                    // completion failed. Preserve the retryable job anyway.
+                    if counter(v, |c| c.failed += 1).is_err() {
+                        eprintln!("kaponir: interrupted job statistics unavailable");
+                    }
                 }
                 store_job(v, &job)?;
             }
@@ -349,6 +354,8 @@ mod tests {
                 store_job(v, &newer)?;
                 Claim::new(&j).recover(v, paused)?;
                 assert!(Claim::new(&newer).current(v)?.is_some());
+                let counts = private::<Counters>(v, "learning:counters")?;
+                assert_eq!(counts.failed, u64::from(!paused));
                 Ok(())
             })?;
         }

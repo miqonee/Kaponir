@@ -166,7 +166,8 @@ impl State {
         let state = self.clone();
         tokio::task::spawn_blocking(move || {
             let _guard = state.rule_changes.blocking_lock();
-            crate::decisions::journal::Journal::locked(&state).reconcile_observations()?;
+            let active = crate::rule_policy::active_rules(&state)?;
+            crate::decisions::journal::Journal::locked(&state).reconcile_observations(&active)?;
             Ok(())
         })
         .await?

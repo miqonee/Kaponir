@@ -32,8 +32,6 @@ def wait_for_offer(status, check, sleep=time.sleep):
         if state.get("operation") or not state.get("enabled"):
             raise AssertionError("unexpected operation or disabled updates before installation")
         if not state.get("checking"):
-            if state.get("can_install") and state.get("latest") and state.get("agent_connected"):
-                return state["latest"]
             if reason == "check_failed":
                 message = (state.get("error") or "").lower()
                 if (not remaining or any(word in message for word in ("signature", "digest", "checksum"))
@@ -41,6 +39,8 @@ def wait_for_offer(status, check, sleep=time.sleep):
                     raise AssertionError("release verification failed or retries exhausted")
                 check()
                 remaining -= 1
+            elif state.get("can_install") and state.get("latest") and state.get("agent_connected"):
+                return state["latest"]
             elif reason == "unchecked" and poll >= 5 and remaining:
                 check()
                 remaining -= 1
