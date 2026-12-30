@@ -315,12 +315,18 @@ impl State {
         Ok(state)
     }
 
+    pub(crate) fn recover_pending_decisions(&self) {
+        if self.recover_decisions().is_err() {
+            eprintln!("kaponir: could not recover a pending journal decision");
+        }
+        if crate::learning::recover_interrupted(self).is_err() {
+            eprintln!("kaponir: could not recover a pending learning decision");
+        }
+    }
+
     pub fn with_control(mut self, control: Box<dyn Control>) -> Self {
         self.control = Some(control);
-        if self.recover_decisions().is_err() || crate::learning::recover_interrupted(&self).is_err()
-        {
-            eprintln!("kaponir: could not recover a pending rule decision");
-        }
+        self.recover_pending_decisions();
         if let Err(e) = self.learning.migrate(&self) {
             eprintln!("kaponir: learning settings migration: {e}");
         }

@@ -82,31 +82,28 @@ fn history_sync(st: Shared, summary_only: bool) -> Result<Json<Value>, ApiError>
     Ok(Json(value))
 }
 pub(super) fn cleanup(v: &SqliteVault, now: u64) -> anyhow::Result<()> {
-    for meta in list::<Value>(v, "learning-job-meta", 20_000)? {
-        let id = meta["id"].as_str().unwrap_or_default();
-        let retained_since = if meta["question"].is_object() {
-            &meta["updated"]
+    for meta in list::<JobMeta>(v, "learning-job-meta", 20_000)? {
+        let id = &meta.id;
+        let retained_since = if meta.question.is_some() {
+            meta.updated
         } else {
-            &meta["created"]
+            meta.created
         };
-        let age = now.saturating_sub(retained_since.as_u64().unwrap_or(0));
+        let age = now.saturating_sub(retained_since);
         if age > MONTH {
-            forget_alias(v, id, meta["request_key"].as_str())?;
-            if !meta["question"].is_null() {
+            forget_alias(v, id, meta.request_key.as_deref())?;
+            if meta.question.is_some() {
                 v.set_question_deadline(id, None)?;
             }
             v.delete_app_record(id)?;
             v.delete_app_record(&format!("meta:{id}"))?;
             v.delete_app_record(&format!("learning:index:{id}"))?;
         } else if age > WEEK
-            && matches!(
-                meta["state"].as_str(),
-                Some("collecting" | "queued" | "running" | "failed")
-            )
+            && (meta.state.occupies_slot() || meta.state == JobState::Failed)
             && let Some(mut j) = record::<Job>(v, id)?
             && (!j.source.is_empty() || j.question.is_some())
         {
-            j.state = "expired".into();
+            j.state = JobState::Expired;
             j.clear_input();
             j.updated = now;
             store_job(v, &j)?;

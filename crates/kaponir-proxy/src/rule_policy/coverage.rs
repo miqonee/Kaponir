@@ -196,6 +196,12 @@ impl ActiveRules {
         })
     }
 
+    /// Only a pattern or a managed domain can yield Coverage::Matched.
+    /// Structural and public pack classifications cannot uphold a decision.
+    pub(crate) fn has_covering_rules(&self) -> bool {
+        !self.rules.is_empty() || !self.domains.is_empty()
+    }
+
     pub(crate) fn covering(
         &self,
         value: &str,

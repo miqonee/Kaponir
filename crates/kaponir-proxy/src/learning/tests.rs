@@ -231,7 +231,7 @@ async fn sessions_use_v126_without_a_scenario_switch() -> anyhow::Result<()> {
         let mut j = st.with_vault(|_, v| {
             enqueue_event(v, &st.learning, &event, Some(&input))?;
             let mut j = record::<Job>(v, &id)?.unwrap();
-            assert_eq!(j.state, "queued");
+            assert_eq!(j.state, JobState::Queued);
             question::claim(&mut j);
             assert!(j.snapshot && j.scenario.is_none());
             Ok(j)
@@ -611,7 +611,7 @@ fn helper_changes_only_local_cache_identity_when_enabled() {
     assert_eq!(remote, fingerprint(&a));
 }
 
-fn job(id: usize, kind: &str) -> Job {
+pub(super) fn job(id: usize, kind: &str) -> Job {
     Job {
         question: None,
         request_key: None,
@@ -623,7 +623,7 @@ fn job(id: usize, kind: &str) -> Job {
         name: "fixture".into(),
         model: "fixture".into(),
         kind: kind.into(),
-        state: "queued".into(),
+        state: JobState::Queued,
         created: now_ms(),
         updated: now_ms(),
         source: "private learning fixture".into(),
@@ -659,9 +659,12 @@ async fn failed_preparation_records_zero_sends_and_keeps_retry_input_private() -
     j.revision = settings.revision;
     j.snapshot = true;
     j.source = serde_json::to_string(&vec![("user", "private example"); 8193])?;
-    j.state = "running".into();
+    j.state = JobState::Running;
     st.with_vault(|_, v| store_job(v, &j))?;
-    worker::run_job(st.clone(), j.clone(), settings).await;
+    assert_eq!(
+        worker::run_job(st.clone(), j.clone(), settings).await,
+        worker::Exit::Stored
+    );
     st.with_vault(|_, v| {
         let meta = record::<Value>(v, &format!("meta:{}", j.id))?.unwrap();
         assert_eq!(meta["state"], "failed");
@@ -959,7 +962,7 @@ fn failed_completion_transaction_keeps_source_and_counters() {
     let result: anyhow::Result<()> = v.transaction(|| {
         let mut done = original.clone();
         done.source.clear();
-        done.state = "succeeded".into();
+        done.state = JobState::Succeeded;
         store_job(&v, &done)?;
         counter(&v, |c| c.processed += 1)?;
         anyhow::bail!("injected failure")
@@ -987,7 +990,7 @@ fn queue_enforces_byte_budget_by_evicting_old_turn_sources() {
     assert!(queue_bytes(&v).unwrap() <= MAX_QUEUE_BYTES);
     assert_eq!(
         record::<Job>(&v, "test-job-0").unwrap().unwrap().state,
-        "evicted"
+        JobState::Evicted
     );
 }
 #[test]
@@ -1015,7 +1018,7 @@ fn threshold_is_strict_and_missing_scores_never_auto_apply() {
 fn eviction_preserves_documents_and_running_jobs_and_discards_only_oldest_turn() {
     let v = vault();
     let mut running = job(0, "turn");
-    running.state = "running".into();
+    running.state = JobState::Running;
     store_job(&v, &running).unwrap();
     for i in 1..MAX_JOBS {
         enqueue(&v, job(i, if i == 1 { "document" } else { "turn" })).unwrap();
@@ -1023,14 +1026,14 @@ fn eviction_preserves_documents_and_running_jobs_and_discards_only_oldest_turn()
     assert!(enqueue(&v, job(MAX_JOBS, "turn")).unwrap());
     assert_eq!(
         record::<Job>(&v, "test-job-0").unwrap().unwrap().state,
-        "running"
+        JobState::Running
     );
     assert_eq!(
         record::<Job>(&v, "test-job-1").unwrap().unwrap().state,
-        "queued"
+        JobState::Queued
     );
     let old = record::<Job>(&v, "test-job-2").unwrap().unwrap();
-    assert_eq!(old.state, "evicted");
+    assert_eq!(old.state, JobState::Evicted);
     assert!(old.source.is_empty());
     assert_eq!(
         v.app_record_count("learning-job-queued").unwrap(),
@@ -1107,15 +1110,18 @@ fn expiry_removes_source_then_journal_without_removing_revocation() {
     .unwrap();
     cleanup(&v, now_ms()).unwrap();
     let expired = record::<Job>(&v, &old.id).unwrap().unwrap();
-    assert_eq!(expired.state, "expired");
+    assert_eq!(expired.state, JobState::Expired);
     assert!(expired.source.is_empty());
     assert!(v.app_record(&e.id).unwrap().is_none());
     assert!(v.app_record(&block_id(&e.value)).unwrap().is_some());
     assert!(queue_bytes(&v).unwrap() == 0);
     assert!(enqueue(&v, job(0, "document")).unwrap());
-    assert_eq!(record::<Job>(&v, &old.id).unwrap().unwrap().state, "queued");
+    assert_eq!(
+        record::<Job>(&v, &old.id).unwrap().unwrap().state,
+        JobState::Queued
+    );
     let mut done = record::<Job>(&v, &old.id).unwrap().unwrap();
-    done.state = "succeeded".into();
+    done.state = JobState::Succeeded;
     done.source.clear();
     store_job(&v, &done).unwrap();
     assert!(!enqueue(&v, job(0, "document")).unwrap());
@@ -1275,7 +1281,21 @@ fn completed_turn_is_enqueued_once_and_cancelled_or_disabled_are_skipped() {
 
 #[test]
 fn startup_resolves_interrupted_learning_before_any_worker_tick() {
+    check_startup_recovery(false);
+    check_startup_recovery(true);
+}
+
+fn check_startup_recovery(broken_journal: bool) {
     let vault = vault();
+    if broken_journal {
+        vault
+            .put_app_record(
+                "rule-decision:pending:v1",
+                "rule-decision-pending",
+                b"malformed",
+            )
+            .unwrap();
+    }
     let mut entry = new_entry(
         "fixture-job",
         "fixture",
@@ -1310,6 +1330,7 @@ fn startup_resolves_interrupted_learning_before_any_worker_tick() {
     )
     .unwrap()
     .with_control(Box::new(control));
+    assert_eq!(st.recover_decisions().is_err(), broken_journal);
     let saved = |id: &str| {
         st.with_vault(|_, v| record::<Entry>(v, id))
             .unwrap()
@@ -1331,7 +1352,7 @@ fn startup_resolves_interrupted_learning_before_any_worker_tick() {
         false,
     )
     .unwrap_or_else(|_| panic!("retry must succeed"));
-    assert_eq!(response["updated"], 0);
+    assert_eq!(response.updated(), 0);
 }
 
 #[test]
@@ -1425,4 +1446,86 @@ fn a_superseded_rollback_never_touches_the_rule_file() {
         !st.with_vault(|_, v| rejected_value(v, &entry.value))
             .unwrap()
     );
+}
+
+#[test]
+fn legacy_learning_records_recover_and_round_trip_without_new_fields() -> anyhow::Result<()> {
+    // Frozen wire format, deliberately independent of current serializers.
+    let v = vault();
+    v.put_app_record(
+        "legacy-turn",
+        "learning-job-running",
+        br#"{"id":"legacy-turn","kind":"turn","name":"legacy","state":"running",
+        "created":1,"updated":2,"source":"retained","context":"","revision":1,
+        "attempts":1,"extracted":0,"error":""}"#,
+    )?;
+    v.put_app_record(
+        "legacy-item",
+        "learning-entry-pending",
+        br#"{"id":"legacy-item","job_id":"legacy-turn","source":"turn","created":1,
+        "updated":2,"value":"BirchFixture","quote":"BirchFixture","kind":"PROJ",
+        "scope":"team","model":"fixture","classifier":"fixture","state":"pending",
+        "reason":"","rule_id":"legacy-id","automatic":false}"#,
+    )?;
+    for _ in 0..2 {
+        Learning::load(&v)?;
+        let job = record::<Job>(&v, "legacy-turn")?.unwrap();
+        assert_eq!(job.state, JobState::Queued);
+        assert_eq!(job.source, "retained");
+        assert!(!job.source_complete && job.question.is_none());
+        assert_eq!(v.app_record_count("learning-job-running")?, 0);
+        assert_eq!(v.app_record_count("learning-job-queued")?, 1);
+        let entry = record::<Entry>(&v, "legacy-item")?.unwrap();
+        assert_eq!(entry.state, EntryState::Pending);
+        assert!(!entry.detached());
+        assert!(entry.context_span.is_none() && entry.domain.is_none());
+        store_entry(&v, &entry)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_missing_retention_timestamp_cannot_delete_a_job() -> anyhow::Result<()> {
+    let v = vault();
+    let j = job(27, "turn");
+    store_job(&v, &j)?;
+    put(
+        &v,
+        &format!("meta:{}", j.id),
+        "learning-job-meta",
+        &json!({"id":j.id,"kind":"turn","state":"queued","updated":1}),
+    )?;
+    assert!(cleanup(&v, MONTH + 1).is_err());
+    assert_eq!(record::<Job>(&v, &j.id)?.unwrap().source, j.source);
+    Ok(())
+}
+
+#[test]
+fn reconcile_learning_across_pages_while_detaching_entries() -> anyhow::Result<()> {
+    let v = vault();
+    let st = State::new(
+        kaponir_core::Engine::builder([11; 32]).build()?,
+        v,
+        "test",
+        Default::default(),
+    )?;
+    st.with_vault(|_, v| {
+        v.transaction(|| {
+            for id in 0..513 {
+                let value = format!("Fixture{id}");
+                let mut e = new_entry("job", "src", (&value, None), &value, "PROJ", None, "test");
+                e.state = EntryState::Active;
+                store_entry(v, &e)?;
+            }
+            Ok(())
+        })
+    })?;
+    reconcile_coverage(&st, &[])?;
+    reconcile_coverage(&st, &[])?;
+    st.with_vault(|_, v| {
+        assert_eq!(v.app_record_count("learning-entry-active")?, 0);
+        assert_eq!(v.app_record_count("learning-entry-pending")?, 513);
+        assert_eq!(v.app_record_count("learning-manual")?, 513);
+        Ok(())
+    })
 }

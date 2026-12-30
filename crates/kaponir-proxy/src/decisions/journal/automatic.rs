@@ -213,7 +213,7 @@ impl Journal<'_> {
             .as_ref()
             .is_some_and(|e| !std::ptr::eq(e.as_ref(), engine))
         {
-            return Err(RuleEditError::Conflict(anyhow!("rule_list_changed")));
+            return Err(RuleEditError::revision_conflict());
         }
         let revision = match engine.rule_revision() {
             Some(bound) => Some(bound),
@@ -238,7 +238,7 @@ impl Journal<'_> {
         if matches!(self.0, Backend::Proxy(st) if before.running.as_ref().is_none_or(|old| !std::sync::Arc::ptr_eq(old,&st.engine())))
             || before.revision != self.classification_revision()?
         {
-            return Err(RuleEditError::Conflict(anyhow!("rule_list_changed")));
+            return Err(RuleEditError::revision_conflict());
         }
         self.classified(rows, results, policy, true, threshold)
     }

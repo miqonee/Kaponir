@@ -46,7 +46,7 @@ pub(crate) fn remove(corp: &mut CorpSection, domain: &str, id: &str) -> anyhow::
         corp.domain_rule_ids
             .get(domain)
             .is_some_and(|owner| owner == id),
-        "rule_was_edited"
+        kaponir_decisions::DecisionError::Edited
     );
     corp.domains.retain(|d| d != domain);
     corp.domain_rule_ids.remove(domain);

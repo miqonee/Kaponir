@@ -278,6 +278,7 @@ pub(super) async fn run_packets(
         if is_automatic {
             // Rules may have changed while inference was in flight.
             st.ensure_current_rules().await?;
+            st.ensure_current_observations().await?;
         }
         let _guard = st.rule_changes.lock().await;
         anyhow::ensure!(

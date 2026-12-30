@@ -189,8 +189,18 @@ impl Update {
 
 /// Also used inside an existing grouped review transaction.
 pub(crate) fn set_status(v: &SqliteVault, id: i64, status: &str) -> Result<()> {
-    ensure!(v.set_journal_status(id, status)?, "review_stale");
+    write_status(v, id, status)?;
     v.delete_app_record(&format!("review-covered:detector:{id}"))?;
+    Ok(())
+}
+
+// The caller either deletes the old coverage link or replaces it in the
+// same transaction. Both transitions invalidate any outstanding deferral.
+fn write_status(v: &SqliteVault, id: i64, status: &str) -> Result<()> {
+    ensure!(
+        v.set_journal_status(id, status)?,
+        journal::DecisionError::Stale
+    );
     v.delete_app_record(&format!("review-deferred:detector:{id}"))?;
     Ok(())
 }

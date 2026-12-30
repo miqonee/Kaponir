@@ -6,6 +6,27 @@ use kaponir_proxy::{
 };
 
 impl Home {
+    /// Publish a complete template only when the scope is still absent.
+    /// A concurrent initializer or editor may already have won the race.
+    pub fn initialize_rules(&self, scope: Scope) -> Result<bool> {
+        let path = self.rules_path(scope);
+        if path.try_exists()? {
+            return Ok(false);
+        }
+        match rule_files::publish(&path, None, &rules_template(scope)) {
+            Ok(()) => Ok(true),
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<RuleEditError>(),
+                    Some(RuleEditError::Conflict(_))
+                ) && path.try_exists()? =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     pub(super) fn commit_rules<T>(
         &self,
         scope: Scope,
@@ -31,7 +52,7 @@ impl Home {
             let current =
                 kaponir_proxy::RuleSet::file_revision(&file).map_err(RuleEditError::Internal)?;
             if current != expected {
-                return Err(RuleEditError::Conflict(anyhow!("rule_list_changed")));
+                return Err(RuleEditError::revision_conflict());
             }
         }
         let (updated, outcome) = edit(original).map_err(RuleEditError::from_edit)?;
@@ -40,10 +61,19 @@ impl Home {
         let rules = self
             .load_rules_with(Some(ScopedRules { scope, file }))
             .map_err(RuleEditError::Internal)?;
-        let cfg = self.load_config().map_err(RuleEditError::Internal)?;
-        let engine = self
-            .build_engine_with_rules(&cfg, &rules)
-            .map_err(RuleEditError::Internal)?;
+        let cfg = self.load_config().map_err(RuleEditError::configuration)?;
+        // A pattern is compiled as part of the candidate engine. Return its
+        // validation diagnostic only for the scope being edited.
+        let engine = self.build_engine_with_rules(&cfg, &rules).map_err(|err| {
+            if err
+                .downcast_ref::<kaponir_recognizers::rules::RuleError>()
+                .is_some_and(|rule| rule.scope == scope)
+            {
+                RuleEditError::Edit(err)
+            } else {
+                RuleEditError::Internal(err)
+            }
+        })?;
         let publish = Box::new(move || {
             rule_files::publish(&path, before.as_deref(), &updated)
                 .map_err(RuleEditError::from_edit)?;
@@ -82,7 +112,7 @@ impl Home {
                     | RuleChange::WithManagedDomains { .. }
             )
         {
-            return Err(RuleEditError::Conflict(anyhow!("rule_list_changed")));
+            return Err(RuleEditError::revision_conflict());
         }
         let (_, prepared) = self.prepare_rules(scope, revision, |original| {
             // A previous file edit can survive a stale journal snapshot.

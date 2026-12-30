@@ -53,6 +53,7 @@ use kaponir_core::{
     rules::{Rule, RuleAction},
     s1::{CandidateView, RuleClassification, S1Provider, features},
 };
+use kaponir_decisions::{DecisionError, JobState};
 use kaponir_vault::SqliteVault;
 use pipeline::{process, report_progress};
 pub(crate) use scenario::Scenario;
@@ -465,7 +466,7 @@ struct Job {
     #[serde(default)]
     model: String,
     kind: String,
-    state: String,
+    state: JobState,
     created: u64,
     updated: u64,
     source: String,
@@ -631,7 +632,7 @@ impl Job {
     }
 
     fn requeue(&mut self) {
-        self.state = "queued".into();
+        self.state = JobState::Queued;
         self.error.clear();
         self.started = None;
         self.progress = None;
@@ -645,9 +646,25 @@ impl Job {
 fn store_job(v: &SqliteVault, j: &Job) -> anyhow::Result<()> {
     put(v, &j.id, &format!("learning-job-{}", j.state), j)?;
     if let Some(q) = &j.question {
-        v.set_question_deadline(&j.id, (j.state == "collecting").then_some(q.deadline))?;
+        v.set_question_deadline(
+            &j.id,
+            (j.state == JobState::Collecting).then_some(q.deadline),
+        )?;
     }
     store_job_meta(v, j, j.question.as_ref().map(question::Question::summary))
+}
+
+/// Read only the fields needed for retention and queue policy. A malformed
+/// timestamp must never be treated as an ancient job eligible for deletion.
+#[derive(Deserialize)]
+struct JobMeta {
+    id: String,
+    kind: String,
+    state: JobState,
+    created: u64,
+    updated: u64,
+    request_key: Option<String>,
+    question: Option<serde::de::IgnoredAny>,
 }
 
 fn store_job_meta(v: &SqliteVault, j: &Job, question: Option<Value>) -> anyhow::Result<()> {
@@ -662,7 +679,7 @@ fn store_job_meta(v: &SqliteVault, j: &Job, question: Option<Value>) -> anyhow::
             "kind":j.kind, "state":j.state, "created":j.created, "updated":j.updated,
             "started":j.started, "progress":j.progress, "last_call":j.last_call,
             "extracted":j.extracted, "error":j.error, "inference":j.inference,
-            "diagnostics":j.diagnostics, "retryable":j.has_claimed_input() && j.state=="failed"
+            "diagnostics":j.diagnostics, "retryable":j.has_claimed_input() && j.state==JobState::Failed
         }),
     )
 }
@@ -878,11 +895,7 @@ fn queue_bytes(v: &SqliteVault) -> anyhow::Result<usize> {
         + v.app_record_bytes("learning-job-failed")?)
 }
 fn can_resubmit(job: &Job) -> bool {
-    matches!(job.kind.as_str(), "document" | "session")
-        && matches!(
-            job.state.as_str(),
-            "failed" | "expired" | "evicted" | "cancelled"
-        )
+    matches!(job.kind.as_str(), "document" | "session") && job.state.can_resubmit()
 }
 fn enqueue(v: &SqliteVault, mut job: Job) -> anyhow::Result<bool> {
     let existing = record::<Job>(v, &job.id)?;
@@ -895,7 +908,7 @@ fn enqueue(v: &SqliteVault, mut job: Job) -> anyhow::Result<bool> {
         job.source.len() + job.context.len() <= MAX_SOURCE,
         "source_too_large"
     );
-    if !queue_has_room(v, &job, existing.as_ref().map(|old| old.state.as_str()))? {
+    if !queue_has_room(v, &job, existing.as_ref().map(|old| old.state))? {
         return Ok(false);
     }
     job.requeue();
@@ -906,41 +919,34 @@ fn enqueue(v: &SqliteVault, mut job: Job) -> anyhow::Result<bool> {
 fn queue_has_room(
     v: &SqliteVault,
     job: &Job,
-    previous_state: Option<&str>,
+    previous_state: Option<JobState>,
 ) -> anyhow::Result<bool> {
-    let occupies_slot = |state: &str| matches!(state, "queued" | "running" | "collecting");
-    let replaced_bytes = if previous_state.is_some_and(|s| occupies_slot(s) || s == "failed") {
-        v.app_record_size(&job.id)?
-    } else {
-        0
-    };
+    let replaced_bytes =
+        if previous_state.is_some_and(|s| s.occupies_slot() || s == JobState::Failed) {
+            v.app_record_size(&job.id)?
+        } else {
+            0
+        };
     let size = serde_json::to_vec(job)?.len() + 28;
     while v.app_record_count("learning-job-collecting")?
         + v.app_record_count("learning-job-queued")?
         + v.app_record_count("learning-job-running")?
-        + usize::from(occupies_slot(&job.state))
-        > MAX_JOBS + usize::from(previous_state.is_some_and(occupies_slot))
+        + usize::from(job.state.occupies_slot())
+        > MAX_JOBS + usize::from(previous_state.is_some_and(JobState::occupies_slot))
         || queue_bytes(v)?.saturating_sub(replaced_bytes) + size > MAX_QUEUE_BYTES
     {
-        let oldest = list::<Value>(v, "learning-job-meta", 20_000)?
+        let oldest = list::<JobMeta>(v, "learning-job-meta", 20_000)?
             .into_iter()
-            .find(|j| {
-                j["id"] != job.id
-                    && j["kind"] == "turn"
-                    && matches!(
-                        j["state"].as_str(),
-                        Some("collecting" | "queued" | "failed")
-                    )
-            });
+            .find(|j| j.id != job.id && j.kind == "turn" && j.state.can_evict());
         let oldest = oldest
-            .map(|m| record::<Job>(v, m["id"].as_str().unwrap_or_default()))
+            .map(|m| record::<Job>(v, &m.id))
             .transpose()?
             .flatten();
         let Some(mut old) = oldest else {
             counter(v, |c| c.skipped += 1)?;
             return Ok(false);
         };
-        old.state = "evicted".into();
+        old.state = JobState::Evicted;
         old.clear_input();
         old.updated = now_ms();
         store_job(v, &old)?;
@@ -1123,7 +1129,7 @@ pub(crate) fn enqueue_event(
         },
         model: settings.analysis.model.clone(),
         kind: "turn".into(),
-        state: "queued".into(),
+        state: JobState::Queued,
         created: now_ms(),
         updated: now_ms(),
         source,

@@ -237,7 +237,7 @@ impl Journal<'_> {
                 .map_err(RuleEditError::Internal)?
                 != bound
         {
-            return Err(RuleEditError::Conflict(anyhow!("rule_list_changed")));
+            return Err(RuleEditError::revision_conflict());
         }
         Ok(sets)
     }

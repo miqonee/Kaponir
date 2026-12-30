@@ -46,6 +46,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - name: Check journal correctness at 1k, 10k and 100k observations (debug)
+        run: KAPONIR_TEST_LARGE_JOURNAL=1 cargo test --locked -p kaponir-cli --test rule_edits coverage_scale -- --nocapture
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -98,6 +100,7 @@ jobs:
           "$browser_python" scripts/validate_community_connect.py target/release/kaponir --screenshots artifacts/connect
           "$browser_python" scripts/validate_overview_performance.py
           "$browser_python" scripts/validate_console.py target/release/kaponir --output artifacts/console
+          "$browser_python" scripts/validate_rules_ui.py target/release/kaponir --output artifacts/rules
           "$browser_python" scripts/validate_learning.py target/release/kaponir --output artifacts/learning
           "$browser_python" scripts/validate_session_masks.py target/release/kaponir
           "$browser_python" scripts/validate_model_transition.py target/release/kaponir --output artifacts/model-transition
@@ -119,6 +122,7 @@ jobs:
             artifacts/console
             artifacts/connect
             artifacts/learning
+            artifacts/rules
             artifacts/model-transition
             artifacts/models
             artifacts/review

@@ -653,10 +653,8 @@ fn init(home: &Home, corp_domains: &[String], without_dataset: bool) -> Result<E
         kaponir_proxy::dataset::set_enabled(&vault, false)?;
     }
     for scope in [Scope::Personal, Scope::Team, Scope::Global] {
-        let p = home.rules_path(scope);
-        if !p.exists() {
-            std::fs::write(&p, kaponir_cli::rules_template(scope))?;
-            created.push(p);
+        if home.initialize_rules(scope)? {
+            created.push(home.rules_path(scope));
         }
     }
     if !corp_domains.is_empty() {

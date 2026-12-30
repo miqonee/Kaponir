@@ -591,34 +591,342 @@ fn cli_coverage_stamp_tracks_observations_links_and_external_rules() {
     assert_eq!(v.app_record_count("review-retired").unwrap(), 1);
 }
 
+#[tokio::test]
+async fn new_context_with_the_same_id_invalidates_cli_and_live_coverage() {
+    for live in [false, true] {
+        use kaponir_core::{Category, Vault, journal::JournalEntry, score::Verdict};
+        let fixture = Fixture::new();
+        let home = &fixture.0.home;
+        let mut v = vault(home);
+        let mut observation = JournalEntry {
+            kind: "PROJ".into(),
+            category: Category::Infra,
+            recognizer: "fixture".into(),
+            shape: "x".into(),
+            value: "BirchFixture".into(),
+            context: "Project-BirchFixture".into(),
+            context_span: Some([8, 20]),
+            probability: 0.5,
+            applied: Verdict::Uncertain,
+            evidence: vec![],
+        };
+        v.record(&observation).unwrap();
+        let id = v.journal_id("PROJ", "BirchFixture").unwrap().unwrap();
+        cli(home, &["template", "Project-{PROJ}", "--scope", "team"]);
+        let first = one_masked(home);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0]["id"], id);
+        let proxy = if live {
+            let (st, base, server) = fixture.serve().await;
+            assert_eq!(rows(&base).await[0]["status"], "masked");
+            Some((st.engine(), st, base, server))
+        } else {
+            None
+        };
+        observation.context = "Report-BirchFixture".into();
+        observation.context_span = Some([7, 19]);
+        v.record(&observation).unwrap();
+        assert_eq!(v.journal_row(id).unwrap().unwrap().count, 2);
+        if let Some((engine, st, base, server)) = proxy {
+            assert_eq!(rows(&base).await[0]["status"], "open");
+            assert!(Arc::ptr_eq(&engine, &st.engine()));
+            assert!(!v.has_journal_rechecks().unwrap());
+            server.abort();
+            let _ = server.await;
+        }
+        assert!(one_masked(home).is_empty());
+        assert_eq!(v.journal_row(id).unwrap().unwrap().status, "open");
+    }
+}
+
 #[test]
-fn new_context_with_the_same_id_invalidates_cli_coverage() {
-    use kaponir_core::{Category, Vault, journal::JournalEntry, score::Verdict};
+fn concurrent_init_publishes_one_complete_template_and_preserves_edits() {
     let fixture = Fixture::new();
     let home = &fixture.0.home;
-    let mut v = vault(home);
-    let mut observation = JournalEntry {
-        kind: "PROJ".into(),
-        category: Category::Infra,
-        recognizer: "fixture".into(),
-        shape: "x".into(),
-        value: "BirchFixture".into(),
-        context: "Project-BirchFixture".into(),
-        context_span: Some([8, 20]),
-        probability: 0.5,
-        applied: Verdict::Uncertain,
-        evidence: vec![],
+    let path = home.rules_path(Scope::Team);
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|s| {
+        let writers: Vec<_> = (0..8)
+            .map(|_| {
+                s.spawn(|| {
+                    start.wait();
+                    let created = home.initialize_rules(Scope::Team).unwrap();
+                    assert_eq!(
+                        fs::read_to_string(&path).unwrap(),
+                        kaponir_cli::rules_template(Scope::Team)
+                    );
+                    created
+                })
+            })
+            .collect();
+        assert_eq!(
+            writers
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .filter(|&created| created)
+                .count(),
+            1
+        );
+    });
+    fs::write(&path, "# operator change").unwrap();
+    assert!(!home.initialize_rules(Scope::Team).unwrap());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "# operator change");
+}
+
+fn email_rule() -> kaponir_core::rules::Rule {
+    kaponir_core::rules::Rule {
+        kind: "EMAIL".into(),
+        value: Some("@example.net".into()),
+        match_type: kaponir_core::rules::MatchType::Email,
+        ..Default::default()
+    }
+}
+
+fn masked_email_rows(v: &mut SqliteVault, size: usize) -> anyhow::Result<()> {
+    use kaponir_core::{Category, Vault, journal::JournalEntry, score::Verdict};
+
+    v.begin()?;
+    for index in 0..size {
+        let value = format!("fixture{index}@example.net");
+        v.record(&JournalEntry {
+            kind: "EMAIL".into(),
+            category: Category::Infra,
+            recognizer: "fixture".into(),
+            shape: "x".into(),
+            value: value.clone(),
+            context: value.clone(),
+            context_span: Some([0, value.len()]),
+            probability: 0.5,
+            applied: Verdict::Uncertain,
+            evidence: vec![],
+        })?;
+        let id = v.journal_id("EMAIL", &value)?.unwrap();
+        assert!(v.set_journal_status(id, "masked")?);
+    }
+    v.commit()?;
+    Ok(())
+}
+
+#[test]
+fn coverage_reopens_only_lost_decisions_and_preserves_receipts() -> anyhow::Result<()> {
+    use kaponir_proxy::decisions::journal::Journal;
+
+    let fixture = Fixture::new();
+    let home = &fixture.0.home;
+    let lost = journal_fixture(home, "BirchFixture");
+    let backed = journal_fixture(home, "MapleFixture");
+    let kept = journal_fixture(home, "AlderFixture");
+    cli(
+        home,
+        &[
+            "mask",
+            &lost.to_string(),
+            &backed.to_string(),
+            "--scope",
+            "team",
+        ],
+    );
+    cli(home, &["keep", &kept.to_string(), "--scope", "team"]);
+    home.add_rule(Scope::Global, project("MapleFixture"))?;
+    let v = vault(home);
+    let deferred = |id| format!("review-deferred:detector:{id}");
+    for id in [lost, backed, kept] {
+        v.put_app_record(&deferred(id), "review-deferred", b"fixture")?;
+    }
+    let decisions = v.app_record_versions("review-decision")?;
+    assert_eq!(decisions.len(), 3);
+    assert_eq!(journal_fixture(home, "BirchFixture"), lost);
+    assert!(v.has_journal_rechecks()?);
+    let path = home.rules_path(Scope::Team);
+    fs::write(&path, "# removed")?;
+    let journal = Journal::local(&fixture.0, &v);
+    journal.reconcile_coverage()?;
+    let retired = v.app_record_versions("review-retired")?;
+    assert_eq!(retired.len(), 2);
+    journal.reconcile_coverage()?;
+    assert_eq!(v.app_record_versions("review-retired")?, retired);
+    assert_eq!(v.app_record_versions("review-decision")?, decisions);
+    assert_eq!(v.app_record_count("review-coverage-v2")?, 1);
+    assert_eq!(v.journal_row(backed)?.unwrap().status, "masked");
+    assert!(v.app_record(&deferred(backed))?.is_some());
+    for id in [lost, kept] {
+        assert_eq!(v.journal_row(id)?.unwrap().status, "open");
+        assert!(v.app_record(&deferred(id))?.is_none());
+        let link = v
+            .app_record(&format!("review-covered:detector:{id}"))?
+            .unwrap();
+        let link: Value = serde_json::from_slice(&link)?;
+        assert_eq!(link["retired"], true);
+        assert_eq!(link["owned_at"], 1);
+    }
+    assert_eq!(v.journal_row(lost)?.unwrap().count, 2);
+    assert!(!v.has_journal_rechecks()?);
+    assert_eq!(fs::read_to_string(path)?, "# removed");
+    Ok(())
+}
+
+#[test]
+fn coverage_retries_only_the_incomplete_page() -> anyhow::Result<()> {
+    use kaponir_proxy::{RuleEditError, decisions::journal::Journal};
+
+    let fixture = Fixture::new();
+    let mut v = vault(&fixture.0.home);
+    masked_email_rows(&mut v, 260)?;
+    let path = fixture.0.home.add_rule(Scope::Team, email_rule())?;
+    let journal = Journal::local(&fixture.0, &v);
+    journal.reconcile_coverage()?;
+    // A newer writer may store fields the current reader cannot round-trip.
+    let key = "review-covered:detector:259";
+    let original = v.app_record(key)?.unwrap();
+    let newer = br#"{"domain":null,"retired":false,"owned_at":null,"future":true}"#;
+    v.put_app_record(key, "review-coverage-v2", newer)?;
+    fs::write(path, "# removed")?;
+    assert!(matches!(
+        journal.reconcile_coverage(),
+        Err(RuleEditError::Conflict(_))
+    ));
+    let first = v.app_record_versions("review-retired")?;
+    assert_eq!(first.len(), 256);
+    assert_eq!(v.stats()?.journal_open, 256);
+    assert_eq!(v.app_record_count("review-coverage-v2")?, 4);
+    assert_eq!(v.app_record(key)?.unwrap(), newer);
+    v.put_app_record(key, "review-coverage-v2", &original)?;
+    journal.reconcile_coverage()?;
+    assert_eq!(v.stats()?.journal_open, 260);
+    assert_eq!(v.app_record_count("review-coverage-v2")?, 0);
+    let retired = v.app_record_versions("review-retired")?;
+    assert_eq!(retired.len(), 260);
+    assert!(first.iter().all(|version| retired.contains(version)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn coverage_keeps_a_domain_override_until_the_last_domain_is_removed() -> anyhow::Result<()> {
+    let fixture = Fixture::new();
+    let home = &fixture.0.home;
+    let id = journal_fixture(home, "birchzone.example");
+    cli(
+        home,
+        &["mask", &id.to_string(), "--kind", "DOM", "--scope", "team"],
+    );
+    let team = home.scope_file(Scope::Team)?;
+    assert!(team.rules.is_empty());
+    assert_eq!(team.corp.domains, ["birchzone.example"]);
+    let (_, base, server) = fixture.serve().await;
+    assert_eq!(rows(&base).await[0]["status"], "masked");
+    home.set_corp_domains(Scope::Team, &[])?;
+    assert_eq!(rows(&base).await[0]["status"], "open");
+    assert_eq!(vault(home).app_record_count("review-retired")?, 1);
+    server.abort();
+    Ok(())
+}
+
+#[test]
+fn coverage_scale_migrates_reuses_and_reopens_across_pages() -> anyhow::Result<()> {
+    use kaponir_proxy::decisions::journal::Journal;
+    use std::time::Instant;
+
+    let mode = std::env::var("KAPONIR_TEST_LARGE_JOURNAL").ok();
+    let through_cli = mode.as_deref() == Some("cli");
+    let disk = through_cli || mode.as_deref() == Some("disk");
+    let storage = if disk { "disk" } else { "memory" };
+    let debug_assertions = cfg!(debug_assertions);
+    for size in [1_000, 10_000, 100_000] {
+        let fixture = Fixture::new();
+        let home = &fixture.0.home;
+        let path = home.add_rule(Scope::Team, email_rule())?;
+        let mut v = if disk {
+            vault(home)
+        } else {
+            SqliteVault::open_in_memory(&[17; 32])?
+        };
+        masked_email_rows(&mut v, size)?;
+        let journal = Journal::local(&fixture.0, &v);
+        let check = || -> anyhow::Result<_> {
+            let started = Instant::now();
+            if through_cli {
+                cli(home, &["--json", "--limit", "1"]);
+            } else {
+                journal.reconcile_coverage()?;
+            }
+            Ok(started.elapsed())
+        };
+        let cold = check()?;
+        assert_eq!(v.app_record_count("review-coverage-v2")?, size);
+        let warm = check()?;
+        assert_eq!(v.stats()?.journal_open, 0);
+        // A new revision forces a full check, but no finding loses coverage.
+        home.add_rule(Scope::Team, project("unrelated-project"))?;
+        let unrelated = check()?;
+        assert_eq!(v.stats()?.journal_open, 0);
+        assert_eq!(v.app_record_count("review-coverage-v2")?, size);
+        fs::write(&path, "# rule removed by operator")?;
+        let changed = check()?;
+        assert_eq!(v.stats()?.journal_open, size as i64);
+        assert_eq!(v.app_record_count("review-retired")?, size);
+        assert_eq!(v.app_record_count("review-coverage-v2")?, 0);
+        let repeat = check()?;
+        assert_eq!(v.stats()?.journal_open, size as i64);
+        assert_eq!(v.app_record_count("review-retired")?, size);
+        eprintln!(
+            "journal rows={size} storage={storage} cli={through_cli} debug_assertions={debug_assertions} cold={cold:?} warm={warm:?} unrelated={unrelated:?} changed={changed:?} repeat={repeat:?}"
+        );
+        if mode.is_none() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pattern_errors_are_scoped_and_preserve_the_live_rule() -> anyhow::Result<()> {
+    let fixture = Fixture::new();
+    let home = &fixture.0.home;
+    let path = home.add_rule(Scope::Team, project("alderfixture"))?;
+    let revision = RuleSet::file_revision(&home.scope_file(Scope::Team)?)?;
+    let saved = fs::read(&path)?;
+    let (st, base, server) = fixture.serve().await;
+    let engine = st.engine();
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let patch = |text: &str| {
+        client
+            .patch(format!("{base}/rules/team/0"))
+            .json(&json!({"revision":revision,"pattern":{"type":"regex","text":text}}))
+            .send()
     };
-    v.record(&observation).unwrap();
-    let id = v.journal_id("PROJ", "BirchFixture").unwrap().unwrap();
-    cli(home, &["template", "Project-{PROJ}", "--scope", "team"]);
-    let first = one_masked(home);
-    assert_eq!(first.len(), 1);
-    assert_eq!(first[0]["id"], id);
-    observation.context = "Report-BirchFixture".into();
-    observation.context_span = Some([7, 19]);
-    v.record(&observation).unwrap();
-    assert_eq!(v.journal_row(id).unwrap().unwrap().count, 2);
-    assert!(one_masked(home).is_empty());
-    assert_eq!(v.journal_row(id).unwrap().unwrap().status, "open");
+    let invalid = patch("(").await?;
+    assert_eq!(invalid.status(), 400);
+    let response: Value = invalid.json().await?;
+    let message = response["error"]["message"].as_str().unwrap();
+    assert!(message.contains("regex parse error"));
+    assert_eq!(fs::read(&path)?, saved);
+    assert!(Arc::ptr_eq(&engine, &st.engine()));
+    assert!(masked(&st.engine(), "alderfixture"));
+    assert!(masked(&fixture.0.build_engine()?, "alderfixture"));
+
+    let config = fs::read(home.config_path())?;
+    fs::write(home.config_path(), "[private-config-fixture")?;
+    let failed = client
+        .delete(format!("{base}/rules/team/0?revision={revision}"))
+        .send()
+        .await?;
+    assert_eq!(failed.status(), 500);
+    let response: Value = failed.json().await?;
+    assert_eq!(response["error"]["message"], "could not load config.toml");
+    assert_eq!(fs::read(&path)?, saved);
+    assert!(Arc::ptr_eq(&engine, &st.engine()));
+    fs::write(home.config_path(), config)?;
+
+    fs::write(
+        home.rules_path(Scope::Global),
+        "[[rule]]\nkind = 'PROJ'\nregex = 'private-other-scope('\n",
+    )?;
+    let unrelated = patch("validpattern").await?;
+    assert_eq!(unrelated.status(), 500);
+    let response: Value = unrelated.json().await?;
+    assert_eq!(response["error"]["message"], "rule_edit_failed");
+    assert_eq!(fs::read(&path)?, saved);
+    assert!(Arc::ptr_eq(&engine, &st.engine()));
+    server.abort();
+    Ok(())
 }

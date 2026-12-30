@@ -1162,6 +1162,8 @@
   "Категоризация найденных данных.": "Categorization of discovered data.",
   "Текст анализа отправляется по указанному адресу.": "Analysis text is sent to the specified endpoint.",
   "Ожидает модели категоризации": "Waiting for the categorization model",
+  "Обработка прервалась. Проверьте уже сохранённые находки перед повтором задания.": "Processing was interrupted. Check saved findings before retrying the job.",
+  "Не удалось записать изменения обучения. Проверьте доступ к хранилищу.": "Could not save learning changes. Check access to storage.",
   "Очередь заполнена. Повторите после освобождения места.": "The queue is full. Retry after space becomes available.",
   "Документы уже обработаны или находятся в очереди": "Documents have already been processed or are queued",
   "Применение было прервано. Требуется подтверждение или повтор задания.": "Application was interrupted. Approve the finding or retry the job.",
