@@ -50,11 +50,14 @@ pub enum RuleEditError {
 }
 
 impl RuleEditError {
+    pub fn revision_conflict() -> Self {
+        Self::Conflict(kaponir_decisions::DecisionError::RevisionConflict.into())
+    }
+
     pub fn from_edit(err: anyhow::Error) -> Self {
         // A vault transaction or a legacy Control method may wrap a typed error.
         match err.downcast::<Self>() {
             Ok(typed) => typed,
-            Err(err) if err.to_string() == "rule_list_changed" => Self::Conflict(err),
             Err(err) if err.is::<std::io::Error>() => Self::Internal(err),
             Err(err) => Self::Edit(err),
         }
@@ -76,9 +79,7 @@ fn check_rule_revision(
             .transpose()
             .map_err(RuleEditError::Internal)?;
         if current.as_deref() != Some(expected) {
-            return Err(RuleEditError::Conflict(anyhow::anyhow!(
-                "rule_list_changed"
-            )));
+            return Err(RuleEditError::revision_conflict());
         }
     }
     Ok(())
@@ -149,7 +150,22 @@ impl State {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((before, revision));
                 return Ok(());
             }
-            anyhow::bail!("rule_list_changed")
+            anyhow::bail!(RuleEditError::revision_conflict())
+        })
+        .await?
+    }
+
+    /// Only consumers of the journal need to check the observation queue.
+    /// Keep SQLite and rule compilation off the forwarding path.
+    pub(crate) async fn ensure_current_observations(self: &std::sync::Arc<Self>) -> anyhow::Result<()> {
+        if self.control.is_none() || !self.with_vault(|_, v| Ok(v.has_journal_rechecks()?))? {
+            return Ok(());
+        }
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = state.rule_changes.blocking_lock();
+            crate::decisions::journal::Journal::locked(&state).reconcile_observations()?;
+            Ok(())
         })
         .await?
     }

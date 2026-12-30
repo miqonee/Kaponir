@@ -25,13 +25,8 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashSet;
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Action {
-    Mask,
-    Keep,
-    Dismiss,
-}
+pub use kaponir_decisions::JournalAction as Action;
+pub(super) use kaponir_decisions::DecisionError;
 
 #[derive(Clone, Copy)]
 pub struct Decision<'a> {
@@ -42,15 +37,11 @@ pub struct Decision<'a> {
 
 impl Decision<'_> {
     fn status(self) -> &'static str {
-        match self.action {
-            Action::Mask => "masked",
-            Action::Keep => "kept",
-            Action::Dismiss => "dismissed",
-        }
+        self.action.status()
     }
 
     fn is_domain(self, row: &JournalRow) -> bool {
-        self.action == Action::Mask && self.kind.unwrap_or(&row.kind).eq_ignore_ascii_case("DOM")
+        self.action.is_domain(self.kind.unwrap_or(&row.kind))
     }
 }
 
@@ -78,22 +69,6 @@ enum Backend<'a> {
 pub struct Journal<'a>(Backend<'a>);
 
 type EditResult<T> = Result<T, RuleEditError>;
-
-#[derive(Debug, thiserror::Error, Clone, Copy)]
-pub(super) enum DecisionError {
-    #[error("review_stale")]
-    Stale,
-    #[error("rule_was_edited")]
-    Edited,
-    #[error("type_format_conflict")]
-    InvalidKind,
-    #[error("invalid_action")]
-    InvalidAction,
-    #[error("entry_not_active")]
-    Inactive,
-    #[error("invalid_classification_response")]
-    InvalidResponse,
-}
 
 fn invalid(code: DecisionError) -> RuleEditError {
     RuleEditError::Edit(code.into())

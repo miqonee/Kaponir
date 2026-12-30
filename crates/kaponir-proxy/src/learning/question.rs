@@ -1,7 +1,7 @@
 //! Coalesce proxy calls belonging to the same human turn. Pending text is
 //! encrypted with the job. A claimed batch stays immutable until it succeeds.
 use super::{
-    Job, MAX_SOURCE, Settings, bounded_message_text, digest, put, queue_has_room, record, store_job,
+    Job, JobState, MAX_SOURCE, Settings, bounded_message_text, digest, put, queue_has_room, record, store_job,
 };
 use crate::conversation::{Turn, human_block, tool_result};
 use crate::traffic::Event;
@@ -462,11 +462,11 @@ pub(super) fn collect(
     let old = record::<Job>(v, &id)?;
     if old
         .as_ref()
-        .is_some_and(|j| matches!(j.state.as_str(), "cancelled" | "evicted" | "expired"))
+        .is_some_and(|j| matches!(j.state, JobState::Cancelled | JobState::Evicted | JobState::Expired))
     {
         return Ok(());
     }
-    let previous_state = old.as_ref().map(|job| job.state.clone());
+    let previous_state = old.as_ref().map(|job| job.state);
     let mut job = old.unwrap_or_else(|| {
         let session_id = event
             .session_id
@@ -476,7 +476,7 @@ pub(super) fn collect(
             name: session_id.clone(),
             id,
             kind: "turn".into(),
-            state: "collecting".into(),
+            state: JobState::Collecting,
             created: now,
             updated: now,
             revision: settings.revision,
@@ -610,13 +610,13 @@ pub(super) fn collect(
         return Ok(());
     }
     if q.has_pending()
-        && !matches!(job.state.as_str(), "running" | "failed")
+        && !matches!(job.state, JobState::Running | JobState::Failed)
         && job.source.is_empty()
         && q.current_review.is_empty()
     {
         let ready = q.release.is_some();
         job.requeue();
-        job.state = if ready { "queued" } else { "collecting" }.into();
+        job.state = if ready { JobState::Queued } else { JobState::Collecting };
         job.revision = settings.revision;
         job.model.clone_from(&settings.analysis.model);
         job.scenario = (!settings.analysis.background).then_some(settings.categorization.scenario);
@@ -628,15 +628,15 @@ fn store_arrival(
     v: &SqliteVault,
     mut job: Job,
     now: u64,
-    previous_state: Option<String>,
+    previous_state: Option<JobState>,
 ) -> anyhow::Result<()> {
     job.updated = now;
-    if job.state != "succeeded" && !queue_has_room(v, &job, previous_state.as_deref())? {
+    if job.state != JobState::Succeeded && !queue_has_room(v, &job, previous_state)? {
         return Ok(());
     }
     // A later request can arrive while the model is running. Progress is owned
     // by the worker and stored separately, so preserve its latest snapshot.
-    if job.state == "running" {
+    if job.state == JobState::Running {
         put(v, &job.id, "learning-job-running", &job)?;
         let key = format!("meta:{}", job.id);
         let mut meta: Value = record(v, &key)?.unwrap_or_default();
@@ -671,7 +671,7 @@ pub(super) fn release_due(
                 continue;
             }
             if let Some(mut job) = record::<Job>(v, &id)?
-                && job.state == "collecting"
+                && job.state == JobState::Collecting
                 && let Some(q) = &mut job.question
                 && q.deadline <= now
             {
@@ -763,7 +763,7 @@ pub(super) fn finish(
         let collecting = q.release.is_none();
         job.requeue();
         if collecting {
-            job.state = "collecting".into();
+            job.state = JobState::Collecting;
         }
     }
     (completion_time, extracted)
@@ -813,9 +813,9 @@ mod tests {
 
     fn start_job(v: &SqliteVault, id: &str) -> Job {
         let mut job = read(v, id);
-        assert_eq!(job.state, "queued");
+        assert_eq!(job.state, JobState::Queued);
         claim(&mut job);
-        job.state = "running".into();
+        job.state = JobState::Running;
         store_job(v, &job).unwrap();
         job
     }
@@ -823,7 +823,7 @@ mod tests {
     fn complete(v: &SqliteVault, job: &mut Job, time: u64) -> (bool, usize) {
         job.updated = time;
         job.source.clear();
-        job.state = "succeeded".into();
+        job.state = JobState::Succeeded;
         let (elapsed, extracted) = finish(
             job,
             read(v, &job.id).question,
@@ -907,9 +907,9 @@ mod tests {
         event.inspector = Some(EventInspector::default());
         event.usage.review_ids = vec![42, 43];
         collect(&v, &settings, &event, &turn, &input, 100).unwrap();
-        assert_eq!(read(&v, &id).state, "collecting");
+        assert_eq!(read(&v, &id).state, JobState::Collecting);
         release_due(&v, 101, &BTreeSet::new()).unwrap();
-        assert_eq!(read(&v, &id).state, "collecting");
+        assert_eq!(read(&v, &id).state, JobState::Collecting);
 
         event.id = 2;
         event.usage.review_ids = vec![43, 44];
@@ -1054,7 +1054,7 @@ mod tests {
             .unwrap();
         };
         send(1, &body, "");
-        assert_eq!(read(&v, &id).state, "collecting");
+        assert_eq!(read(&v, &id).state, JobState::Collecting);
         release_due(&v, IDLE_MS + 1, &BTreeSet::new()).unwrap();
         let first = start_job(&v, &id);
         let q = first.question.as_ref().unwrap();
@@ -1092,7 +1092,7 @@ mod tests {
         assert_eq!(complete(&v, &mut next, 5), (true, 0));
         send(6, &body, "done");
         let replay = read(&v, &id);
-        assert_eq!(replay.state, "succeeded");
+        assert_eq!(replay.state, JobState::Succeeded);
         assert_eq!(replay.question.unwrap().summary()["requests"], 4);
         body["messages"][4]["content"] = json!("edited");
         send(7, &body, "done");
@@ -1139,7 +1139,7 @@ mod tests {
             json!({"role":"assistant","content":"internal commentary","tool_calls":[{"id":"a"}]});
         let tool = json!({"role":"tool","tool_call_id":"a","content":"CedarTool"});
         let id = step(&v, 1, 100, &json!([user]), false, "intermediate commentary");
-        assert_eq!(read(&v, &id).state, "collecting");
+        assert_eq!(read(&v, &id).state, JobState::Collecting);
         assert_eq!(v.app_record_count("learning-job-queued").unwrap(), 0);
         assert_eq!(id, step(&v, 2, 110, &json!([user, call, tool]), false, ""));
         let final_input = json!([user,call,tool,call,{"role":"tool","content":"second tool"}]);
@@ -1168,7 +1168,7 @@ mod tests {
             id,
             step(&v, 4, 140, &final_input, true, "visible final answer")
         );
-        assert_eq!(read(&v, &id).state, "succeeded");
+        assert_eq!(read(&v, &id).state, JobState::Succeeded);
         let next = step(
             &v,
             5,
@@ -1191,9 +1191,9 @@ mod tests {
         let id = step(&v, 10, 100, &json!([user]), false, "");
         let active = BTreeSet::from([read(&v, &id).question.unwrap().turn_id]);
         release_due(&v, 100 + IDLE_MS - 1, &BTreeSet::new()).unwrap();
-        assert_eq!(read(&v, &id).state, "collecting");
+        assert_eq!(read(&v, &id).state, JobState::Collecting);
         release_due(&v, 100 + IDLE_MS, &active).unwrap();
-        assert_eq!(read(&v, &id).state, "collecting");
+        assert_eq!(read(&v, &id).state, JobState::Collecting);
         // A restart retains both the pending input and the wall-clock deadline.
         Learning::load(&v).unwrap();
         release_due(&v, 1100 + IDLE_MS, &BTreeSet::new()).unwrap();
@@ -1267,8 +1267,8 @@ mod tests {
         switch_queue(&v, &settings, QueueAction::Transfer, None, &engine).unwrap();
         let job = read(&v, &id);
         assert_eq!(
-            (job.state.as_str(), job.model.as_str()),
-            ("collecting", "next model")
+            (job.state, job.model.as_str()),
+            (JobState::Collecting, "next model")
         );
         assert_eq!(
             v.due_questions(100 + IDLE_MS, 10).unwrap(),
@@ -1283,7 +1283,7 @@ mod tests {
                 .contains("a pending question")
         );
         step(&v, 2, 200, &messages, true, "late answer");
-        assert_eq!(read(&v, &id).state, "cancelled");
+        assert_eq!(read(&v, &id).state, JobState::Cancelled);
         assert_eq!(queue_counts(&v).unwrap().0, 0);
     }
 

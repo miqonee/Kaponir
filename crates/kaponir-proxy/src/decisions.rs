@@ -189,7 +189,7 @@ impl Update {
 
 /// Also used inside an existing grouped review transaction.
 pub(crate) fn set_status(v: &SqliteVault, id: i64, status: &str) -> Result<()> {
-    ensure!(v.set_journal_status(id, status)?, "review_stale");
+    ensure!(v.set_journal_status(id, status)?, journal::DecisionError::Stale);
     v.delete_app_record(&format!("review-covered:detector:{id}"))?;
     v.delete_app_record(&format!("review-deferred:detector:{id}"))?;
     Ok(())

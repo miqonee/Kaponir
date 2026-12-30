@@ -782,6 +782,7 @@ async fn save_entries(
     )?;
     // A queued job may run before the first HTTP request after a restart.
     st.ensure_current_rules().await?;
+    st.ensure_current_observations().await?;
     for mut e in entries {
         let _guard = st.rule_changes.lock().await;
         anyhow::ensure!(

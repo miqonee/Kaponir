@@ -1,7 +1,7 @@
 //! Coverage and permission to undo are independent. If the last effective
 //! rule disappears, only reopen the finding. Never recreate the rule here.
 use super::*;
-use crate::rule_policy::coverage::Coverage;
+use crate::rule_policy::coverage::{ActiveRules, Coverage};
 use kaponir_core::rules::RuleAction;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -10,6 +10,7 @@ const INDEXED: &str = "journal:covered-index:v2";
 // Bump when local matching semantics change. The proxy uses its own codec
 // and verifies its engine snapshot independently.
 const VERIFIED: &str = "journal:verified-coverage:cli:v1";
+const PAGE_SIZE: usize = 256;
 const ACTIVE: &str = "review-coverage-v2";
 const PREFIX: &str = "review-covered:detector:";
 
@@ -147,22 +148,67 @@ impl Journal<'_> {
         } else {
             None
         };
-        let mut links =
-            self.vault(|v| Link::decode(v.app_records(ACTIVE, i64::MAX as usize)?, false))?;
-        if links.is_empty() {
+        let active = self.matcher(sets)?;
+        let mut cursor = 0;
+        let mut reopened = false;
+        loop {
+            let page = self.vault(|v| Ok(v.app_records_page(ACTIVE, &mut cursor, PAGE_SIZE)?))?;
+            if page.is_empty() {
+                break;
+            }
+            let links = Link::decode(page, false).map_err(RuleEditError::Internal)?;
+            reopened |= self.check_links(&active, links)?;
+        }
+        // Publish only a fully checked, unchanged snapshot. A concurrent
+        // observation or link replacement must force the next full pass.
+        if !reopened && let Some(stamp) = stamp {
+            self.vault(|v| {
+                v.transaction(|| {
+                    if v.journal_link_revision(ACTIVE, PREFIX)? == version {
+                        v.set_private_setting(VERIFIED, &stamp)?;
+                    }
+                    Ok(())
+                })
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The dirty set is shared with other writers. An interrupted or failed
+    /// pass leaves unacknowledged observations for the next request.
+    pub(crate) fn reconcile_observations(&self) -> EditResult<()> {
+        let mut page = self.vault(|v| Ok(v.journal_rechecks(0, PAGE_SIZE)?))?;
+        if page.is_empty() {
             return Ok(());
         }
+        self.vault(ensure_index)?;
+        let sets = self.control()?.rules().map_err(RuleEditError::Internal)?;
+        let active = self.matcher(sets)?;
+        while let Some(&(cursor, _)) = page.last() {
+            let keys: Vec<_> = page.iter().map(|(id, _)| Link::key(*id)).collect();
+            let links = self.vault(|v| {
+                let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+                Link::decode(v.app_records_by_id(&keys)?, false)
+            })?;
+            self.check_links(&active, links)?;
+            self.vault(|v| Ok(v.finish_journal_rechecks(&page)?))?;
+            page = self.vault(|v| Ok(v.journal_rechecks(cursor, PAGE_SIZE)?))?;
+        }
+        Ok(())
+    }
+
+    fn check_links(
+        &self,
+        active: &ActiveRules,
+        mut links: HashMap<i64, Link>,
+    ) -> EditResult<bool> {
         let ids: Vec<_> = links.keys().copied().collect();
         let mut rows = self.vault(|v| Ok(v.journal_rows_by_id(&ids)?))?;
-        let active = self.coverage(&sets, rows.iter().any(|r| r.context_span.is_some()))?;
         rows.retain(|row| {
             let expected = match row.status.as_str() {
                 "masked" => RuleAction::Mask,
                 "kept" => RuleAction::Keep,
                 _ => return false,
-            };
-            let Some(active) = active.as_ref() else {
-                return true;
             };
             // An explicit DOM override can differ from the detector kind.
             if let Some(domain) = &links[&row.id].domain {
@@ -173,19 +219,7 @@ impl Journal<'_> {
             !matches!(active.detector(row),Coverage::Matched(rule) if rule.action==expected)
         });
         if rows.is_empty() {
-            // Publish only a fully checked, unchanged snapshot. A concurrent
-            // observation or link replacement must force the next full pass.
-            if let Some(stamp) = stamp {
-                self.vault(|v| {
-                    v.transaction(|| {
-                        if v.journal_link_revision(ACTIVE, PREFIX)? == version {
-                            v.set_private_setting(VERIFIED, &stamp)?;
-                        }
-                        Ok(())
-                    })
-                })?;
-            }
-            return Ok(());
+            return Ok(false);
         }
         let effect = Effect::journal(&rows, "open").map_err(RuleEditError::Internal)?;
         self.vault(|v| {
@@ -209,7 +243,7 @@ impl Journal<'_> {
                     link.retired = true;
                     link.store(v, row.id)?;
                 }
-                Ok(())
+                Ok(true)
             })
         })
     }

@@ -126,19 +126,21 @@ pub(crate) struct ListeningAddr(pub SocketAddr);
 async fn refresh_rules(State(st): State<Shared>, req: Request, next: Next) -> Response {
     let path = req.uri().path();
     let proxy = path.starts_with("/v1/") || path.starts_with("/p/");
+    let reads_journal = path.starts_with("/api/v1/ui/review")
+        || path.starts_with("/api/v1/journal")
+        || path.starts_with("/api/v1/ui/journal")
+        || path.starts_with("/api/v1/ui/learning")
+        || path.starts_with("/api/v1/ui/analysis/")
+        || path.starts_with("/api/v1/ui/discover");
     let uses_rules = proxy && req.method() == Method::POST
         || path == "/api/v1/anonymize"
         || path == "/api/v1/ui/mask"
-        || path.starts_with("/api/v1/ui/analysis/")
-        || path.starts_with("/api/v1/ui/discover")
-        || path.starts_with("/api/v1/ui/review")
-        || path.starts_with("/api/v1/ui/learning")
-        || path.starts_with("/api/v1/journal")
-        || path.starts_with("/api/v1/ui/journal")
+        || reads_journal
         || path == "/api/v1/rules" && req.method() == Method::GET;
     if uses_rules
         && authorized(&st, req.headers(), !proxy).is_ok()
-        && st.ensure_current_rules().await.is_err()
+        && (st.ensure_current_rules().await.is_err()
+            || reads_journal && st.ensure_current_observations().await.is_err())
     {
         return error(StatusCode::SERVICE_UNAVAILABLE, "rule_refresh_failed").into_response();
     }
@@ -246,6 +248,7 @@ fn loopback_host(host: &str) -> bool {
 
 /// HTTP-ответ создаётся только на границе Axum, а не хранится в Result::Err.
 pub(crate) struct ApiError {
+    pub(crate) decision: Option<kaponir_decisions::DecisionError>,
     status: StatusCode,
     message: String,
     details: Option<Value>,
@@ -278,10 +281,23 @@ impl IntoResponse for ApiError {
 
 pub(crate) fn error(status: StatusCode, msg: impl Into<String>) -> ApiError {
     ApiError {
+        decision: None,
         status,
         message: msg.into(),
         details: None,
     }
+}
+
+pub(crate) fn decision_error(code: kaponir_decisions::DecisionError) -> ApiError {
+    use kaponir_decisions::DecisionError;
+    let status = match code {
+        DecisionError::RevisionConflict | DecisionError::QueueChoice => StatusCode::CONFLICT,
+        DecisionError::QueueFull => StatusCode::TOO_MANY_REQUESTS,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    let mut err = error(status, code.to_string());
+    err.decision = Some(code);
+    err
 }
 
 pub(crate) fn internal(e: anyhow::Error) -> ApiError {
@@ -296,7 +312,10 @@ pub(crate) fn rule_edit_error(err: crate::RuleEditError) -> ApiError {
             "rules are read-only on this server",
         ),
         RuleEditError::Conflict(err) => error(StatusCode::CONFLICT, err.to_string()),
-        RuleEditError::Internal(err) => internal(err),
+        RuleEditError::Internal(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "rule_edit_failed"),
+        RuleEditError::Edit(err) if err.is::<kaponir_decisions::DecisionError>() => {
+            decision_error(err.downcast().expect("checked typed decision error"))
+        }
         RuleEditError::Edit(err) => error(StatusCode::BAD_REQUEST, err.to_string()),
     }
 }

@@ -593,39 +593,73 @@ fn cli_coverage_stamp_tracks_observations_links_and_external_rules() {
 
 #[tokio::test]
 async fn new_context_with_the_same_id_invalidates_cli_and_live_coverage() {
-    use kaponir_core::{Category, Vault, journal::JournalEntry, score::Verdict};
+    for live in [false, true] {
+        use kaponir_core::{Category, Vault, journal::JournalEntry, score::Verdict};
+        let fixture = Fixture::new();
+        let home = &fixture.0.home;
+        let mut v = vault(home);
+        let mut observation = JournalEntry {
+            kind: "PROJ".into(),
+            category: Category::Infra,
+            recognizer: "fixture".into(),
+            shape: "x".into(),
+            value: "BirchFixture".into(),
+            context: "Project-BirchFixture".into(),
+            context_span: Some([8, 20]),
+            probability: 0.5,
+            applied: Verdict::Uncertain,
+            evidence: vec![],
+        };
+        v.record(&observation).unwrap();
+        let id = v.journal_id("PROJ", "BirchFixture").unwrap().unwrap();
+        cli(home, &["template", "Project-{PROJ}", "--scope", "team"]);
+        let first = one_masked(home);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0]["id"], id);
+        let proxy = if live {
+            let (st, base, server) = fixture.serve().await;
+            assert_eq!(rows(&base).await[0]["status"], "masked");
+            Some((st.engine(), st, base, server))
+        } else {
+            None
+        };
+        observation.context = "Report-BirchFixture".into();
+        observation.context_span = Some([7, 19]);
+        v.record(&observation).unwrap();
+        assert_eq!(v.journal_row(id).unwrap().unwrap().count, 2);
+        if let Some((engine, st, base, server)) = proxy {
+            assert_eq!(rows(&base).await[0]["status"], "open");
+            assert!(Arc::ptr_eq(&engine, &st.engine()));
+            assert!(!v.has_journal_rechecks().unwrap());
+            server.abort();
+            let _ = server.await;
+        }
+        assert!(one_masked(home).is_empty());
+        assert_eq!(v.journal_row(id).unwrap().unwrap().status, "open");
+    }
+}
+
+#[test]
+fn concurrent_init_publishes_one_complete_template_and_preserves_edits() {
     let fixture = Fixture::new();
     let home = &fixture.0.home;
-    let mut v = vault(home);
-    let mut observation = JournalEntry {
-        kind: "PROJ".into(),
-        category: Category::Infra,
-        recognizer: "fixture".into(),
-        shape: "x".into(),
-        value: "BirchFixture".into(),
-        context: "Project-BirchFixture".into(),
-        context_span: Some([8, 20]),
-        probability: 0.5,
-        applied: Verdict::Uncertain,
-        evidence: vec![],
-    };
-    v.record(&observation).unwrap();
-    let id = v.journal_id("PROJ", "BirchFixture").unwrap().unwrap();
-    cli(home, &["template", "Project-{PROJ}", "--scope", "team"]);
-    let first = one_masked(home);
-    assert_eq!(first.len(), 1);
-    assert_eq!(first[0]["id"], id);
-    let (st, base, server) = fixture.serve().await;
-    assert_eq!(rows(&base).await[0]["status"], "masked");
-    let engine = st.engine();
-    observation.context = "Report-BirchFixture".into();
-    observation.context_span = Some([7, 19]);
-    v.record(&observation).unwrap();
-    assert_eq!(v.journal_row(id).unwrap().unwrap().count, 2);
-    assert_eq!(rows(&base).await[0]["status"], "open");
-    assert!(Arc::ptr_eq(&engine, &st.engine()));
-    server.abort();
-    let _ = server.await;
-    assert!(one_masked(home).is_empty());
-    assert_eq!(v.journal_row(id).unwrap().unwrap().status, "open");
+    let path = home.rules_path(Scope::Team);
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|s| {
+        let writers: Vec<_> = (0..8)
+            .map(|_| s.spawn(|| {
+                start.wait();
+                let created = home.initialize_rules(Scope::Team).unwrap();
+                assert_eq!(
+                    fs::read_to_string(&path).unwrap(),
+                    kaponir_cli::rules_template(Scope::Team)
+                );
+                created
+            }))
+            .collect();
+        assert_eq!(writers.into_iter().map(|t| t.join().unwrap()).filter(|&created| created).count(), 1);
+    });
+    fs::write(&path, "# operator change").unwrap();
+    assert!(!home.initialize_rules(Scope::Team).unwrap());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "# operator change");
 }

@@ -71,7 +71,7 @@ pub trait RuleEditor: DecisionStore {
                 // Compatibility path for in-memory controls. File-backed controls
                 // override prepare_decision and publish the two changes together.
                 let revision = revision
-                    .ok_or_else(|| RuleEditError::Conflict(anyhow::anyhow!("rule_list_changed")))?;
+                    .ok_or_else(RuleEditError::revision_conflict)?;
                 self.set_managed_domains(scope, corp, revision)
                     .map_err(RuleEditError::from_edit)?;
                 for rule in rules {
@@ -81,7 +81,7 @@ pub trait RuleEditor: DecisionStore {
             }
             RuleChange::ManagedDomains(corp) => {
                 let revision = revision
-                    .ok_or_else(|| RuleEditError::Conflict(anyhow::anyhow!("rule_list_changed")))?;
+                    .ok_or_else(RuleEditError::revision_conflict)?;
                 return self
                     .set_managed_domains(scope, corp, revision)
                     .map_err(RuleEditError::from_edit);
@@ -97,7 +97,7 @@ pub trait RuleEditor: DecisionStore {
                 .map_err(RuleEditError::from_edit)?,
             RuleChange::Disabled { indices, disabled } => {
                 let revision = revision
-                    .ok_or_else(|| RuleEditError::Conflict(anyhow::anyhow!("rule_list_changed")))?;
+                    .ok_or_else(RuleEditError::revision_conflict)?;
                 self.set_rules_disabled(scope, indices, revision, disabled)
                     .map_err(RuleEditError::Conflict)?;
             }

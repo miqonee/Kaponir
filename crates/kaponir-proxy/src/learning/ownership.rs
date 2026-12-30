@@ -101,10 +101,15 @@ pub(super) fn detach(v: &SqliteVault, e: &mut Entry) -> anyhow::Result<()> {
 /// A substitute is projected by ActiveRules. It never inherits this receipt.
 pub(crate) fn reconcile_coverage(st: &State, sets: &[RuleSet]) -> anyhow::Result<()> {
     let owners = Owners::from_sets(sets);
-    st.with_vault(|_, v| {
-        let mut changes = Vec::new();
-        for kind in ["learning-entry-active", "learning-entry-conflict"] {
-            for (_, bytes) in v.app_records(kind, i64::MAX as usize)? {
+    for kind in ["learning-entry-active", "learning-entry-conflict"] {
+        let mut cursor = 0;
+        loop {
+            let page = st.with_vault(|_, v| Ok(v.app_records_page(kind, &mut cursor, 256)?))?;
+            if page.is_empty() {
+                break;
+            }
+            let mut changes = Vec::new();
+            for (_, bytes) in page {
                 let entry = decode::<Entry>(&bytes)?;
                 if (entry.state == EntryState::Active || entry.detached())
                     && !owners.owns(&entry)?
@@ -112,17 +117,20 @@ pub(crate) fn reconcile_coverage(st: &State, sets: &[RuleSet]) -> anyhow::Result
                     changes.push((entry, bytes));
                 }
             }
-        }
-        if changes.is_empty() {
-            return Ok(());
-        }
-        v.transaction(|| {
-            for (mut entry, bytes) in changes {
-                if v.app_record(&entry.id)?.as_ref() == Some(&bytes) {
-                    detach(v, &mut entry)?;
-                }
+            if changes.is_empty() {
+                continue;
             }
-            Ok(())
-        })
-    })
+            st.with_vault(|_, v| {
+                v.transaction(|| {
+                    for (mut entry, bytes) in changes {
+                        if v.app_record(&entry.id)?.as_ref() == Some(&bytes) {
+                            detach(v, &mut entry)?;
+                        }
+                    }
+                    Ok(())
+                })
+            })?;
+        }
+    }
+    Ok(())
 }

@@ -140,17 +140,16 @@ pub(super) fn validate_categorization(s: &CategorizationSettings) -> anyhow::Res
     Ok(())
 }
 pub(super) fn bad(e: anyhow::Error) -> ApiError {
-    let code = safe_error(&e);
-    error(
-        if code == "queue_choice_required" {
-            StatusCode::CONFLICT
-        } else if code == "learning_queue_full" {
-            StatusCode::TOO_MANY_REQUESTS
-        } else {
-            StatusCode::BAD_REQUEST
-        },
-        code,
-    )
+    if let Some(&code) = e.downcast_ref::<DecisionError>() {
+        return crate::server::decision_error(code);
+    }
+    if e.is::<crate::RuleEditError>() {
+        return crate::server::rule_edit_error(e.downcast().expect("checked typed rule error"));
+    }
+    if e.is::<kaponir_core::vault::VaultError>() || e.is::<std::io::Error>() {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "learning_storage_failed");
+    }
+    error(StatusCode::BAD_REQUEST, safe_error(&e))
 }
 #[derive(Deserialize)]
 struct WorkspaceModel {
@@ -326,7 +325,7 @@ pub(super) fn switch_queue(
         automatic_review_source(settings)
             .map_err(|_| anyhow::anyhow!("transfer_model_required"))?;
     }
-    for state in ["collecting", "queued", "running"] {
+    for state in [JobState::Collecting, JobState::Queued, JobState::Running] {
         for mut job in list::<Job>(v, &format!("learning-job-{state}"), MAX_JOBS)? {
             if job.revision == settings.revision {
                 continue;
@@ -337,8 +336,8 @@ pub(super) fn switch_queue(
                     "transfer_model_required"
                 );
                 job.requeue();
-                if state == "collecting" {
-                    job.state = "collecting".into();
+                if state == JobState::Collecting {
+                    job.state = JobState::Collecting;
                 }
                 if matches!(job.kind.as_str(), "session" | "document") {
                     let key = document_key(
@@ -358,7 +357,7 @@ pub(super) fn switch_queue(
                 job.revision = settings.revision;
                 job.error.clear();
             } else {
-                job.state = "cancelled".into();
+                job.state = JobState::Cancelled;
                 job.updated = now_ms();
                 job.clear_input();
                 job.progress = None;
@@ -475,11 +474,11 @@ pub(super) fn save_settings(
             if let Some(choice) = queue {
                 anyhow::ensure!(
                     choice.revision == previous.revision,
-                    "queue_choice_required"
+                    DecisionError::QueueChoice
                 );
             }
             if settings.revision != previous.revision && queue_counts(v)? != (0, 0) {
-                let choice = queue.ok_or_else(|| anyhow::anyhow!("queue_choice_required"))?;
+                let choice = queue.ok_or(DecisionError::QueueChoice)?;
                 switch_queue(v, &effective, choice.action, review_role, engine)?;
             }
             if clear || changed_url && new_key.is_none() {

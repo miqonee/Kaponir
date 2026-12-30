@@ -1,6 +1,7 @@
 //! File publication shared by rules and pack settings. Only a complete, synced
 //! candidate may appear at the destination, including on the very first write.
 use anyhow::{Context, Result, bail, ensure};
+use kaponir_proxy::RuleEditError;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
@@ -25,13 +26,13 @@ fn lock_existing(target: &Path) -> Result<File> {
     #[cfg(unix)]
     match file.try_lock() {
         Ok(()) => (),
-        Err(fs::TryLockError::WouldBlock) => bail!("rule_list_changed"),
+        Err(fs::TryLockError::WouldBlock) => bail!(RuleEditError::revision_conflict()),
         Err(fs::TryLockError::Error(err)) => return Err(err.into()),
     }
     #[cfg(unix)]
     match std::os::unix::fs::MetadataExt::nlink(&file.metadata()?) {
         1 => (),
-        0 => bail!("rule_list_changed"),
+        0 => bail!(RuleEditError::revision_conflict()),
         _ => bail!(
             "{} has multiple hard links; atomic replacement would detach its aliases",
             target.display()
@@ -43,7 +44,7 @@ fn lock_existing(target: &Path) -> Result<File> {
 pub(super) fn publish(path: &Path, original: Option<&str>, updated: &str) -> Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     if original.unwrap_or_default() == updated {
-        ensure!(read(path)?.as_deref() == original, "rule_list_changed");
+        ensure!(read(path)?.as_deref() == original, RuleEditError::revision_conflict());
         return Ok(());
     }
     let target = if original.is_some() {
@@ -73,13 +74,13 @@ pub(super) fn publish(path: &Path, original: Option<&str>, updated: &str) -> Res
         if let Some(before) = original {
             ensure!(
                 path.canonicalize()? == target && fs::read_to_string(&target)? == before,
-                "rule_list_changed"
+                RuleEditError::revision_conflict()
             );
             fs::rename(&tmp, &target)?;
         } else {
             // A concurrent first writer must win, never be overwritten by rename.
             match fs::hard_link(&tmp, &target) {
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => bail!("rule_list_changed"),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => bail!(RuleEditError::revision_conflict()),
                 other => other?,
             }
         }

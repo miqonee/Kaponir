@@ -1,6 +1,27 @@
 //! Apply explicit and automatic decisions, including ownership checks for rollback.
 use super::*;
 use crate::decisions::journal::{Action, CoverageError, Decision, Journal};
+use kaponir_decisions::DecisionError;
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Origin {
+    Detector,
+    Learning,
+}
+
+#[derive(Deserialize)]
+struct Target<'a> {
+    origin: Origin,
+    id: &'a str,
+}
+
+fn target(item: &Value) -> Result<Target<'_>, ApiError> {
+    Target::deserialize(item)
+        .ok()
+        .filter(|t| !t.id.is_empty())
+        .ok_or_else(|| crate::server::decision_error(DecisionError::Stale))
+}
 
 pub(super) fn routes() -> Router<Shared> {
     Router::new()
@@ -245,22 +266,24 @@ async fn apply(
 }
 
 fn close_group(st: &Shared, item: &Value, keys: &[String]) -> ResultJson {
-    let (origin, id) = (
-        item["origin"].as_str().unwrap(),
-        item["id"].as_str().unwrap(),
-    );
+    let selected = target(item)?;
+    let id = selected.id;
+    let origin = match selected.origin {
+        Origin::Detector => "detector",
+        Origin::Learning => "learning",
+    };
     let rules = active_rules(st).map_err(internal)?;
     let revision = st.learning.snapshot().revision;
     let closed = st
         .with_vault(|_, v| {
             v.transaction(|| {
                 let mut current = raw_finding(v, origin, id)?
-                    .ok_or_else(|| anyhow::anyhow!("entry_not_found"))?;
+                    .ok_or(DecisionError::NotFound)?;
                 project_for_listing(v, &mut current, &rules, revision)?;
-                anyhow::ensure!(needs_decision(&current), "entry_not_pending");
+                anyhow::ensure!(needs_decision(&current), DecisionError::NotPending);
                 anyhow::ensure!(
                     excerpt_signature(&current) == excerpt_signature(item),
-                    "review_stale"
+                    DecisionError::Stale
                 );
 
                 let mut closed = vec![current];
@@ -278,10 +301,12 @@ fn close_group(st: &Shared, item: &Value, keys: &[String]) -> ResultJson {
                     closed
                         .iter()
                         .all(|r| r["repeat_review"] != "requires_review"),
-                    "review_repeat_inspect"
+                    DecisionError::RepeatInspect
                 );
                 for row in &closed {
-                    let id = row["id"].as_str().unwrap();
+                    let other = Target::deserialize(row).map_err(|_| DecisionError::Stale)?;
+                    anyhow::ensure!(other.origin == selected.origin && !other.id.is_empty(), DecisionError::Stale);
+                    let id = other.id;
                     if origin == "detector" {
                         crate::decisions::set_status(v, id.parse()?, "dismissed")?;
                     } else {
@@ -291,12 +316,9 @@ fn close_group(st: &Shared, item: &Value, keys: &[String]) -> ResultJson {
                 Ok(closed)
             })
         })
-        .map_err(|error| match error.to_string().as_str() {
-            "entry_not_found" => bad("entry_not_found"),
-            "entry_not_pending" => bad("entry_not_pending"),
-            "review_stale" => bad("review_stale"),
-            "review_repeat_inspect" => bad("review_repeat_inspect"),
-            _ => internal(error),
+        .map_err(|err| match err.downcast::<DecisionError>() {
+            Ok(code) => crate::server::decision_error(code),
+            Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "review_storage_failed"),
         })?;
     let state = if origin == "detector" {
         "dismissed"
@@ -445,9 +467,8 @@ pub(super) fn apply_effect(
         // A fresh raw/unknown repeat instead stays available for exact review.
         return Err(bad("review_repeat_inspect"));
     }
-    let origin = item["origin"].as_str().unwrap_or_default();
-    let id = item["id"].as_str().unwrap_or_default();
-    if origin == "learning" {
+    let Target { origin, id } = target(item)?;
+    if origin == Origin::Learning {
         let mapped = match action {
             "mask" => learning::EntryAction::Approve,
             "keep" => learning::EntryAction::Keep,
@@ -465,11 +486,12 @@ pub(super) fn apply_effect(
             },
             automatic,
         )
-        .map_err(|err| match err.message() {
-            "rule_action_conflict" if !item["document_rule"].is_null() => {
+        .map(|result| Json(result.into_json()))
+        .map_err(|err| match err.decision {
+            Some(DecisionError::ActionConflict) if !item["document_rule"].is_null() => {
                 err.with_details(action_conflict_details(&item["document_rule"], action))
             }
-            "rule_misses_occurrence" if !item["unmatched_rule"].is_null() => {
+            Some(DecisionError::MissedOccurrence) if !item["unmatched_rule"].is_null() => {
                 unmatched_rule_error(item)
             }
             _ => err,
@@ -508,9 +530,9 @@ pub(super) fn apply_effect(
         .with_vault(|_, v| Ok(v.journal_row(row_id)?))
         .map_err(internal)?
         .ok_or_else(|| bad("entry_not_found"))?;
-    if row.value != item["value"].as_str().unwrap_or_default()
-        || row.context != item["context"].as_str().unwrap_or_default()
-        || row.kind != item["kind"].as_str().unwrap_or_default()
+    if Some(row.value.as_str()) != item["value"].as_str()
+        || Some(row.context.as_str()) != item["context"].as_str()
+        || Some(row.kind.as_str()) != item["kind"].as_str()
         || use_recommendation
             && recommendation_revision(&item["recommendation"])
                 != Some(st.learning.snapshot().revision)

@@ -47,6 +47,27 @@ CREATE TABLE IF NOT EXISTS journal (
     ct BLOB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS journal_status ON journal(status);
+-- Only updated observations need rechecking against an unchanged rule file.
+-- Do not duplicate excerpts. A fresh nonce supersedes an in-flight check.
+CREATE TABLE IF NOT EXISTS journal_rechecks (
+    id INTEGER PRIMARY KEY,
+    nonce BLOB NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS recheck_observation AFTER UPDATE OF nonce ON journal
+WHEN NEW.status IN ('kept','masked')
+BEGIN
+    INSERT INTO journal_rechecks(id,nonce) VALUES(NEW.id,NEW.nonce)
+    ON CONFLICT(id) DO UPDATE SET nonce=excluded.nonce;
+END;
+CREATE TRIGGER IF NOT EXISTS clear_open_recheck AFTER UPDATE OF status ON journal
+WHEN NEW.status NOT IN ('kept','masked')
+BEGIN
+    DELETE FROM journal_rechecks WHERE id=NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS clear_expired_recheck AFTER DELETE ON journal
+BEGIN
+    DELETE FROM journal_rechecks WHERE id=OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS sessions (
     blind BLOB PRIMARY KEY,
     updated INTEGER NOT NULL,
@@ -389,6 +410,33 @@ impl SqliteVault {
         self.app_record_list(kind, limit, false, |_| true)
     }
 
+    /// Walk a kind by stable insertion order, even when earlier records
+    /// change kind between pages. Start the cursor at zero.
+    pub fn app_records_page(
+        &self,
+        kind: &str,
+        cursor: &mut i64,
+        limit: usize,
+    ) -> Result<Vec<(String, Vec<u8>)>, VaultError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT rowid,id,nonce,ct FROM app_records
+             WHERE kind=?1 AND rowid>?2 ORDER BY rowid LIMIT ?3",
+        ).map_err(db)?;
+        let mut next = *cursor;
+        let mut rows = stmt.query(params![kind, next, limit as i64]).map_err(db)?;
+        let mut page = Vec::new();
+        while let Some(row) = rows.next().map_err(db)? {
+            next = row.get(0).map_err(db)?;
+            let id: String = row.get(1).map_err(db)?;
+            let nonce: Vec<u8> = row.get(2).map_err(db)?;
+            let ct: Vec<u8> = row.get(3).map_err(db)?;
+            let data = self.unseal(&nonce, &ct, format!("app:{kind}:{id}").as_bytes())?;
+            page.push((id, data));
+        }
+        *cursor = next;
+        Ok(page)
+    }
+
     pub fn app_records_recent(
         &self,
         kind: &str,
@@ -689,6 +737,39 @@ impl SqliteVault {
             .map_err(db)?
             .collect::<Result<_, _>>()
             .map_err(db)
+    }
+
+    pub fn has_journal_rechecks(&self) -> Result<bool, VaultError> {
+        self.conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM journal_rechecks)", [], |r| r.get(0))
+            .map_err(db)
+    }
+
+    pub fn journal_rechecks(
+        &self,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, [u8; 12])>, VaultError> {
+        self.conn
+            .prepare_cached("SELECT id,nonce FROM journal_rechecks WHERE id>?1 ORDER BY id LIMIT ?2")
+            .map_err(db)?
+            .query_map(params![after, limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(db)?
+            .collect::<Result<_, _>>()
+            .map_err(db)
+    }
+
+    /// Acknowledge only observations actually checked, including across processes.
+    pub fn finish_journal_rechecks(&self, checked: &[(i64, [u8; 12])]) -> Result<(), VaultError> {
+        self.transaction(|| {
+            let mut stmt = self.conn
+                .prepare_cached("DELETE FROM journal_rechecks WHERE id=?1 AND nonce=?2")
+                .map_err(db)?;
+            for (id, nonce) in checked {
+                stmt.execute(params![id, nonce]).map_err(db)?;
+            }
+            Ok(())
+        })
     }
 
     /// Version a group of encrypted links and their journal rows in one
@@ -1731,6 +1812,41 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_pages_do_not_skip_rows_after_kind_changes() {
+        let v = SqliteVault::open_in_memory(&[17; 32]).unwrap();
+        let mut inserted = 0;
+        for total in [1_000, 10_000, 100_000] {
+            v.transaction(|| -> Result<(), VaultError> {
+                for id in inserted..total {
+                    v.put_app_record(&format!("row:{id}"), "active", b"fixture")?;
+                }
+                Ok(())
+            }).unwrap();
+            let started = std::time::Instant::now();
+            let mut cursor = 0;
+            let mut seen = 0;
+            loop {
+                let page = v.app_records_page("active", &mut cursor, 256).unwrap();
+                if page.is_empty() {
+                    break;
+                }
+                assert!(page.len() <= 256);
+                if total == 100_000 {
+                    v.put_app_record(&page[0].0, "retired", b"fixture").unwrap();
+                }
+                for (id, value) in page {
+                    assert_eq!(id, format!("row:{seen}"));
+                    assert_eq!(value, b"fixture");
+                    seen += 1;
+                }
+            }
+            assert_eq!(seen, total);
+            eprintln!("{total} encrypted records in {:?}", started.elapsed());
+            inserted = total;
+        }
+    }
+
+    #[test]
     fn journal_roundtrip() {
         let mut v = SqliteVault::open_in_memory(&[3; 32]).unwrap();
         let e = JournalEntry {
@@ -1752,7 +1868,24 @@ mod tests {
         assert_eq!(rows[0].count, 2);
         assert_eq!(rows[0].value, "zorg");
         assert_eq!(rows[0].context_span, Some([5, 9]));
+        let id = rows[0].id;
+        assert!(!v.has_journal_rechecks().unwrap());
+        for status in ["masked", "kept"] {
+            v.set_journal_status(id, status).unwrap();
+            v.record(&e).unwrap();
+            let first = v.journal_rechecks(0, 256).unwrap();
+            assert_eq!(first.len(), 1);
+            v.record(&e).unwrap();
+            v.finish_journal_rechecks(&first).unwrap();
+            let newer = v.journal_rechecks(0, 256).unwrap();
+            assert_eq!(newer.len(), 1);
+            assert_ne!(first, newer);
+            v.finish_journal_rechecks(&newer).unwrap();
+            assert!(!v.has_journal_rechecks().unwrap());
+        }
+        v.record(&e).unwrap();
         assert!(v.set_journal_status(rows[0].id, "resolved").unwrap());
+        assert!(!v.has_journal_rechecks().unwrap());
         assert!(v.journal(Some("open"), 10).unwrap().is_empty());
     }
 

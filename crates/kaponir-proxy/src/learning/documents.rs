@@ -74,7 +74,7 @@ pub(super) async fn queue_documents(
                         name: d.name,
                         model: s.analysis.model.clone(),
                         kind: kind.into(),
-                        state: "queued".into(),
+                        state: JobState::Queued,
                         created: now_ms(),
                         updated: now_ms(),
                         source: d.text,
@@ -92,7 +92,7 @@ pub(super) async fn queue_documents(
                     if enqueue(v, job)? {
                         ids.push(id);
                     } else {
-                        anyhow::bail!("learning_queue_full");
+                        anyhow::bail!(DecisionError::QueueFull);
                     }
                 }
                 v.commit()?;
@@ -103,7 +103,7 @@ pub(super) async fn queue_documents(
             }
             if result
                 .as_ref()
-                .is_err_and(|e: &anyhow::Error| e.to_string() == "learning_queue_full")
+                .is_err_and(|e: &anyhow::Error| e.downcast_ref::<DecisionError>() == Some(&DecisionError::QueueFull))
             {
                 counter(v, |c| c.skipped += 1)?;
             }

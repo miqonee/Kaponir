@@ -1262,6 +1262,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaponir-decisions"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "kaponir-documents"
 version = "0.1.0"
 dependencies = [
@@ -1307,6 +1316,7 @@ dependencies = [
  "image",
  "kaponir-connect-wizard",
  "kaponir-core",
+ "kaponir-decisions",
  "kaponir-documents",
  "kaponir-packs",
  "kaponir-recognizers",
