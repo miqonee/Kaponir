@@ -1,8 +1,10 @@
 //! Session input is built before request masking and encrypted with the
 //! question job. Only text fields pass this boundary, never reasoning or media.
 use super::*;
+mod occurrences;
 use crate::harness::{Events, Harness, Hit, Mode, Outcome, Step};
 use kaponir_core::{Input, MaskOptions, MemoryVault};
+pub(super) use occurrences::DetectorMatch;
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -368,29 +370,38 @@ async fn run(
     let events = Arc::new(events);
     let model = s.analysis.model.clone();
     report_progress(st, job, LearningProgress::Preparing)?;
-    let intervals = if mode == Mode::Protected {
+    let intervals = {
         stats.stage = Stage::Protection;
         // Old messages are not evidence for this turn. Locally remembered
         // masks still protect their later copies, including after a restart.
         let memory = job.question.as_ref().and_then(|q| q.memory.clone());
         let state = st.clone();
         let text = events.clone();
-        tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             let known = match memory {
                 Some(key) => state.with_vault(|_, v| Ok(v.load_session_ref(&key)?))?,
                 None => vec![],
             };
             cuts(&state.engine(), &text, known)
         })
-        .await??
-    } else {
-        vec![]
+        .await?;
+        if mode == Mode::Protected {
+            result?
+        } else {
+            result.unwrap_or_default()
+        }
     };
     stats.stage = Stage::HarnessStart;
     let text = events.clone();
-    let (mut harness, mut step) =
-        tokio::task::spawn_blocking(move || Harness::start(&model, mode, &text, &intervals))
-            .await??;
+    let ((mut harness, mut step), intervals) = tokio::task::spawn_blocking(move || {
+        let input = if mode == Mode::Protected {
+            intervals.as_slice()
+        } else {
+            &[]
+        };
+        Harness::start(&model, mode, &text, input).map(|h| (h, intervals))
+    })
+    .await??;
     let mut out = loop {
         match step {
             Step::Request(body) => {
@@ -425,6 +436,11 @@ async fn run(
     out.masks.retain(|hit| hit.e > stats.context_events);
     out.review.retain(|hit| hit.e > stats.context_events);
     stats.stage = Stage::Saving;
+    let links = if out.incomplete || out.masks.is_empty() {
+        BTreeMap::new()
+    } else {
+        occurrences::Evidence::collect(st, job, &events, intervals)?.reconcile(&mut out)
+    };
     report_progress(
         st,
         job,
@@ -454,7 +470,7 @@ async fn run(
                     job.revision,
                 )?;
             }
-            save(st, v, job, &events, out)
+            save(st, v, job, &events, out, links)
         })
     })
 }
@@ -484,6 +500,7 @@ fn save(
     job: &Job,
     events: &Events,
     out: Outcome,
+    mut links: BTreeMap<(usize, usize, usize), DetectorMatch>,
 ) -> anyhow::Result<usize> {
     // Keep distinct occurrences and respect explicit decisions. Do not invent
     // confidence scores or convert a contextual verdict into a global rule.
@@ -529,6 +546,7 @@ fn save(
                 }
             }
             e.classifier = "v126.3".into();
+            e.detector_match = links.remove(&(hit.e, hit.a, hit.b));
             // A partial search suppresses automatic rule changes, not validated masks.
             let action = verdict;
             e.reason = if out.incomplete && verdict == "review" {

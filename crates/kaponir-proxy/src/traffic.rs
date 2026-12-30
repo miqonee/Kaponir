@@ -702,6 +702,33 @@ impl Traffic {
             .collect()
     }
 
+    /// Per-event references retain multiplicity, unlike the aggregate journal.
+    /// Do not clone the request inspector or any source values into the index.
+    pub(crate) fn journal_counts(
+        &self,
+        include: impl Fn(u64) -> bool,
+    ) -> BTreeMap<i64, BTreeMap<u64, usize>> {
+        let history = self
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut counts = BTreeMap::<i64, BTreeMap<u64, usize>>::new();
+        for event in history.events.iter().filter(|e| include(e.id)) {
+            for id in event.usage.review_items.iter().filter_map(|r| r.id) {
+                *counts.entry(id).or_default().entry(event.id).or_default() += 1;
+            }
+            for &id in event
+                .usage
+                .review_ids
+                .iter()
+                .chain(&event.usage.learning_review_ids)
+            {
+                counts.entry(id).or_default().entry(event.id).or_default();
+            }
+        }
+        counts
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let (mut snap, active) = {
             let h = self

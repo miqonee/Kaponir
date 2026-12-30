@@ -1011,6 +1011,23 @@ fn default_true() -> bool {
     true
 }
 
+/// Discovery sees original excerpts, while manual analysis sees the retained
+/// masked transcript. Only their unchanged prefix has shared byte coordinates.
+pub(crate) fn discovery_prefix(st: &Shared, name: &str, text: &str) -> Option<(String, usize)> {
+    let target = match name.strip_prefix("session-") {
+        Some(id) => SessionTarget::Session(id.into()),
+        None => SessionTarget::Request(name.strip_prefix("request-")?.parse().ok()?),
+    };
+    let document = session_documents(st, Some(&target)).0.pop()?;
+    let len = document
+        .text
+        .bytes()
+        .zip(text.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    Some((document.fingerprint(), len))
+}
+
 /// Export each retained session once, omitting histories already present in a
 /// later request. Legacy events without correlation remain separate documents.
 fn session_documents(

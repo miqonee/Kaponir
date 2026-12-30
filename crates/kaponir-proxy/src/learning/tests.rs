@@ -239,6 +239,17 @@ async fn sessions_use_v126_without_a_scenario_switch() -> anyhow::Result<()> {
         let count = process(&st, &mut j, &s).await?;
         server.abort();
         assert_eq!(count, 1);
+        let rows = crate::review::items(&st)?;
+        if partial {
+            assert_eq!(rows.len(), 2);
+        } else {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["detector_match"]["extension"], false);
+            assert_eq!(
+                rows[0]["detector_match"]["key"],
+                format!("detector:{detector}")
+            );
+        }
         let sent = packets.lock().unwrap();
         assert_eq!(sent.len(), 2 + usize::from(transient));
         let diagnostics = serde_json::to_value(&j.diagnostics)?;

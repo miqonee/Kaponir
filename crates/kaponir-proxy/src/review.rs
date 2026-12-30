@@ -521,7 +521,7 @@ fn action_item_with_receipt(
 }
 
 pub(crate) fn items(st: &Shared) -> anyhow::Result<Vec<Value>> {
-    let mut rows = projection(st, false)?;
+    let mut rows = projection(st, false)?.rows;
     page_details(st, &mut rows)?;
     Ok(rows)
 }
@@ -529,12 +529,16 @@ pub(crate) fn items(st: &Shared) -> anyhow::Result<Vec<Value>> {
 /// Don't prune by projected status or LIMIT: open rows may become covered (and return if a rule is edited).
 /// Lost rule coverage is reconciled before selection. Include reopened detector rows and
 /// learning conflicts with existing rules so grouping reflects the current rules.
-fn projection(st: &Shared, candidates_only: bool) -> anyhow::Result<Vec<Value>> {
+fn projection(st: &Shared, candidates_only: bool) -> anyhow::Result<index::Projection> {
     let rules = active_rules(st)?;
     if candidates_only {
-        let mut rows = index::catalog(st, &rules, index::View::Queue)?.queue;
+        let index::Catalog {
+            queue: mut rows,
+            links,
+            ..
+        } = index::catalog(st, &rules, index::View::Queue)?;
         enrich(st, &mut rows, true, &rules)?;
-        return Ok(rows);
+        return Ok(links.fold(rows));
     }
     let (detectors, entries) = st.with_vault(|_, v| {
         let mut entries = Vec::new();
@@ -557,7 +561,7 @@ fn projection(st: &Shared, candidates_only: bool) -> anyhow::Result<Vec<Value>> 
     if !all.is_empty() {
         enrich(st, &mut all, false, &rules)?;
     }
-    Ok(all)
+    Ok(index::Links::default().fold(all))
 }
 fn items_by_keys<'a>(
     st: &Shared,

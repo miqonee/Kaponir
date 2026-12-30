@@ -3,7 +3,9 @@ import json
 import re
 
 
-def session_reply(body, projects=()):
+def session_reply(body, projects=(), *, masks=None):
+    if masks is None:
+        masks = {word: "PROJ" for word in projects}
     if body.get('response_format') != {'type': 'json_object'}:
         return None
     content = body['messages'][-1]['content']
@@ -18,10 +20,13 @@ def session_reply(body, projects=()):
         for line in records.splitlines():
             if line.startswith('["q'):
                 key, kinds, value, *_ = json.loads(line)
-                if value in projects:
-                    assert 'PROJ' in kinds and key in result
-                    result[key] = 'M/PROJ'
+                if value in masks:
+                    assert masks[value] in kinds and key in result
+                    result[key] = 'M/' + masks[value]
         return 'review', result
     assert re.search(r'(?m)^\d+@\d+:\w+\|', content), content
-    matches = [word for word in projects if word in content]
-    return 'scan', {'PROJ': matches} if matches else {}
+    matches = {}
+    for value, kind in masks.items():
+        if value in content:
+            matches.setdefault(kind, []).append(value)
+    return 'scan', matches

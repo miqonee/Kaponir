@@ -56,8 +56,18 @@ pub(super) fn history(st: &Shared, q: &Filters, limit: usize) -> anyhow::Result<
     let index::Catalog {
         pending,
         mut ordered,
+        covered,
         ..
     } = index::catalog(st, &rules, index::View::History)?;
+    let hydrate = |page: &mut [Value]| -> anyhow::Result<()> {
+        enrich(st, page, true, &rules)?;
+        for row in page {
+            if row["key"].as_str().is_some_and(|k| covered.contains(k)) {
+                row["state"] = json!("covered");
+            }
+        }
+        Ok(())
+    };
     if let Some(saved) = &saved {
         let order: HashMap<_, _> = saved
             .expanded(&HashSet::new())
@@ -91,7 +101,7 @@ pub(super) fn history(st: &Shared, q: &Filters, limit: usize) -> anyhow::Result<
             .map(|key| (key.clone(), 0))
             .collect::<Vec<_>>();
         let mut page = index::page(st, &keys)?;
-        enrich(st, &mut page, true, &rules)?;
+        hydrate(&mut page)?;
         for row in &mut page {
             compact::decorate(row, &layout);
         }
@@ -114,7 +124,7 @@ pub(super) fn history(st: &Shared, q: &Filters, limit: usize) -> anyhow::Result<
         keys: ordered.into_iter().map(|(key, _)| key).collect(),
         ..Default::default()
     })?;
-    enrich(st, &mut page, true, &rules)?;
+    hydrate(&mut page)?;
     Ok(Page {
         pending,
         total,

@@ -32,7 +32,10 @@ pub(crate) struct Filters {
     pub(super) limit: Option<usize>,
 }
 fn filtered(st: &Shared, q: &Filters) -> anyhow::Result<(usize, Vec<Value>)> {
-    let all = projection(
+    let index::Projection {
+        rows: mut all,
+        originals,
+    } = projection(
         st,
         !matches!(q.status.as_deref(), Some("all" | "history" | "selection")),
     )?;
@@ -85,6 +88,11 @@ fn filtered(st: &Shared, q: &Filters) -> anyhow::Result<(usize, Vec<Value>)> {
         })
         .collect::<HashSet<_>>()
         .len();
+    // Count each proposal once. A request pinned to specific records must
+    // still open the selected evidence, never silently widen a saved action.
+    if keys.is_some() || allowed.is_some() || job_keys.is_some() {
+        all.extend(originals);
+    }
     let question_keys = match &q.learning_job {
         Some(id) => st.with_vault(|_, v| learning::question_detector_keys(v, id))?,
         None => BTreeSet::new(),
@@ -126,9 +134,12 @@ fn filtered(st: &Shared, q: &Filters) -> anyhow::Result<(usize, Vec<Value>)> {
                     }
                     _ => is_pending,
                 }
-                && q.source
-                    .as_deref()
-                    .is_none_or(|s| s == "all" || item["origin"] == s || item["source_type"] == s)
+                && q.source.as_deref().is_none_or(|s| {
+                    s == "all"
+                        || item["origin"] == s
+                        || item["source_type"] == s
+                        || s == "detector" && item["detector_match"].is_object()
+                })
                 && q.kind
                     .as_deref()
                     .is_none_or(|s| s.is_empty() || item["kind"] == s)

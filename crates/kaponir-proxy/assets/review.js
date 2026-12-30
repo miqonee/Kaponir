@@ -121,6 +121,7 @@ function selectReviewItem(item, checked) {
   refreshReviewChecks(); renderReviewSelection();
 }
 function findingOrigin(item) {
+  if (item.detector_match) return tr("Быстрый детектор и модель");
   if (item.origin === "detector") return tr("Быстрый детектор");
   if (item.job_id?.startsWith("document/")) return tr("Поиск по документам и сессиям");
   return tr("Модель обнаружения");
@@ -457,6 +458,8 @@ function reviewCard(item, selectedPane) {
     h("h2", {class:"review-value", tabindex:-1}, item.value));
   const verdict = h("section", {class:"decision-summary", "data-tone":hasProposal ? "proposal" : "neutral"},
     h("h3", {tabindex:-1}, decisionStatus(item)));
+  if (pending && item.detector_match?.extension)
+    verdict.append(h("p",{class:"hint"},tr("Модель предлагает расширить границы маски. До подтверждения действует прежняя защита.")));
   if (item.deferred_at) heading.append(h("small", {class:"hint"}, tr("Отложено")));
   const primary = h("div", {class:"decision-actions"});
   if (pending && !ro && !unmatched && !currentJob && !item.protected && item.kind === "EMAIL" && /^[^@\s]+@[^@\s]+\.[^@\s]+$/u.test(item.value)) {

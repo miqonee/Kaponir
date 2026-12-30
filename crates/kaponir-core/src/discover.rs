@@ -134,6 +134,15 @@ impl Suggestion {
     }
 }
 
+impl Document {
+    /// Stable source identity shared by discovery and retained-session review.
+    pub fn fingerprint(&self) -> String {
+        blake3::hash(format!("{}\0{}", self.name, self.text).as_bytes())
+            .to_hex()
+            .to_string()
+    }
+}
+
 /// Анализ документов без записи в vault, журнал и без сетевых вызовов.
 pub fn analyze(engine: &Engine, documents: &[Document]) -> Report {
     analyze_with_options(engine, documents, &Options::default())
@@ -314,9 +323,7 @@ pub fn analyze_with_options(engine: &Engine, documents: &[Document], options: &O
             .map(|c| (c.start, c.end, c.kind.clone()))
             .chain(spans.iter().map(|s| (s.start, s.end, s.kind.clone())))
             .collect();
-        let document_id = blake3::hash(format!("{}\0{}", doc.name, doc.text).as_bytes())
-            .to_hex()
-            .to_string();
+        let document_id = doc.fingerprint();
         if !seen_documents.insert(document_id.clone()) {
             continue;
         }

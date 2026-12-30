@@ -164,6 +164,7 @@ pub(super) fn new_entry(
         review_user_text: None,
         event_id: None,
         scenario_result: None,
+        detector_match: None,
         id: id.clone(),
         job_id: job_id.into(),
         source: name.into(),
@@ -547,28 +548,36 @@ pub(super) fn document_context(source: &str, excerpt: &str) -> String {
     lines.join("\n").chars().take(650).collect()
 }
 
+pub(super) fn document_finding(
+    suggestion: &kaponir_core::discover::Suggestion,
+    example: &kaponir_core::discover::Example,
+) -> Entry {
+    let occurrence = format!(
+        "document/{}/{}/{}",
+        example.document_id, example.start, example.end
+    );
+    let mut entry = new_entry(
+        &occurrence,
+        &example.document,
+        (&example.context, None),
+        &suggestion.value,
+        &suggestion.kind,
+        None,
+        "",
+    );
+    entry.quote = example.context.clone();
+    entry.context_span = example.context_span;
+    entry.reason = suggestion.reason.clone();
+    entry.categorization_state = "not_run".into();
+    entry
+}
+
 fn document_findings(report: &kaponir_core::discover::Report) -> impl Iterator<Item = Entry> + '_ {
     report.suggestions.iter().flat_map(|suggestion| {
-        suggestion.examples.iter().map(move |example| {
-            let occurrence = format!(
-                "document/{}/{}/{}",
-                example.document_id, example.start, example.end
-            );
-            let mut entry = new_entry(
-                &occurrence,
-                &example.document,
-                (&example.context, None),
-                &suggestion.value,
-                &suggestion.kind,
-                None,
-                "",
-            );
-            entry.quote = example.context.clone();
-            entry.context_span = example.context_span;
-            entry.reason = suggestion.reason.clone();
-            entry.categorization_state = "not_run".into();
-            entry
-        })
+        suggestion
+            .examples
+            .iter()
+            .map(move |example| document_finding(suggestion, example))
     })
 }
 pub(crate) fn reject_document_findings(

@@ -32,17 +32,89 @@ struct Row {
     updated: u64,
     // pending_id may itself be the sensitive value. Keep only a digest.
     pending: Option<blake3::Hash>,
+    count: u64,
+    replaces: Option<blake3::Hash>,
 }
 
-fn pending_key(value: &Value) -> Option<blake3::Hash> {
-    needs_decision(value).then(|| {
-        let id = paths::pending_id(
-            value["kind"].as_str().unwrap_or_default(),
-            paths::scope(value),
-            value["value"].as_str().unwrap_or_default(),
-        );
-        blake3::hash(id.as_bytes())
-    })
+impl Row {
+    fn new(value: &Value, version: [u8; 12]) -> Self {
+        let pending = needs_decision(value).then(|| {
+            let id = paths::pending_id(
+                value["kind"].as_str().unwrap_or_default(),
+                paths::scope(value),
+                value["value"].as_str().unwrap_or_default(),
+            );
+            blake3::hash(id.as_bytes())
+        });
+        Self {
+            version,
+            updated: value["updated"].as_u64().unwrap_or(0),
+            pending,
+            count: multiplicity(value),
+            replaces: link(value),
+        }
+    }
+}
+
+fn link(value: &Value) -> Option<blake3::Hash> {
+    let source = value["detector_match"]["key"].as_str()?;
+    // A rejection, rollback, expired proof or KEEP is never mask coverage.
+    (needs_decision(value)
+        || matches!(value["state"].as_str(), Some("active" | "covered"))
+            && value["document_rule"]["action"] == "mask")
+        .then(|| blake3::hash(source.as_bytes()))
+}
+
+fn multiplicity(value: &Value) -> u64 {
+    value["journal_count"].as_u64().unwrap_or(1)
+}
+
+// The queue, history and cached counters must all use the same test. One
+// excerpt cannot prove that a broader rule covers every repeat in the journal.
+#[derive(Default)]
+pub(super) struct Links(HashMap<blake3::Hash, (u64, u64)>);
+
+pub(super) struct Projection {
+    pub rows: Vec<Value>,
+    // Frozen selections and journal links still refer to the original bounds.
+    pub originals: Vec<Value>,
+}
+
+impl Links {
+    fn add(&mut self, key: Option<blake3::Hash>, pending: bool) {
+        if let Some(key) = key {
+            let (total, masked) = self.0.entry(key).or_default();
+            *total += 1;
+            *masked += u64::from(!pending);
+        }
+    }
+    fn covered(&self, key: &str, count: u64) -> Option<bool> {
+        let &(total, masked) = self.0.get(&blake3::hash(key.as_bytes()))?;
+        (total == count).then_some(masked == count)
+    }
+    pub(super) fn fold(mut self, mut rows: Vec<Value>) -> Projection {
+        let mut originals = Vec::new();
+        for row in &rows {
+            self.add(link(row), needs_decision(row));
+        }
+        if self.0.is_empty() {
+            return Projection { rows, originals };
+        }
+        rows.retain_mut(|row| {
+            if needs_decision(row)
+                && let Some(key) = row["key"].as_str()
+                && let Some(masked) = self.covered(key, multiplicity(row))
+            {
+                if !masked {
+                    originals.push(row.take());
+                    return false;
+                }
+                row["state"] = json!("covered");
+            }
+            true
+        });
+        Projection { rows, originals }
+    }
 }
 
 impl Cache {
@@ -84,6 +156,8 @@ pub(super) struct Catalog {
     pub pending: usize,
     pub ordered: Vec<(String, u64)>,
     pub queue: Vec<Value>,
+    pub links: Links,
+    pub covered: HashSet<String>,
 }
 
 enum Evidence {
@@ -176,7 +250,9 @@ pub(super) fn catalog(
             if view != View::History
                 && !matches!(
                     state,
-                    learning::EntryState::Pending | learning::EntryState::Conflict
+                    learning::EntryState::Pending
+                        | learning::EntryState::Conflict
+                        | learning::EntryState::Active
                 )
             {
                 continue;
@@ -184,6 +260,11 @@ pub(super) fn catalog(
             versions.extend(
                 v.app_record_versions(&format!("learning-entry-{state}"))?
                     .into_iter()
+                    .filter(|(id, _)| {
+                        view == View::History
+                            || state != learning::EntryState::Active
+                            || id.starts_with("learning:entry:v126:")
+                    })
                     .map(|(id, nonce)| (format!("learning:{id}"), nonce)),
             );
         }
@@ -199,7 +280,7 @@ pub(super) fn catalog(
     })?;
 
     // Parsing and matching run outside the shared vault lock.
-    let mut pending = HashSet::new();
+    let mut pending = Vec::new();
     let mut tracked = Vec::new();
     if cache.rows.len() >= MAX_ROWS && view == View::History {
         let current: HashSet<_> = versions.iter().map(|(key, _)| key.as_str()).collect();
@@ -227,45 +308,65 @@ pub(super) fn catalog(
                 .ok_or_else(|| anyhow::anyhow!("review_stale"))?;
             if needs_decision(value)
                 || value["state"] == "conflict" && value["reason"] == "existing_rule"
+                || value["detector_match"]["key"].is_string()
             {
                 rules.project(value);
             }
-            let row = Row {
-                version,
-                pending: pending_key(value),
-                updated: value["updated"].as_u64().unwrap_or(0),
-            };
+            let row = Row::new(value, version);
             if cache.rows.len() < MAX_ROWS {
                 cache.rows.insert(key.clone(), row);
             }
             row
         };
-        if let Some(id) = row.pending {
-            pending.insert(id);
+        if row.pending.is_some() {
             if view == View::Queue {
                 result
                     .queue
                     .push(item.ok_or_else(|| anyhow::anyhow!("review_stale"))?);
+            } else {
+                pending.push((key, row));
             }
-        } else if view == View::History {
-            result.ordered.push((key, row.updated));
+        } else {
+            result.links.add(row.replaces, false);
+            if view == View::History {
+                result.ordered.push((key, row.updated));
+            }
         }
     }
     if !tracked.is_empty() {
         let revision = st.learning.snapshot().revision;
         st.with_vault(|_, v| project_listing_batch(v, &mut tracked, rules, revision))?;
         for item in tracked {
-            if let Some(id) = pending_key(&item) {
-                pending.insert(id);
-            } else if view == View::History {
-                result.ordered.push((
-                    item["key"].as_str().unwrap().to_owned(),
-                    item["updated"].as_u64().unwrap_or(0),
-                ));
+            let row = Row::new(&item, [0; 12]);
+            let key = item["key"].as_str().unwrap().to_owned();
+            if row.pending.is_some() {
+                pending.push((key, row));
+            } else {
+                result.links.add(row.replaces, false);
+                if view == View::History {
+                    result.ordered.push((key, row.updated));
+                }
             }
         }
     }
-    result.pending = pending.len();
+    // Queue candidates receive their final policy projection in enrich().
+    for (_, row) in &pending {
+        result.links.add(row.replaces, true);
+    }
+    let mut visible = HashSet::new();
+    for (key, row) in pending {
+        match result.links.covered(&key, row.count) {
+            Some(true) if view == View::History => {
+                result.covered.insert(key.clone());
+                result.ordered.push((key, row.updated));
+            }
+            Some(_) => (),
+            None => {
+                visible.insert(row.pending.unwrap());
+            }
+        }
+    }
+    result.pending = visible.len();
     Ok(result)
 }
 
@@ -394,4 +495,28 @@ pub(super) fn hydrate_jobs(
         *row = job_row(bytes, row["family"] == "learning", queue_wait)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod occurrence_tests {
+    use super::*;
+
+    #[test]
+    fn aggregate_returns_when_a_new_observation_has_no_proposal() {
+        let detector = json!({"key":"detector:1","state":"open","journal_count":2});
+        let first =
+            json!({"key":"learning:first","state":"pending","detector_match":{"key":"detector:1"}});
+        let mut second = first.clone();
+        second["key"] = json!("learning:second");
+        let all = Links::default().fold(vec![detector.clone(), first.clone(), second.clone()]);
+        assert_eq!(all.rows, [first.clone(), second.clone()]);
+        assert_eq!(all.originals, std::slice::from_ref(&detector));
+        let mut partial = vec![detector, first, second];
+        partial[0]["journal_count"] = json!(3);
+        let mut partial = Links::default().fold(partial).rows;
+        assert_eq!(partial.len(), 3);
+        partial[0]["journal_count"] = json!(2);
+        partial[2]["state"] = json!("rejected");
+        assert_eq!(Links::default().fold(partial).rows.len(), 3);
+    }
 }

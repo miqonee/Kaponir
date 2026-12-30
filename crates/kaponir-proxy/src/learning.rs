@@ -499,6 +499,8 @@ pub(crate) struct Entry {
     event_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scenario_result: Option<scenario::Judgment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detector_match: Option<session::DetectorMatch>,
     id: String,
     job_id: String,
     source: String,

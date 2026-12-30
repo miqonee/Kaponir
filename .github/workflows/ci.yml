@@ -99,6 +99,7 @@ jobs:
           "$browser_python" scripts/validate_overview_performance.py
           "$browser_python" scripts/validate_console.py target/release/kaponir --output artifacts/console
           "$browser_python" scripts/validate_learning.py target/release/kaponir --output artifacts/learning
+          "$browser_python" scripts/validate_session_masks.py target/release/kaponir
           "$browser_python" scripts/validate_model_transition.py target/release/kaponir --output artifacts/model-transition
           "$browser_python" scripts/validate_models.py target/release/kaponir --output artifacts/models
           "$browser_python" scripts/validate_review.py target/release/kaponir --output artifacts/review

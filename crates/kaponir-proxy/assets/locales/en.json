@@ -1293,6 +1293,8 @@
   "Авто по рекомендации": "Auto from recommendation",
   "Авто: сначала пересмотрите моделью": "Auto: review with a model first",
   "Активных правил": "Active rules",
+  "Быстрый детектор и модель": "Fast detector and model",
+  "Модель предлагает расширить границы маски. До подтверждения действует прежняя защита.": "The model suggests extending the mask. Current protection stays in effect until approval.",
   "Быстрый детектор": "Fast detector",
   "В этом запросе значение замаскировано по политике.": "The value was masked in this request according to policy.",
   "В этом запросе значение осталось в тексте.": "The value remained in the text in this request.",
