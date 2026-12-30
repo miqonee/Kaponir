@@ -1,7 +1,10 @@
 //! Coverage and permission to undo are independent. If the last effective
 //! rule disappears, only reopen the finding. Never recreate the rule here.
 use super::*;
-use crate::rule_policy::coverage::{ActiveRules, Coverage};
+use crate::{
+    decisions::{stale, write_status},
+    rule_policy::coverage::{ActiveRules, Coverage},
+};
 use kaponir_core::rules::RuleAction;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -207,14 +210,24 @@ impl Journal<'_> {
         Ok(())
     }
 
-    fn check_links(&self, active: &ActiveRules, mut links: HashMap<i64, Link>) -> EditResult<bool> {
+    fn check_links(&self, active: &ActiveRules, links: HashMap<i64, Link>) -> EditResult<bool> {
         let ids: Vec<_> = links.keys().copied().collect();
+        if !active.has_covering_rules() {
+            // No matcher needs the excerpts. Read and authenticate the rows
+            // once under the page's writer lock, so they cannot go stale.
+            return self.vault(|v| {
+                v.transaction(|| {
+                    let mut rows = v.journal_rows_by_id(&ids)?;
+                    rows.retain(|row| covered_action(row).is_some());
+                    reopen(v, &rows, links)
+                })
+            });
+        }
+        // Matching arbitrary rules must stay outside the vault lock.
         let mut rows = self.vault(|v| Ok(v.journal_rows_by_id(&ids)?))?;
         rows.retain(|row| {
-            let expected = match row.status.as_str() {
-                "masked" => RuleAction::Mask,
-                "kept" => RuleAction::Keep,
-                _ => return false,
+            let Some(expected) = covered_action(row) else {
+                return false;
             };
             // An explicit DOM override can differ from the detector kind.
             if let Some(domain) = &links[&row.id].domain {
@@ -231,26 +244,84 @@ impl Journal<'_> {
         self.vault(|v| {
             v.transaction(|| {
                 if !effect.current(v)? {
-                    return Err(super::super::stale().into());
+                    return Err(stale().into());
                 }
-                // A concurrent decision can replace a link without changing the status.
-                for row in &rows {
-                    if v.app_record(&Link::key(row.id))?
-                        != Some(serde_json::to_vec(&links[&row.id])?)
-                    {
-                        return Err(super::super::stale().into());
-                    }
-                }
-                effect.apply(v)?;
-                for row in &rows {
-                    // Reuse the same key so purge, dismissal and a fresh decision
-                    // clear the marker. It grants no right to roll back anything.
-                    let mut link = links.remove(&row.id).ok_or_else(super::super::stale)?;
-                    link.retired = true;
-                    link.store(v, row.id)?;
-                }
-                Ok(true)
+                reopen(v, &rows, links)
             })
         })
+    }
+}
+
+fn covered_action(row: &JournalRow) -> Option<RuleAction> {
+    match row.status.as_str() {
+        "masked" => Some(RuleAction::Mask),
+        "kept" => Some(RuleAction::Keep),
+        _ => None,
+    }
+}
+
+// Both paths hold the page transaction. A concurrent decision can replace
+// a link without changing the status. Verify the complete stored payload
+// before overwriting it, including fields this reader may not understand.
+fn reopen(v: &SqliteVault, rows: &[JournalRow], mut links: HashMap<i64, Link>) -> Result<bool> {
+    for row in rows {
+        let mut link = links.remove(&row.id).ok_or_else(stale)?;
+        if v.app_record(&Link::key(row.id))? != Some(serde_json::to_vec(&link)?) {
+            return Err(stale().into());
+        }
+        write_status(v, row.id, "open")?;
+        // Upsert in place with a new nonce and the retired record kind.
+        // The marker grants no right to roll back a previous decision.
+        link.retired = true;
+        link.store(v, row.id)?;
+    }
+    Ok(!rows.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaponir_core::{Category, Vault, Verdict, journal::JournalEntry};
+
+    #[test]
+    fn replacing_a_link_with_the_same_status_rolls_back_the_whole_page() -> Result<()> {
+        let mut v = SqliteVault::open_in_memory(&[17; 32])?;
+        let mut rows = Vec::new();
+        for value in ["birch", "maple"] {
+            v.record(&JournalEntry {
+                kind: "PROJ".into(),
+                category: Category::Infra,
+                recognizer: "fixture".into(),
+                value: value.into(),
+                shape: "x".into(),
+                context: value.into(),
+                context_span: None,
+                probability: 0.5,
+                applied: Verdict::Uncertain,
+                evidence: vec![],
+            })?;
+            let id = v.journal_id("PROJ", value)?.unwrap();
+            assert!(v.set_journal_status(id, "masked")?);
+            Link::record(&v, id, None, 1)?;
+            rows.push(v.journal_row(id)?.unwrap());
+        }
+        let links = Link::decode(v.app_records(ACTIVE, PAGE_SIZE)?, false)?;
+        // A decision was published after the links were read, before BEGIN.
+        Link {
+            domain: Some("example.net".into()),
+            retired: false,
+            owned_at: Some(1),
+        }
+        .store(&v, rows[1].id)?;
+        let latest = v.app_record_versions(ACTIVE)?;
+        let result = v.transaction(|| reopen(&v, &rows, links));
+        assert!(matches!(
+            result.unwrap_err().downcast_ref::<RuleEditError>(),
+            Some(RuleEditError::Conflict(_))
+        ));
+        assert_eq!(v.app_record_versions(ACTIVE)?, latest);
+        assert_eq!(v.app_record_count("review-retired")?, 0);
+        assert_eq!(v.stats()?.journal_open, 0);
+        Ok(())
     }
 }

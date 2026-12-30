@@ -388,7 +388,14 @@ impl SqliteVault {
     pub fn put_app_record(&self, id: &str, kind: &str, data: &[u8]) -> Result<(), VaultError> {
         let aad = format!("app:{kind}:{id}");
         let (nonce, ct) = self.seal(data, aad.as_bytes())?;
-        self.conn.execute("INSERT INTO app_records(id,kind,nonce,ct) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,nonce=excluded.nonce,ct=excluded.ct", params![id,kind,nonce,ct]).map_err(db)?;
+        self.conn
+            .prepare_cached(
+                "INSERT INTO app_records(id,kind,nonce,ct) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,nonce=excluded.nonce,ct=excluded.ct",
+            )
+            .map_err(db)?
+            .execute(params![id, kind, nonce, ct])
+            .map_err(db)?;
         Ok(())
     }
 
@@ -603,7 +610,9 @@ impl SqliteVault {
 
     pub fn delete_app_record(&self, id: &str) -> Result<(), VaultError> {
         self.conn
-            .execute("DELETE FROM app_records WHERE id=?1", [id])
+            .prepare_cached("DELETE FROM app_records WHERE id=?1")
+            .map_err(db)?
+            .execute([id])
             .map_err(db)?;
         Ok(())
     }
@@ -937,10 +946,9 @@ impl SqliteVault {
     pub fn set_journal_status(&self, id: i64, status: &str) -> Result<bool, VaultError> {
         let n = self
             .conn
-            .execute(
-                "UPDATE journal SET status = ?2 WHERE id = ?1",
-                params![id, status],
-            )
+            .prepare_cached("UPDATE journal SET status = ?2 WHERE id = ?1")
+            .map_err(db)?
+            .execute(params![id, status])
             .map_err(db)?;
         Ok(n > 0)
     }
