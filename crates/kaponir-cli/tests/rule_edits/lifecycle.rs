@@ -591,8 +591,8 @@ fn cli_coverage_stamp_tracks_observations_links_and_external_rules() {
     assert_eq!(v.app_record_count("review-retired").unwrap(), 1);
 }
 
-#[test]
-fn new_context_with_the_same_id_invalidates_cli_coverage() {
+#[tokio::test]
+async fn new_context_with_the_same_id_invalidates_cli_and_live_coverage() {
     use kaponir_core::{Category, Vault, journal::JournalEntry, score::Verdict};
     let fixture = Fixture::new();
     let home = &fixture.0.home;
@@ -615,10 +615,17 @@ fn new_context_with_the_same_id_invalidates_cli_coverage() {
     let first = one_masked(home);
     assert_eq!(first.len(), 1);
     assert_eq!(first[0]["id"], id);
+    let (st, base, server) = fixture.serve().await;
+    assert_eq!(rows(&base).await[0]["status"], "masked");
+    let engine = st.engine();
     observation.context = "Report-BirchFixture".into();
     observation.context_span = Some([7, 19]);
     v.record(&observation).unwrap();
     assert_eq!(v.journal_row(id).unwrap().unwrap().count, 2);
+    assert_eq!(rows(&base).await[0]["status"], "open");
+    assert!(Arc::ptr_eq(&engine, &st.engine()));
+    server.abort();
+    let _ = server.await;
     assert!(one_masked(home).is_empty());
     assert_eq!(v.journal_row(id).unwrap().unwrap().status, "open");
 }
