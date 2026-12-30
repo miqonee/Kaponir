@@ -21,13 +21,30 @@ class OfferTest(unittest.TestCase):
     def test_only_discovery_retries(self):
         status = Mock(side_effect=[
             dict(enabled=True, checking=True),
-            self.failure,
+            *([self.failure] * 6),
             dict(self.failure, checking=True),
             dict(self.ready, agent_connected=False, reason="agent"),
             self.ready,
         ])
         self.assertEqual(sidebar.wait_for_offer(status, self.check, self.wait), "1.2.3")
         self.check.assert_called_once_with()
+
+    def test_pinned_github_statuses_are_bounded_and_classified(self):
+        for code in (403, 408, 429, 500, 502, 503, 504):
+            failure = dict(self.failure, error=f"GitHub update request failed (HTTP {code})")
+            check = Mock()
+            status = Mock(side_effect=[failure] * 6 + [self.ready])
+            self.assertEqual(sidebar.wait_for_offer(status, check, self.wait), "1.2.3")
+            check.assert_called_once_with()
+        state = dict(self.failure, error="GitHub update request failed (HTTP 404)")
+        with self.assertRaisesRegex(AssertionError, "HTTP 404"):
+            sidebar.wait_for_offer(lambda: state, self.check, self.wait)
+        self.check.assert_not_called()
+
+    def test_offer_during_backoff_does_not_trigger_a_check(self):
+        status = Mock(side_effect=[self.failure, self.ready])
+        self.assertEqual(sidebar.wait_for_offer(status, self.check, self.wait), "1.2.3")
+        self.check.assert_not_called()
 
     def test_never_retry_install_or_failed_verification(self):
         for state in (

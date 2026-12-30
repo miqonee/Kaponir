@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -20,12 +21,28 @@ PINS = (
 )
 
 
+def discovery_failure(message):
+    """Only log a fixed diagnostic or a validated three-digit status."""
+    message = (message or "").lower()
+    if any(word in message for word in ("signature", "digest", "checksum", "sha-256")):
+        return "verification", False
+    # The pinned 1.0.5 build reports numeric statuses without reason phrases.
+    match = re.fullmatch(r"github update request failed \(http ([0-9]{3})\)", message)
+    if match:
+        code = int(match[1])
+        return f"HTTP {code}", code in (403, 408, 429, 500, 502, 503, 504)
+    transient = ("timeout", "timed out", "connection reset", "connection refused",
+                 "temporarily unavailable", "dns error", "rate limit",
+                 "502 bad gateway", "503 service unavailable", "504 gateway timeout")
+    if any(word in message for word in transient):
+        return "transport", True
+    return "unclassified release error", False
+
+
 def wait_for_offer(status, check, sleep=time.sleep):
     """Retry discovery only. Installation and signature failures are terminal."""
-    remaining = 2
-    transient = ("timeout", "timed out", "connection reset", "connection refused",
-                 "temporarily unavailable", "dns error", "rate limit", "429",
-                 "502 bad gateway", "503 service unavailable", "504 gateway timeout")
+    attempts = 0
+    retry_at = None
     for poll in range(60):
         state = status()
         reason = state.get("reason")
@@ -33,17 +50,21 @@ def wait_for_offer(status, check, sleep=time.sleep):
             raise AssertionError("unexpected operation or disabled updates before installation")
         if not state.get("checking"):
             if reason == "check_failed":
-                message = (state.get("error") or "").lower()
-                if (not remaining or any(word in message for word in ("signature", "digest", "checksum"))
-                        or not any(word in message for word in transient)):
-                    raise AssertionError("release verification failed or retries exhausted")
-                check()
-                remaining -= 1
+                category, retryable = discovery_failure(state.get("error"))
+                if not retryable or attempts >= 2:
+                    raise AssertionError(f"release discovery failed ({category}, retries={attempts})")
+                # Poll through backoff so an offer or an operation always wins.
+                if retry_at is None:
+                    retry_at = poll + (5 if attempts == 0 else 15)
+                if poll >= retry_at:
+                    check()
+                    attempts += 1
+                    retry_at = None
             elif state.get("can_install") and state.get("latest") and state.get("agent_connected"):
                 return state["latest"]
-            elif reason == "unchecked" and poll >= 5 and remaining:
+            elif reason == "unchecked" and poll >= 5 and not attempts:
                 check()
-                remaining -= 1
+                attempts += 1
             elif reason in ("manual", "source", "migration", "current"):
                 raise AssertionError("pinned Compose baseline has no eligible update")
         sleep(2)
