@@ -644,7 +644,10 @@ impl Job {
 fn store_job(v: &SqliteVault, j: &Job) -> anyhow::Result<()> {
     put(v, &j.id, &format!("learning-job-{}", j.state), j)?;
     if let Some(q) = &j.question {
-        v.set_question_deadline(&j.id, (j.state == JobState::Collecting).then_some(q.deadline))?;
+        v.set_question_deadline(
+            &j.id,
+            (j.state == JobState::Collecting).then_some(q.deadline),
+        )?;
     }
     store_job_meta(v, j, j.question.as_ref().map(question::Question::summary))
 }
@@ -890,8 +893,7 @@ fn queue_bytes(v: &SqliteVault) -> anyhow::Result<usize> {
         + v.app_record_bytes("learning-job-failed")?)
 }
 fn can_resubmit(job: &Job) -> bool {
-    matches!(job.kind.as_str(), "document" | "session")
-        && job.state.can_resubmit()
+    matches!(job.kind.as_str(), "document" | "session") && job.state.can_resubmit()
 }
 fn enqueue(v: &SqliteVault, mut job: Job) -> anyhow::Result<bool> {
     let existing = record::<Job>(v, &job.id)?;
@@ -917,11 +919,12 @@ fn queue_has_room(
     job: &Job,
     previous_state: Option<JobState>,
 ) -> anyhow::Result<bool> {
-    let replaced_bytes = if previous_state.is_some_and(|s| s.occupies_slot() || s == JobState::Failed) {
-        v.app_record_size(&job.id)?
-    } else {
-        0
-    };
+    let replaced_bytes =
+        if previous_state.is_some_and(|s| s.occupies_slot() || s == JobState::Failed) {
+            v.app_record_size(&job.id)?
+        } else {
+            0
+        };
     let size = serde_json::to_vec(job)?.len() + 28;
     while v.app_record_count("learning-job-collecting")?
         + v.app_record_count("learning-job-queued")?

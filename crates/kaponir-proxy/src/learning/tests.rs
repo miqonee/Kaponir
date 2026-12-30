@@ -1105,7 +1105,10 @@ fn expiry_removes_source_then_journal_without_removing_revocation() {
     assert!(v.app_record(&block_id(&e.value)).unwrap().is_some());
     assert!(queue_bytes(&v).unwrap() == 0);
     assert!(enqueue(&v, job(0, "document")).unwrap());
-    assert_eq!(record::<Job>(&v, &old.id).unwrap().unwrap().state, JobState::Queued);
+    assert_eq!(
+        record::<Job>(&v, &old.id).unwrap().unwrap().state,
+        JobState::Queued
+    );
     let mut done = record::<Job>(&v, &old.id).unwrap().unwrap();
     done.state = JobState::Succeeded;
     done.source.clear();
@@ -1267,7 +1270,21 @@ fn completed_turn_is_enqueued_once_and_cancelled_or_disabled_are_skipped() {
 
 #[test]
 fn startup_resolves_interrupted_learning_before_any_worker_tick() {
+    check_startup_recovery(false);
+    check_startup_recovery(true);
+}
+
+fn check_startup_recovery(broken_journal: bool) {
     let vault = vault();
+    if broken_journal {
+        vault
+            .put_app_record(
+                "rule-decision:pending:v1",
+                "rule-decision-pending",
+                b"malformed",
+            )
+            .unwrap();
+    }
     let mut entry = new_entry(
         "fixture-job",
         "fixture",
@@ -1302,6 +1319,7 @@ fn startup_resolves_interrupted_learning_before_any_worker_tick() {
     )
     .unwrap()
     .with_control(Box::new(control));
+    assert_eq!(st.recover_decisions().is_err(), broken_journal);
     let saved = |id: &str| {
         st.with_vault(|_, v| record::<Entry>(v, id))
             .unwrap()
@@ -1453,4 +1471,50 @@ fn legacy_learning_records_recover_and_round_trip_without_new_fields() -> anyhow
         store_entry(&v, &entry)?;
     }
     Ok(())
+}
+
+#[test]
+fn a_missing_retention_timestamp_cannot_delete_a_job() -> anyhow::Result<()> {
+    let v = vault();
+    let j = job(27, "turn");
+    store_job(&v, &j)?;
+    put(
+        &v,
+        &format!("meta:{}", j.id),
+        "learning-job-meta",
+        &json!({"id":j.id,"kind":"turn","state":"queued","updated":1}),
+    )?;
+    assert!(cleanup(&v, MONTH + 1).is_err());
+    assert_eq!(record::<Job>(&v, &j.id)?.unwrap().source, j.source);
+    Ok(())
+}
+
+#[test]
+fn reconcile_learning_across_pages_while_detaching_entries() -> anyhow::Result<()> {
+    let v = vault();
+    let st = State::new(
+        kaponir_core::Engine::builder([11; 32]).build()?,
+        v,
+        "test",
+        Default::default(),
+    )?;
+    st.with_vault(|_, v| {
+        v.transaction(|| {
+            for id in 0..513 {
+                let value = format!("Fixture{id}");
+                let mut e = new_entry("job", "src", (&value, None), &value, "PROJ", None, "test");
+                e.state = EntryState::Active;
+                store_entry(v, &e)?;
+            }
+            Ok(())
+        })
+    })?;
+    reconcile_coverage(&st, &[])?;
+    reconcile_coverage(&st, &[])?;
+    st.with_vault(|_, v| {
+        assert_eq!(v.app_record_count("learning-entry-active")?, 0);
+        assert_eq!(v.app_record_count("learning-entry-pending")?, 513);
+        assert_eq!(v.app_record_count("learning-manual")?, 513);
+        Ok(())
+    })
 }

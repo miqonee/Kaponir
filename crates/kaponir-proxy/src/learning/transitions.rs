@@ -1,8 +1,8 @@
 //! Translate concrete matches to storage-independent policy inputs.
 use super::{Entry, RuleAction};
 use crate::rule_policy::coverage::{Coverage, RuleMatch};
-pub(crate) use kaponir_decisions::{ENTRY_STATES, EntryAction, EntryState, Plan};
 use kaponir_decisions::{DecisionError, Evidence};
+pub(crate) use kaponir_decisions::{ENTRY_STATES, EntryAction, EntryState, Plan};
 
 impl Entry {
     pub(super) fn detached(&self) -> bool {

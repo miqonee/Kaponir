@@ -101,10 +101,9 @@ pub(super) async fn queue_documents(
             if result.is_err() {
                 let _ = v.rollback();
             }
-            if result
-                .as_ref()
-                .is_err_and(|e: &anyhow::Error| e.downcast_ref::<DecisionError>() == Some(&DecisionError::QueueFull))
-            {
+            if result.as_ref().is_err_and(|e: &anyhow::Error| {
+                e.downcast_ref::<DecisionError>() == Some(&DecisionError::QueueFull)
+            }) {
                 counter(v, |c| c.skipped += 1)?;
             }
             result

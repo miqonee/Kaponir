@@ -83,9 +83,8 @@ impl Supervisor {
 
     fn recover(&mut self, st: &State) {
         // Keep failed writes until the vault becomes available again.
-        self.pending.retain(|(claim, paused)| {
-            st.with_vault(|_, v| claim.recover(v, *paused)).is_err()
-        });
+        self.pending
+            .retain(|(claim, paused)| st.with_vault(|_, v| claim.recover(v, *paused)).is_err());
     }
 }
 
@@ -250,7 +249,10 @@ async fn persist(st: &State, result: &Job, elapsed: Duration) -> Exit {
         if delay != 0 {
             tokio::time::sleep(Duration::from_millis(delay)).await;
         }
-        if st.with_vault(|_, v| complete(v, &claim, result, elapsed)).is_ok() {
+        if st
+            .with_vault(|_, v| complete(v, &claim, result, elapsed))
+            .is_ok()
+        {
             return Exit::Stored;
         }
     }
@@ -379,7 +381,10 @@ mod tests {
             let saved = record::<Job>(v, &result.id)?.unwrap();
             assert_eq!(saved.state, JobState::Succeeded);
             let counts = private::<Counters>(v, "learning:counters")?;
-            assert_eq!((counts.processed, counts.extracted, counts.turns), (1, 4, 1));
+            assert_eq!(
+                (counts.processed, counts.extracted, counts.turns),
+                (1, 4, 1)
+            );
             Ok(())
         })
     }

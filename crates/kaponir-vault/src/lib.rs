@@ -418,10 +418,13 @@ impl SqliteVault {
         cursor: &mut i64,
         limit: usize,
     ) -> Result<Vec<(String, Vec<u8>)>, VaultError> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT rowid,id,nonce,ct FROM app_records
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT rowid,id,nonce,ct FROM app_records
              WHERE kind=?1 AND rowid>?2 ORDER BY rowid LIMIT ?3",
-        ).map_err(db)?;
+            )
+            .map_err(db)?;
         let mut next = *cursor;
         let mut rows = stmt.query(params![kind, next, limit as i64]).map_err(db)?;
         let mut page = Vec::new();
@@ -741,7 +744,9 @@ impl SqliteVault {
 
     pub fn has_journal_rechecks(&self) -> Result<bool, VaultError> {
         self.conn
-            .query_row("SELECT EXISTS(SELECT 1 FROM journal_rechecks)", [], |r| r.get(0))
+            .query_row("SELECT EXISTS(SELECT 1 FROM journal_rechecks)", [], |r| {
+                r.get(0)
+            })
             .map_err(db)
     }
 
@@ -751,7 +756,9 @@ impl SqliteVault {
         limit: usize,
     ) -> Result<Vec<(i64, [u8; 12])>, VaultError> {
         self.conn
-            .prepare_cached("SELECT id,nonce FROM journal_rechecks WHERE id>?1 ORDER BY id LIMIT ?2")
+            .prepare_cached(
+                "SELECT id,nonce FROM journal_rechecks WHERE id>?1 ORDER BY id LIMIT ?2",
+            )
             .map_err(db)?
             .query_map(params![after, limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))
             .map_err(db)?
@@ -762,7 +769,8 @@ impl SqliteVault {
     /// Acknowledge only observations actually checked, including across processes.
     pub fn finish_journal_rechecks(&self, checked: &[(i64, [u8; 12])]) -> Result<(), VaultError> {
         self.transaction(|| {
-            let mut stmt = self.conn
+            let mut stmt = self
+                .conn
                 .prepare_cached("DELETE FROM journal_rechecks WHERE id=?1 AND nonce=?2")
                 .map_err(db)?;
             for (id, nonce) in checked {
@@ -1821,7 +1829,8 @@ mod tests {
                     v.put_app_record(&format!("row:{id}"), "active", b"fixture")?;
                 }
                 Ok(())
-            }).unwrap();
+            })
+            .unwrap();
             let started = std::time::Instant::now();
             let mut cursor = 0;
             let mut seen = 0;

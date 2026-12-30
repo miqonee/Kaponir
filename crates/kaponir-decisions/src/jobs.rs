@@ -35,7 +35,10 @@ impl JobState {
     }
 
     pub fn can_resubmit(self) -> bool {
-        matches!(self, Self::Failed | Self::Expired | Self::Evicted | Self::Cancelled)
+        matches!(
+            self,
+            Self::Failed | Self::Expired | Self::Evicted | Self::Cancelled
+        )
     }
 
     pub fn can_evict(self) -> bool {

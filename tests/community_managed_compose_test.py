@@ -10,8 +10,6 @@ import time
 import urllib.request
 import uuid
 
-from playwright.sync_api import expect, sync_playwright
-
 
 ROOT = Path(__file__).resolve().parents[1]
 # The last public baseline before 1.0.7. The agent must independently verify it.
@@ -22,7 +20,39 @@ PINS = (
 )
 
 
+def wait_for_offer(status, check, sleep=time.sleep):
+    """Retry discovery only. Installation and signature failures are terminal."""
+    remaining = 2
+    transient = ("timeout", "timed out", "connection reset", "connection refused",
+                 "temporarily unavailable", "dns error", "rate limit", "429",
+                 "502 bad gateway", "503 service unavailable", "504 gateway timeout")
+    for poll in range(60):
+        state = status()
+        reason = state.get("reason")
+        if state.get("operation") or not state.get("enabled"):
+            raise AssertionError("unexpected operation or disabled updates before installation")
+        if not state.get("checking"):
+            if state.get("can_install") and state.get("latest") and state.get("agent_connected"):
+                return state["latest"]
+            if reason == "check_failed":
+                message = (state.get("error") or "").lower()
+                if (not remaining or any(word in message for word in ("signature", "digest", "checksum"))
+                        or not any(word in message for word in transient)):
+                    raise AssertionError("release verification failed or retries exhausted")
+                check()
+                remaining -= 1
+            elif reason == "unchecked" and poll >= 5 and remaining:
+                check()
+                remaining -= 1
+            elif reason in ("manual", "source", "migration", "current"):
+                raise AssertionError("pinned Compose baseline has no eligible update")
+        sleep(2)
+    raise AssertionError("no verified offer within the Compose startup deadline")
+
+
 def run():
+    from playwright.sync_api import expect, sync_playwright
+
     project = "kaponir-ci-" + uuid.uuid4().hex[:10]
     # The managed update renderer must preserve this operator-provided origin.
     public_origin = "https://proxy.example.invalid"
@@ -61,9 +91,11 @@ def run():
             assert "/var/run/docker.sock" not in result["worker"] and "/var/run/docker.sock" not in result["kaponir"]
             return result
 
-        def status():
+        def status(check=False):
             url = "http://127.0.0.1:8787/api/v1/ui/updates"
-            req = urllib.request.Request(url, headers={"Authorization": "Bearer " + credential})
+            req = urllib.request.Request(
+                url + ("/check" if check else ""), data=b"{}" if check else None,
+                headers={"Authorization": "Bearer " + credential, "Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=5) as response:
                 return json.load(response)
 
@@ -91,6 +123,7 @@ def run():
                 assert dc("exec", "-T", "worker", "cat", "/models/ci-persistence") == "model fixture"
                 assert dc("exec", "-T", "worker", "cat", "/inputs/fixture.txt") == "input fixture"
                 assert token() == credential
+            version = wait_for_offer(status, lambda: status(check=True))
             with sync_playwright() as pw:
                 browser = pw.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
                 page = browser.new_page(locale="ru")
@@ -98,9 +131,9 @@ def run():
                 page.locator("#auth-token").fill(credential)
                 page.locator("#auth-form button[type=submit]").click()
                 sidebar = page.locator("#sidebar-update")
-                # Startup performs the first release check itself.
-                expect(sidebar).to_contain_text("Обновить до v", timeout=90000)
-                version = sidebar.inner_text().split(" v")[-1]
+                # Never drive a check by clicking the dual-purpose install button.
+                expect(sidebar).to_have_text("Обновить до v" + version, timeout=45000)
+                expect(sidebar).to_be_enabled()
                 sidebar.click()
                 expect(page.locator("#update-installed")).to_have_text("v" + version, timeout=300000)
                 browser.close()

@@ -277,8 +277,7 @@ fn close_group(st: &Shared, item: &Value, keys: &[String]) -> ResultJson {
     let closed = st
         .with_vault(|_, v| {
             v.transaction(|| {
-                let mut current = raw_finding(v, origin, id)?
-                    .ok_or(DecisionError::NotFound)?;
+                let mut current = raw_finding(v, origin, id)?.ok_or(DecisionError::NotFound)?;
                 project_for_listing(v, &mut current, &rules, revision)?;
                 anyhow::ensure!(needs_decision(&current), DecisionError::NotPending);
                 anyhow::ensure!(
@@ -305,7 +304,10 @@ fn close_group(st: &Shared, item: &Value, keys: &[String]) -> ResultJson {
                 );
                 for row in &closed {
                     let other = Target::deserialize(row).map_err(|_| DecisionError::Stale)?;
-                    anyhow::ensure!(other.origin == selected.origin && !other.id.is_empty(), DecisionError::Stale);
+                    anyhow::ensure!(
+                        other.origin == selected.origin && !other.id.is_empty(),
+                        DecisionError::Stale
+                    );
                     let id = other.id;
                     if origin == "detector" {
                         crate::decisions::set_status(v, id.parse()?, "dismissed")?;
@@ -579,4 +581,22 @@ pub(super) fn apply_effect(
     Ok(Json(
         json!({"ok":true,"state":status,"already_covered":already_covered}),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_targets_never_fall_back_to_detector_ids() {
+        for item in [
+            json!({"id":"1"}),
+            json!({"id":"1","origin":"other"}),
+            json!({"id":"","origin":"learning"}),
+            json!({"id":1,"origin":"detector"}),
+        ] {
+            let err = target(&item).err().unwrap();
+            assert_eq!(err.decision, Some(DecisionError::Stale));
+        }
+    }
 }

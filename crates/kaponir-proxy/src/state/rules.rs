@@ -157,7 +157,9 @@ impl State {
 
     /// Only consumers of the journal need to check the observation queue.
     /// Keep SQLite and rule compilation off the forwarding path.
-    pub(crate) async fn ensure_current_observations(self: &std::sync::Arc<Self>) -> anyhow::Result<()> {
+    pub(crate) async fn ensure_current_observations(
+        self: &std::sync::Arc<Self>,
+    ) -> anyhow::Result<()> {
         if self.control.is_none() || !self.with_vault(|_, v| Ok(v.has_journal_rechecks()?))? {
             return Ok(());
         }

@@ -25,8 +25,8 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashSet;
 
-pub use kaponir_decisions::JournalAction as Action;
 pub(super) use kaponir_decisions::DecisionError;
+pub use kaponir_decisions::JournalAction as Action;
 
 #[derive(Clone, Copy)]
 pub struct Decision<'a> {

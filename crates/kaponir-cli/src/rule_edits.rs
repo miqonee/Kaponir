@@ -15,8 +15,14 @@ impl Home {
         }
         match rule_files::publish(&path, None, &rules_template(scope)) {
             Ok(()) => Ok(true),
-            Err(err) if matches!(err.downcast_ref::<RuleEditError>(), Some(RuleEditError::Conflict(_)))
-                && path.try_exists()? => Ok(false),
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<RuleEditError>(),
+                    Some(RuleEditError::Conflict(_))
+                ) && path.try_exists()? =>
+            {
+                Ok(false)
+            }
             Err(err) => Err(err),
         }
     }

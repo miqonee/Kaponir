@@ -181,7 +181,9 @@ impl EntryState {
         Ok(if action == Approve {
             Plan::Apply
         } else {
-            Plan::Reject { keep: action == Keep }
+            Plan::Reject {
+                keep: action == Keep,
+            }
         })
     }
 }
@@ -195,10 +197,23 @@ mod tests {
     fn coverage_does_not_grant_ownership() {
         for mask in [true, false] {
             let evidence = || Evidence::Matched { rule: 17, mask };
-            let (same, other) = if mask { (Approve, Keep) } else { (Keep, Approve) };
-            assert_eq!(Pending.plan("", same, evidence(), false), Ok(Plan::Covered(17)));
-            assert_eq!(Pending.plan("", other, evidence(), false), Err(DecisionError::ActionConflict));
-            assert_eq!(Active.plan("", Rollback, evidence(), false), Err(DecisionError::Edited));
+            let (same, other) = if mask {
+                (Approve, Keep)
+            } else {
+                (Keep, Approve)
+            };
+            assert_eq!(
+                Pending.plan("", same, evidence(), false),
+                Ok(Plan::Covered(17))
+            );
+            assert_eq!(
+                Pending.plan("", other, evidence(), false),
+                Err(DecisionError::ActionConflict)
+            );
+            assert_eq!(
+                Active.plan("", Rollback, evidence(), false),
+                Err(DecisionError::Edited)
+            );
         }
     }
 
@@ -210,7 +225,10 @@ mod tests {
             ("keep", Keep, "kept"),
             ("dismiss", Dismiss, "dismissed"),
         ] {
-            assert_eq!(serde_json::from_value::<JournalAction>(serde_json::json!(name)).unwrap(), action);
+            assert_eq!(
+                serde_json::from_value::<JournalAction>(serde_json::json!(name)).unwrap(),
+                action
+            );
             assert_eq!(action.status(), status);
             assert_eq!(action.is_domain("dom"), action == Mask);
         }

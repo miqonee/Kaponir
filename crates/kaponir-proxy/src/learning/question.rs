@@ -1,7 +1,8 @@
 //! Coalesce proxy calls belonging to the same human turn. Pending text is
 //! encrypted with the job. A claimed batch stays immutable until it succeeds.
 use super::{
-    Job, JobState, MAX_SOURCE, Settings, bounded_message_text, digest, put, queue_has_room, record, store_job,
+    Job, JobState, MAX_SOURCE, Settings, bounded_message_text, digest, put, queue_has_room, record,
+    store_job,
 };
 use crate::conversation::{Turn, human_block, tool_result};
 use crate::traffic::Event;
@@ -460,10 +461,12 @@ pub(super) fn collect(
     };
     let id = format!("learning:job:question:{}", turn.id);
     let old = record::<Job>(v, &id)?;
-    if old
-        .as_ref()
-        .is_some_and(|j| matches!(j.state, JobState::Cancelled | JobState::Evicted | JobState::Expired))
-    {
+    if old.as_ref().is_some_and(|j| {
+        matches!(
+            j.state,
+            JobState::Cancelled | JobState::Evicted | JobState::Expired
+        )
+    }) {
         return Ok(());
     }
     let previous_state = old.as_ref().map(|job| job.state);
@@ -616,7 +619,11 @@ pub(super) fn collect(
     {
         let ready = q.release.is_some();
         job.requeue();
-        job.state = if ready { JobState::Queued } else { JobState::Collecting };
+        job.state = if ready {
+            JobState::Queued
+        } else {
+            JobState::Collecting
+        };
         job.revision = settings.revision;
         job.model.clone_from(&settings.analysis.model);
         job.scenario = (!settings.analysis.background).then_some(settings.categorization.scenario);

@@ -647,17 +647,26 @@ fn concurrent_init_publishes_one_complete_template_and_preserves_edits() {
     let start = std::sync::Barrier::new(8);
     std::thread::scope(|s| {
         let writers: Vec<_> = (0..8)
-            .map(|_| s.spawn(|| {
-                start.wait();
-                let created = home.initialize_rules(Scope::Team).unwrap();
-                assert_eq!(
-                    fs::read_to_string(&path).unwrap(),
-                    kaponir_cli::rules_template(Scope::Team)
-                );
-                created
-            }))
+            .map(|_| {
+                s.spawn(|| {
+                    start.wait();
+                    let created = home.initialize_rules(Scope::Team).unwrap();
+                    assert_eq!(
+                        fs::read_to_string(&path).unwrap(),
+                        kaponir_cli::rules_template(Scope::Team)
+                    );
+                    created
+                })
+            })
             .collect();
-        assert_eq!(writers.into_iter().map(|t| t.join().unwrap()).filter(|&created| created).count(), 1);
+        assert_eq!(
+            writers
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .filter(|&created| created)
+                .count(),
+            1
+        );
     });
     fs::write(&path, "# operator change").unwrap();
     assert!(!home.initialize_rules(Scope::Team).unwrap());

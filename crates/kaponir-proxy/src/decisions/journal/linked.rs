@@ -197,11 +197,7 @@ impl Journal<'_> {
         Ok(())
     }
 
-    fn check_links(
-        &self,
-        active: &ActiveRules,
-        mut links: HashMap<i64, Link>,
-    ) -> EditResult<bool> {
+    fn check_links(&self, active: &ActiveRules, mut links: HashMap<i64, Link>) -> EditResult<bool> {
         let ids: Vec<_> = links.keys().copied().collect();
         let mut rows = self.vault(|v| Ok(v.journal_rows_by_id(&ids)?))?;
         rows.retain(|row| {

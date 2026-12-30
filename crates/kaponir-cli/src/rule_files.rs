@@ -44,7 +44,10 @@ fn lock_existing(target: &Path) -> Result<File> {
 pub(super) fn publish(path: &Path, original: Option<&str>, updated: &str) -> Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     if original.unwrap_or_default() == updated {
-        ensure!(read(path)?.as_deref() == original, RuleEditError::revision_conflict());
+        ensure!(
+            read(path)?.as_deref() == original,
+            RuleEditError::revision_conflict()
+        );
         return Ok(());
     }
     let target = if original.is_some() {
@@ -80,7 +83,9 @@ pub(super) fn publish(path: &Path, original: Option<&str>, updated: &str) -> Res
         } else {
             // A concurrent first writer must win, never be overwritten by rename.
             match fs::hard_link(&tmp, &target) {
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => bail!(RuleEditError::revision_conflict()),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    bail!(RuleEditError::revision_conflict())
+                }
                 other => other?,
             }
         }

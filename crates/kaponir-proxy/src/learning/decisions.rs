@@ -243,8 +243,7 @@ pub(super) fn reconcile_entry(st: &State, e: &mut Entry) -> anyhow::Result<()> {
     e.updated = now_ms();
     st.with_vault(|_, v| {
         v.transaction(|| {
-            let current =
-                record::<Entry>(v, &e.id)?.ok_or(DecisionError::NotFound)?;
+            let current = record::<Entry>(v, &e.id)?.ok_or(DecisionError::NotFound)?;
             if !same_version(&current, &saved) {
                 *e = current;
                 return Ok(());
@@ -276,8 +275,7 @@ fn finish_rollback(st: &State, e: &mut Entry, recovering: bool) -> anyhow::Resul
     let result = disable_owned(st, e, recovering);
     st.with_vault(|_, v| {
         v.transaction(|| {
-            let current =
-                record::<Entry>(v, &e.id)?.ok_or(DecisionError::NotFound)?;
+            let current = record::<Entry>(v, &e.id)?.ok_or(DecisionError::NotFound)?;
             anyhow::ensure!(same_version(&current, e), DecisionError::Stale);
             if let Err(err) = &result {
                 if err.downcast_ref::<DecisionError>() == Some(&DecisionError::Edited) {
@@ -503,7 +501,12 @@ pub(crate) fn change_entry(
         .plan(action, coverage, owned)
         .map_err(decision_error)?;
     match plan {
-        Plan::Unchanged => return Ok(EntryOutcome::Stored { state: entry.state, changed: false }),
+        Plan::Unchanged => {
+            return Ok(EntryOutcome::Stored {
+                state: entry.state,
+                changed: false,
+            });
+        }
         Plan::Covered(rule) => return Ok(EntryOutcome::Covered(Box::new(rule.clone()))),
         Plan::Apply => {
             req.configure(&mut entry)?;
@@ -528,5 +531,8 @@ pub(crate) fn change_entry(
             finish_rollback(st, &mut entry, false).map_err(bad)?;
         }
     }
-    Ok(EntryOutcome::Stored { state: entry.state, changed: true })
+    Ok(EntryOutcome::Stored {
+        state: entry.state,
+        changed: true,
+    })
 }

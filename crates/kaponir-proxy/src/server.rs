@@ -1673,6 +1673,30 @@ mod tests {
     use crate::conversation::Transcript;
 
     #[test]
+    fn decision_status_codes_and_redaction_are_stable() {
+        use super::{StatusCode, decision_error, rule_edit_error};
+        use crate::RuleEditError;
+        use kaponir_decisions::DecisionError::*;
+        for (code, status) in [
+            (ActionConflict, StatusCode::BAD_REQUEST),
+            (Stale, StatusCode::BAD_REQUEST),
+            (RevisionConflict, StatusCode::CONFLICT),
+            (QueueChoice, StatusCode::CONFLICT),
+            (QueueFull, StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            let err = decision_error(code);
+            assert_eq!(err.status, status);
+            assert_eq!(err.message(), code.to_string());
+        }
+        let err = rule_edit_error(RuleEditError::Internal(anyhow::anyhow!("private path")));
+        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(err.message(), "rule_edit_failed");
+        let err = rule_edit_error(RuleEditError::revision_conflict());
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.message(), "rule_list_changed");
+    }
+
+    #[test]
     fn transcript_marks_the_actual_final_user_message() {
         let mut prompt = serde_json::json!({"system": "📄", "messages": [
             {"role":"assistant", "content":"История"},

@@ -98,6 +98,7 @@ jobs:
           "$browser_python" scripts/validate_community_connect.py target/release/kaponir --screenshots artifacts/connect
           "$browser_python" scripts/validate_overview_performance.py
           "$browser_python" scripts/validate_console.py target/release/kaponir --output artifacts/console
+          "$browser_python" scripts/validate_rules_ui.py target/release/kaponir --output artifacts/rules
           "$browser_python" scripts/validate_learning.py target/release/kaponir --output artifacts/learning
           "$browser_python" scripts/validate_model_transition.py target/release/kaponir --output artifacts/model-transition
           "$browser_python" scripts/validate_models.py target/release/kaponir --output artifacts/models
@@ -118,6 +119,7 @@ jobs:
             artifacts/console
             artifacts/connect
             artifacts/learning
+            artifacts/rules
             artifacts/model-transition
             artifacts/models
             artifacts/review
