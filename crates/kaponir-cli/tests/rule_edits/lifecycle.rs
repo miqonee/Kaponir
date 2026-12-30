@@ -763,6 +763,19 @@ async fn pattern_errors_are_scoped_and_preserve_the_live_rule() -> anyhow::Resul
     assert!(masked(&st.engine(), "alderfixture"));
     assert!(masked(&fixture.0.build_engine()?, "alderfixture"));
 
+    let config = fs::read(home.config_path())?;
+    fs::write(home.config_path(), "[private-config-fixture")?;
+    let failed = client
+        .delete(format!("{base}/rules/team/0?revision={revision}"))
+        .send()
+        .await?;
+    assert_eq!(failed.status(), 500);
+    let response: Value = failed.json().await?;
+    assert_eq!(response["error"]["message"], "could not load config.toml");
+    assert_eq!(fs::read(&path)?, saved);
+    assert!(Arc::ptr_eq(&engine, &st.engine()));
+    fs::write(home.config_path(), config)?;
+
     fs::write(
         home.rules_path(Scope::Global),
         "[[rule]]\nkind = 'PROJ'\nregex = 'private-other-scope('\n",

@@ -312,7 +312,10 @@ pub(crate) fn rule_edit_error(err: crate::RuleEditError) -> ApiError {
             "rules are read-only on this server",
         ),
         RuleEditError::Conflict(err) => error(StatusCode::CONFLICT, err.to_string()),
-        RuleEditError::Internal(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "rule_edit_failed"),
+        RuleEditError::Internal(err) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            RuleEditError::internal_message(&err),
+        ),
         RuleEditError::Edit(err) if err.is::<kaponir_decisions::DecisionError>() => {
             decision_error(err.downcast().expect("checked typed decision error"))
         }

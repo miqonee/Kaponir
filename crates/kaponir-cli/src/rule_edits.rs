@@ -61,7 +61,7 @@ impl Home {
         let rules = self
             .load_rules_with(Some(ScopedRules { scope, file }))
             .map_err(RuleEditError::Internal)?;
-        let cfg = self.load_config().map_err(RuleEditError::Internal)?;
+        let cfg = self.load_config().map_err(RuleEditError::configuration)?;
         // A pattern is compiled as part of the candidate engine. Return its
         // validation diagnostic only for the scope being edited.
         let engine = self.build_engine_with_rules(&cfg, &rules).map_err(|err| {

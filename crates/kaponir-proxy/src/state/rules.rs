@@ -49,7 +49,23 @@ pub enum RuleEditError {
     Edit(anyhow::Error),
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("could not load config.toml")]
+struct ConfigurationFailure;
+
 impl RuleEditError {
+    pub fn configuration(err: anyhow::Error) -> Self {
+        Self::Internal(err.context(ConfigurationFailure))
+    }
+
+    /// Keep actionable context without exposing a path or a TOML excerpt.
+    pub(crate) fn internal_message(err: &anyhow::Error) -> String {
+        match err.downcast_ref::<ConfigurationFailure>() {
+            Some(config) => config.to_string(),
+            None => "rule_edit_failed".into(),
+        }
+    }
+
     pub fn revision_conflict() -> Self {
         Self::Conflict(kaponir_decisions::DecisionError::RevisionConflict.into())
     }
