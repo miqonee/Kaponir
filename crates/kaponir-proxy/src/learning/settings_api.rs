@@ -22,6 +22,7 @@ pub(super) struct Update<T> {
     queue_change: Option<QueueChange>,
     pub(super) settings: T,
     pub(super) key: Option<String>,
+    pub(super) post_review_key: Option<String>,
     #[serde(default)]
     pub(super) clear_key: bool,
 }
@@ -54,6 +55,9 @@ pub(super) fn chat_base(path: &str) -> Option<&str> {
 }
 pub(super) fn validate_analysis(s: &AnalysisSettings) -> anyhow::Result<()> {
     s.inference.validate()?;
+    if let Some(profile) = &s.post_review {
+        profile.validate()?;
+    }
     anyhow::ensure!(
         matches!(s.chunking.discovery_mode.as_str(), "typed" | "values")
             && matches!(s.chunking.strategy.as_str(), "auto" | "paragraph")
@@ -240,6 +244,7 @@ async fn set_workspace_model(
         None,
         false,
         change.queue_change.as_ref(),
+        None,
     )
     .map_err(bad)?;
     workspace_model(AxumState(st.clone()), headers).await
@@ -250,12 +255,17 @@ async fn get_analysis(
     h: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     authorized(&st, &h, true)?;
-    let saved = st
-        .with_vault(|_, v| Ok(key(v, "analysis")?.is_some()))
+    let (saved, post_saved) = st
+        .with_vault(|_, v| {
+            Ok((
+                key(v, "analysis")?.is_some(),
+                key(v, "post-review")?.is_some(),
+            ))
+        })
         .map_err(internal)?;
     let snapshot = st.learning.snapshot();
     Ok(Json(
-        json!({"settings":snapshot.analysis,"revision":snapshot.revision,"key_saved":saved,"editable":st.control.is_some()}),
+        json!({"settings":snapshot.analysis,"post_review_key_saved":post_saved,"revision":snapshot.revision,"key_saved":saved,"editable":st.control.is_some()}),
     ))
 }
 async fn get_categorization(
@@ -405,6 +415,7 @@ pub(super) fn save_settings(
     new_key: Option<&str>,
     clear: bool,
     queue: Option<&QueueChange>,
+    post_key: Option<&str>,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(st.control.is_some(), "read_only");
     anyhow::ensure!(!(clear && new_key.is_some()), "key_and_clear_conflict");
@@ -451,6 +462,12 @@ pub(super) fn save_settings(
         json!([
             s.analysis.provider,
             s.analysis.session_context,
+            s.analysis.post_review,
+            s.analysis.post_review.as_ref().map(|_| (
+                s.analysis.enabled,
+                s.analysis.auto_apply,
+                s.analysis.threshold
+            )),
             s.analysis.url,
             s.analysis.model,
             s.categorization.provider,
@@ -465,7 +482,10 @@ pub(super) fn save_settings(
     };
     settings.revision = previous.revision
         + u64::from(
-            binding(&previous_effective) != binding(&effective) || new_key.is_some() || clear,
+            binding(&previous_effective) != binding(&effective)
+                || new_key.is_some()
+                || clear
+                || post_key.is_some(),
         );
     effective.revision = settings.revision;
     st.with_vault(|engine, v| {
@@ -486,6 +506,19 @@ pub(super) fn save_settings(
             } else if let Some(k) = new_key {
                 anyhow::ensure!(!k.contains(['\n', '\r']) && k.len() <= 8192, "invalid_key");
                 v.set_private_setting(&format!("learning:{role}:key"), k.as_bytes())?;
+            }
+            if let Some(k) = post_key.filter(|k| !k.is_empty()) {
+                anyhow::ensure!(
+                    settings.analysis.post_review.is_some()
+                        && k.len() <= 8192
+                        && k.bytes().all(|b| b.is_ascii_graphic()),
+                    "invalid_key"
+                );
+                v.set_private_setting("learning:post-review:key", k.as_bytes())?;
+            } else if post_key.is_some()
+                || previous.analysis.post_review != settings.analysis.post_review
+            {
+                v.delete_private_setting("learning:post-review:key")?;
             }
             if role == "workspace" && settings.analysis.parallelism != previous.analysis.parallelism
             {
@@ -552,6 +585,7 @@ async fn put_analysis(
         req.key.as_deref().map(str::trim).filter(|s| !s.is_empty()),
         req.clear_key,
         req.queue_change.as_ref(),
+        req.post_review_key.as_deref().map(str::trim),
     )
     .map_err(bad)?;
     if was_enabled && !st.learning.snapshot().analysis.enabled {
@@ -587,6 +621,7 @@ async fn put_categorization(
         req.key.as_deref().map(str::trim).filter(|s| !s.is_empty()),
         req.clear_key,
         req.queue_change.as_ref(),
+        None,
     )
     .map_err(bad)?;
     get_categorization(AxumState(st.clone()), h).await

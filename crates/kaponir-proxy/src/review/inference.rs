@@ -164,6 +164,10 @@ pub(super) async fn run_packets(
     };
     let slots = settings.analysis.parallelism.max(1);
     let is_automatic = job["automatic"] == true;
+    let post_review = settings.analysis.enabled
+        && settings.analysis.auto_apply
+        && settings.analysis.post_review.is_some()
+        && matches!(job["source"]["provider"].as_str(), Some("api" | "local"));
     let map: HashMap<String, Value> = if is_automatic {
         let rules = active_rules(st)?;
         st.with_vault(|_, v| {
@@ -184,6 +188,19 @@ pub(super) async fn run_packets(
     } else {
         items_by_keys(st, targets.iter().map(|target| target.key.as_str()))?
     };
+    // A literal rule would also affect the other occurrence. The two
+    // decisions can diverge even when they are sent in different packets.
+    let mut repeated = HashSet::new();
+    if post_review {
+        let mut seen = HashSet::new();
+        for row in map.values() {
+            if let Some(value) = row["value"].as_str()
+                && !seen.insert(value)
+            {
+                repeated.insert(value);
+            }
+        }
+    }
     let source = job["source"].clone();
     let id = job["id"].as_str().unwrap().to_owned();
     let batches = review_batches(targets, &map, inference, &source);
@@ -275,7 +292,7 @@ pub(super) async fn run_packets(
         }
         job["active"] = json!(active);
         job["updated"] = json!(now_ms());
-        if is_automatic {
+        if is_automatic || post_review {
             // Rules may have changed while inference was in flight.
             st.ensure_current_rules().await?;
             st.ensure_current_observations().await?;
@@ -285,18 +302,27 @@ pub(super) async fn run_packets(
             job["revision"] == *st.learning.revision_signal.borrow(),
             "configuration_changed"
         );
-        if is_automatic {
+        if is_automatic || post_review {
             let policy = st.learning.snapshot().analysis;
             anyhow::ensure!(
-                policy.enabled
-                    && policy.auto_review
-                    && (standalone || policy.review_after_answer()),
+                !is_automatic
+                    || policy.enabled
+                        && policy.auto_review
+                        && (standalone || policy.review_after_answer()),
                 "automatic_review_stopped"
             );
             if policy.auto_apply {
                 let mut applied = job["applied"].as_u64().unwrap_or(0);
                 for (key, rec) in &records {
-                    match automatic::apply_mask(st, key, rec, policy.threshold) {
+                    if rec["action"] == "mask"
+                        && map
+                            .get(key)
+                            .and_then(|row| row["value"].as_str())
+                            .is_some_and(|value| repeated.contains(value))
+                    {
+                        continue;
+                    }
+                    match automatic::apply(st, key, rec, policy.threshold, post_review) {
                         Ok(true) => applied += 1,
                         Ok(false) => {}
                         Err(_) => {
@@ -673,6 +699,11 @@ async fn infer_packet(
                 json!({"state":"failed","error":"invalid_classification_response","detail":detail})
             }
         };
+        // A senior model cannot supply its own second-stage receipt.
+        if let Some(fields) = rec.as_object_mut() {
+            fields.remove("s1_score");
+            fields.remove("s1_span");
+        }
         if redacted_revisions.contains(&id) {
             rec["redacted_git_revision"] = json!(true);
         }
@@ -682,6 +713,45 @@ async fn infer_packet(
         rec["model"] = source["model"].clone();
         rec["created"] = json!(now_ms());
         validated.push((target.key.clone(), rec));
+    }
+    let settings = st.learning.snapshot();
+    if settings.analysis.post_review.is_some()
+        && settings.analysis.enabled
+        && settings.analysis.auto_apply
+        && source["revision"] == settings.revision
+        && matches!(source["provider"].as_str(), Some("api" | "local"))
+        && validated.iter().all(|(_, r)| r["state"] != "failed")
+    {
+        for (key, rec) in &mut validated {
+            let item = &current[key.as_str()];
+            if rec["state"] != "succeeded"
+                || rec["redacted_git_revision"] == true
+                || item["protected"] == true
+                || item["reason"] == "analysis_partial"
+                || (item["origin"] == "detector" && item["journal_count"] != 1)
+            {
+                continue;
+            }
+            let text = item["context"].as_str().unwrap_or_default();
+            let value = item["value"].as_str().unwrap_or_default();
+            let cuts = current
+                .values()
+                .filter_map(|other| other["value"].as_str())
+                .filter(|s| !s.is_empty() && *s != value)
+                .flat_map(|other| text.match_indices(other).map(|(i, v)| (i, i + v.len())))
+                .collect();
+            let verdict = learning::post_review::Verdict {
+                text,
+                value,
+                span: serde_json::from_value(item["context_span"].clone())?,
+                action: rec["action"].as_str().unwrap_or_default(),
+                reason: rec["reason"].as_str(),
+            };
+            if let Some(score) = learning::post_review::score(st, &settings, verdict, cuts).await {
+                rec["s1_score"] = json!(score);
+                rec["s1_span"] = item["context_span"].clone();
+            }
+        }
     }
     Ok(validated)
 }

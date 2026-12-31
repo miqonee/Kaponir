@@ -182,6 +182,7 @@ pub(super) fn new_entry(
         scope: kaponir_core::s1::default_scope_for_kind(kind),
         extraction_confidence: valid_confidence(p),
         classification_confidence: None,
+        s1_score: None,
         classification_action: None,
         confidence: None,
         model: model.into(),

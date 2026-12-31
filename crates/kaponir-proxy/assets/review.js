@@ -66,7 +66,7 @@ function reviewedKind(item) {
   return null;
 }
 function sessionRuleHint() {
-  return tr("Harness 126.3 не выдаёт числовую оценку уверенности. Подтвердите правило вручную. Для применения порога требуется доработка Harness.");
+  return tr("Для автозакрытия по результатам Harness 126.3 нужна оценка S1 строго выше порога. Остальные находки можно проверить вручную.");
 }
 function stageText(item) {
   const stage = categoryStage(item);

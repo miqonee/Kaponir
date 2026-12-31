@@ -24,6 +24,8 @@ enum Stage {
 pub(super) struct Diagnostics {
     #[serde(skip)]
     stage: Stage,
+    #[serde(skip)]
+    ambiguous_reply: bool,
     error_stage: Option<Stage>,
     error_kind: Option<String>,
     elapsed_ms: u64,
@@ -298,7 +300,8 @@ async fn infer_once(
         .headers()
         .get("retry-after")
         .map(|v| v.to_str().unwrap_or("").to_owned());
-    let raw = telemetry::read_reply(response, meter.as_ref()).await?;
+    let (raw, verified) = telemetry::read_reply(response, meter.as_ref()).await?;
+    diagnostics.ambiguous_reply |= status.is_success() && !verified;
     let mut stats = json!({"max_output_tokens":body["max_tokens"],"seconds":start.elapsed().as_secs_f64(),
         "http_status":status.as_u16(),"token_count_method":"provider_usage",
         "finish_reason":raw["choices"][0]["finish_reason"]});
@@ -370,6 +373,10 @@ async fn run(
     let events = Arc::new(events);
     let model = s.analysis.model.clone();
     report_progress(st, job, LearningProgress::Preparing)?;
+    let mut can_score = s.analysis.post_review.is_some()
+        && s.analysis.auto_apply
+        && job.source_complete
+        && st.control.is_some();
     let intervals = {
         stats.stage = Stage::Protection;
         // Old messages are not evidence for this turn. Locally remembered
@@ -385,6 +392,7 @@ async fn run(
             cuts(&state.engine(), &text, known)
         })
         .await?;
+        can_score &= result.is_ok();
         if mode == Mode::Protected {
             result?
         } else {
@@ -402,7 +410,7 @@ async fn run(
         Harness::start(&model, mode, &text, input).map(|h| (h, intervals))
     })
     .await??;
-    let mut out = loop {
+    let raw = loop {
         match step {
             Step::Request(body) => {
                 report_progress(
@@ -420,6 +428,15 @@ async fn run(
                 )?;
                 stats.stage = Stage::ModelRequest;
                 let response = infer(st, s, body, job, stats).await?;
+                if can_score {
+                    let choice = &response["choices"][0];
+                    can_score = !stats.ambiguous_reply
+                        && choice["finish_reason"] == "stop"
+                        && choice["message"]["content"]
+                            .as_str()
+                            .and_then(|v| crate::model_json::parse(v).ok())
+                            .is_some_and(|value| value.is_object());
+                }
                 stats.stage = Stage::HarnessReply;
                 let text = events.clone();
                 (harness, step) = tokio::task::spawn_blocking(move || {
@@ -428,19 +445,60 @@ async fn run(
                 })
                 .await??;
             }
-            Step::Result(out) => break out.normalized(&events, st.engine().codec())?,
+            Step::Result(out) => break out,
         }
     };
+    can_score &= !raw.incomplete && raw.review.is_empty();
+    let confirmed = if can_score { raw.masks.clone() } else { vec![] };
+    let mut out = raw.normalized(&events, st.engine().codec())?;
     // Historical context can guide the reviewer, but it does not belong to
     // this question and must never create a finding or detector recommendation.
     out.masks.retain(|hit| hit.e > stats.context_events);
     out.review.retain(|hit| hit.e > stats.context_events);
     stats.stage = Stage::Saving;
+    let protected = if can_score { intervals.clone() } else { vec![] };
     let links = if out.incomplete || out.masks.is_empty() {
         BTreeMap::new()
     } else {
         occurrences::Evidence::collect(st, job, &events, intervals)?.reconcile(&mut out)
     };
+    let mut scores = BTreeMap::new();
+    if can_score && !out.incomplete && out.review.is_empty() {
+        for h in &out.masks {
+            let value = h.text(&events)?;
+            if h.k == "SECRET"
+                || !confirmed.contains(h)
+                || out
+                    .masks
+                    .iter()
+                    .any(|other| other != h && other.text(&events).ok() == Some(value))
+            {
+                continue;
+            }
+            let cuts = protected
+                .iter()
+                .chain(&confirmed)
+                .filter(|other| other.e == h.e)
+                .map(|other| (other.a, other.b))
+                .collect();
+            let verdict = post_review::Verdict {
+                text: &events[h.e - 1].1,
+                value,
+                span: Some([h.a, h.b]),
+                action: "mask",
+                reason: None,
+            };
+            if let Some(score) = post_review::score(st, s, verdict, cuts).await {
+                scores.insert((h.e, h.a, h.b), score);
+            }
+        }
+        if !scores.is_empty()
+            && (st.ensure_current_rules().await.is_err()
+                || st.ensure_current_observations().await.is_err())
+        {
+            scores.clear();
+        }
+    }
     report_progress(
         st,
         job,
@@ -449,7 +507,7 @@ async fn run(
         },
     )?;
     let _guard = st.rule_changes.lock().await;
-    st.with_vault(|_, v| {
+    let (count, scored) = st.with_vault(|_, v| {
         v.transaction(|| {
             anyhow::ensure!(
                 *st.learning.revision_signal.borrow() == s.revision
@@ -470,9 +528,17 @@ async fn run(
                     job.revision,
                 )?;
             }
-            save(st, v, job, &events, out, links)
+            save(st, v, job, &events, out, links, &scores)
         })
-    })
+    })?;
+    // Commit findings before attempting any rule writes. A failed S1 call or
+    // rule edit must not cause another detection pass or lose the original hit.
+    for (entry, score) in scored {
+        if score > s.analysis.threshold {
+            let _ = crate::review::apply_session_mask(st, entry, score, s.analysis.threshold);
+        }
+    }
+    Ok(count)
 }
 
 fn review_source(job: &Job, events: &Events) -> Option<String> {
@@ -501,9 +567,9 @@ fn save(
     events: &Events,
     out: Outcome,
     mut links: BTreeMap<(usize, usize, usize), DetectorMatch>,
-) -> anyhow::Result<usize> {
-    // Keep distinct occurrences and respect explicit decisions. Do not invent
-    // confidence scores or convert a contextual verdict into a global rule.
+    scores: &BTreeMap<(usize, usize, usize), f64>,
+) -> anyhow::Result<(usize, Vec<(Value, f64)>)> {
+    let mut scored = vec![];
     let mut ids = job_entries(v, &job.id)?;
     let folded = review_source(job, events);
     let mut known: BTreeSet<_> = ids.iter().cloned().collect();
@@ -564,6 +630,11 @@ fn save(
             if rejected_value(v, value)? {
                 e.state = EntryState::Rejected;
                 e.reason = "previously_rejected".into();
+            } else if verdict == "mask"
+                && let Some(&score) = scores.get(&(hit.e, hit.a, hit.b))
+            {
+                e.s1_score = Some(score);
+                scored.push((serde_json::to_value(&e)?, score));
             }
             put(v, &e.id, &format!("learning-entry-{}", e.state), &e)?;
             ids.push(e.id);
@@ -576,7 +647,7 @@ fn save(
         &ids,
     )?;
     anyhow::ensure!(!out.incomplete || !ids.is_empty(), "analysis_partial");
-    Ok(ids.len())
+    Ok((ids.len(), scored))
 }
 
 #[cfg(test)]

@@ -13,7 +13,7 @@ mod read_page;
 pub(crate) mod remember;
 
 pub(crate) use actions::journal_error;
-pub(crate) use automatic::review_question;
+pub(crate) use automatic::{apply_session_mask, review_question};
 pub(crate) use index::Cache;
 pub(crate) use listing::{Filters, Selection};
 

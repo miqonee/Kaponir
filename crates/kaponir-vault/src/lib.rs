@@ -118,6 +118,26 @@ CREATE TABLE IF NOT EXISTS app_records (
     ct BLOB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS app_records_kind ON app_records(kind);
+-- A contextual dismissal expires as soon as the aggregate receives another
+-- observation, even if the new excerpt and its timestamp happen to match.
+CREATE TRIGGER IF NOT EXISTS expire_review_once AFTER UPDATE OF nonce ON journal
+WHEN NEW.status='dismissed' AND EXISTS (
+    SELECT 1 FROM app_records WHERE id='review-once:' || NEW.id
+)
+BEGIN
+    DELETE FROM app_records WHERE id='review-rec:detector:' || NEW.id;
+    UPDATE journal SET status='open' WHERE id=NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS reset_review_once AFTER UPDATE OF status ON journal
+WHEN OLD.status='dismissed'
+BEGIN
+    DELETE FROM app_records WHERE id='review-once:' || OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS delete_review_once AFTER DELETE ON journal
+WHEN OLD.status='dismissed'
+BEGIN
+    DELETE FROM app_records WHERE id='review-once:' || OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS learning_question_deadlines (
     job_id TEXT PRIMARY KEY,
     deadline INTEGER NOT NULL

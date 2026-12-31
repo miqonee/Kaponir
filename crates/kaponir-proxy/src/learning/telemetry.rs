@@ -120,10 +120,32 @@ impl Drop for Call {
     }
 }
 
+// Preserve the original analysis even if an envelope cannot authorize
+// automatic changes. In particular serde_json::Value alone loses repeated keys.
+fn envelope(s: &str) -> (Value, bool) {
+    match crate::model_json::parse(s) {
+        Ok(v) => (v, true),
+        Err(_) => (serde_json::from_str(s).unwrap_or(Value::Null), false),
+    }
+}
+
+fn single_choice(reply: &Value) -> bool {
+    let choice = &reply["choices"][0];
+    reply["error"].is_null()
+        && reply["choices"]
+            .as_array()
+            .is_some_and(|choices| choices.len() == 1)
+        && (choice["index"].is_null() || choice["index"] == 0)
+        && choice["message"]["tool_calls"].is_null()
+        && choice["message"]["refusal"].is_null()
+        && choice["delta"]["tool_calls"].is_null()
+        && choice["delta"]["refusal"].is_null()
+}
+
 pub(super) async fn read_reply(
     response: reqwest::Response,
     meter: Option<&Call>,
-) -> anyhow::Result<Value> {
+) -> anyhow::Result<(Value, bool)> {
     use futures_util::StreamExt;
     let streaming = response.status().is_success()
         && response
@@ -142,7 +164,9 @@ pub(super) async fn read_reply(
             );
             buf.extend_from_slice(&chunk);
         }
-        return Ok(serde_json::from_slice(&buf).unwrap_or(Value::Null));
+        let (reply, unique) = envelope(std::str::from_utf8(&buf).unwrap_or_default());
+        let verified = unique && single_choice(&reply);
+        return Ok((reply, verified));
     }
     let mut parser = crate::sse::SseParser::default();
     let mut size = 0;
@@ -150,14 +174,18 @@ pub(super) async fn read_reply(
     let mut text = String::new();
     let mut usage = Value::Null;
     let mut finish = Value::Null;
+    let mut verified = true;
     let mut timings = Value::Null;
     let mut first_count = None;
     let mut consume = |event: crate::sse::Event| -> anyhow::Result<()> {
         if event.data.is_empty() || event.data.trim() == "[DONE]" {
             return Ok(());
         }
-        let chunk: Value =
-            serde_json::from_str(&event.data).map_err(|_| anyhow::anyhow!("invalid_model_json"))?;
+        let (chunk, unique) = envelope(&event.data);
+        anyhow::ensure!(!chunk.is_null(), "invalid_model_json");
+        let usage_only =
+            chunk["usage"].is_object() && chunk["choices"].as_array().is_some_and(Vec::is_empty);
+        verified &= unique && (usage_only || finish.is_null() && single_choice(&chunk));
         anyhow::ensure!(chunk["error"].is_null(), "model_stream_interrupted");
         if !chunk["usage"].is_null() {
             usage = chunk["usage"].clone();
@@ -208,7 +236,24 @@ pub(super) async fn read_reply(
     if let Some(event) = parser.finish() {
         consume(event)?;
     }
-    Ok(
+    Ok((
         json!({"choices":[{"message":{"content":text},"finish_reason":finish}],"usage":usage,"timings":timings}),
-    )
+        verified,
+    ))
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    #[test]
+    fn ambiguous_transport_cannot_authorize_s1() {
+        let (value, verified) = envelope(r#"{"choices":[],"choices":[{"index":0}]}"#);
+        assert!(single_choice(&value));
+        assert!(!verified);
+        assert!(!single_choice(&json!({"choices":[{},{}]})));
+        assert!(!single_choice(
+            &json!({"choices":[{"message":{"refusal":"no"}}]})
+        ));
+        assert!(!single_choice(&json!({"choices":[{"index":1}]})));
+    }
 }

@@ -39,7 +39,15 @@ def check_browser(base, api, output, partial_job):
         page.wait_for_function("() => document.querySelector('#analysis-provider')?.value==='api'")
         note = page.locator('#analysis-session-rules')
         expect(note).to_be_visible()
-        expect(note).to_contain_text('Для применения порога требуется доработка Harness')
+        expect(note).to_contain_text('отдельную оценку S1')
+        post = page.locator('#analysis-post-review')
+        expect(post).not_to_be_checked()
+        post.check()
+        expect(page.locator('#analysis-post-disclosure')).to_be_visible()
+        expect(page.locator('#analysis-post-key')).to_have_attribute('type', 'password')
+        page.locator('#analysis-post-protocol').select_option('systemone')
+        post.uncheck()
+        expect(page.locator('#analysis-post-url')).to_be_disabled()
         page.locator('#analysis-parallelism').fill('10')
         page.locator('#analysis-form details.advanced-settings').evaluate('(node)=>node.open=true')
         page.locator('#analysis-context-tokens').fill('8192')
@@ -158,6 +166,7 @@ def main():
     review_started=threading.Event()
     classify_allowed=threading.Event()
     session_calls=[]
+    score_calls=[]
     class Fixture(BaseHTTPRequestHandler):
         def log_message(self,*_):pass
         def reply(self,body,status=200):
@@ -170,6 +179,23 @@ def main():
             body=json.loads(self.rfile.read(int(self.headers.get('Content-Length','0'))))
             if self.path in ['/enable','/disable']:
                 enabled=self.path=='/enable';self.reply({'enabled':enabled});return
+            if self.path in ('/score/decisions', '/score/systemone'):
+                assert self.headers.get('Authorization') == 'Bearer score-fixture'
+                assert body['model'] == 'fixture-score'
+                decisions = self.path.endswith('/decisions')
+                state = json.loads(body['input' if decisions else 'state'])
+                score_calls.append(state)
+                assert state['user'].count('[VALUE]') == 1
+                if 'unavailable' in state['user']:
+                    self.reply({}, 503)
+                    return
+                score = .85 if 'edgecase' in state['user'] else .86
+                if decisions:
+                    answers = [{'name':'reliable', 'type':'predicate', 'probability':score}]
+                else:
+                    answers = {'reliable':{'type':'noul', 'noul':score}}
+                self.reply({'model':'fixture-score', 'answers':answers})
+                return
             if self.path=='/analysis':
                 assert self.headers.get('Authorization') == 'Bearer detection-fixture'
                 reply=session_reply(body, ('CedarFirst86', 'CedarQuestionSample'))
@@ -192,7 +218,9 @@ def main():
                 payload=json.loads(body['messages'][1]['content'])
                 if 'items' in payload:
                     if all('marked_record' in item for item in payload['items']):
-                        decisions=[{'id':item['id'],'verdict':'mask','reason':'Internal project'} for item in payload['items']]
+                        decisions=[{'id':item['id'], 'verdict':'keep' if item['value'].startswith('zorgpublic') else 'mask',
+                                    'reason':'Public sample' if item['value'].startswith('zorgpublic') else 'Internal project'}
+                                   for item in payload['items']]
                         self.reply({'choices':[{'finish_reason':'stop','message':{'content':json.dumps({'decisions':decisions})}}]})
                         return
                     decisions=[]
@@ -566,10 +594,47 @@ def main():
             assert finding('advicezone.example','history')['automatic'] is False
             configure('analysis',auto_review=False,background=True,auto_apply=True,threshold=.75)
             check_question_jobs(base, api, session_calls, completed, args.output)
-            report={'passed':True,'nonblocking_request_seconds':round(elapsed,3),'model_peak_concurrency':peak,'summary':result['summary'],'checks':['SSE completion','no LLM wait','history deduplication','strict 85%','grounding','manual approval','rollback','revocation','high confidence after manual edit through both APIs','parallelism','pause','encrypted queue','restart','source deletion','automatic finding review','agent tool chain in one question job','open the original question from Jobs']}
+            check_post_review(api, model_base, finding, score_calls)
+            report={'passed':True,'nonblocking_request_seconds':round(elapsed,3),'model_peak_concurrency':peak,'summary':result['summary'],'checks':['SSE completion','no LLM wait','history deduplication','strict 85%','grounding','manual approval','rollback','revocation','high confidence after manual edit through both APIs','parallelism','pause','encrypted queue','restart','source deletion','automatic finding review','agent tool chain in one question job','open the original question from Jobs','optional S1 scoring after review']}
             (args.output/'result.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n');print(json.dumps(report,ensure_ascii=False))
         finally:
             allow.set();classify_allowed.set();stop();log.close();fixture.shutdown();fixture.server_close()
+
+
+def check_post_review(api, model_base, finding, calls):
+    assert not calls
+    endpoint = '/api/v1/ui/analysis'
+    settings = api(endpoint)['settings']
+    settings.update(background=False, auto_review=False, auto_apply=True, threshold=.85)
+    for protocol in ('decisions', 'systemone'):
+        settings['post_review'] = dict(url=model_base+'/score/'+protocol, model='fixture-score', protocol=protocol)
+        saved = api(endpoint, {'settings':settings, 'post_review_key':'score-fixture'}, 'PUT')
+        assert saved['post_review_key_saved'] and 'score-fixture' not in json.dumps(api(endpoint))
+        for name, context, applied in [('zorgpublic', 'sample', True), ('zorgprivate', 'private', True),
+                                       ('zorgboundary', 'edgecase', False), ('zorgerror', 'unavailable', False)]:
+            value = name + protocol
+            before = len(calls)
+            source = {'text':context+' install /srv/'+value+'/bin', 'commit':True}
+            api('/api/v1/ui/mask', source)
+            row = finding(value, 'pending')
+            assert row and row['origin']=='detector' and len(calls)==before, (value, row)
+            submitted = api('/api/v1/ui/review/jobs', {'keys':[row['key']], 'model_source':'analysis'})
+            def finished():
+                job = api('/api/v1/ui/review/jobs/'+submitted['id'])
+                return job if job['state'] not in ('running', 'queued') else None
+            job = wait_for(finished)
+            assert job['state']=='succeeded' and job['applied']==int(applied), (value,job)
+            assert len(calls)==before+1 and value not in json.dumps(calls[-1]), (value, calls)
+            assert calls[-1]['ai_verdict']==('KEEP' if name=='zorgpublic' else 'MASK')
+            assert ('ai_reason' in calls[-1])==(name=='zorgpublic')
+            assert bool(finding(value,'pending'))!=applied
+            if name=='zorgpublic':
+                # A contextual KEEP cannot permanently whitelist the literal.
+                api('/api/v1/ui/mask', source)
+                assert finding(value, 'pending')['state']=='open'
+                assert len(calls)==before+1
+        settings.pop('post_review')
+        assert not api(endpoint, {'settings':settings}, 'PUT')['post_review_key_saved']
 
 
 def check_question_jobs(base, api, session_calls, completed, output):
@@ -642,7 +707,7 @@ def check_question_jobs(base, api, session_calls, completed, output):
         assert {j['question']['number'] for j in session_jobs} == {1, 2} and len(session_jobs) == 2
         expect(detail.locator('.job-state')).to_have_text('Завершено')
         expect(detail.locator('.session-diagnostics')).to_contain_text('Обращений к модели анализа')
-        expect(detail).to_contain_text('требуется доработка Harness')
+        expect(detail).to_contain_text('нужна оценка S1 строго выше порога')
         page.screenshot(path=str(output/'question-analyzed.png'))
         detail.get_by_role('button', name='Открыть вопрос в переписке').click()
         dialog = page.locator('#session-dialog')
@@ -676,6 +741,28 @@ def check_question_jobs(base, api, session_calls, completed, output):
         expect(note).to_be_visible()
         note.scroll_into_view_if_needed()
         page.screenshot(path=str(output/'question-rule-threshold.png'))
+        # Persist an independent S1 key via the narrow panel. It is never
+        # echoed, including after reload, and changing the recipient revokes it.
+        post = page.locator('#analysis-post-review')
+        post.check()
+        page.locator('#analysis-post-url').fill('http://127.0.0.1:1/score')
+        page.locator('#analysis-post-model').fill('fixture-score')
+        page.locator('#analysis-post-key').fill('score-panel-fixture')
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        def save_post():
+            page.locator('#analysis-save').click()
+            page.wait_for_function("() => document.querySelector('#analysis-result').textContent.includes('Настройки сохранены')")
+            return api('/api/v1/ui/analysis')
+        saved = save_post()
+        assert saved['post_review_key_saved'] and 'score-panel-fixture' not in json.dumps(saved)
+        page.reload()
+        expect(post).to_be_checked()
+        expect(page.locator('#analysis-post-key')).to_have_value('')
+        expect(page.locator('#analysis-post-clear')).to_be_visible()
+        page.locator('#analysis-post-url').fill('http://127.0.0.1:1/changed')
+        assert not save_post()['post_review_key_saved']
+        post.uncheck()
+        assert not save_post()['settings'].get('post_review')
         browser.close()
 
 

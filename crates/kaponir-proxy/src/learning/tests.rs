@@ -144,11 +144,15 @@ fn vault() -> SqliteVault {
 }
 #[tokio::test]
 async fn sessions_use_v126_without_a_scenario_switch() -> anyhow::Result<()> {
-    for (mode, transient, partial) in [
-        (SessionContext::Full, false, false),
-        (SessionContext::Full, false, true),
-        (SessionContext::Protected, false, false),
-        (SessionContext::Protected, true, false),
+    for (mode, transient, partial, post) in [
+        (SessionContext::Full, false, false, None),
+        (SessionContext::Full, false, true, None),
+        (SessionContext::Protected, false, false, None),
+        (SessionContext::Protected, true, false, None),
+        (SessionContext::Protected, false, false, Some(0.75)),
+        (SessionContext::Protected, false, false, Some(0.76)),
+        (SessionContext::Full, false, false, Some(0.91)),
+        (SessionContext::Full, false, true, Some(0.99)),
     ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}/v1", listener.local_addr()?);
@@ -168,11 +172,22 @@ async fn sessions_use_v126_without_a_scenario_switch() -> anyhow::Result<()> {
                     "usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}}))
             }
         }));
+        let scores = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requests = scores.clone();
+        let app=app.route("/score",axum::routing::post(move|Json(body):Json<Value>| {
+            requests.lock().unwrap().push(body);
+            async move {Json(json!({"model":"fixture-s1","answers":[{"name":"reliable","type":"predicate","probability":post}]}))}
+        }));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let mut s = Settings::default();
         s.analysis.enabled = true;
         s.analysis.background = true;
         s.analysis.provider = "api".into();
+        s.analysis.post_review = post.map(|_| PostReview {
+            protocol: "decisions".into(),
+            url: endpoint.replace("/v1", "/score"),
+            model: "fixture-s1".into(),
+        });
         s.analysis.url = endpoint;
         s.analysis.model = "fixture".into();
         s.analysis.session_context = mode;
@@ -203,7 +218,12 @@ async fn sessions_use_v126_without_a_scenario_switch() -> anyhow::Result<()> {
             .pack(kaponir_packs::builtin("domain-web").unwrap())
             .recognizer(Box::new(kaponir_recognizers::BuiltinDetectors::default()))
             .build()?;
-        let st = Arc::new(State::new(engine, v, "test", Default::default())?);
+        let state = State::new(engine, v, "test", Default::default())?;
+        let st = Arc::new(if post.is_some() {
+            state.with_control(Box::<TestControl>::default())
+        } else {
+            state
+        });
         let s = st.learning.snapshot();
         assert_eq!(s.analysis.session_context, mode);
         let payload = json!({"messages":[{"role":"user","content":"Contact ada@company.test"}]});
@@ -239,9 +259,24 @@ async fn sessions_use_v126_without_a_scenario_switch() -> anyhow::Result<()> {
         let count = process(&st, &mut j, &s).await?;
         server.abort();
         assert_eq!(count, 1);
+        let requests = scores.lock().unwrap();
+        assert_eq!(requests.len(), usize::from(post.is_some() && !partial));
+        if let Some(req) = requests.first() {
+            assert!(!req.to_string().contains("ada@company.test"));
+            let input: Value = serde_json::from_str(req["input"].as_str().unwrap())?;
+            assert_eq!(input["ai_verdict"], "MASK");
+            assert_eq!(input["user"], "Contact [VALUE]");
+        }
+        let applied = !partial && post.is_some_and(|p| p > 0.75);
         let rows = crate::review::items(&st)?;
         if partial {
             assert_eq!(rows.len(), 2);
+        } else if applied {
+            assert!(
+                !rows.is_empty() && !rows.iter().any(crate::review::needs_decision),
+                "{rows:?}"
+            );
+            assert_eq!(st.control.as_ref().unwrap().rules()?[0].file.rules.len(), 1);
         } else {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0]["detector_match"]["extension"], false);
@@ -295,7 +330,16 @@ async fn sessions_use_v126_without_a_scenario_switch() -> anyhow::Result<()> {
                 ("ada@company.test", "EMAIL", "v126.3")
             );
             assert_eq!(e.event_id, Some(12));
-            assert_eq!(e.state, EntryState::Pending);
+            assert_eq!(e.s1_score, post.filter(|_| !partial));
+            assert_eq!(e.automatic, applied);
+            assert_eq!(
+                e.state,
+                if applied {
+                    EntryState::Active
+                } else {
+                    EntryState::Pending
+                }
+            );
             assert!(e.confidence.is_none());
             assert_eq!(e.scenario_result.unwrap().verdict, "mask");
             Ok(())
@@ -905,6 +949,7 @@ fn credentials_are_never_reused_at_a_different_endpoint() {
         Some("private-model-key"),
         false,
         None,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -919,7 +964,7 @@ fn credentials_are_never_reused_at_a_different_endpoint() {
     );
     let mut settings = st.learning.snapshot();
     settings.analysis.url = "https://new.example/v1".into();
-    save_settings(&st, "analysis", settings, None, false, None).unwrap();
+    save_settings(&st, "analysis", settings, None, false, None, None).unwrap();
     assert!(st.with_vault(|_, v| key(v, "analysis")).unwrap().is_none());
 }
 #[test]

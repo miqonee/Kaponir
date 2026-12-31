@@ -140,19 +140,39 @@ async fn next_job(st: &Shared) -> anyhow::Result<Option<(Value, Vec<Target>)>> {
     })
 }
 
-pub(super) fn apply_mask(
+pub(crate) fn apply_session_mask(
+    st: &Shared,
+    entry: Value,
+    score: f64,
+    threshold: f64,
+) -> anyhow::Result<bool> {
+    let item = learning_item(entry);
+    let key = item["key"].as_str().unwrap_or_default();
+    let rec = json!({"state":"succeeded","action":"mask","s1_score":score,
+        "kind":item["kind"],"scope":"personal","fingerprint":fingerprint(&item)});
+    apply(st, key, &rec, threshold, true)
+}
+
+pub(super) fn apply(
     st: &Shared,
     key: &str,
     rec: &Value,
     threshold: f64,
+    post_review: bool,
 ) -> anyhow::Result<bool> {
+    let keep = post_review && rec["action"] == "keep";
+    let score = if post_review {
+        "s1_score"
+    } else {
+        "confidence"
+    };
     if key.starts_with("learning:learning:entry:gliner:")
         || rec["state"] != "succeeded"
-        || rec["action"] != "mask"
+        || (!keep && rec["action"] != "mask")
         || rec["redacted_git_revision"] == true
-        || !rec["confidence"]
+        || !rec[score]
             .as_f64()
-            .is_some_and(|score| score > threshold)
+            .is_some_and(|score| (0.0..=1.0).contains(&score) && score > threshold)
     {
         return Ok(false);
     }
@@ -163,6 +183,8 @@ pub(super) fn apply_mask(
         return Ok(false);
     };
     if !needs_decision(&item)
+        || (post_review && origin == "detector" && item["journal_count"] != 1)
+        || (post_review && key.starts_with("detector:") && item["context_span"] != rec["s1_span"])
         || !item["structure"].is_null()
         || rec["fingerprint"] != fingerprint(&item)
         || item["protected"] == true
@@ -189,7 +211,7 @@ pub(super) fn apply_mask(
     let value = item["value"].as_str().unwrap_or_default();
     let context = item["context"].as_str().unwrap_or_default();
     let span: Option<[usize; 2]> = serde_json::from_value(item["context_span"].clone())?;
-    let candidate = if kind == "DOM" {
+    let candidate = if !keep && kind == "DOM" {
         let Some(host) = super::finding_domain(&item) else {
             return Ok(false);
         };
@@ -197,7 +219,7 @@ pub(super) fn apply_mask(
     } else {
         value
     };
-    if !learning::verified_mask_candidate(context, candidate, kind) {
+    if !keep && !learning::verified_mask_candidate(context, candidate, kind) {
         return Ok(false);
     }
     let matches_source = match span {
@@ -216,6 +238,31 @@ pub(super) fn apply_mask(
         return Ok(false);
     }
 
+    if keep {
+        // Do not call the ordinary Keep action. That writes a lasting exception.
+        return st.with_vault(|_, v| {
+            v.transaction(|| match origin {
+                "detector" => {
+                    let id = id.parse()?;
+                    let Some(row) = v.journal_row(id)? else {
+                        return Ok(false);
+                    };
+                    if row.status != "open"
+                        || row.count != 1
+                        || row.context_span != span
+                        || rec["fingerprint"] != fingerprint(&detector_item(&row)?)
+                    {
+                        return Ok(false);
+                    }
+                    crate::decisions::set_status(v, id, "dismissed")?;
+                    v.put_app_record(&format!("review-once:{id}"), "review-once", b"1")?;
+                    Ok(true)
+                }
+                "learning" => learning::post_review::close_learning_once(v, id),
+                _ => Ok(false),
+            })
+        });
+    }
     let scope = serde_json::from_value(rec["scope"].clone())?;
     let Json(result) = apply_effect(st, &item, "mask", kind, scope, false, true)
         .map_err(|_| anyhow::anyhow!("automatic_rule_failed"))?;

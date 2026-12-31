@@ -456,6 +456,14 @@ function learningFormVisibility() {
 
   $("#analysis-api-fields").hidden = a !== "api";
   $("#analysis-session-field").hidden = a !== "api";
+  $("#analysis-post-fields").hidden = !$("#analysis-post-review").checked;
+  const post = LearningUI.analysis?.settings.post_review;
+  const samePost = post && post.url === $("#analysis-post-url").value.trim() &&
+    post.protocol === $("#analysis-post-protocol").value && post.model === $("#analysis-post-model").value.trim();
+  const postSaved = samePost && LearningUI.analysis?.post_review_key_saved;
+  $("#analysis-post-clear").closest("label").hidden = !postSaved;
+  if (!postSaved) $("#analysis-post-clear").checked = false;
+  $("#analysis-post-key").placeholder = tr(postSaved ? "Сохранённый ключ останется без изменений" : "Введите ключ, если он требуется");
   $("#analysis-review-timing").hidden = $("#analysis-background").checked || !$("#analysis-auto-review").checked;
   $("#categorization-local-fields").hidden = c !== "local";
   $("#categorization-api-fields").hidden = !["api", "s1"].includes(c);
@@ -500,6 +508,7 @@ function learningFormVisibility() {
     renderApiPicker(role);
     if (local) button.disabled = busy || !data?.editable || !WORKER.data?.enabled || !!localModelIssue(selectedModel(role));
   }
+  $("#analysis-post-key").disabled ||= $("#analysis-post-clear").checked;
   $("#analysis-threshold").disabled ||= !$("#analysis-auto").checked;
   if (typeof renderModelCards === "function") renderModelCards();
 }
@@ -536,6 +545,12 @@ function renderLearningForms() {
       $("#analysis-auto-review").checked = s.auto_review;
       $(`#analysis-review-timing [value="${s.review_timing === "after_answer" ? "after_answer" : "as_found"}"]`).checked = true;
       $("#analysis-auto").checked = s.auto_apply;
+      $("#analysis-post-review").checked = !!s.post_review;
+      $("#analysis-post-protocol").value = s.post_review?.protocol || "decisions";
+      $("#analysis-post-url").value = s.post_review?.url || "";
+      $("#analysis-post-model").value = s.post_review?.model || "";
+      $("#analysis-post-key").value = "";
+      $("#analysis-post-clear").checked = false;
       $("#analysis-threshold").value = Math.round(s.threshold * 100);
       $("#analysis-timeout").value = s.timeout_seconds;
       $("#analysis-parallelism").value = s.parallelism;
@@ -579,6 +594,11 @@ function readLearningForm(role) {
       auto_review: $("#analysis-auto-review").checked,
       review_timing: $("#analysis-review-timing input:checked").value,
       auto_apply: $("#analysis-auto").checked,
+      post_review: $("#analysis-post-review").checked ? {
+        protocol: $("#analysis-post-protocol").value,
+        url: $("#analysis-post-url").value.trim(),
+        model: $("#analysis-post-model").value.trim(),
+      } : null,
       threshold: Number($("#analysis-threshold").value) / 100,
       timeout_seconds: Number($("#analysis-timeout").value),
       parallelism: Number($("#analysis-parallelism").value),
@@ -787,6 +807,11 @@ async function saveLearningForm(role, test = false) {
   const body = readLearningForm(role),
     output = $(`#${role}-result`),
     previous = LearningUI[role].settings;
+  if (!test && role === "analysis" && body.settings.post_review) {
+    const key = $("#analysis-post-key").value.trim();
+    if ($("#analysis-post-clear").checked) body.post_review_key = "";
+    else if (key) body.post_review_key = key;
+  }
   output.classList.remove("err");
   output.textContent = tr(test ? "Проверяем…" : "Применяем…");
   const local = body.settings.provider === "local";

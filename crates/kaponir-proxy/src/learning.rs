@@ -8,6 +8,8 @@ mod inference;
 mod ownership;
 mod path_review;
 mod pipeline;
+pub(crate) mod post_review;
+pub use post_review::PostReview;
 pub(crate) mod question;
 mod scenario;
 mod session;
@@ -234,6 +236,8 @@ pub struct AnalysisSettings {
     pub auto_review: bool,
     pub review_timing: ReviewTiming,
     pub auto_apply: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_review: Option<PostReview>,
     pub threshold: f64,
     pub timeout_seconds: u64,
     pub inference: InferenceSettings,
@@ -254,6 +258,7 @@ impl Default for AnalysisSettings {
             auto_review: false,
             review_timing: ReviewTiming::AsFound,
             auto_apply: true,
+            post_review: None,
             threshold: 0.85,
             timeout_seconds: 180,
             inference: InferenceSettings::default(),
@@ -517,6 +522,8 @@ pub(crate) struct Entry {
     scope: Scope,
     extraction_confidence: Option<f64>,
     classification_confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    s1_score: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     classification_action: Option<RuleAction>,
     confidence: Option<f64>,

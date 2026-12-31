@@ -193,6 +193,10 @@ async fn api_model(
     if let Some(base) = chat_base(url.path()) {
         url.set_path(&format!("{base}/chat/completions"));
     }
+    let require_single = turn.is_some() && {
+        let policy = st.learning.snapshot().analysis;
+        policy.enabled && policy.auto_apply && policy.post_review.is_some()
+    };
     let AnalysisTurn { slot: _slot, meter } = match turn {
         Some(turn) => turn,
         None => AnalysisTurn::reserve(st).await,
@@ -222,7 +226,11 @@ async fn api_model(
         }
         let response = request.send().await?;
         let status = response.status();
-        let reply = telemetry::read_reply(response, meter.as_ref()).await?;
+        let (reply, verified) = telemetry::read_reply(response, meter.as_ref()).await?;
+        anyhow::ensure!(
+            !require_single || !status.is_success() || verified,
+            "invalid_model_response"
+        );
         if matches!(status.as_u16(), 400 | 422)
             && adapt_api_request(&mut body, &reply, &s.inference.response_format)
         {
